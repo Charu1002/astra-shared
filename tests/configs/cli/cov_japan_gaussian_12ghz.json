@@ -1,0 +1,40 @@
+{
+    "constellation": {
+        "mode": "synthetic",
+        "synthetic": {
+            "num_planes": 10,
+            "sats_per_plane": 10,
+            "altitude_km": 550,
+            "inclination_deg": 53,
+            "raan_spacing": 0,
+            "phase_offset": 0,
+            "pattern": "delta",
+            "epoch": "2025-01-15T12:00",
+            "duration_h": 0.1,
+            "step_s": 120
+        }
+    },
+    "rf": {
+        "frequency_ghz": 12,
+        "eirp_dbw": 70,
+        "rx_gain_dbi": 0,
+        "beamwidth_deg": 4.5,
+        "antenna_model": "gaussian",
+        "clutter_mode": "disable",
+        "atmospheric_mode": "disable",
+        "additional_losses_db": 0,
+        "polarization_loss_db": 0
+    },
+    "analysis": {
+        "mode": "coverage",
+        "coverage": {
+            "lat": 36.2,
+            "lon": 138.2,
+            "side_length_km": 200,
+            "granularity_km": 50,
+            "min_el": 10,
+            "duration_h": 0.1,
+            "step_s": 120
+        }
+    }
+}

@@ -1,0 +1,1288 @@
+/* Form Page Styles - Extracted from templates.py */
+
+* { box-sizing: border-box; }
+body {
+    font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+    background: #0a0f1a;
+    color: #e8f0ff;
+    margin: 0;
+    padding: 0;
+    min-height: 100vh;
+    font-size: 13px;
+}
+
+/* App Layout */
+.app-layout {
+    display: flex;
+    min-height: 100vh;
+}
+
+/* Sidebar */
+.sidebar {
+    width: 260px;
+    background: linear-gradient(180deg, #0c1424 0%, #0a1018 100%);
+    border-right: 1px solid rgba(255,255,255,0.06);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+}
+
+.sidebar-header {
+    padding: 28px 24px 24px;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+}
+.sidebar-header h1 {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 700;
+    background: linear-gradient(135deg, #26c6da, #3ea1ff);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+    letter-spacing: -0.5px;
+}
+.sidebar-header .subtitle {
+    display: block;
+    font-size: 11px;
+    color: #5a6478;
+    margin-top: 6px;
+    font-weight: 500;
+    letter-spacing: 0.3px;
+}
+
+/* Navigation */
+.sidebar-nav {
+    flex: 1;
+    padding: 16px 0;
+    display: flex;
+    flex-direction: column;
+}
+.sidebar-separator {
+    height: 0;
+    margin: 8px 24px;
+    border-top: 1px solid #474a47;
+}
+.nav-item {
+    width: 100%;
+    text-align: left;
+    padding: 14px 24px;
+    background: transparent;
+    border: none;
+    border-left: 3px solid transparent;
+    color: #7a8599;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+.nav-item:hover {
+    color: #c8d4e8;
+    background: rgba(255,255,255,0.02);
+}
+.nav-item.active {
+    color: #26c6da;
+    background: rgba(38, 198, 218, 0.08);
+    border-left-color: #26c6da;
+}
+.nav-icon {
+    font-size: 16px;
+    width: 20px;
+    text-align: center;
+}
+
+/* Documentation Link */
+.doc-link {
+    margin-top: auto;
+    text-decoration: none;
+    color: #7a8599;
+    border-left-color: transparent;
+}
+.doc-link:hover {
+    color: #26c6da;
+    background: rgba(38, 198, 218, 0.05);
+}
+.doc-external {
+    margin-left: auto;
+    font-size: 12px;
+    opacity: 0.5;
+}
+.doc-link:hover .doc-external {
+    opacity: 1;
+}
+
+/* Sidebar Footer */
+.sidebar-footer {
+    padding: 20px;
+    border-top: 1px solid rgba(255,255,255,0.06);
+}
+#runSimBtn {
+    width: 100%;
+    background: linear-gradient(135deg, #ff9800, #f57c00);
+    color: #fff;
+    border: none;
+    padding: 14px 20px;
+    border-radius: 8px;
+    font-weight: 600;
+    font-size: 13px;
+    cursor: pointer;
+    box-shadow: 0 4px 12px rgba(255,152,0,0.25);
+    transition: all 0.2s ease;
+}
+#runSimBtn:hover {
+    background: linear-gradient(135deg, #ffb74d, #ff9800);
+    box-shadow: 0 6px 16px rgba(255,152,0,0.35);
+    transform: translateY(-1px);
+}
+
+/* Status indicator */
+.sidebar-status {
+    padding: 16px 24px;
+    border-top: 1px solid rgba(255,255,255,0.06);
+    font-size: 11px;
+    color: #5a6478;
+}
+.status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #4caf50;
+    display: inline-block;
+    margin-right: 8px;
+}
+
+/* Project Management - Top Right Widget */
+.project-widget {
+    position: fixed;
+    top: 12px;
+    right: 20px;
+    z-index: 1000;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    font-family: 'Segoe UI', sans-serif;
+}
+.project-status-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: rgba(10, 15, 26, 0.85);
+    padding: 6px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(255,255,255,0.08);
+    backdrop-filter: blur(8px);
+}
+.project-label {
+    font-size: 10px;
+    color: #5a6478;
+    text-transform: uppercase;
+    letter-spacing: 0.3px;
+}
+.project-name {
+    font-size: 11px;
+    color: #8a9eb5;
+    font-weight: 500;
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.project-unsaved {
+    font-size: 9px;
+    color: #ffa726;
+    font-style: italic;
+}
+.project-icons {
+    display: flex;
+    gap: 4px;
+    margin-left: 6px;
+}
+.project-icon-btn {
+    background: transparent;
+    border: none;
+    padding: 4px;
+    cursor: pointer;
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.15s ease;
+    position: relative;
+}
+.project-icon-btn:hover {
+    background: rgba(255,255,255,0.1);
+}
+.project-icon-btn svg {
+    width: 20px;
+    height: 20px;
+    fill: #7a8599;
+    transition: fill 0.15s ease;
+}
+.project-icon-btn:hover svg {
+    fill: #26c6da;
+}
+.project-icon-btn.save-btn:hover svg {
+    fill: #4caf50;
+}
+.project-dropdown {
+    position: absolute;
+    top: 100%;
+    right: 0;
+    margin-top: 4px;
+    background: rgba(10, 15, 26, 0.95);
+    border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 6px;
+    min-width: 160px;
+    max-height: 300px;
+    overflow-y: auto;
+    display: none;
+    backdrop-filter: blur(8px);
+    box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+    scrollbar-color: #3a4255 transparent;
+    scrollbar-width: thin;
+}
+.project-dropdown::-webkit-scrollbar {
+    width: 6px;
+}
+.project-dropdown::-webkit-scrollbar-track {
+    background: transparent;
+}
+.project-dropdown::-webkit-scrollbar-thumb {
+    background: #3a4255;
+    border-radius: 3px;
+}
+.project-dropdown::-webkit-scrollbar-thumb:hover {
+    background: #4a5568;
+}
+.project-dropdown.show {
+    display: block;
+}
+.project-dropdown-item {
+    padding: 8px 12px;
+    font-size: 11px;
+    color: #b0bec5;
+    cursor: pointer;
+    border-bottom: 1px solid rgba(255,255,255,0.05);
+    transition: background 0.15s ease;
+}
+.project-dropdown-item:last-child {
+    border-bottom: none;
+}
+.project-dropdown-item:hover {
+    background: rgba(38, 198, 218, 0.15);
+    color: #e8f0ff;
+}
+.project-dropdown-empty {
+    padding: 8px 12px;
+    font-size: 10px;
+    color: #5a6478;
+    font-style: italic;
+}
+.project-message {
+    font-size: 9px;
+    padding: 4px 8px;
+    border-radius: 4px;
+    margin-top: 4px;
+    opacity: 0;
+    transition: opacity 0.2s ease;
+    max-width: 180px;
+    text-align: right;
+}
+.project-message.show {
+    opacity: 1;
+}
+.project-message.success {
+    background: rgba(76, 175, 80, 0.2);
+    color: #81c784;
+}
+.project-message.error {
+    background: rgba(244, 67, 54, 0.2);
+    color: #e57373;
+}
+
+/* Save Progress Overlay */
+.save-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(10, 15, 26, 0.85);
+    backdrop-filter: blur(4px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 2000;
+}
+.save-overlay.show {
+    display: flex;
+}
+.save-overlay-content {
+    background: rgba(15, 22, 36, 0.95);
+    border: 1px solid rgba(38, 198, 218, 0.3);
+    border-radius: 12px;
+    padding: 40px 60px;
+    text-align: center;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+    max-width: min(520px, 60vw);
+    width: min(90vw, 520px);
+}
+.save-spinner {
+    width: 56px;
+    height: 56px;
+    border: 4px solid rgba(38, 198, 218, 0.2);
+    border-top-color: #26c6da;
+    border-radius: 50%;
+    margin: 0 auto 20px;
+    animation: spin 1s linear infinite;
+}
+@keyframes spin {
+    to { transform: rotate(360deg); }
+}
+.save-text {
+    color: #b0bec5;
+    font-size: 16px;
+    font-weight: 500;
+}
+.save-progress {
+    margin-top: 18px;
+    font-size: 12px;
+    color: #6a7a8a;
+    max-height: min(40vh, 220px);
+    overflow-y: auto;
+    text-align: left;
+    min-width: 260px;
+}
+.save-progress-msg {
+    padding: 3px 0;
+    border-bottom: 1px solid rgba(255,255,255,0.05);
+}
+.save-progress-msg:last-child {
+    border-bottom: none;
+    color: #8a9eb5;
+}
+
+/* Confirmation Modal */
+.confirm-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(10, 15, 26, 0.85);
+    backdrop-filter: blur(4px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 2100;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+}
+.confirm-overlay.show {
+    display: flex;
+    opacity: 1;
+}
+.confirm-dialog {
+    background: rgba(15, 22, 36, 0.95);
+    border: 1px solid rgba(38, 198, 218, 0.3);
+    border-radius: 12px;
+    padding: 28px 32px 24px;
+    min-width: 320px;
+    max-width: 420px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+}
+.confirm-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: #e8f0ff;
+    margin-bottom: 10px;
+}
+.confirm-message {
+    font-size: 12px;
+    color: #8a9eb5;
+    line-height: 1.5;
+    margin-bottom: 24px;
+}
+.confirm-buttons {
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+}
+.confirm-btn {
+    padding: 8px 20px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    border: none;
+}
+.confirm-btn-cancel {
+    background: rgba(255, 255, 255, 0.06);
+    color: #8a9eb5;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+}
+.confirm-btn-cancel:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: #b0bec5;
+}
+.confirm-btn-ok {
+    background: linear-gradient(135deg, #26c6da, #00acc1);
+    color: #fff;
+}
+.confirm-btn-ok:hover {
+    background: linear-gradient(135deg, #4dd0e1, #26c6da);
+    box-shadow: 0 2px 8px rgba(38, 198, 218, 0.3);
+}
+.confirm-btn-ok.destructive {
+    background: linear-gradient(135deg, #ef5350, #d32f2f);
+}
+.confirm-btn-ok.destructive:hover {
+    background: linear-gradient(135deg, #e57373, #ef5350);
+    box-shadow: 0 2px 8px rgba(244, 67, 54, 0.3);
+}
+.confirm-btn:focus-visible {
+    outline: 2px solid #26c6da;
+    outline-offset: 2px;
+}
+
+.project-name-input-wrapper {
+    position: absolute;
+    top: 100%;
+    right: 0;
+    margin-top: 4px;
+    background: rgba(10, 15, 26, 0.95);
+    border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 6px;
+    padding: 8px;
+    display: none;
+    backdrop-filter: blur(8px);
+    box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+}
+.project-name-input-wrapper.show {
+    display: block;
+}
+.project-name-input {
+    padding: 6px 8px;
+    border-radius: 4px;
+    border: 1px solid rgba(255,255,255,0.1);
+    background: rgba(20, 25, 40, 0.8);
+    color: #e8f0ff;
+    font-size: 11px;
+    width: 140px;
+    margin-bottom: 6px;
+}
+.project-name-input:focus {
+    outline: none;
+    border-color: #26c6da;
+}
+.project-save-confirm {
+    background: linear-gradient(135deg, #26c6da, #00acc1);
+    color: #fff;
+    border: none;
+    padding: 4px 10px;
+    border-radius: 4px;
+    font-size: 10px;
+    cursor: pointer;
+    width: 100%;
+}
+.project-save-confirm:hover {
+    background: linear-gradient(135deg, #4dd0e1, #26c6da);
+}
+
+/* Content Panel */
+.content-panel {
+    flex: 1;
+    background: linear-gradient(135deg, #0e1525 0%, #151d2e 100%);
+    overflow-y: auto;
+    padding: 32px 40px;
+}
+
+/* Content Header */
+.content-header {
+    margin-bottom: 28px;
+    padding-bottom: 20px;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+}
+.content-header h2 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+    color: #e8f0ff;
+}
+.content-header .mode-summary {
+    font-size: 12px;
+    color: #5a6478;
+    margin-top: 6px;
+}
+
+/* Tab Content */
+.tab-content {
+    display: none;
+}
+.tab-content.active {
+    display: block;
+}
+
+/* Section Headers */
+.section-header {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 1.2px;
+    color: #26c6da;
+    margin: 28px 0 16px 0;
+    padding-bottom: 10px;
+    border-bottom: 1px solid rgba(38, 198, 218, 0.15);
+}
+.conditional-fields > .section-header:first-child {
+    margin-top: 0;
+}
+
+/* Form Grid */
+.form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 200px));
+    gap: 20px 24px;
+}
+.form-grid-2 {
+    grid-template-columns: repeat(2, minmax(180px, 200px));
+}
+.form-grid-3 {
+    grid-template-columns: repeat(3, minmax(180px, 200px));
+}
+.form-grid-4 {
+    grid-template-columns: repeat(4, minmax(180px, 200px));
+}
+
+/* Form Fields */
+.field {
+    display: flex;
+    flex-direction: column;
+}
+.field label {
+    font-size: 10px;
+    font-weight: 600;
+    color: #7a8599;
+    margin-bottom: 8px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+.field input, .field select {
+    width: 100%;
+    max-width: 200px;
+    padding: 10px 12px;
+    border-radius: 6px;
+    border: 1px solid rgba(255,255,255,0.08);
+    background: rgba(10, 15, 26, 0.6);
+    color: #e8f0ff;
+    font-size: 13px;
+    transition: all 0.15s ease;
+}
+.field input:focus, .field select:focus {
+    outline: none;
+    border-color: #26c6da;
+    background: rgba(10, 15, 26, 0.9);
+    box-shadow: 0 0 0 3px rgba(38, 198, 218, 0.08);
+}
+.field input[type="checkbox"] {
+    width: 18px;
+    height: 18px;
+    margin-top: 4px;
+}
+
+.epoch-input-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 360px;
+}
+
+.epoch-input-group input {
+    flex: 1;
+    max-width: none;
+    min-width: 0;
+}
+
+.epoch-reset-btn {
+    padding: 8px 12px;
+    border-radius: 6px;
+    border: 1px solid rgba(38, 198, 218, 0.4);
+    background: rgba(38, 198, 218, 0.1);
+    color: #26c6da;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+}
+
+.epoch-reset-btn:hover,
+.epoch-reset-btn:focus-visible {
+    background: rgba(38, 198, 218, 0.2);
+    border-color: rgba(38, 198, 218, 0.6);
+    color: #e8f0ff;
+    outline: none;
+}
+
+/* Read-only display fields (for fixed parameters) */
+.readonly-value {
+    padding: 10px 12px;
+    background: rgba(10, 15, 26, 0.4);
+    border: 1px solid rgba(255,255,255,0.05);
+    border-radius: 6px;
+    color: #7a8599;
+    font-size: 13px;
+    max-width: 200px;
+    cursor: not-allowed;
+}
+
+/* Read-only input fields (computed values) */
+.field input.readonly-input {
+    background: rgba(10, 15, 26, 0.3);
+    border: 1px solid rgba(255,255,255,0.05);
+    color: #7a8599;
+    cursor: not-allowed;
+}
+.field input.readonly-input:focus {
+    outline: none;
+    border-color: rgba(255,255,255,0.05);
+    box-shadow: none;
+}
+
+/* Field hints (explanatory text below fields) */
+.field-hint {
+    font-size: 9px;
+    color: #5a6478;
+    margin-top: 4px;
+    font-style: italic;
+}
+
+/* Number input spinners - hide for cleaner dark theme */
+.field input[type="number"] {
+    -moz-appearance: textfield;
+}
+.field input[type="number"]::-webkit-inner-spin-button,
+.field input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    display: none;
+}
+
+/* Mode Toggle */
+.mode-toggle {
+    display: flex;
+    gap: 16px;
+    margin-bottom: 24px;
+}
+.mode-option {
+    flex: 1;
+    max-width: 280px;
+    padding: 16px 20px;
+    background: rgba(10, 15, 26, 0.5);
+    border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 8px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+.mode-option:hover {
+    background: rgba(10, 15, 26, 0.8);
+    border-color: rgba(38, 198, 218, 0.2);
+}
+.mode-option.selected {
+    background: rgba(38, 198, 218, 0.08);
+    border-color: rgba(38, 198, 218, 0.4);
+}
+.mode-option input {
+    display: none;
+}
+.mode-option .mode-title {
+    font-weight: 600;
+    font-size: 13px;
+    margin-bottom: 4px;
+    color: #e8f0ff;
+}
+.mode-option .mode-desc {
+    font-size: 11px;
+    color: #5a6478;
+    line-height: 1.4;
+}
+
+/* Conditional Fields */
+.conditional-fields {
+    display: none;
+}
+.conditional-fields.active {
+    display: block;
+}
+
+/* Links */
+a {
+    color: #26c6da;
+    text-decoration: none;
+}
+a:hover {
+    text-decoration: underline;
+}
+
+/* Checkbox Fields */
+.checkbox-field {
+    margin: 8px 0;
+}
+.checkbox-label {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+    font-size: 12px;
+    color: #b0bec5;
+}
+.checkbox-label input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    accent-color: #26c6da;
+    cursor: pointer;
+}
+.checkbox-label:hover {
+    color: #e8f0ff;
+}
+
+/* Radio Labels (inline) */
+.radio-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    font-size: 11px;
+    color: #8a9eb5;
+    padding: 6px 0;
+}
+.radio-label input[type="radio"] {
+    width: 14px;
+    height: 14px;
+    accent-color: #26c6da;
+    cursor: pointer;
+}
+.radio-label:hover {
+    color: #e8f0ff;
+}
+
+/* TLE Status Display */
+.tle-status {
+    font-size: 11px;
+    color: #8a9eb5;
+    background: rgba(38, 198, 218, 0.08);
+    border: 1px solid rgba(38, 198, 218, 0.2);
+    border-radius: 6px;
+    padding: 10px 12px;
+    margin: 12px 0;
+}
+.tle-status .tle-count {
+    font-weight: 600;
+    color: #26c6da;
+}
+
+/* TLE Options */
+.tle-options {
+    margin: 8px 0 12px 0;
+    padding-left: 4px;
+}
+
+/* TLE Warning */
+.tle-warning {
+    font-size: 11px;
+    color: #f0a030;
+    background: rgba(240, 160, 48, 0.1);
+    border-left: 3px solid #f0a030;
+    padding: 8px 12px;
+    border-radius: 4px;
+    margin-top: 8px;
+}
+
+/* Replay Options (shown when project has recorded session) */
+.replay-options {
+    background: rgba(76, 175, 80, 0.1);
+    border: 1px solid rgba(76, 175, 80, 0.3);
+    border-radius: 6px;
+    padding: 12px;
+    margin-top: 12px;
+}
+
+.replay-options .section-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: #4CAF50;
+    margin-bottom: 8px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+
+.replay-info {
+    font-size: 11px;
+    color: #81C784;
+    margin-bottom: 10px;
+    line-height: 1.5;
+}
+
+.replay-choices {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.replay-choices .radio-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    padding: 4px 0;
+}
+
+.replay-choices .radio-label input[type="radio"] {
+    margin: 0;
+}
+
+.replay-choices .radio-label span {
+    font-size: 12px;
+    color: #c8d8e8;
+}
+
+/* Replay error state */
+.replay-options.replay-error {
+    border-color: #e74c3c;
+    background: rgba(231, 76, 60, 0.1);
+}
+
+.replay-options.replay-error .section-label {
+    color: #e74c3c;
+}
+
+.replay-options .error-icon {
+    color: #e74c3c;
+    margin-right: 4px;
+}
+
+.replay-options .error-details {
+    font-size: 11px;
+    color: #7f8c9a;
+    font-family: monospace;
+}
+
+.replay-options.replay-error .replay-info {
+    color: #e57373;
+}
+
+/* Tab locking for replay mode */
+.tab-button.disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+    pointer-events: none;
+}
+
+.tab-content.locked-for-replay {
+    position: relative;
+    pointer-events: none;
+    opacity: 0.4;
+}
+
+.tab-content.locked-for-replay::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(10, 15, 26, 0.7);
+    z-index: 5;
+}
+
+.tab-content.locked-for-replay::after {
+    content: 'Parameters locked for replay mode';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    background: rgba(76, 175, 80, 0.9);
+    color: #fff;
+    padding: 12px 24px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    z-index: 10;
+    white-space: nowrap;
+}
+
+/* New Project button */
+.project-icon-btn.new-btn:hover svg {
+    fill: #26c6da;
+}
+
+/* Project dropdown item layout for delete button */
+.project-dropdown-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+.project-item-name {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* Delete button in dropdown */
+.project-delete-btn {
+    background: transparent;
+    border: none;
+    padding: 4px;
+    cursor: pointer;
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0.3;
+    transition: opacity 0.15s ease, background 0.15s ease;
+    margin-left: 8px;
+    flex-shrink: 0;
+}
+.project-delete-btn svg {
+    width: 12px;
+    height: 12px;
+    fill: #7a8599;
+    transition: fill 0.15s ease;
+}
+.project-dropdown-item:hover .project-delete-btn {
+    opacity: 0.6;
+}
+.project-delete-btn:hover {
+    opacity: 1;
+    background: rgba(244, 67, 54, 0.15);
+}
+.project-delete-btn:hover svg {
+    fill: #f44336;
+}
+
+/* Disabled state during operations */
+.project-delete-btn.disabled {
+    pointer-events: none;
+    opacity: 0.2;
+}
+
+/* =============================================================================
+   GEO Mode Styles
+   ============================================================================= */
+
+/* GEO Source Toggle (manual/preset/live) */
+.geo-source-toggle {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 16px;
+}
+
+.geo-source-option {
+    padding: 8px 16px;
+    background: rgba(10, 15, 26, 0.5);
+    border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 11px;
+    color: #8a9eb5;
+    transition: all 0.15s ease;
+}
+
+.geo-source-option:hover {
+    background: rgba(10, 15, 26, 0.8);
+    border-color: rgba(38, 198, 218, 0.2);
+}
+
+.geo-source-option.selected {
+    background: rgba(38, 198, 218, 0.08);
+    border-color: rgba(38, 198, 218, 0.4);
+    color: #26c6da;
+}
+
+.geo-source-option input {
+    display: none;
+}
+
+/* GEO Sub-fields */
+.geo-sub-fields {
+    display: none;
+}
+
+.geo-sub-fields.active {
+    display: block;
+}
+
+/* GEO Satellite List */
+.geo-satellite-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 12px;
+}
+
+.geo-sat-empty {
+    font-size: 11px;
+    color: #5a6478;
+    text-align: center;
+    padding: 16px;
+    background: rgba(10, 15, 26, 0.3);
+    border-radius: 6px;
+    border: 1px dashed rgba(255,255,255,0.06);
+}
+
+.geo-sat-entry {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    background: rgba(10, 15, 26, 0.4);
+    border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 6px;
+}
+
+.geo-sat-num {
+    font-size: 10px;
+    color: #5a6478;
+    width: 24px;
+    flex-shrink: 0;
+}
+
+.geo-sat-fields {
+    display: flex;
+    gap: 10px;
+    flex: 1;
+    align-items: center;
+}
+
+.geo-sat-name {
+    flex: 1;
+    min-width: 100px;
+    padding: 6px 10px;
+    background: rgba(10, 15, 26, 0.6);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 4px;
+    color: #e8f0ff;
+    font-size: 12px;
+}
+
+.geo-sat-name:focus {
+    border-color: rgba(38, 198, 218, 0.4);
+    outline: none;
+}
+
+.geo-sat-field {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.geo-sat-field label {
+    font-size: 9px;
+    color: #5a6478;
+    text-transform: uppercase;
+}
+
+.geo-sat-field input {
+    width: 70px;
+    padding: 5px 8px;
+    background: rgba(10, 15, 26, 0.6);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 4px;
+    color: #e8f0ff;
+    font-size: 12px;
+}
+
+.geo-sat-field input:focus {
+    border-color: rgba(38, 198, 218, 0.4);
+    outline: none;
+}
+
+.geo-sat-remove {
+    background: transparent;
+    border: none;
+    color: #7a8599;
+    font-size: 18px;
+    cursor: pointer;
+    padding: 4px 8px;
+    border-radius: 4px;
+    transition: all 0.15s ease;
+    flex-shrink: 0;
+}
+
+.geo-sat-remove:hover {
+    background: rgba(244, 67, 54, 0.15);
+    color: #f44336;
+}
+
+/* Add GEO Satellite Button */
+.add-geo-sat-btn {
+    display: inline-block;
+    padding: 8px 16px;
+    background: rgba(38, 198, 218, 0.1);
+    border: 1px dashed rgba(38, 198, 218, 0.3);
+    border-radius: 6px;
+    color: #26c6da;
+    font-size: 11px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.add-geo-sat-btn:hover {
+    background: rgba(38, 198, 218, 0.15);
+    border-style: solid;
+}
+
+/* GEO Preset Info */
+.geo-preset-info {
+    margin-top: 12px;
+    padding: 12px;
+    background: rgba(10, 15, 26, 0.4);
+    border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 6px;
+    font-size: 11px;
+}
+
+.geo-preset-info .preset-name {
+    font-weight: 600;
+    color: #e8f0ff;
+    margin-bottom: 4px;
+}
+
+.geo-preset-info .preset-desc {
+    color: #5a6478;
+    margin-bottom: 8px;
+}
+
+.geo-preset-info .preset-sats {
+    color: #8a9eb5;
+    margin-bottom: 4px;
+}
+
+.geo-preset-info .preset-sat-list {
+    margin: 0;
+    padding-left: 16px;
+    color: #5a6478;
+}
+
+.geo-preset-info .preset-sat-list li {
+    margin: 2px 0;
+}
+
+.geo-preset-info .preset-error {
+    color: #f44336;
+}
+
+/* =============================================================================
+   Info Note Styles (for warnings and informational messages)
+   ============================================================================= */
+
+.info-note {
+    font-size: 11px;
+    color: #26c6da;
+    background: rgba(38, 198, 218, 0.08);
+    border-left: 3px solid #26c6da;
+    padding: 10px 12px;
+    border-radius: 4px;
+    margin-top: 12px;
+}
+
+.info-note.warning {
+    color: #f0a030;
+    background: rgba(240, 160, 48, 0.1);
+    border-left-color: #f0a030;
+}
+
+/* Clutter Values Section */
+#clutter-values-section {
+    margin: 10px 0 4px;
+}
+#clutter-values-section details {
+    display: inline-block;
+    background: rgba(255,255,255,0.02);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 6px;
+}
+#clutter-values-section summary {
+    padding: 8px 12px;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    color: #8a94a8;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    user-select: none;
+}
+#clutter-values-section summary:hover {
+    color: #c0c8d8;
+}
+.clutter-reset-btn {
+    margin-left: 24px;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.1);
+    color: #8a94a8;
+    font-size: 10px;
+    padding: 2px 8px;
+    border-radius: 3px;
+    cursor: pointer;
+}
+.clutter-reset-btn:hover {
+    background: rgba(255,255,255,0.12);
+    color: #c0c8d8;
+}
+.clutter-table {
+    width: auto;
+    max-width: 420px;
+    border-collapse: collapse;
+    margin: 0;
+    font-size: 12px;
+}
+.clutter-table th {
+    text-align: left;
+    padding: 6px 12px;
+    color: #5a6478;
+    font-weight: 600;
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+}
+.clutter-table td {
+    padding: 4px 12px;
+    border-bottom: 1px solid rgba(255,255,255,0.03);
+}
+.clutter-table td:first-child {
+    color: #b0b8c8;
+}
+.clutter-table tfoot td {
+    border-top: 1px solid rgba(255,255,255,0.08);
+    font-weight: 600;
+    color: #8a94a8;
+}
+.clutter-table input[type="number"] {
+    width: 70px;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.1);
+    color: #e8f0ff;
+    padding: 3px 6px;
+    border-radius: 3px;
+    font-size: 12px;
+    text-align: right;
+}
+.clutter-table input[type="number"]:focus {
+    border-color: #26c6da;
+    outline: none;
+}
+.clutter-table input[type="number"] {
+    -moz-appearance: textfield;
+}
+.clutter-table input[type="number"]::-webkit-inner-spin-button,
+.clutter-table input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    display: none;
+}

@@ -1,0 +1,93 @@
+/**
+ * Loading Progress - Polls for progress updates and redirects when complete
+ * Extracted from satellite_planner.py view_loading/globe_loading
+ */
+
+const LoadingProgress = {
+    targetUrl: null,
+    progressEndpoint: null,
+    lastMsgCount: 0,
+
+    /**
+     * Initialize the loading progress handler.
+     * @param {Object} config - Configuration object
+     * @param {string} config.targetUrl - URL to redirect to when complete
+     * @param {string} config.progressEndpoint - URL to poll for progress
+     */
+    init(config) {
+        this.targetUrl = config.targetUrl;
+        this.progressEndpoint = config.progressEndpoint;
+        this.lastMsgCount = 0;
+
+        // Start preparation
+        this.startPreparation();
+
+        // Start polling for progress
+        this.updateProgress();
+    },
+
+    /**
+     * Log a message to the progress display
+     */
+    logMessage(msg) {
+        const log = document.getElementById('progress');
+        if (log) {
+            const div = document.createElement('div');
+            div.className = 'msg';
+            div.textContent = msg;
+            log.appendChild(div);
+            log.scrollTop = log.scrollHeight;
+        }
+    },
+
+    /**
+     * Start the data preparation by fetching the target URL with prepare=1
+     */
+    startPreparation() {
+        fetch(this.targetUrl + '&prepare=1')
+            .then(r => r.json())
+            .then(data => {
+                if (data.ready) {
+                    window.location.href = this.targetUrl + '&ready=1';
+                }
+            })
+            .catch((err) => console.error('[Loading] startPreparation error:', err));
+    },
+
+    /**
+     * Poll for progress updates
+     */
+    updateProgress() {
+        fetch(this.progressEndpoint)
+            .then(r => r.json())
+            .then(data => {
+                const log = document.getElementById('progress');
+                if (data.messages && data.messages.length > this.lastMsgCount) {
+                    log.innerHTML = data.messages.map(m => '<div class="msg">' + this.escapeHtml(m) + '</div>').join('');
+                    log.scrollTop = log.scrollHeight;
+                    this.lastMsgCount = data.messages.length;
+                }
+                if (data.error) {
+                    document.getElementById('error').textContent = data.error;
+                    document.getElementById('error').style.display = 'block';
+                    document.getElementById('spinner').style.display = 'none';
+                } else if (data.complete) {
+                    window.location.href = this.targetUrl + '&ready=1';
+                } else {
+                    setTimeout(() => this.updateProgress(), 300);
+                }
+            })
+            .catch(() => setTimeout(() => this.updateProgress(), 500));
+    },
+
+    /**
+     * Escape HTML to prevent XSS
+     * @param {string} text - Text to escape
+     * @returns {string} Escaped text
+     */
+    escapeHtml(text) {
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
+    }
+};

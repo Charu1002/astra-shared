@@ -1,0 +1,1065 @@
+/**
+ * Form Manager - Tab switching, mode toggles, form handling
+ * Extracted from templates.py
+ */
+
+// Helper function to get the route for a given analysis mode
+function getRouteForAnalysisMode(analysisMode) {
+    if (analysisMode === 'point') return '/view';
+    if (analysisMode === 'coverage') return '/globe';
+    if (analysisMode === 'footprint') return '/footprint';
+    return '/view'; // Default fallback
+}
+
+// Tab switching (sidebar navigation)
+document.querySelectorAll('.nav-item[data-tab]').forEach(nav => {
+    nav.addEventListener('click', () => {
+        document.querySelectorAll('.nav-item[data-tab]').forEach(n => n.classList.remove('active'));
+        document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+        nav.classList.add('active');
+        document.getElementById('tab-' + nav.dataset.tab).classList.add('active');
+    });
+});
+
+// Mode option toggle (constellation)
+document.querySelectorAll('input[name="const_mode"]').forEach(radio => {
+    radio.addEventListener('change', () => {
+        document.querySelectorAll('#tab-constellation .mode-option').forEach(opt => {
+            opt.classList.toggle('selected', opt.querySelector('input').checked);
+        });
+        const constMode = document.querySelector('input[name="const_mode"]:checked').value;
+        const isSynthetic = constMode === 'synthetic';
+        const isLive = constMode === 'live';
+        const isFixed = constMode === 'fixed';
+        const isGeo = constMode === 'geo';
+        document.getElementById('synthetic-fields').classList.toggle('active', isSynthetic);
+        document.getElementById('live-fields').classList.toggle('active', isLive);
+        document.getElementById('fixed-fields').classList.toggle('active', isFixed);
+        document.getElementById('geo-fields')?.classList.toggle('active', isGeo);
+        updateSettingsVisibility();
+        updateModeSummary();
+    });
+});
+
+// Mode option toggle (analysis)
+document.querySelectorAll('input[name="analysis_mode"]').forEach(radio => {
+    radio.addEventListener('change', () => {
+        document.querySelectorAll('#tab-analysis .mode-option').forEach(opt => {
+            opt.classList.toggle('selected', opt.querySelector('input').checked);
+        });
+        const analysisMode = document.querySelector('input[name="analysis_mode"]:checked').value;
+        document.getElementById('point-fields').classList.toggle('active', analysisMode === 'point');
+        document.getElementById('coverage-fields').classList.toggle('active', analysisMode === 'coverage');
+        document.getElementById('footprint-fields')?.classList.toggle('active', analysisMode === 'footprint');
+        updateSettingsVisibility();
+        updateModeSummary();
+        updateFootprintWarnings();
+    });
+});
+
+// Update settings visibility based on constellation mode AND analysis mode
+function updateSettingsVisibility() {
+    const constMode = document.querySelector('input[name="const_mode"]:checked')?.value;
+    const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
+    const isSynthetic = constMode === 'synthetic';
+    const isLive = constMode === 'live';
+    const isFixed = constMode === 'fixed';
+    const isGeo = constMode === 'geo';
+    const isCoverage = analysisMode === 'coverage';
+    const isFootprint = analysisMode === 'footprint';
+    const showSyntheticCoverage = (isSynthetic || isGeo) && isCoverage;
+    const showSyntheticFootprint = (isSynthetic || isGeo) && isFootprint;
+
+    // Synthetic-only settings (only shown for Synthetic + Coverage)
+    const syntheticPlayback = document.getElementById('synthetic-playback-settings');
+    const syntheticComputation = document.getElementById('synthetic-computation-settings');
+    if (syntheticPlayback) syntheticPlayback.style.display = showSyntheticCoverage ? '' : 'none';
+    if (syntheticComputation) syntheticComputation.style.display = showSyntheticCoverage ? '' : 'none';
+
+    // Simulation Time duration/step fields (only for Synthetic + Point Analysis)
+    // Hidden for Coverage/Footprint modes since they use their own duration settings
+    // Also hidden for Fixed mode (static snapshot, no temporal simulation)
+    const simTimeDuration = document.getElementById('simulation-time-duration');
+    if (simTimeDuration) simTimeDuration.style.display = isSynthetic && !isCoverage && !isFootprint ? '' : 'none';
+
+    // GEO Simulation Time (only for GEO + Point Analysis, hidden for Coverage/Footprint)
+    const geoSimTime = document.getElementById('geo-simulation-time');
+    if (geoSimTime) geoSimTime.style.display = isGeo && !isCoverage && !isFootprint ? '' : 'none';
+
+    // Live-only recording settings for Coverage (shown for Live + Coverage)
+    const liveRecording = document.getElementById('live-recording-settings');
+    if (liveRecording) liveRecording.style.display = isLive && isCoverage ? '' : 'none';
+
+    // Live-only recording settings for Point Analysis (shown for Live + Point)
+    const livePointRecording = document.getElementById('live-point-recording-settings');
+    if (livePointRecording) livePointRecording.style.display = isLive && analysisMode === 'point' ? '' : 'none';
+
+    // Footprint mode settings visibility
+    const footprintSyntheticSettings = document.getElementById('footprint-synthetic-settings');
+    const footprintLiveSettings = document.getElementById('footprint-live-settings');
+    if (footprintSyntheticSettings) {
+        footprintSyntheticSettings.style.display = (isSynthetic || isGeo || isFixed) && isFootprint ? '' : 'none';
+    }
+    if (footprintLiveSettings) {
+        footprintLiveSettings.style.display = isLive && isFootprint ? '' : 'none';
+    }
+
+    // Multibeam CINR section (only for GEO + Coverage + Manual source)
+    const multibeamSection = document.getElementById('multibeam-section');
+    if (multibeamSection) {
+        const geoSource = document.querySelector('input[name="geo_source"]:checked')?.value || 'manual';
+        const showMultibeam = isGeo && (isCoverage || isFootprint) && geoSource === 'manual';
+        multibeamSection.style.display = showMultibeam ? '' : 'none';
+        // If hidden, uncheck multibeam to avoid stale state
+        if (!showMultibeam) {
+            const cb = document.getElementById('multibeam_enabled');
+            if (cb) cb.checked = false;
+            const cfg = document.getElementById('multibeam-config');
+            if (cfg) cfg.style.display = 'none';
+        }
+    }
+
+    // Atmospheric loss settings (not available for Live mode - too slow for real-time polling)
+    const atmSelect = document.getElementById('atmospheric_mode');
+    const atmNotice = document.getElementById('atmospheric-disabled-notice');
+    const availField = document.getElementById('availability_percent');
+    if (atmSelect && atmNotice) {
+        if (isLive) {
+            // Disable controls and show notice
+            atmSelect.disabled = true;
+            atmSelect.value = 'disable';
+            atmSelect.style.opacity = '0.5';
+            atmSelect.style.cursor = 'not-allowed';
+            if (availField) {
+                availField.disabled = true;
+                availField.style.opacity = '0.5';
+            }
+            document.getElementById('availability-field').style.display = 'none';
+            atmNotice.style.display = '';
+        } else {
+            // Enable controls and hide notice
+            atmSelect.disabled = false;
+            atmSelect.style.opacity = '';
+            atmSelect.style.cursor = '';
+            if (availField) {
+                availField.disabled = false;
+                availField.style.opacity = '';
+            }
+            atmNotice.style.display = 'none';
+        }
+    }
+
+    // Clutter values section: show when clutter is enabled
+    const clutterSection = document.getElementById('clutter-values-section');
+    if (clutterSection) {
+        const clutterMode = document.getElementById('clutter_mode')?.value;
+        clutterSection.style.display = clutterMode === 'enable' ? '' : 'none';
+    }
+}
+
+// Clutter mode change listener — toggle clutter values section visibility
+document.getElementById('clutter_mode')?.addEventListener('change', (e) => {
+    const clutterSection = document.getElementById('clutter-values-section');
+    if (clutterSection) {
+        clutterSection.style.display = e.target.value === 'enable' ? '' : 'none';
+    }
+});
+
+// Build clutter table rows from server-injected defaults
+function initClutterTable() {
+    const tbody = document.getElementById('clutter-table-body');
+    if (!tbody || typeof CLUTTER_DEFAULTS === 'undefined') return;
+
+    // Sort class IDs for consistent display
+    const classIds = Object.keys(CLUTTER_DEFAULTS).map(Number).sort((a, b) => a - b);
+    classIds.forEach(classId => {
+        const label = (typeof CLUTTER_LABELS !== 'undefined' && CLUTTER_LABELS[classId]) || `Class ${classId}`;
+        const defaultVal = CLUTTER_DEFAULTS[classId];
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${label} (${classId})</td>` +
+            `<td><input type="number" name="clutter_class_${classId}" data-class-id="${classId}" ` +
+            `value="${defaultVal}" min="0" max="30" step="0.1"></td>`;
+        tbody.appendChild(tr);
+    });
+}
+
+// Reset clutter values to server-provided defaults
+function resetClutterDefaults() {
+    if (typeof CLUTTER_DEFAULTS === 'undefined') return;
+    Object.keys(CLUTTER_DEFAULTS).forEach(classId => {
+        const input = document.querySelector(`[data-class-id="${classId}"]`);
+        if (input) input.value = CLUTTER_DEFAULTS[classId];
+    });
+    const fallbackInput = document.getElementById('clutter_fallback');
+    if (fallbackInput && typeof CLUTTER_FALLBACK_DEFAULT !== 'undefined') {
+        fallbackInput.value = CLUTTER_FALLBACK_DEFAULT;
+    }
+}
+
+// Initialize clutter table on load
+initClutterTable();
+
+// Initialize settings visibility on page load
+updateSettingsVisibility();
+
+// Update footprint mode warnings based on RF settings and analysis mode
+function updateFootprintWarnings() {
+    const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
+    const isFootprint = analysisMode === 'footprint';
+
+    const lossWarning = document.getElementById('footprint-loss-warning');
+    const sidelobeWarning = document.getElementById('footprint-sidelobe-warning');
+
+    if (!isFootprint) {
+        if (lossWarning) lossWarning.style.display = 'none';
+        if (sidelobeWarning) sidelobeWarning.style.display = 'none';
+        return;
+    }
+
+    // Check if clutter or atmospheric are enabled
+    const clutterEnabled = document.querySelector('[name="clutter_mode"]')?.value === 'enable';
+    const atmEnabled = document.querySelector('[name="atmospheric_mode"]')?.value === 'enable';
+    if (lossWarning) {
+        lossWarning.style.display = (clutterEnabled || atmEnabled) ? '' : 'none';
+    }
+
+    // Check if antenna model has sidelobes (Bessel, phased_array, itu_s672)
+    const antennaModel = document.querySelector('[name="antenna_model"]')?.value || 'gaussian';
+    const hasSidelobes = ['bessel', 'phased_array', 'itu_s672'].includes(antennaModel.toLowerCase());
+    if (sidelobeWarning) {
+        sidelobeWarning.style.display = hasSidelobes ? '' : 'none';
+    }
+}
+
+// Update footprint warnings when RF settings change
+document.querySelector('[name="clutter_mode"]')?.addEventListener('change', updateFootprintWarnings);
+document.querySelector('[name="atmospheric_mode"]')?.addEventListener('change', updateFootprintWarnings);
+document.getElementById('antenna_model')?.addEventListener('change', updateFootprintWarnings);
+
+// Constellation pattern toggle (Walker Delta vs Star)
+document.getElementById('constellation_pattern')?.addEventListener('change', (e) => {
+    const pattern = e.target.value;
+    const raanField = document.getElementById('raan-spacing-field');
+    const hintDelta = document.getElementById('pattern-hint-delta');
+    const hintStar = document.getElementById('pattern-hint-star');
+
+    if (pattern === 'star') {
+        // Hide RAAN spacing for Star pattern (all planes share RAAN=0)
+        if (raanField) raanField.style.display = 'none';
+        if (hintDelta) hintDelta.style.display = 'none';
+        if (hintStar) hintStar.style.display = '';
+    } else {
+        // Show RAAN spacing for Delta pattern
+        if (raanField) raanField.style.display = '';
+        if (hintDelta) hintDelta.style.display = '';
+        if (hintStar) hintStar.style.display = 'none';
+    }
+});
+
+// Antenna model toggle
+document.getElementById('antenna_model').addEventListener('change', (e) => {
+    const model = e.target.value;
+    // Bessel-specific field
+    document.getElementById('aperture-field').style.display =
+        model === 'bessel' ? '' : 'none';
+    // ITU-R S.672-specific fields (max-gain-field removed - now always visible in Link Budget)
+    document.getElementById('ln-field').style.display =
+        model === 'itu_s672' ? '' : 'none';
+    document.getElementById('ellipticity-field').style.display =
+        model === 'itu_s672' ? '' : 'none';
+    // Phased array-specific fields
+    document.getElementById('elements-x-field').style.display =
+        model === 'phased_array' ? '' : 'none';
+    document.getElementById('elements-y-field').style.display =
+        model === 'phased_array' ? '' : 'none';
+    document.getElementById('spacing-field').style.display =
+        model === 'phased_array' ? '' : 'none';
+    document.getElementById('element-exponent-field').style.display =
+        model === 'phased_array' ? '' : 'none';
+});
+
+// EIRP auto-calculation from TX Power + Max Antenna Gain
+function updateEirp() {
+    const txPower = parseFloat(document.getElementById('tx_power_dbw').value) || 0;
+    const maxGain = parseFloat(document.getElementById('max_gain_dbi').value) || 0;
+    document.getElementById('eirp_dbw').value = (txPower + maxGain).toFixed(1);
+}
+
+// Attach EIRP update listeners
+document.getElementById('tx_power_dbw').addEventListener('input', updateEirp);
+document.getElementById('max_gain_dbi').addEventListener('input', updateEirp);
+
+// Initialize EIRP on page load
+updateEirp();
+
+// Atmospheric mode toggle - show/hide availability field
+document.getElementById('atmospheric_mode').addEventListener('change', (e) => {
+    const isEnabled = e.target.value === 'enable';
+    document.getElementById('availability-field').style.display = isEnabled ? '' : 'none';
+});
+
+// Open antenna pattern viewer in new tab
+function openPatternViewer() {
+    const model = document.getElementById('antenna_model').value;
+    const beamwidth = document.querySelector('[name="beamwidth_deg"]').value || '4.5';
+    const apertureWl = document.querySelector('[name="aperture_radius_wl"]').value || '10';
+    const freq = document.querySelector('[name="frequency_ghz"]').value || '12.0';
+    // ITU-R S.672 parameters
+    const maxGain = document.querySelector('[name="max_gain_dbi"]')?.value || '30';
+    const lnDb = document.querySelector('[name="ln_db"]')?.value || '-20';
+    const ellipticity = document.querySelector('[name="ellipticity_ratio"]')?.value || '1.0';
+    // Phased array parameters
+    const numElementsX = document.querySelector('[name="num_elements_x"]')?.value || '8';
+    const numElementsY = document.querySelector('[name="num_elements_y"]')?.value || '8';
+    const spacingWl = document.querySelector('[name="spacing_wl"]')?.value || '0.5';
+    const elementExponent = document.querySelector('[name="element_exponent"]')?.value || '1.3';
+
+    let url = `/antenna_pattern?model=${encodeURIComponent(model)}&beamwidth=${beamwidth}&aperture_wl=${apertureWl}&freq=${freq}`;
+    if (model === 'itu_s672') {
+        url += `&max_gain_dbi=${maxGain}&ln_db=${lnDb}&ellipticity_ratio=${ellipticity}`;
+    } else if (model === 'phased_array') {
+        url += `&num_elements_x=${numElementsX}&num_elements_y=${numElementsY}&spacing_wl=${spacingWl}&element_exponent=${elementExponent}`;
+    }
+    window.open(url, '_blank');
+}
+
+// Frequency band change handler
+document.getElementById('frequency_band').addEventListener('change', (e) => {
+    const bandDefaults = {
+        'L': 1.5,
+        'S': 2.5,
+        'X': 10.0,
+        'Ku': 12.0,
+        'K': 20.0,
+        'Ka': 30.0,
+        'QV': 50.0
+    };
+    const freq = bandDefaults[e.target.value];
+    if (freq) {
+        document.querySelector('[name="frequency_ghz"]').value = freq;
+    }
+});
+
+// Country preset handler
+document.getElementById('country_preset').addEventListener('change', (e) => {
+    const stateField = document.getElementById('state-field');
+    const stateSelect = document.getElementById('state_preset');
+    const sideLengthField = document.getElementById('side-length-field');
+    const centerLatField = document.getElementById('center-lat-field');
+    const centerLonField = document.getElementById('center-lon-field');
+    const customAreaHint = document.getElementById('custom-area-hint');
+
+    // Show/hide state dropdown based on country (supports India and USA)
+    if (e.target.value === 'india' || e.target.value === 'usa') {
+        stateField.style.display = '';
+        // Fetch states list for selected country
+        fetch('/states/' + encodeURIComponent(e.target.value))
+            .then(r => r.json())
+            .then(states => {
+                const defaultLabel = e.target.value === 'india' ? '-- All India --' : '-- All USA --';
+                stateSelect.innerHTML = `<option value="">${defaultLabel}</option>`;
+                states.forEach(s => {
+                    stateSelect.innerHTML += `<option value="${s.id}">${s.name}</option>`;
+                });
+            });
+    } else {
+        stateField.style.display = 'none';
+        stateSelect.value = '';
+    }
+
+    // Show/hide coordinate fields based on country selection
+    // When a country is selected, grid is auto-calculated from boundary bbox
+    if (e.target.value) {
+        sideLengthField.style.display = 'none';
+        centerLatField.style.display = 'none';
+        centerLonField.style.display = 'none';
+        customAreaHint.style.display = 'none';
+    } else {
+        sideLengthField.style.display = '';
+        centerLatField.style.display = '';
+        centerLonField.style.display = '';
+        customAreaHint.style.display = '';
+    }
+
+    // Update center/step from country preset (radius no longer needed for countries)
+    if (e.target.value) {
+        fetch('/country_preset/' + e.target.value)
+            .then(r => r.json())
+            .then(data => {
+                if (data.lat) document.querySelector('[name="coverage_lat"]').value = data.lat;
+                if (data.lon) document.querySelector('[name="coverage_lon"]').value = data.lon;
+                if (data.granularity_km) document.querySelector('[name="grid_granularity_km"]').value = data.granularity_km;
+            });
+    }
+});
+
+// State preset handler (country-aware)
+document.getElementById('state_preset').addEventListener('change', (e) => {
+    const country = document.getElementById('country_preset')?.value || 'india';
+    if (e.target.value) {
+        fetch('/state_preset/' + encodeURIComponent(country) + '/' + encodeURIComponent(e.target.value))
+            .then(r => r.json())
+            .then(data => {
+                if (data.lat) document.querySelector('[name="coverage_lat"]').value = data.lat;
+                if (data.lon) document.querySelector('[name="coverage_lon"]').value = data.lon;
+                if (data.granularity_km) document.querySelector('[name="grid_granularity_km"]').value = data.granularity_km;
+            });
+    }
+});
+
+// Update mode summary
+function updateModeSummary() {
+    const constMode = document.querySelector('input[name="const_mode"]:checked').value;
+    const analysisMode = document.querySelector('input[name="analysis_mode"]:checked').value;
+    let constLabel;
+    if (constMode === 'synthetic') constLabel = 'Synthetic Constellation';
+    else if (constMode === 'live') constLabel = 'Live Satellites';
+    else if (constMode === 'fixed') constLabel = 'Single Fixed Satellite';
+    else if (constMode === 'geo') constLabel = 'GEO/IGSO Satellites';
+    else constLabel = 'Unknown';
+    let analysisLabel;
+    if (analysisMode === 'point') analysisLabel = 'Point Analysis';
+    else if (analysisMode === 'coverage') analysisLabel = 'Coverage';
+    else if (analysisMode === 'footprint') analysisLabel = 'Footprint';
+    else analysisLabel = 'Unknown';
+    document.getElementById('mode-summary').textContent = constLabel + ' + ' + analysisLabel;
+}
+
+async function storeLastRunConfigSnapshot() {
+    if (typeof collectFormData !== 'function') {
+        console.warn('[Form Manager] collectFormData is not available, cannot store last run config');
+        return null;
+    }
+
+    let config;
+    try {
+        config = collectFormData();
+    } catch (err) {
+        console.error('[Form Manager] Failed to collect form data for last run config:', err);
+        return null;
+    }
+
+    try {
+        const response = await fetch('/store_last_run_config', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(config)
+        });
+
+        if (!response.ok) {
+            const errText = await response.text();
+            throw new Error(errText || 'Failed to store last run config');
+        }
+
+        return config;
+    } catch (err) {
+        console.warn('[Form Manager] Error while storing last run config:', err);
+        return config || null;
+    }
+}
+
+// Run Simulation button
+const runBtn = document.getElementById('runSimBtn');
+if (runBtn) {
+    runBtn.addEventListener('click', async () => {
+        console.log('[Form Manager] Run button clicked');
+
+        const constModeEl = document.querySelector('input[name="const_mode"]:checked');
+        const analysisModeEl = document.querySelector('input[name="analysis_mode"]:checked');
+
+        if (!constModeEl || !analysisModeEl) {
+            console.error('[Form Manager] Mode radio buttons not found');
+            alert('Error: Could not determine simulation mode. Please refresh the page.');
+            return;
+        }
+
+        const constMode = constModeEl.value;
+        const analysisMode = analysisModeEl.value;
+        console.log('[Form Manager] Mode:', constMode, '+', analysisMode);
+
+    // Check for replay mode (only applicable for live coverage projects with recorded sessions)
+    const replayModeEl = document.querySelector('input[name="replay_mode"]:checked');
+    const replayMode = replayModeEl ? replayModeEl.value : null;
+    const replayOptionsVisible = document.getElementById('replay-options')?.style.display !== 'none';
+
+    if (replayOptionsVisible && replayMode === 'replay' && window.replayInfo && window.currentProjectName) {
+        console.log('[Form Manager] Replay mode selected, loading recorded session...');
+
+        // Load replay data from .replay.json file
+        fetch(`/load_replay/${encodeURIComponent(window.currentProjectName)}`, {
+            method: 'POST'
+        })
+        .then(r => r.json())
+        .then(data => {
+            if (!data.success) {
+                alert('Failed to load replay data: ' + (data.error || 'Unknown error'));
+                return;
+            }
+            console.log(`[Form Manager] Loaded ${data.loaded} replay timesteps, opening viewer...`);
+
+            // Open viewer with replay flag - uses /timestep/<idx> like synthetic mode
+            const params = new URLSearchParams();
+            params.set('replay_mode', '1');
+            params.set('num_timesteps', window.replayInfo.num_timesteps);
+            params.set('epoch_iso', window.replayInfo.epoch_iso);
+            params.set('step_s', window.replayInfo.step_s);
+            // Include coverage bounds if available
+            if (window.replayInfo.bounds) {
+                params.set('replay_bounds', JSON.stringify(window.replayInfo.bounds));
+            }
+            window.open('/globe?' + params.toString(), '_blank');
+        })
+        .catch(err => {
+            console.error('[Form Manager] Failed to load replay data:', err);
+            alert('Failed to load replay data: ' + err.message);
+        });
+        return; // Don't continue with normal submission
+    }
+
+    // Check for footprint replay mode
+    const fpReplayModeEl = document.querySelector('input[name="footprint_replay_mode"]:checked');
+    const fpReplayMode = fpReplayModeEl ? fpReplayModeEl.value : null;
+    const fpReplayOptionsVisible = document.getElementById('footprint-replay-options')?.style.display !== 'none';
+
+    if (fpReplayOptionsVisible && fpReplayMode === 'replay' && window.footprintReplayInfo && window.currentProjectName) {
+        console.log('[Form Manager] Footprint replay mode selected, loading recorded session...');
+
+        fetch(`/load_footprint_replay/${encodeURIComponent(window.currentProjectName)}`, {
+            method: 'POST'
+        })
+        .then(r => r.json())
+        .then(data => {
+            if (!data.success) {
+                alert('Failed to load footprint replay: ' + (data.error || 'Unknown error'));
+                return;
+            }
+            console.log(`[Form Manager] Loaded ${data.num_timesteps} footprint replay timesteps, opening viewer...`);
+            window.open('/footprint?replay_mode=1', '_blank');
+        })
+        .catch(err => {
+            console.error('[Form Manager] Failed to load footprint replay:', err);
+            alert('Failed to load footprint replay: ' + err.message);
+        });
+        return; // Don't continue with normal submission
+    }
+
+    await storeLastRunConfigSnapshot();
+
+    // Collect all form data
+    const params = new URLSearchParams();
+    params.set('const_mode', constMode);
+    params.set('analysis_mode', analysisMode);
+
+    // Constellation parameters
+    if (constMode === 'synthetic') {
+        params.set('num_planes', document.querySelector('[name="num_planes"]').value);
+        params.set('sats_per_plane', document.querySelector('[name="sats_per_plane"]').value);
+        params.set('altitude_km', document.querySelector('[name="altitude_km"]').value);
+        params.set('inclination_deg', document.querySelector('[name="inclination_deg"]').value);
+        params.set('raan_spacing', document.querySelector('[name="raan_spacing"]').value);
+        params.set('phase_offset', document.querySelector('[name="phase_offset"]').value);
+        params.set('constellation_pattern', document.querySelector('[name="constellation_pattern"]')?.value || 'delta');
+        params.set('duration_h', document.querySelector('[name="duration_h"]').value);
+        params.set('step_s', document.querySelector('[name="step_s"]').value);
+        params.set('epoch', document.querySelector('[name="epoch"]').value);
+    } else if (constMode === 'live') {
+        params.set('live_constellation', document.querySelector('[name="live_constellation"]').value);
+        params.set('tle_source', document.querySelector('[name="tle_source"]').value);
+        params.set('max_sats', document.querySelector('[name="max_sats"]').value);
+        params.set('polling_interval_s', document.querySelector('[name="polling_interval_s"]').value);
+    } else if (constMode === 'fixed') {
+        // Fixed satellite mode: single stationary satellite at specified coordinates
+        params.set('fixed_sat_lat', document.querySelector('[name="fixed_sat_lat"]').value);
+        params.set('fixed_sat_lon', document.querySelector('[name="fixed_sat_lon"]').value);
+        params.set('fixed_sat_alt_km', document.querySelector('[name="fixed_sat_alt_km"]').value);
+    } else if (constMode === 'geo') {
+        // GEO/IGSO mode
+        const geoSource = document.querySelector('input[name="geo_source"]:checked')?.value || 'manual';
+        params.set('geo_source', geoSource);
+
+        if (geoSource === 'manual') {
+            params.set('geo_satellites_json', document.getElementById('geo_satellites_json')?.value || '[]');
+        } else if (geoSource === 'preset') {
+            params.set('geo_preset', document.querySelector('[name="geo_preset"]')?.value || 'india_insat');
+        } else if (geoSource === 'live') {
+            params.set('geo_category', document.querySelector('[name="geo_category"]')?.value || '100');
+            params.set('max_geo_sats', document.querySelector('[name="max_geo_sats"]')?.value || '50');
+        }
+
+        // GEO simulation time parameters
+        params.set('duration_h', document.querySelector('[name="geo_duration_h"]')?.value || '1');
+        params.set('step_s', document.querySelector('[name="geo_step_s"]')?.value || '300');
+
+        // Multibeam CINR parameters
+        params.set('multibeam_enabled', document.getElementById('multibeam_enabled')?.checked ? '1' : '0');
+        params.set('multibeam_bandwidth_mhz', document.querySelector('[name="multibeam_bandwidth_mhz"]')?.value || '500');
+        params.set('freq_reuse_factor', document.getElementById('freq_reuse_factor')?.value || '3');
+        params.set('cinr_floor_db', document.getElementById('cinr_floor_db')?.value || '-5');
+        params.set('multibeam_json', document.getElementById('multibeam_json')?.value || '[]');
+    }
+
+    // RF parameters
+    params.set('eirp', document.querySelector('[name="eirp_dbw"]').value);
+    params.set('rx_gain', document.querySelector('[name="rx_gain_dbi"]').value);
+    params.set('frequency_ghz', document.querySelector('[name="frequency_ghz"]').value);
+    params.set('antenna_model', document.querySelector('[name="antenna_model"]').value);
+    params.set('num_beams', document.querySelector('[name="num_beams"]').value);
+    params.set('antenna_pointing', document.querySelector('[name="antenna_pointing"]').value);
+    params.set('beamwidth_deg', document.querySelector('[name="beamwidth_deg"]').value);
+    params.set('aperture_radius_wl', document.querySelector('[name="aperture_radius_wl"]').value);
+    // ITU-R S.672 parameters
+    params.set('max_gain_dbi', document.querySelector('[name="max_gain_dbi"]')?.value || '30');
+    params.set('ln_db', document.querySelector('[name="ln_db"]')?.value || '-20');
+    params.set('ellipticity_ratio', document.querySelector('[name="ellipticity_ratio"]')?.value || '1.0');
+    // Phased array parameters
+    params.set('num_elements_x', document.querySelector('[name="num_elements_x"]')?.value || '8');
+    params.set('num_elements_y', document.querySelector('[name="num_elements_y"]')?.value || '8');
+    params.set('spacing_wl', document.querySelector('[name="spacing_wl"]')?.value || '0.5');
+    params.set('element_exponent', document.querySelector('[name="element_exponent"]')?.value || '1.3');
+    params.set('clutter_mode', document.querySelector('[name="clutter_mode"]').value);
+    // Custom clutter values (serialize as JSON)
+    const clutterInputs = document.querySelectorAll('#clutter-table-body input[data-class-id]');
+    if (clutterInputs.length > 0) {
+        const clutterValues = {};
+        clutterInputs.forEach(input => {
+            clutterValues[input.dataset.classId] = parseFloat(input.value) || 0;
+        });
+        params.set('clutter_values', JSON.stringify(clutterValues));
+    }
+    const clutterFallback = document.getElementById('clutter_fallback');
+    if (clutterFallback) {
+        params.set('clutter_fallback', clutterFallback.value);
+    }
+    // ITU-R P.618 atmospheric loss parameters
+    params.set('atmospheric_mode', document.querySelector('[name="atmospheric_mode"]').value);
+    params.set('availability_percent', document.querySelector('[name="availability_percent"]').value);
+    // Additional losses
+    params.set('additional_losses_db', document.querySelector('[name="additional_losses_db"]')?.value || '2.0');
+    params.set('polarization_loss_db', document.querySelector('[name="polarization_loss_db"]')?.value || '0.0');
+
+    // Analysis parameters
+    if (analysisMode === 'point') {
+        params.set('lat', document.querySelector('[name="point_lat"]').value);
+        params.set('lon', document.querySelector('[name="point_lon"]').value);
+        params.set('min_el_deg', document.querySelector('[name="point_min_el"]').value);
+        // Live mode recording duration for point analysis
+        if (constMode === 'live') {
+            params.set('live_recording_duration_h', document.querySelector('[name="point_recording_duration_h"]').value);
+        }
+    } else if (analysisMode === 'coverage') {
+        params.set('cov_lat', document.querySelector('[name="coverage_lat"]').value);
+        params.set('cov_lon', document.querySelector('[name="coverage_lon"]').value);
+        params.set('cov_side', document.querySelector('[name="coverage_side_km"]').value);
+        params.set('grid_granularity', document.querySelector('[name="grid_granularity_km"]').value);
+        params.set('min_el_deg', document.querySelector('[name="coverage_min_el"]').value);
+        // Temporal/recording parameters depend on constellation mode
+        if (constMode === 'synthetic' || constMode === 'geo') {
+            params.set('time_mult', document.querySelector('[name="time_multiplier"]').value);
+            params.set('refresh_sec', document.querySelector('[name="refresh_sec"]').value);
+            params.set('coverage_duration_h', document.querySelector('[name="coverage_duration_h"]').value);
+            params.set('coverage_step_s', document.querySelector('[name="coverage_step_s"]').value);
+        } else {
+            // Live mode: recording duration
+            params.set('live_recording_duration_h', document.querySelector('[name="live_recording_duration_h"]').value);
+        }
+        const countryVal = document.getElementById('country_preset').value;
+        params.set('country', countryVal);
+        // Include state parameter for countries that support state presets (India, USA)
+        if (countryVal === 'india' || countryVal === 'usa') {
+            params.set('state', document.getElementById('state_preset').value);
+        }
+    } else if (analysisMode === 'footprint') {
+        // Footprint mode parameters
+        params.set('rx_power_threshold_dbm', document.querySelector('[name="rx_power_threshold_dbm"]').value);
+        // Temporal/recording parameters depend on constellation mode
+        if (constMode === 'synthetic' || constMode === 'geo' || constMode === 'fixed') {
+            params.set('footprint_duration_h', document.querySelector('[name="footprint_duration_h"]').value);
+            params.set('footprint_step_s', document.querySelector('[name="footprint_step_s"]').value);
+        } else {
+            // Live mode: recording duration
+            params.set('live_recording_duration_h', document.querySelector('[name="footprint_recording_duration_h"]').value);
+        }
+    }
+
+    // Check if we should use saved TLEs (only for live mode)
+    // Skip saved TLEs if user selected "fresh" replay mode (want new TLEs)
+    const useSavedTles = replayOptionsVisible && replayMode === 'fresh' ? false :
+                         (window.shouldUseSavedTles && window.shouldUseSavedTles());
+    if (constMode === 'live' && useSavedTles) {
+        const savedTlesData = window.getSavedTlesWithMetadata();
+        if (savedTlesData && savedTlesData.satellites.length > 0) {
+            // Pre-load TLEs to backend before opening viewer
+            // Include captured_at timestamp for reproducibility (used as simulation epoch)
+            console.log('[Form Manager] Pre-loading saved TLEs to backend...');
+            fetch('/store_project_tles', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({
+                    tles: savedTlesData.satellites,
+                    captured_at: savedTlesData.captured_at
+                })
+            })
+            .then(r => r.json())
+            .then(data => {
+                if (data.success) {
+                    console.log(`[Form Manager] Stored ${data.count} TLEs, opening viewer...`);
+                    params.set('use_saved_tles', '1');
+                }
+                // Open viewer (with or without saved TLEs flag)
+                const route = getRouteForAnalysisMode(analysisMode);
+                openViewerWithConfig(route, params);
+            })
+            .catch(err => {
+                console.error('[Form Manager] Failed to store TLEs:', err);
+                // Continue without saved TLEs
+                const route = getRouteForAnalysisMode(analysisMode);
+                openViewerWithConfig(route, params);
+            });
+            return; // Don't open window here, will be opened in promise handler
+        }
+    }
+
+    // Open appropriate viewer (default path)
+    const route = getRouteForAnalysisMode(analysisMode);
+    openViewerWithConfig(route, params);
+    });
+}
+
+/**
+ * Fire-and-forget auto-save of form config, then open viewer immediately.
+ */
+function openViewerWithConfig(route, params) {
+    const configData = collectFormData();
+    // Clear user's Current folder of old CSV/JSON files before running
+    fetch('/clear_current', {method: 'POST'})
+        .then(r => r.json())
+        .then(data => {
+            if (data && data.success) {
+                console.log('[Form Manager] Cleared Current folder:', data.deleted_files || []);
+            } else {
+                console.warn('[Form Manager] clear_current returned error:', data && data.error);
+            }
+        })
+        .catch(err => console.warn('[Form Manager] Failed to clear Current folder:', err))
+        .finally(() => {
+            // Fire-and-forget auto-save of form config, then open viewer immediately.
+            fetch('/save_run_config', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(configData)
+            })
+            .then(r => r.json())
+            .then(data => {
+                if (data.success) {
+                    console.log('[Form Manager] Auto-saved config.json');
+                } else {
+                    console.warn('[Form Manager] Config auto-save failed:', data.error);
+                }
+            })
+            .catch(err => console.warn('[Form Manager] Config auto-save failed:', err));
+
+            // Fire-and-forget: open viewer immediately, don't wait for save
+            window.open(route + '?' + params.toString(), '_blank');
+        });
+}
+
+// =============================================================================
+// GEO Mode Functionality
+// =============================================================================
+
+// GEO source toggle (manual/preset/live)
+document.querySelectorAll('input[name="geo_source"]').forEach(radio => {
+    radio.addEventListener('change', () => {
+        document.querySelectorAll('.geo-source-option').forEach(opt => {
+            opt.classList.toggle('selected', opt.querySelector('input').checked);
+        });
+        const geoSource = document.querySelector('input[name="geo_source"]:checked').value;
+        document.getElementById('geo-manual-fields')?.classList.toggle('active', geoSource === 'manual');
+        document.getElementById('geo-preset-fields')?.classList.toggle('active', geoSource === 'preset');
+        document.getElementById('geo-live-fields')?.classList.toggle('active', geoSource === 'live');
+
+        // Update preset info if preset mode selected
+        if (geoSource === 'preset') {
+            updateGeoPresetInfo();
+        }
+
+        // Refresh multibeam visibility (only available for manual source)
+        updateSettingsVisibility();
+    });
+});
+
+// GEO preset change handler
+document.getElementById('geo_preset')?.addEventListener('change', () => {
+    updateGeoPresetInfo();
+});
+
+// Update GEO preset info display
+function updateGeoPresetInfo() {
+    const presetInfoEl = document.getElementById('geo-preset-info');
+    if (!presetInfoEl) return;
+
+    const presetKey = document.getElementById('geo_preset')?.value;
+    if (!presetKey) {
+        presetInfoEl.innerHTML = '';
+        return;
+    }
+
+    // Fetch preset info from server
+    fetch(`/geo_preset_info/${presetKey}`)
+        .then(r => r.json())
+        .then(data => {
+            if (data.error) {
+                presetInfoEl.innerHTML = `<div class="preset-error">${data.error}</div>`;
+                return;
+            }
+            let html = `<div class="preset-name">${data.name}</div>`;
+            if (data.description) {
+                html += `<div class="preset-desc">${data.description}</div>`;
+            }
+            html += `<div class="preset-sats">${data.satellites.length} satellites:</div>`;
+            html += '<ul class="preset-sat-list">';
+            data.satellites.forEach(sat => {
+                html += `<li>${sat.name}: ${sat.lon}°E, inc ${sat.inc}°</li>`;
+            });
+            html += '</ul>';
+            presetInfoEl.innerHTML = html;
+        })
+        .catch(err => {
+            presetInfoEl.innerHTML = `<div class="preset-error">Failed to load preset info</div>`;
+        });
+}
+
+// GEO satellite list management
+let geoSatellites = [];
+let geoSatIdCounter = 0;
+
+function addGeoSatellite(name = '', lon = 0, inc = 0) {
+    const id = geoSatIdCounter++;
+    geoSatellites.push({ id, name, lon, inc });
+    renderGeoSatelliteList();
+    updateGeoSatellitesJson();
+}
+
+function removeGeoSatellite(id) {
+    geoSatellites = geoSatellites.filter(sat => sat.id !== id);
+    renderGeoSatelliteList();
+    updateGeoSatellitesJson();
+}
+
+function updateGeoSatellite(id, field, value) {
+    const sat = geoSatellites.find(s => s.id === id);
+    if (sat) {
+        sat[field] = field === 'name' ? value : parseFloat(value) || 0;
+        updateGeoSatellitesJson();
+    }
+}
+
+function renderGeoSatelliteList() {
+    const listEl = document.getElementById('geo-satellite-list');
+    if (!listEl) return;
+
+    if (geoSatellites.length === 0) {
+        listEl.innerHTML = '<div class="geo-sat-empty">No satellites defined. Click "+ Add Satellite" to add one.</div>';
+        return;
+    }
+
+    let html = '';
+    geoSatellites.forEach((sat, index) => {
+        html += `
+        <div class="geo-sat-entry" data-id="${sat.id}">
+            <div class="geo-sat-num">#${index + 1}</div>
+            <div class="geo-sat-fields">
+                <input type="text" class="geo-sat-name" placeholder="Name" value="${sat.name}"
+                       onchange="updateGeoSatellite(${sat.id}, 'name', this.value)">
+                <div class="geo-sat-field">
+                    <label>Lon (°E)</label>
+                    <input type="number" class="geo-sat-lon" value="${sat.lon}" step="0.1" min="-180" max="180"
+                           onchange="updateGeoSatellite(${sat.id}, 'lon', this.value)">
+                </div>
+                <div class="geo-sat-field">
+                    <label>Inc (°)</label>
+                    <input type="number" class="geo-sat-inc" value="${sat.inc}" step="0.1" min="0" max="15"
+                           onchange="updateGeoSatellite(${sat.id}, 'inc', this.value)">
+                </div>
+            </div>
+            <button type="button" class="geo-sat-remove" onclick="removeGeoSatellite(${sat.id})">&times;</button>
+        </div>`;
+    });
+    listEl.innerHTML = html;
+}
+
+function updateGeoSatellitesJson() {
+    const jsonEl = document.getElementById('geo_satellites_json');
+    if (jsonEl) {
+        const satsForJson = geoSatellites.map(sat => ({
+            name: sat.name || `GEO-${sat.id}`,
+            lon: sat.lon,
+            inc: sat.inc
+        }));
+        jsonEl.value = JSON.stringify(satsForJson);
+    }
+}
+
+// Export GEO functions and state for global access
+window.addGeoSatellite = addGeoSatellite;
+window.removeGeoSatellite = removeGeoSatellite;
+window.updateGeoSatellite = updateGeoSatellite;
+window.geoSatellites = geoSatellites;  // Export array for project-manager access
+
+// Helper to clear and reload satellites
+window.clearGeoSatellites = function() {
+    geoSatellites = [];
+    geoSatIdCounter = 0;
+    window.geoSatellites = geoSatellites;
+    renderGeoSatelliteList();
+    updateGeoSatellitesJson();
+};
+
+// Add GEO satellite button handler
+document.getElementById('add-geo-sat-btn')?.addEventListener('click', () => {
+    addGeoSatellite('GEO-' + (geoSatellites.length + 1), 0, 0);
+});
+
+// Initialize GEO satellite list with one default entry
+document.addEventListener('DOMContentLoaded', () => {
+    if (document.getElementById('geo-satellite-list') && geoSatellites.length === 0) {
+        // Don't auto-add satellite - let user add manually
+        renderGeoSatelliteList();
+    }
+});
+
+// ──── Multibeam CINR Beam Management ────
+
+let multibeamBeams = [];
+let beamIdCounter = 0;
+
+// Frequency group colors for visual distinction
+const FREQ_GROUP_COLORS = ['#4e79a7', '#e15759', '#76b7b2', '#f28e2b'];
+
+function addBeam(label = '', targetLat = 0, targetLon = 0, freqGroup = 1) {
+    if (multibeamBeams.length >= 100) return;
+    const id = beamIdCounter++;
+    multibeamBeams.push({ id, label, target_lat: targetLat, target_lon: targetLon, freq_group: freqGroup });
+    renderBeamList();
+    updateBeamsJson();
+}
+
+function removeBeam(id) {
+    multibeamBeams = multibeamBeams.filter(b => b.id !== id);
+    renderBeamList();
+    updateBeamsJson();
+}
+
+function updateBeam(id, field, value) {
+    const beam = multibeamBeams.find(b => b.id === id);
+    if (beam) {
+        if (field === 'label') {
+            beam.label = value;
+        } else if (field === 'freq_group') {
+            beam.freq_group = parseInt(value) || 1;
+        } else {
+            beam[field] = parseFloat(value) || 0;
+        }
+        updateBeamsJson();
+    }
+}
+
+function renderBeamList() {
+    const listEl = document.getElementById('multibeam-list');
+    if (!listEl) return;
+
+    const fr = parseInt(document.getElementById('freq_reuse_factor')?.value) || 3;
+
+    if (multibeamBeams.length === 0) {
+        listEl.innerHTML = '<div class="geo-sat-empty">No beams defined. Click "+ Add Beam" to add one.</div>';
+        return;
+    }
+
+    let html = '';
+    multibeamBeams.forEach((beam, index) => {
+        // Clamp freq_group to current FR factor
+        if (beam.freq_group > fr) {
+            beam.freq_group = ((beam.freq_group - 1) % fr) + 1;
+            updateBeamsJson();
+        }
+
+        // Build freq group options
+        let fgOptions = '';
+        for (let g = 1; g <= fr; g++) {
+            fgOptions += `<option value="${g}" ${beam.freq_group === g ? 'selected' : ''}>G${g}</option>`;
+        }
+
+        const groupColor = FREQ_GROUP_COLORS[(beam.freq_group - 1) % FREQ_GROUP_COLORS.length];
+
+        html += `
+        <div class="geo-sat-entry" data-id="${beam.id}" style="border-left: 3px solid ${groupColor};">
+            <div class="geo-sat-num">#${index + 1}</div>
+            <div class="geo-sat-fields">
+                <input type="text" class="geo-sat-name" placeholder="Label" value="${beam.label}"
+                       onchange="updateBeam(${beam.id}, 'label', this.value)">
+                <div class="geo-sat-field">
+                    <label>Lat (°)</label>
+                    <input type="number" value="${beam.target_lat}" step="0.1" min="-90" max="90"
+                           onchange="updateBeam(${beam.id}, 'target_lat', this.value)">
+                </div>
+                <div class="geo-sat-field">
+                    <label>Lon (°)</label>
+                    <input type="number" value="${beam.target_lon}" step="0.1" min="-180" max="180"
+                           onchange="updateBeam(${beam.id}, 'target_lon', this.value)">
+                </div>
+                <div class="geo-sat-field">
+                    <label>Freq</label>
+                    <select onchange="updateBeam(${beam.id}, 'freq_group', this.value)">
+                        ${fgOptions}
+                    </select>
+                </div>
+            </div>
+            <button type="button" class="geo-sat-remove" onclick="removeBeam(${beam.id})">&times;</button>
+        </div>`;
+    });
+    listEl.innerHTML = html;
+}
+
+function updateBeamsJson() {
+    const jsonEl = document.getElementById('multibeam_json');
+    if (jsonEl) {
+        const beamsForJson = multibeamBeams.map(b => ({
+            label: b.label || `Beam-${b.id + 1}`,
+            target_lat: b.target_lat,
+            target_lon: b.target_lon,
+            freq_group: b.freq_group,
+        }));
+        jsonEl.value = JSON.stringify(beamsForJson);
+    }
+}
+
+// Export beam functions for global access (project-manager)
+window.addBeam = addBeam;
+window.removeBeam = removeBeam;
+window.updateBeam = updateBeam;
+
+window.clearBeams = function() {
+    multibeamBeams = [];
+    beamIdCounter = 0;
+    renderBeamList();
+    updateBeamsJson();
+};
+
+// Multibeam checkbox handler
+document.getElementById('multibeam_enabled')?.addEventListener('change', function() {
+    const cfg = document.getElementById('multibeam-config');
+    if (cfg) cfg.style.display = this.checked ? '' : 'none';
+});
+
+// FR change handler - re-render beam list to update freq group dropdowns
+document.getElementById('freq_reuse_factor')?.addEventListener('change', () => {
+    renderBeamList();
+});
+
+// Add Beam button handler
+document.getElementById('add-beam-btn')?.addEventListener('click', () => {
+    const fr = parseInt(document.getElementById('freq_reuse_factor')?.value) || 3;
+    // Default new beam: assign to next group round-robin
+    const nextGroup = (multibeamBeams.length % fr) + 1;
+    addBeam('Beam-' + (multibeamBeams.length + 1), 0, 0, nextGroup);
+});

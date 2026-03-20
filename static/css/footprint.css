@@ -1,0 +1,281 @@
+/**
+ * Footprint Viewer Styles
+ * Similar to coverage.css but adapted for footprint mode
+ */
+
+* { box-sizing: border-box; }
+body {
+    font-family: 'Segoe UI', -apple-system, sans-serif;
+    margin: 0;
+    padding: 0;
+    background: #0a0f1a;
+    color: #e8f0ff;
+    overflow: hidden;
+}
+
+#cesiumContainer {
+    width: 100%;
+    height: 100vh;
+}
+
+/* Info Panel */
+#info {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    background: rgba(10, 15, 26, 0.9);
+    padding: 14px 18px;
+    border-radius: 8px;
+    border: 1px solid rgba(255,255,255,0.08);
+    max-width: 280px;
+    z-index: 100;
+}
+
+#info .metrics {
+    font-size: 15px;
+    font-weight: 600;
+    color: #26c6da;
+    margin-bottom: 6px;
+}
+
+#info .coords {
+    font-size: 11px;
+    color: #8a9eb5;
+    margin-bottom: 4px;
+}
+
+#info a {
+    color: #26c6da;
+    text-decoration: none;
+}
+
+#info a:hover {
+    text-decoration: underline;
+}
+
+.timestep-display {
+    margin-top: 8px;
+    font-size: 11px;
+    color: #5a6478;
+}
+
+/* Click Info Panel */
+#click-info {
+    position: absolute;
+    bottom: 80px;
+    left: 12px;
+    background: rgba(10, 15, 26, 0.9);
+    padding: 10px 14px;
+    border-radius: 6px;
+    border: 1px solid rgba(255,255,255,0.08);
+    font-size: 11px;
+    color: #8a9eb5;
+    display: none;
+    max-width: 300px;
+    z-index: 100;
+}
+
+/* Loading Indicator */
+#loading {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    background: rgba(10, 15, 26, 0.95);
+    padding: 20px 32px;
+    border-radius: 8px;
+    border: 1px solid rgba(38, 198, 218, 0.3);
+    font-size: 14px;
+    color: #26c6da;
+    z-index: 200;
+}
+
+/* Recording Panel (Live Mode) */
+#recording-panel {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    background: rgba(10, 15, 26, 0.9);
+    padding: 10px 16px;
+    border-radius: 8px;
+    border: 1px solid rgba(244, 67, 54, 0.4);
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    z-index: 100;
+}
+
+.rec-status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: #e8f0ff;
+}
+
+.rec-indicator {
+    color: #f44336;
+    animation: blink 1s infinite;
+    font-size: 14px;
+}
+
+@keyframes blink {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.3; }
+}
+
+.rec-time {
+    font-family: monospace;
+    color: #26c6da;
+}
+
+#recording-panel button,
+#stopped-panel button {
+    padding: 6px 14px;
+    background: linear-gradient(135deg, #f44336, #d32f2f);
+    color: #fff;
+    border: none;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 11px;
+    font-weight: 500;
+    transition: opacity 0.15s;
+}
+
+#recording-panel button:hover,
+#stopped-panel button:hover {
+    opacity: 0.9;
+}
+
+#stopped-panel button {
+    background: linear-gradient(135deg, #26c6da, #00acc1);
+}
+
+/* Stopped Panel */
+#stopped-panel {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    background: rgba(10, 15, 26, 0.9);
+    padding: 10px 16px;
+    border-radius: 8px;
+    border: 1px solid rgba(38, 198, 218, 0.4);
+    display: none;
+    align-items: center;
+    gap: 16px;
+    z-index: 100;
+}
+
+.stop-status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: #e8f0ff;
+}
+
+.stop-indicator {
+    color: #26c6da;
+    font-size: 12px;
+}
+
+/* Legend Panel (Multibeam) */
+#legend {
+    position: absolute;
+    top: 160px;
+    left: 12px;
+    background: rgba(10, 15, 26, 0.9);
+    padding: 12px 16px;
+    border-radius: 8px;
+    border: 1px solid rgba(255,255,255,0.08);
+    max-width: 220px;
+    z-index: 100;
+    font-size: 11px;
+}
+
+.legend-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: #26c6da;
+    margin-bottom: 6px;
+}
+
+.legend-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 3px;
+    color: #8a9eb5;
+}
+
+.legend-swatch {
+    display: inline-block;
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    flex-shrink: 0;
+}
+
+.legend-range {
+    font-size: 10px;
+    color: #5a6478;
+}
+
+/* CINR Quality Scale (Multibeam Tessellation Legend) */
+.legend-cinr-scale {
+    margin-top: 4px;
+}
+
+.legend-cinr-bar {
+    height: 10px;
+    border-radius: 3px;
+    margin: 4px 0;
+    background: linear-gradient(to right,
+        rgba(128, 128, 128, 0.24),
+        rgba(128, 128, 128, 0.47),
+        rgba(128, 128, 128, 0.70));
+}
+
+/* CINR/Rx toggle panel (multibeam mode) */
+#cinr-toggle {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    background: rgba(10, 15, 26, 0.9);
+    color: #e8f0ff;
+    padding: 10px 16px;
+    border-radius: 8px;
+    border: 1px solid rgba(255,255,255,0.08);
+    font-size: 12px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+    z-index: 100;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+}
+
+#cinr-toggle label {
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    color: #8a9eb5;
+    font-size: 11px;
+}
+
+#cinr-toggle input[type="radio"]:checked + span {
+    color: #e8f0ff;
+}
+
+/* Cesium Widget Overrides */
+.cesium-viewer-bottom {
+    display: none;
+}
+
+
+/* Animation controls */
+.cesium-viewer-animationContainer {
+    background: rgba(10, 15, 26, 0.9);
+    border-radius: 8px;
+    border: 1px solid rgba(255,255,255,0.08);
+}

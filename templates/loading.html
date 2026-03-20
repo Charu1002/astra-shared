@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+
+{% block title %}NetSim Astra - {{ title }}{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/loading.css') }}">
+{% endblock %}
+
+{% block content %}
+<div class="loading-container">
+    <div class="spinner" id="spinner"></div>
+    <h2>{{ heading }}</h2>
+    <div class="progress-log" id="progress">
+        <div class="msg">Initializing...</div>
+    </div>
+    <div class="error" id="error" style="display:none;"></div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/loading-progress.js') }}"></script>
+<script>
+    LoadingProgress.init({
+        targetUrl: '{{ target_url|safe }}',
+        progressEndpoint: '{{ progress_endpoint }}'
+    });
+</script>
+{% endblock %}

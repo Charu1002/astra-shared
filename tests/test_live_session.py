@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""
+Unit tests for live coverage session tracking functionality.
+
+Tests the session state management for continuous RF logging
+during live satellite coverage mode.
+"""
+import datetime as dt
+import json
+from unittest.mock import patch
+
+import pytest
+
+# Import the Flask app for testing
+import satellite_planner as sp
+
+
+class TestLiveSessionGlobals:
+    """Tests for live session global state variables."""
+
+    def test_initial_state_inactive(self):
+        """Verify session is inactive at startup."""
+        # Reset globals to initial state
+        sp.LIVE_SESSION_ACTIVE = False
+        sp.LIVE_SESSION_START = None
+        sp.LIVE_SESSION_DURATION = 0.0
+
+        assert sp.LIVE_SESSION_ACTIVE is False
+        assert sp.LIVE_SESSION_START is None
+        assert sp.LIVE_SESSION_DURATION == 0.0
+
+    def test_session_activation(self):
+        """Test session can be activated with proper values."""
+        sp.LIVE_SESSION_ACTIVE = True
+        sp.LIVE_SESSION_START = dt.datetime.now(dt.timezone.utc)
+        sp.LIVE_SESSION_DURATION = 3600.0  # 1 hour
+
+        assert sp.LIVE_SESSION_ACTIVE is True
+        assert sp.LIVE_SESSION_START is not None
+        assert sp.LIVE_SESSION_DURATION == 3600.0
+
+    def test_session_deactivation(self):
+        """Test session can be deactivated."""
+        sp.LIVE_SESSION_ACTIVE = True
+        sp.LIVE_SESSION_START = dt.datetime.now(dt.timezone.utc)
+
+        # Deactivate
+        sp.LIVE_SESSION_ACTIVE = False
+
+        assert sp.LIVE_SESSION_ACTIVE is False
+        # START should remain for elapsed time calculation
+        assert sp.LIVE_SESSION_START is not None
+
+
+class TestStopRecordingEndpoint:
+    """Tests for the /stop_recording endpoint."""
+
+    @pytest.fixture
+    def client(self):
+        """Create test client."""
+        sp.APP.config['TESTING'] = True
+        with sp.APP.test_client() as client:
+            yield client
+
+    def test_stop_recording_deactivates_session(self, client):
+        """Test that POST /stop_recording sets LIVE_SESSION_ACTIVE to False."""
+        # Setup: activate session
+        sp.LIVE_SESSION_ACTIVE = True
+        sp.LIVE_SESSION_START = dt.datetime.now(dt.timezone.utc)
+        sp.LIVE_SESSION_DURATION = 3600.0
+
+        # Call endpoint
+        response = client.post('/stop_recording')
+
+        assert response.status_code == 200
+        assert sp.LIVE_SESSION_ACTIVE is False
+
+    def test_stop_recording_returns_elapsed_time(self, client):
+        """Test that stop_recording returns elapsed seconds."""
+        # Setup: activate session 10 seconds ago
+        sp.LIVE_SESSION_ACTIVE = True
+        sp.LIVE_SESSION_START = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=10)
+        sp.LIVE_SESSION_DURATION = 3600.0
+
+        response = client.post('/stop_recording')
+        data = json.loads(response.data)
+
+        assert data['stopped'] is True
+        assert data['elapsed_seconds'] >= 10  # At least 10 seconds
+
+    def test_stop_recording_when_already_stopped(self, client):
+        """Test stop_recording when session is already inactive."""
+        sp.LIVE_SESSION_ACTIVE = False
+        sp.LIVE_SESSION_START = None
+
+        response = client.post('/stop_recording')
+        data = json.loads(response.data)
+
+        assert response.status_code == 200
+        assert data['stopped'] is True
+        assert data['was_active'] is False
+
+
+class TestPollSessionTracking:
+    """Tests for session tracking in the /poll endpoint."""
+
+    @pytest.fixture
+    def client(self):
+        """Create test client."""
+        sp.APP.config['TESTING'] = True
+        with sp.APP.test_client() as client:
+            yield client
+
+    def test_poll_returns_session_status_for_live_mode(self, client):
+        """Test that /poll returns session_active for live mode."""
+        # Setup coverage AOI for live mode
+        sp.COVERAGE_AOI = {
+            "lat": 35.0,
+            "lon": 139.0,
+            "side_length_km": 1000,
+            "bbox": None,
+            "step_km": 50,
+            "min_el_deg": 10,
+            "time_multiplier": 1.0,
+            "refresh_sec": 5,
+            "tx_power_dbw": 10,
+            "tx_gain_dbi": 30,
+            "beamwidth_deg": 4.5,
+            "frequency_hz": 12e9,
+            "const_mode": "live",
+            "category_id": 52,
+            "duration_h": 1.0,
+        }
+        sp.SIM_START_TIME = dt.datetime.now(dt.timezone.utc)
+        sp.LIVE_SESSION_ACTIVE = True
+        sp.LIVE_SESSION_START = dt.datetime.now(dt.timezone.utc)
+        sp.LIVE_SESSION_DURATION = 3600.0
+
+        # Mock propagate_satellite_positions with a sample satellite
+        mock_sat = [{
+            "id": 12345,
+            "name": "TEST-SAT",
+            "lat": 35.5,
+            "lon": 139.5,
+            "alt_km": 550,
+            "elevation": 45.0,
+            "azimuth": 180.0,
+            "distance_km": 600.0,
+        }]
+        with patch.object(sp, 'propagate_satellite_positions', return_value=mock_sat):
+            response = client.get('/poll')
+
+        data = json.loads(response.data)
+
+        # Should include session tracking fields for live mode
+        assert 'session_active' in data
+        assert 'elapsed_seconds' in data
+        assert 'duration_seconds' in data
+
+    def test_poll_auto_stops_when_duration_exceeded(self, client):
+        """Test that /poll auto-stops session when duration is exceeded."""
+        # Setup: session started 2 hours ago with 1 hour duration
+        sp.COVERAGE_AOI = {
+            "lat": 35.0, "lon": 139.0, "side_length_km": 1000, "bbox": None,
+            "step_km": 50, "min_el_deg": 10, "time_multiplier": 1.0,
+            "refresh_sec": 5, "tx_power_dbw": 10, "tx_gain_dbi": 30,
+            "beamwidth_deg": 4.5, "frequency_hz": 12e9,
+            "const_mode": "live", "category_id": 52, "duration_h": 1.0,
+        }
+        sp.SIM_START_TIME = dt.datetime.now(dt.timezone.utc)
+        sp.LIVE_SESSION_ACTIVE = True
+        sp.LIVE_SESSION_START = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)
+        sp.LIVE_SESSION_DURATION = 3600.0  # 1 hour
+
+        with patch.object(sp, 'compute_live_samples', return_value=[]):
+            client.get('/poll')
+
+        # Session should have been auto-stopped
+        assert sp.LIVE_SESSION_ACTIVE is False
+
+    def test_poll_returns_none_for_synthetic_mode(self, client):
+        """Test that /poll returns None for session fields in synthetic mode."""
+        sp.COVERAGE_AOI = {
+            "lat": 35.0, "lon": 139.0, "side_length_km": 1000, "bbox": None,
+            "step_km": 50, "min_el_deg": 10, "time_multiplier": 18.0,
+            "refresh_sec": 1, "tx_power_dbw": 10, "tx_gain_dbi": 30,
+            "beamwidth_deg": 4.5, "frequency_hz": 12e9,
+            "const_mode": "synthetic", "category_id": 52, "duration_h": 1.0,
+        }
+        sp.SIM_START_TIME = dt.datetime.now(dt.timezone.utc)
+        sp.CONSTELLATION_EPOCH = dt.datetime.now(dt.timezone.utc)
+        sp.CONSTELLATION_SATS = []
+
+        with patch.object(sp, 'propagate_satellite_positions', return_value=[]):
+            response = client.get('/poll')
+
+        data = json.loads(response.data)
+
+        # Session fields should be None for synthetic mode
+        assert data.get('session_active') is None
+        assert data.get('elapsed_seconds') is None
+
+
+class TestCoverageCSVLogging:
+    """Tests for coverage CSV logging behavior."""
+
+    @pytest.fixture
+    def client(self):
+        """Create test client."""
+        sp.APP.config['TESTING'] = True
+        with sp.APP.test_client() as client:
+            yield client
+
+    def test_write_coverage_grid_csv_append_mode(self):
+        """Test that write_coverage_grid_csv supports append mode."""
+        import tempfile
+        from pathlib import Path
+
+        # Create temp file
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False) as f:
+            temp_path = Path(f.name)
+
+        try:
+            # Write initial data
+            timesteps1 = [{
+                "time_iso": "2024-01-01T00:00:00Z",
+                "sat": {"name": "SAT1", "lat": 35.0, "lon": 139.0, "alt_km": 550},
+                "grid": [{"lat": 35.0, "lon": 139.0, "distance_km": 600,
+                         "elevation_deg": 45, "azimuth_deg": 180, "off_axis_deg": 5,
+                         "fspl": 180, "gain": 25, "clutter": 2, "rx": -100, "doppler": 1000}]
+            }]
+            sp.write_coverage_grid_csv(timesteps1, temp_path, append=False)
+
+            # Append more data
+            timesteps2 = [{
+                "time_iso": "2024-01-01T00:01:00Z",
+                "sat": {"name": "SAT1", "lat": 35.1, "lon": 139.1, "alt_km": 550},
+                "grid": [{"lat": 35.0, "lon": 139.0, "distance_km": 605,
+                         "elevation_deg": 44, "azimuth_deg": 181, "off_axis_deg": 6,
+                         "fspl": 181, "gain": 24, "clutter": 2, "rx": -101, "doppler": 1100}]
+            }]
+            sp.write_coverage_grid_csv(timesteps2, temp_path, append=True)
+
+            # Verify file has both entries (header + 2 data rows)
+            with open(temp_path) as f:
+                lines = f.readlines()
+            assert len(lines) == 3  # 1 header + 2 data rows
+
+        finally:
+            temp_path.unlink()

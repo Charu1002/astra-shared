@@ -1,0 +1,394 @@
+"""
+Pure-I/O CSV writers for NetSim Astra output files.
+
+These functions have **no Flask or project dependencies** — only stdlib (csv, pathlib).
+They can be imported without triggering Flask app creation, making them usable
+from CLI tools, tests, and other non-web contexts.
+
+Extracted from satellite_planner.py.
+"""
+
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+import os
+
+# Single source of truth for footprint CSV column headers.
+FOOTPRINT_CSV_COLUMNS = [
+    "timestamp",
+    "sat_id",
+    "sat_name",
+    "sat_lat",
+    "sat_lon",
+    "sat_alt_km",
+    "nadir_lat",
+    "nadir_lon",
+    "footprint_area_km2",
+    "nadir_rx_power_dbm",
+    "rx_power_threshold_dbm",
+]
+
+
+def write_coverage_grid_csv(
+    timesteps: list[dict],
+    out_path: Path,
+    append: bool = False,
+    include_doppler: bool = True,
+    output_dir: Path | None = None,
+) -> None:
+    """
+    Write coverage grid data to CSV in RF log format (temporal format).
+
+    Each grid point contains its own satellite info (sat_id, sat_lat, sat_lon, sat_alt)
+    since each point independently selects the best satellite.
+
+    Args:
+        timesteps: List of timestep dicts, each containing:
+            - time_iso: ISO 8601 timestamp string
+            - grid: List of grid point dicts from build_coverage_grid()
+        out_path: Output CSV file path
+        append: If True, append to existing file (skip header if file exists)
+        include_doppler: If True, include doppler_hz column (synthetic mode).
+                         If False, exclude it (live mode has no velocity data).
+        output_dir: If provided, write to this directory instead of out_path's directory.
+    """
+    if not timesteps:
+        return
+
+    headers = [
+        "timestamp",
+        "sat_id",
+        "grid_lat",
+        "grid_lon",
+        "sat_lat",
+        "sat_lon",
+        "sat_alt_km",
+        "distance_km",
+        "elevation_deg",
+        "azimuth_deg",
+        "off_axis_deg",
+        "fspl_db",
+        "pattern_db",
+        "clutter_db",
+        "atm_total_db",
+        "atm_rain_db",
+        "atm_gas_db",
+        "atm_cloud_db",
+        "atm_scint_db",
+        "additional_losses_db",
+        "polarization_loss_db",
+        "received_power_dbm",
+    ]
+    if include_doppler:
+        headers.append("doppler_hz")
+
+    final_path = Path(out_path)
+    if output_dir is not None:
+        final_path = Path(output_dir) / Path(out_path).name
+
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _write_rows(writer: csv.writer) -> None:
+        for ts in timesteps:
+            time_iso = ts.get("time_iso", "")
+            grid = ts.get("grid", [])
+
+            for pt in grid:
+                sat_id = pt.get("sat_id", "UNKNOWN")
+                sat_lat = pt.get("sat_lat", 0.0)
+                sat_lon = pt.get("sat_lon", 0.0)
+                sat_alt = pt.get("sat_alt", 0.0)
+
+                row = [
+                    time_iso,
+                    sat_id,
+                    f"{pt.get('grid_lat', pt.get('lat', 0)):.6f}",
+                    f"{pt.get('grid_lon', pt.get('lon', 0)):.6f}",
+                    f"{sat_lat:.6f}",
+                    f"{sat_lon:.6f}",
+                    f"{sat_alt:.2f}",
+                    f"{pt.get('distance_km', 0):.2f}",
+                    f"{pt.get('elevation_deg', 0):.2f}",
+                    f"{pt.get('azimuth_deg', 0):.2f}",
+                    f"{pt.get('off_axis_deg', 0):.2f}",
+                    f"{pt.get('fspl', 0):.2f}",
+                    f"{pt.get('pattern_db', 0):.2f}",
+                    f"{pt.get('clutter', 0):.2f}",
+                    f"{pt.get('atm_total_db', 0):.2f}",
+                    f"{pt.get('atm_rain_db', 0):.2f}",
+                    f"{pt.get('atm_gas_db', 0):.2f}",
+                    f"{pt.get('atm_cloud_db', 0):.2f}",
+                    f"{pt.get('atm_scint_db', 0):.2f}",
+                    f"{pt.get('additional_losses_db', 0):.2f}",
+                    f"{pt.get('polarization_loss_db', 0):.2f}",
+                    f"{pt.get('rx', 0):.2f}",
+                ]
+                if include_doppler:
+                    row.append(f"{pt.get('doppler_hz', 0):.2f}")
+                writer.writerow(row)
+
+    if append:
+        include_header = not final_path.exists()
+        with final_path.open("a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if include_header:
+                writer.writerow(headers)
+            _write_rows(writer)
+        return
+
+    tmp_path = final_path.parent / (final_path.name + ".tmp")
+    with tmp_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(headers)
+        _write_rows(writer)
+    os.replace(str(tmp_path), str(final_path))
+
+
+def write_footprint_csv(
+    footprints: list[dict],
+    timestamp_iso: str,
+    csv_path: Path,
+    mode: str = "w",
+    output_dir: Path | None = None,
+) -> None:
+    """
+    Write footprint data to CSV file.
+
+    Args:
+        footprints: List of footprint dicts from compute_satellite_footprint().
+        timestamp_iso: ISO 8601 timestamp string for all rows.
+        csv_path: Output CSV file path.
+        mode: File open mode ('w' for overwrite, 'a' for append).
+        output_dir: If provided, write to this directory instead of csv_path's directory.
+    """
+    final_path = Path(csv_path)
+    if output_dir is not None:
+        final_path = Path(output_dir) / Path(csv_path).name
+
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _write_rows(writer: csv.writer) -> None:
+        for fp in footprints:
+            if fp.get("has_footprint", False):
+                writer.writerow(
+                    [
+                        timestamp_iso,
+                        fp["sat_id"],
+                        fp["sat_name"],
+                        f"{fp['sat_lat']:.6f}",
+                        f"{fp['sat_lon']:.6f}",
+                        f"{fp['sat_alt_km']:.2f}",
+                        f"{fp['nadir_lat']:.6f}",
+                        f"{fp['nadir_lon']:.6f}",
+                        f"{fp['footprint_area_km2']:.0f}",
+                        f"{fp['nadir_rx_power_dbm']:.2f}",
+                        f"{fp['rx_power_threshold_dbm']:.1f}",
+                    ]
+                )
+
+    if mode == "a":
+        include_header = not final_path.exists()
+        with final_path.open("a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if include_header:
+                writer.writerow(FOOTPRINT_CSV_COLUMNS)
+            _write_rows(writer)
+        return
+
+    tmp_path = final_path.parent / (final_path.name + ".tmp")
+    with tmp_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(FOOTPRINT_CSV_COLUMNS)
+        _write_rows(writer)
+    os.replace(str(tmp_path), str(final_path))
+
+
+def write_multibeam_cinr_csv(
+    grid: list[dict],
+    timestamp_iso: str,
+    sat_info: dict,
+    beams: list[dict],
+    freq_reuse_factor: int,
+    bandwidth_mhz: float,
+    out_path: Path,
+    output_dir: Path | None = None,
+) -> None:
+    """
+    Write multibeam CINR grid data to CSV.
+
+    Args:
+        grid: List of grid point dicts from compute_multibeam_cinr_grid().
+        timestamp_iso: ISO 8601 timestamp string.
+        sat_info: Satellite dict with lat, lon, alt_km, name.
+        beams: List of beam definition dicts.
+        freq_reuse_factor: Number of frequency groups.
+        bandwidth_mhz: Total bandwidth in MHz.
+        out_path: Output CSV file path.
+    """
+    headers = [
+        "timestamp",
+        "grid_lat",
+        "grid_lon",
+        "sat_lat",
+        "sat_lon",
+        "sat_alt_km",
+        "serving_beam",
+        "serving_freq_group",
+        "distance_km",
+        "elevation_deg",
+        "azimuth_deg",
+        "off_axis_deg",
+        "fspl_db",
+        "pattern_db",
+        "clutter_db",
+        "c_dbm",
+        "i_dbm",
+        "n_dbm",
+        "cinr_db",
+        "received_power_dbm",
+    ]
+
+    final_path = Path(out_path)
+    if output_dir is not None:
+        final_path = Path(output_dir) / Path(out_path).name
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with final_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(headers)
+
+        sat_lat = sat_info.get("lat", 0.0)
+        sat_lon = sat_info.get("lon", 0.0)
+        sat_alt = sat_info.get("alt_km", 0.0)
+
+        for pt in grid:
+            writer.writerow(
+                [
+                    timestamp_iso,
+                    f"{pt.get('lat', 0):.6f}",
+                    f"{pt.get('lon', 0):.6f}",
+                    f"{sat_lat:.6f}",
+                    f"{sat_lon:.6f}",
+                    f"{sat_alt:.2f}",
+                    pt.get("serving_beam", ""),
+                    pt.get("serving_freq_group", 0),
+                    f"{pt.get('distance_km', 0):.2f}",
+                    f"{pt.get('elevation_deg', 0):.2f}",
+                    f"{pt.get('azimuth_deg', 0):.2f}",
+                    f"{pt.get('off_axis_deg', 0):.2f}",
+                    f"{pt.get('fspl', 0):.2f}",
+                    f"{pt.get('pattern_db', 0):.2f}",
+                    f"{pt.get('clutter', 0):.2f}",
+                    f"{pt.get('c_dbm', 0):.2f}",
+                    f"{pt.get('i_dbm', 0):.2f}",
+                    f"{pt.get('n_dbm', 0):.2f}",
+                    f"{pt.get('cinr_db', 0):.2f}",
+                    f"{pt.get('rx', 0):.2f}",
+                ]
+            )
+
+
+def write_multibeam_footprint_csv(
+    beam_footprints: list[dict],
+    sat_info: dict,
+    rx_power_threshold_dbm: float,
+    out_path: Path,
+    output_dir: Path | None = None,
+) -> None:
+    """
+    Write multibeam footprint summary data to CSV.
+
+    Args:
+        beam_footprints: List of per-beam footprint dicts from compute_multibeam_footprints().
+        sat_info: Satellite dict with lat, lon, alt_km.
+        rx_power_threshold_dbm: Threshold used for boundary computation.
+        out_path: Output CSV file path.
+    """
+    headers = [
+        "timestamp",
+        "beam_label",
+        "freq_group",
+        "target_lat",
+        "target_lon",
+        "sat_lat",
+        "sat_lon",
+        "sat_alt_km",
+        "footprint_area_km2",
+        "peak_rx_power_dbm",
+        "rx_power_threshold_dbm",
+    ]
+
+    sat_lat = sat_info.get("lat", 0.0)
+    sat_lon = sat_info.get("lon", 0.0)
+    sat_alt = sat_info.get("alt_km", 0.0)
+
+    final_path = Path(out_path)
+    if output_dir is not None:
+        final_path = Path(output_dir) / Path(out_path).name
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with final_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(headers)
+
+        for bf in beam_footprints:
+            writer.writerow(
+                [
+                    bf.get("timestamp", ""),
+                    bf.get("beam_label", ""),
+                    bf.get("freq_group", 0),
+                    f"{bf.get('target_lat', 0):.6f}",
+                    f"{bf.get('target_lon', 0):.6f}",
+                    f"{sat_lat:.6f}",
+                    f"{sat_lon:.6f}",
+                    f"{sat_alt:.2f}",
+                    f"{bf.get('footprint_area_km2', 0):.0f}",
+                    f"{bf.get('peak_rx_power_dbm', 0):.2f}",
+                    f"{rx_power_threshold_dbm:.1f}",
+                ]
+            )
+
+
+def write_all_footprints_csv(timesteps: list[dict], csv_path: Path, output_dir: Path | None = None) -> None:
+    """
+    Write all pre-computed footprints to CSV.
+
+    Args:
+        timesteps: List of timestep dicts, each containing:
+            - timestamp: ISO 8601 timestamp string
+            - footprints: List of footprint dicts
+        csv_path: Output CSV file path.
+        output_dir: If provided, write to this directory instead of csv_path's directory.
+    """
+    final_path = Path(csv_path)
+    if output_dir is not None:
+        final_path = Path(output_dir) / Path(csv_path).name
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = final_path.parent / (final_path.name + ".tmp")
+
+    with tmp_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(FOOTPRINT_CSV_COLUMNS)
+
+        for ts in timesteps:
+            timestamp = ts.get("timestamp", "")
+            for fp in ts.get("footprints", []):
+                if fp.get("has_footprint", False):
+                    writer.writerow(
+                        [
+                            timestamp,
+                            fp["sat_id"],
+                            fp["sat_name"],
+                            f"{fp['sat_lat']:.6f}",
+                            f"{fp['sat_lon']:.6f}",
+                            f"{fp['sat_alt_km']:.2f}",
+                            f"{fp['nadir_lat']:.6f}",
+                            f"{fp['nadir_lon']:.6f}",
+                            f"{fp['footprint_area_km2']:.0f}",
+                            f"{fp['nadir_rx_power_dbm']:.2f}",
+                            f"{fp['rx_power_threshold_dbm']:.1f}",
+                        ]
+                    )
+
+    os.replace(str(tmp_path), str(final_path))

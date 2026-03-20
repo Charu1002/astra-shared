@@ -1,0 +1,34 @@
+{
+    "constellation": {
+        "mode": "fixed",
+        "fixed": {
+            "lat": 0,
+            "lon": 80,
+            "alt_km": 550,
+            "epoch": "2025-01-15T12:00"
+        },
+        "synthetic": {
+            "duration_h": 0.1,
+            "step_s": 120
+        }
+    },
+    "rf": {
+        "frequency_ghz": 12,
+        "eirp_dbw": 70,
+        "rx_gain_dbi": 0,
+        "beamwidth_deg": 4.5,
+        "antenna_model": "gaussian",
+        "clutter_mode": "disable",
+        "atmospheric_mode": "disable",
+        "additional_losses_db": 3,
+        "polarization_loss_db": 1
+    },
+    "analysis": {
+        "mode": "point",
+        "point": {
+            "lat": 12.97,
+            "lon": 77.59,
+            "min_el": 0
+        }
+    }
+}

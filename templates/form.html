@@ -1,0 +1,932 @@
+{% extends "base.html" %}
+
+{% block title %}NetSim Astra - Satellite Planning & RF Coverage Studio{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/form.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/project-manager.css') }}">
+{% endblock %}
+
+{% block content %}
+<!-- Project Widget - Top Right -->
+<div class="project-widget">
+    <div class="project-status-row">
+        <span class="project-label">Project:</span>
+        <span class="project-name" id="projectDisplayName">Unsaved</span>
+        <span class="project-unsaved" id="projectUnsavedIndicator"></span>
+        <div class="project-icons">
+            <button type="button" class="project-icon-btn new-btn" id="newProjectBtn" title="New project (Ctrl+Shift+N)">
+                <svg viewBox="0 0 24 24"><path d="M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 14h-3v3h-2v-3H8v-2h3v-3h2v3h3v2zm-3-7V3.5L18.5 9H13z"/></svg>
+            </button>
+            <button type="button" class="project-icon-btn save-btn" id="saveProjectBtn" title="Save project">
+                <svg viewBox="0 0 24 24"><path d="M17 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V7l-4-4zm-5 16c-1.66 0-3-1.34-3-3s1.34-3 3-3 3 1.34 3 3-1.34 3-3 3zm3-10H5V5h10v4z"/></svg>
+            </button>
+            <button type="button" class="project-icon-btn logout-btn" id="logoutBtn" title="Logout">
+                <svg viewBox="0 0 24 24"><path d="M16 13v-2H7V8l-5 4 5 4v-3h9zM20 3h-8v2h8v14h-8v2h8c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2z"/></svg>
+            </button>
+        </div>
+        <!-- Save Input Popup -->
+        <div class="project-name-input-wrapper" id="saveInputWrapper">
+            <input type="text" id="projectNameInput" class="project-name-input" placeholder="Project name">
+            <button type="button" class="project-save-confirm" id="saveConfirmBtn">Save</button>
+        </div>
+        <!-- Load Dropdown -->
+        <div class="project-dropdown" id="projectDropdown">
+            <div class="project-dropdown-empty">No saved projects</div>
+        </div>
+    </div>
+    <div class="project-message" id="projectMessage"></div>
+</div>
+
+<!-- Save Progress Overlay -->
+<div class="save-overlay" id="saveOverlay">
+    <div class="save-overlay-content">
+        <div class="save-spinner"></div>
+        <div class="save-text" id="saveText">Saving project...</div>
+        <div class="save-progress" id="saveProgress"></div>
+    </div>
+</div>
+
+<!-- Confirmation Modal -->
+<div class="confirm-overlay" id="confirmOverlay" role="dialog" aria-modal="true">
+    <div class="confirm-dialog">
+        <div class="confirm-title" id="confirmTitle"></div>
+        <div class="confirm-message" id="confirmMessage"></div>
+        <div class="confirm-buttons">
+            <button type="button" class="confirm-btn confirm-btn-cancel" id="confirmCancel">Cancel</button>
+            <button type="button" class="confirm-btn confirm-btn-ok" id="confirmOk">OK</button>
+        </div>
+    </div>
+</div>
+
+<div class="app-layout">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+        <div class="sidebar-header">
+            <h1>NetSim Astra</h1>
+            <span class="subtitle">Satellite Planning & RF Coverage Studio</span>
+        </div>
+
+        <nav class="sidebar-nav">
+            <button class="nav-item active" data-tab="analysis">
+                <span class="nav-icon"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 13V5M5 13V1M9 13V8M13 13V4"/></svg></span>Analysis
+            </button>
+            <button class="nav-item" data-tab="constellation">
+                <span class="nav-icon">&#9678;</span>Constellation
+            </button>
+            <button class="nav-item" data-tab="rf">
+                <span class="nav-icon">&#8767;</span>RF Parameters
+            </button>
+            <div class="sidebar-separator"></div>
+            <button class="nav-item" data-tab="project-manager">
+                <span class="nav-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h18M3 7l2-3h14l2 3M5 7v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7"/><path d="M9 11h6"/><path d="M9 15h3"/></svg></span>Project Manager
+            </button>
+            <a class="nav-item doc-link" href="/docs/user-manual" target="_blank" rel="noopener">
+                <span class="nav-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></span>Documentation<span class="doc-external">&#8599;</span>
+            </a>
+        </nav>
+
+        <div class="sidebar-status">
+            <span class="status-dot"></span>
+            <span id="mode-summary">Synthetic + Point Analysis</span>
+        </div>
+
+        <div class="sidebar-footer">
+            <button type="button" id="runSimBtn">Run Simulation</button>
+        </div>
+    </aside>
+
+    <!-- Content Panel -->
+    <main class="content-panel">
+        <!-- Tab: Project Manager -->
+        <div class="tab-content" id="tab-project-manager">
+            <div class="content-header">
+                <h2>Project Manager</h2>
+            </div>
+
+            <div class="project-manager-root">
+                <div class="pm-main-header">
+                    User Name: <span id="pmUserName">{{ session.user.username | default('Tetcos Local User') }}</span>
+                </div>
+
+                <div class="pm-project-count">
+                    Total Projects: <strong id="pmProjectCount"></strong>
+                </div>
+
+                <div class="pm-header-row">
+                    <input
+                        type="text"
+                        id="pmSearchInput"
+                        class="pm-search-input"
+                        placeholder="Search projects"
+                    >
+
+                    <select id="pmSortSelect" class="pm-sort-select">
+                        <option value="">Sort by size</option>
+                        <option value="asc">Small to Large</option>
+                        <option value="desc">Large to Small</option>
+                    </select>
+                </div>
+
+                <div class="pm-table-wrapper">
+                    <table class="pm-table" id="pmProjectTable">
+                        <thead>
+                            <tr>
+                                <th>SI No</th>
+                                <th>Project Name</th>
+                                <th>Constellation Type</th>
+                                <th>Analysis Mode</th>
+                                <th>Size</th>
+                                <th>Modified At</th>
+                                <th>Downloads</th>
+                                <th>Status</th>
+                                <th>Delete</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <!-- Rows are populated dynamically from /list_projects -->
+                        </tbody>
+                    </table>
+                </div>
+
+                <div class="pm-footer-row">
+                    <button type="button" class="pm-import-btn">Import Config</button>
+
+                    <div>
+                        <div class="pm-storage-details">
+                            Storage Used: <strong id="pmStorageUsedLabel">650 MB</strong> / 1 GB
+                            (<span id="pmStoragePercent"></span>)
+                        </div>
+                        <div class="pm-storage-bar">
+                            <div class="pm-storage-used"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Tab 1: Constellation -->
+        <div class="tab-content" id="tab-constellation">
+            <div class="content-header">
+                <h2>Constellation Configuration</h2>
+            </div>
+
+            <!-- Replay Options (shown when project has recorded session) -->
+            <div id="replay-options" class="replay-options" style="display: none;">
+                <div class="section-label">Recorded Session Available</div>
+                <div class="replay-info">
+                    <span id="replay-info-text"></span>
+                </div>
+                <div class="replay-choices">
+                    <label class="radio-label">
+                        <input type="radio" name="replay_mode" value="replay" checked>
+                        <span>Replay recording (exact playback)</span>
+                    </label>
+                    <label class="radio-label">
+                        <input type="radio" name="replay_mode" value="resimulate">
+                        <span>Re-simulate from saved epoch</span>
+                    </label>
+                    <label class="radio-label">
+                        <input type="radio" name="replay_mode" value="fresh">
+                        <span>Start fresh live session</span>
+                    </label>
+                </div>
+            </div>
+
+            <!-- Footprint Replay Options (shown when project has recorded footprint session) -->
+            <div id="footprint-replay-options" class="replay-options" style="display: none;">
+                <div class="section-label">Footprint Recording Available</div>
+                <div class="replay-info">
+                    <span id="footprint-replay-info-text"></span>
+                </div>
+                <div class="replay-choices">
+                    <label class="radio-label">
+                        <input type="radio" name="footprint_replay_mode" value="replay" checked>
+                        <span>Replay footprint recording</span>
+                    </label>
+                    <label class="radio-label">
+                        <input type="radio" name="footprint_replay_mode" value="fresh">
+                        <span>Start fresh live session</span>
+                    </label>
+                </div>
+            </div>
+
+            <div class="section-header">Constellation Source</div>
+            <div class="mode-toggle">
+                <label class="mode-option selected">
+                    <input type="radio" name="const_mode" value="synthetic" checked>
+                    <div class="mode-title">Generate Synthetic (LEO/MEO)</div>
+                    <div class="mode-desc">Create custom constellation with orbital parameters</div>
+                </label>
+                <label class="mode-option">
+                    <input type="radio" name="const_mode" value="live">
+                    <div class="mode-title">Use Live Satellites (LEO/MEO)</div>
+                    <div class="mode-desc">Track real Starlink/OneWeb via Celestrak or N2YO</div>
+                </label>
+                <label class="mode-option">
+                    <input type="radio" name="const_mode" value="fixed">
+                    <div class="mode-title">Single Fixed Satellite (LEO/MEO)</div>
+                    <div class="mode-desc">One stationary satellite for antenna pattern testing</div>
+                </label>
+                <label class="mode-option">
+                    <input type="radio" name="const_mode" value="geo">
+                    <div class="mode-title">GEO/IGSO Satellites</div>
+                    <div class="mode-desc">Geostationary satellites by longitude slot</div>
+                </label>
+            </div>
+
+            <!-- Synthetic Constellation Fields -->
+            <div id="synthetic-fields" class="conditional-fields active">
+                <div class="section-header">Constellation Pattern</div>
+                <div class="form-grid form-grid-2">
+                    <div class="field">
+                        <label>Pattern Type</label>
+                        <select name="constellation_pattern" id="constellation_pattern">
+                            <option value="delta" selected>Walker Delta</option>
+                            <option value="star">Walker Star</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <div class="pattern-hint" id="pattern-hint-delta" style="font-size: 10px; color: #5a6478; padding-top: 24px;">
+                            Planes evenly distributed (global coverage)
+                        </div>
+                        <div class="pattern-hint" id="pattern-hint-star" style="display: none; font-size: 10px; color: #5a6478; padding-top: 24px;">
+                            Planes converge at poles (polar emphasis)
+                        </div>
+                    </div>
+                </div>
+                <div class="section-header">Orbital Parameters</div>
+                <div class="form-grid form-grid-3">
+                    <div class="field">
+                        <label>Number of Planes</label>
+                        <input type="number" name="num_planes" value="6" min="1" max="100">
+                    </div>
+                    <div class="field">
+                        <label>Satellites per Plane</label>
+                        <input type="number" name="sats_per_plane" value="11" min="1" max="360">
+                    </div>
+                    <div class="field">
+                        <label>Altitude (km)</label>
+                        <input type="number" name="altitude_km" value="550" min="100" max="36000" step="10">
+                    </div>
+                    <div class="field">
+                        <label>Inclination (deg)</label>
+                        <input type="number" name="inclination_deg" value="53" min="0" max="180" step="0.1">
+                    </div>
+                    <div class="field" id="raan-spacing-field">
+                        <label>RAAN Spacing (0=auto)</label>
+                        <input type="number" name="raan_spacing" value="0" min="0" max="360" step="1">
+                    </div>
+                    <div class="field">
+                        <label>Phase Offset (deg)</label>
+                        <input type="number" name="phase_offset" value="0" min="0" max="360" step="1">
+                    </div>
+                </div>
+                <div class="section-header">Simulation Time</div>
+                <!-- Duration and Step: hidden for Coverage mode, shown for Point Analysis -->
+                <div id="simulation-time-duration" class="form-grid form-grid-2">
+                    <div class="field">
+                        <label>Duration (hours)</label>
+                        <input type="number" name="duration_h" value="6" min="0.1" max="48" step="0.1">
+                    </div>
+                    <div class="field">
+                        <label>Step (seconds)</label>
+                        <input type="number" name="step_s" value="60" min="1" max="600" step="1">
+                    </div>
+                </div>
+                <!-- Epoch: always visible for synthetic mode -->
+                <div class="form-grid form-grid-1" style="margin-top: 16px;">
+                    <div class="field">
+                        <label>Epoch (UTC)</label>
+                        <div class="epoch-input-group">
+                            <input type="text" name="epoch" id="epochInput" placeholder="2025-01-13T00:00:00Z">
+                            <button type="button" class="epoch-reset-btn" id="epochResetBtn" title="Reset epoch to current time">Now</button>
+                        </div>
+                        <div class="field-hint">Defaults to the moment you loaded this page.</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Live Satellite Fields -->
+            <div id="live-fields" class="conditional-fields">
+                <div class="section-header">Live Constellation</div>
+                <div class="form-grid form-grid-2">
+                    <div class="field">
+                        <label>Constellation</label>
+                        <select name="live_constellation">
+                            <option value="52">Starlink</option>
+                            <option value="53">OneWeb</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label>TLE Data Source</label>
+                        <select name="tle_source">
+                            <option value="celestrak" selected>Celestrak (Fast, No API Key)</option>
+                            <option value="n2yo">N2YO API</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="form-grid form-grid-1" style="margin-top: 16px;">
+                    <div class="field">
+                        <label>Max Satellites</label>
+                        <input type="number" name="max_sats" value="100" min="10" max="500">
+                    </div>
+                </div>
+                <div class="section-header" style="margin-top: 16px;">API Settings</div>
+                <div style="font-size: 10px; color: #5a6478; margin-bottom: 8px;">
+                    Controls how often to fetch real-time satellite positions.
+                </div>
+                <div class="form-grid form-grid-1">
+                    <div class="field">
+                        <label>Polling Interval (sec)</label>
+                        <input type="number" name="polling_interval_s" value="5" min="5" max="60" step="5"
+                               title="How often to fetch satellite positions from API">
+                    </div>
+                </div>
+
+                <!-- TLE Save/Load Settings -->
+                <div class="section-header" style="margin-top: 16px;">TLE Reproducibility</div>
+                <div style="font-size: 10px; color: #5a6478; margin-bottom: 8px;">
+                    Save TLE data with project to replay exact satellite positions later.
+                </div>
+                <div class="form-grid form-grid-1">
+                    <div class="checkbox-field">
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="save_tles_checkbox" checked>
+                            <span>Save TLE data with project for reproducibility</span>
+                        </label>
+                    </div>
+                </div>
+
+                <!-- TLE Status (shown when project has saved TLEs) -->
+                <div id="tle-status" class="tle-status" style="display: none;"></div>
+
+                <!-- TLE Options (shown when project has saved TLEs) -->
+                <div id="tle-options" class="tle-options" style="display: none;">
+                    <label class="radio-label">
+                        <input type="radio" name="tle_use_mode" id="use_saved_tles" value="saved" checked>
+                        <span>Use saved TLEs (for exact reproducibility)</span>
+                    </label>
+                    <label class="radio-label">
+                        <input type="radio" name="tle_use_mode" id="use_fresh_tles" value="fresh">
+                        <span>Fetch fresh TLEs from API</span>
+                    </label>
+                </div>
+
+                <!-- TLE Warning (shown when TLEs are stale) -->
+                <div id="tle-warning" class="tle-warning" style="display: none;"></div>
+            </div>
+
+            <!-- Fixed Satellite Fields -->
+            <div id="fixed-fields" class="conditional-fields">
+                <div class="section-header">Fixed Satellite Position</div>
+                <div style="font-size: 10px; color: #5a6478; margin-bottom: 12px;">
+                    Single stationary satellite at specified coordinates. Useful for testing antenna patterns with known geometry.
+                </div>
+                <div class="form-grid form-grid-3">
+                    <div class="field">
+                        <label>Latitude (deg)</label>
+                        <input type="number" name="fixed_sat_lat" value="0" step="0.0001" min="-90" max="90">
+                    </div>
+                    <div class="field">
+                        <label>Longitude (deg)</label>
+                        <input type="number" name="fixed_sat_lon" value="0" step="0.0001" min="-180" max="180">
+                    </div>
+                    <div class="field">
+                        <label>Altitude (km)</label>
+                        <input type="number" name="fixed_sat_alt_km" value="500" min="100" max="40000" step="10">
+                    </div>
+                </div>
+            </div>
+
+            <!-- GEO/IGSO Satellite Fields -->
+            <div id="geo-fields" class="conditional-fields">
+                <div class="section-header">GEO Configuration Source</div>
+                <div style="font-size: 10px; color: #5a6478; margin-bottom: 12px;">
+                    Define by longitude, presets, or live TLEs
+                </div>
+                <div class="geo-source-toggle">
+                    <label class="geo-source-option selected">
+                        <input type="radio" name="geo_source" value="manual" checked>
+                        <span>Manual Entry</span>
+                    </label>
+                    <label class="geo-source-option">
+                        <input type="radio" name="geo_source" value="preset">
+                        <span>Preset</span>
+                    </label>
+                    <label class="geo-source-option">
+                        <input type="radio" name="geo_source" value="live">
+                        <span>Live TLEs</span>
+                    </label>
+                </div>
+
+                <!-- Manual Entry Sub-fields -->
+                <div id="geo-manual-fields" class="geo-sub-fields active">
+                    <div class="section-header">GEO Satellites</div>
+                    <div style="font-size: 10px; color: #5a6478; margin-bottom: 12px;">
+                        Define satellites by longitude slot. Inclination 0° = true GEO (stationary), >0° = IGSO (figure-8 motion).
+                    </div>
+                    <div class="geo-satellite-list" id="geo-satellite-list">
+                        <!-- Satellite entries will be added dynamically -->
+                    </div>
+                    <button type="button" class="add-geo-sat-btn" id="add-geo-sat-btn">+ Add Satellite</button>
+                    <input type="hidden" name="geo_satellites_json" id="geo_satellites_json" value="[]">
+                </div>
+
+                <!-- Preset Sub-fields -->
+                <div id="geo-preset-fields" class="geo-sub-fields">
+                    <div class="section-header">GEO Preset</div>
+                    <div class="form-grid form-grid-1">
+                        <div class="field">
+                            <label>Preset Constellation</label>
+                            <select name="geo_preset" id="geo_preset">
+                                <option value="india_insat">INSAT/GSAT (India)</option>
+                                <option value="global_3sat">Global 3-Satellite</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div id="geo-preset-info" class="geo-preset-info"></div>
+                </div>
+
+                <!-- Live TLEs Sub-fields -->
+                <div id="geo-live-fields" class="geo-sub-fields">
+                    <div class="section-header">Live GEO TLEs</div>
+                    <div style="font-size: 10px; color: #5a6478; margin-bottom: 12px;">
+                        Fetch current GEO satellite positions from CelesTrak.
+                    </div>
+                    <div class="form-grid form-grid-2">
+                        <div class="field">
+                            <label>GEO Category</label>
+                            <select name="geo_category" id="geo_category">
+                                <option value="100">All Active GEO</option>
+                                <option value="101">Intelsat</option>
+                                <option value="102">SES</option>
+                                <option value="103">Eutelsat</option>
+                                <option value="104">Telesat</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label>Max Satellites</label>
+                            <input type="number" name="max_geo_sats" value="50" min="1" max="200">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Multibeam CINR Configuration -->
+                <div id="multibeam-section" style="display:none;">
+                    <div class="section-header" style="margin-top:16px;">Multibeam CINR Analysis</div>
+                    <div class="field" style="margin-bottom:12px;">
+                        <label class="toggle-label">
+                            <input type="checkbox" name="multibeam_enabled" id="multibeam_enabled" value="1">
+                            <span>Enable Multibeam CINR</span>
+                        </label>
+                    </div>
+                    <div id="multibeam-config" style="display:none;">
+                        <div class="form-grid form-grid-2">
+                            <div class="field">
+                                <label>Bandwidth (MHz)</label>
+                                <input type="number" name="multibeam_bandwidth_mhz" value="500" min="1" max="10000">
+                            </div>
+                            <div class="field">
+                                <label>Frequency Reuse</label>
+                                <select name="freq_reuse_factor" id="freq_reuse_factor">
+                                    <option value="1">FR1 (All co-frequency)</option>
+                                    <option value="2">FR2 (2 groups)</option>
+                                    <option value="3" selected>FR3 (3 groups)</option>
+                                    <option value="4">FR4 (4 groups)</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="field" style="margin-top:8px;">
+                            <label>CINR Floor (dB)</label>
+                            <input type="number" name="cinr_floor_db" id="cinr_floor_db" value="-5" min="-60" max="0" step="1">
+                        </div>
+                        <div class="section-header" style="margin-top:12px;">Beam Definitions</div>
+                        <div style="font-size:10px;color:#5a6478;margin-bottom:8px;">
+                            Each beam aims from satellite toward target (lat, lon). Same-frequency beams interfere.
+                        </div>
+                        <div id="multibeam-list"></div>
+                        <button type="button" class="add-geo-sat-btn" id="add-beam-btn">+ Add Beam</button>
+                        <input type="hidden" name="multibeam_json" id="multibeam_json" value="[]">
+                    </div>
+                </div>
+
+                <!-- Simulation Time for GEO -->
+                <div id="geo-simulation-time">
+                    <div class="section-header" style="margin-top: 16px;">Simulation Time</div>
+                    <div style="font-size: 10px; color: #5a6478; margin-bottom: 8px;">
+                        GEO satellites are nearly stationary. IGSO (inc>0) traces figure-8 over 24h.
+                    </div>
+                    <div class="form-grid form-grid-2">
+                        <div class="field">
+                            <label>Duration (hours)</label>
+                            <input type="number" name="geo_duration_h" value="1" min="0.1" max="48" step="0.1">
+                        </div>
+                        <div class="field">
+                            <label>Step (seconds)</label>
+                            <input type="number" name="geo_step_s" value="300" min="60" max="3600" step="60">
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Tab 2: RF Parameters -->
+        <div class="tab-content" id="tab-rf">
+            <div class="content-header">
+                <h2>RF Parameters</h2>
+            </div>
+
+            <!-- Section 1: Link -->
+            <div class="section-header">Link</div>
+            <div class="form-grid form-grid-2">
+                <div class="field">
+                    <label>Frequency Band</label>
+                    <select name="frequency_band" id="frequency_band">
+                        <option value="L">L-band (1-2 GHz)</option>
+                        <option value="S">S-band (2-4 GHz)</option>
+                        <option value="X">X-band (8-12 GHz)</option>
+                        <option value="Ku" selected>Ku-band (12-18 GHz)</option>
+                        <option value="K">K-band (18-27 GHz)</option>
+                        <option value="Ka">Ka-band (27-40 GHz)</option>
+                        <option value="QV">Q/V-band (40-75 GHz)</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label>Frequency (GHz)</label>
+                    <input type="number" name="frequency_ghz" value="12.0" min="0.1" max="100" step="0.01">
+                </div>
+            </div>
+
+            <!-- Section 2: Transmitter -->
+            <div class="section-header">Transmitter</div>
+            <div class="form-grid form-grid-3">
+                <div class="field">
+                    <label>TX Power (dBW)</label>
+                    <input type="number" name="tx_power_dbw" id="tx_power_dbw" value="40" step="0.1">
+                </div>
+                <div class="field">
+                    <label>TX Antenna Gain (dBi)</label>
+                    <input type="number" name="max_gain_dbi" id="max_gain_dbi" value="30" step="0.1">
+                </div>
+                <div class="field">
+                    <label>EIRP (dBW)</label>
+                    <input type="number" name="eirp_dbw" id="eirp_dbw" value="70" step="0.1" readonly class="readonly-input">
+                    <div class="field-hint">TX Power + TX Antenna Gain</div>
+                </div>
+            </div>
+
+            <!-- Section 3: Receiver -->
+            <div class="section-header">Receiver</div>
+            <div class="form-grid form-grid-1">
+                <div class="field">
+                    <label>RX Gain (dBi)</label>
+                    <input type="number" name="rx_gain_dbi" value="0" step="0.1">
+                </div>
+            </div>
+
+            <!-- Section 4: Antenna Pattern -->
+            <div class="section-header">Antenna Pattern</div>
+            <div class="form-grid form-grid-3">
+                <div class="field">
+                    <label>Antenna Model</label>
+                    <select name="antenna_model" id="antenna_model">
+                        <option value="gaussian" selected>Gaussian</option>
+                        <option value="bessel">Bessel (TR 38.811)</option>
+                        <option value="itu_s672">ITU-R S.672 (FSS)</option>
+                        <option value="phased_array">Phased Array (URA)</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label>Number of Beams</label>
+                    <div class="readonly-value">1</div>
+                    <input type="hidden" name="num_beams" value="1">
+                </div>
+                <div class="field">
+                    <label>Antenna Pointing</label>
+                    <div class="readonly-value">Nadir</div>
+                    <input type="hidden" name="antenna_pointing" value="Nadir">
+                </div>
+                <div class="field">
+                    <label>3 dB Beamwidth (deg)</label>
+                    <input type="number" name="beamwidth_deg" value="4.5" min="0.1" max="45" step="0.1">
+                </div>
+                <div class="field" id="aperture-field" style="display: none;">
+                    <label>Aperture Radius (wl)</label>
+                    <input type="number" name="aperture_radius_wl" value="10" min="1" max="100" step="0.5">
+                </div>
+                <div class="field" id="ln-field" style="display: none;">
+                    <label>Sidelobe Level LN</label>
+                    <select name="ln_db">
+                        <option value="-20" selected>-20 dB</option>
+                        <option value="-25">-25 dB</option>
+                    </select>
+                </div>
+                <div class="field" id="ellipticity-field" style="display: none;">
+                    <label>Ellipticity Ratio z</label>
+                    <input type="number" name="ellipticity_ratio" value="1.0" min="1.0" max="3.0" step="0.1">
+                </div>
+                <div class="field" id="elements-x-field" style="display: none;">
+                    <label>Elements X (along-track)</label>
+                    <input type="number" name="num_elements_x" value="8" min="1" max="64" step="1">
+                </div>
+                <div class="field" id="elements-y-field" style="display: none;">
+                    <label>Elements Y (cross-track)</label>
+                    <input type="number" name="num_elements_y" value="8" min="1" max="64" step="1">
+                </div>
+                <div class="field" id="spacing-field" style="display: none;">
+                    <label>Element Spacing (λ)</label>
+                    <input type="number" name="spacing_wl" value="0.5" min="0.1" max="2.0" step="0.1">
+                </div>
+                <div class="field" id="element-exponent-field" style="display: none;">
+                    <label>Element Exponent</label>
+                    <input type="number" name="element_exponent" value="1.3" min="0.0" max="3.0" step="0.1">
+                </div>
+                <div class="field">
+                    <label>&nbsp;</label>
+                    <button type="button" onclick="openPatternViewer()" style="padding: 10px 16px; background: linear-gradient(135deg, #26c6da, #00acc1); color: #fff; border: none; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 500;">View Pattern</button>
+                </div>
+            </div>
+
+            <!-- Section 5: Propagation & Losses -->
+            <div class="section-header">Propagation & Losses</div>
+            <div style="font-size: 10px; color: #5a6478; margin-bottom: 8px;">
+                Signal attenuation from terrain, atmosphere, and system implementation.
+            </div>
+            <div class="form-grid form-grid-2">
+                <div class="field">
+                    <label>Clutter Mode</label>
+                    <select name="clutter_mode" id="clutter_mode">
+                        <option value="enable">Enable (ESA WorldCover)</option>
+                        <option value="disable" selected>Disable</option>
+                    </select>
+                    <div class="field-hint">Terrain/building attenuation</div>
+                </div>
+                <div class="field">
+                    <label>Atmospheric Mode</label>
+                    <select name="atmospheric_mode" id="atmospheric_mode">
+                        <option value="disable" selected>Disable</option>
+                        <option value="enable">ITU-R P.618</option>
+                    </select>
+                    <div class="field-hint">Rain and gaseous attenuation</div>
+                </div>
+            </div>
+            <div id="clutter-values-section" style="display: none;">
+                <details id="clutter-values-details">
+                    <summary>
+                        Clutter Loss Values (dB)
+                        <button type="button" id="clutter-reset-btn" class="clutter-reset-btn" onclick="event.preventDefault(); event.stopPropagation(); resetClutterDefaults();">Reset</button>
+                    </summary>
+                    <table class="clutter-table" id="clutter-table">
+                        <thead><tr><th>Land Cover Class</th><th>Loss (dB)</th></tr></thead>
+                        <tbody id="clutter-table-body"></tbody>
+                        <tfoot>
+                            <tr>
+                                <td>Fallback (unknown class)</td>
+                                <td><input type="number" id="clutter_fallback" name="clutter_fallback"
+                                           value="3.0" min="0" max="30" step="0.1"></td>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </details>
+            </div>
+            <script>
+                const CLUTTER_DEFAULTS = {{ config.CLUTTER_LOSS_DB | tojson }};
+                const CLUTTER_LABELS = {{ config.CLUTTER_CLASS_LABELS | tojson }};
+                const CLUTTER_FALLBACK_DEFAULT = {{ config.CLUTTER_FALLBACK_DB }};
+            </script>
+            <div id="atmospheric-disabled-notice" style="display: none; font-size: 11px; color: #f0a030; background: rgba(240, 160, 48, 0.1); padding: 8px 12px; border-radius: 4px; margin: 8px 0; border-left: 3px solid #f0a030;">
+                Atmospheric loss not available in Live mode (calculations too slow for real-time updates). Use Synthetic mode for atmospheric modeling.
+            </div>
+            <div class="form-grid form-grid-3" style="margin-top: 12px;">
+                <div class="field" id="availability-field" style="display: none;">
+                    <label>Link Availability (%)</label>
+                    <input type="number" name="availability_percent" id="availability_percent"
+                           value="99.0" min="90" max="99.999" step="0.1">
+                    <div class="field-hint">Time percentage link margin is met</div>
+                </div>
+                <div class="field">
+                    <label>Additional Losses (dB)</label>
+                    <input type="number" name="additional_losses_db" value="2.0" min="0" max="20" step="0.1">
+                    <div class="field-hint">Implementation, pointing, cable</div>
+                </div>
+                <div class="field">
+                    <label>Polarization Loss (dB)</label>
+                    <input type="number" name="polarization_loss_db" value="0.0" min="0" max="10" step="0.1">
+                    <div class="field-hint">Cross-pol mismatch (0 = matched)</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Tab 3: Analysis -->
+        <div class="tab-content active" id="tab-analysis">
+            <div class="content-header">
+                <h2>Analysis Configuration</h2>
+            </div>
+
+            <div class="section-header">Analysis Mode</div>
+            <div class="mode-toggle">
+                <label class="mode-option selected">
+                    <input type="radio" name="analysis_mode" value="point" checked>
+                    <div class="mode-title">Point Analysis</div>
+                    <div class="mode-desc">Received power time-series for a single ground location</div>
+                </label>
+                <label class="mode-option">
+                    <input type="radio" name="analysis_mode" value="coverage">
+                    <div class="mode-title">Coverage Prediction</div>
+                    <div class="mode-desc">Heatmap visualization over geographic area</div>
+                </label>
+                <label class="mode-option">
+                    <input type="radio" name="analysis_mode" value="footprint">
+                    <div class="mode-title">Satellite Footprint</div>
+                    <div class="mode-desc">Per-satellite coverage polygons on the globe</div>
+                </label>
+            </div>
+
+            <!-- Point Analysis Fields -->
+            <div id="point-fields" class="conditional-fields active">
+                <div class="section-header">Ground Station</div>
+                <div class="form-grid form-grid-3">
+                    <div class="field">
+                        <label>Latitude</label>
+                        <input type="number" name="point_lat" value="12.9716" step="0.0001">
+                    </div>
+                    <div class="field">
+                        <label>Longitude</label>
+                        <input type="number" name="point_lon" value="77.5946" step="0.0001">
+                    </div>
+                    <div class="field">
+                        <label>Min Elevation (deg)</label>
+                        <input type="number" name="point_min_el" value="10" min="0" max="90" step="1">
+                    </div>
+                </div>
+
+                <!-- Live-only: Recording Settings for Point Analysis -->
+                <div id="live-point-recording-settings">
+                    <div class="section-header">Recording Settings</div>
+                    <div style="font-size: 10px; color: #5a6478; margin-bottom: 8px;">
+                        Data is logged to CSV on each poll. Recording auto-stops after max duration.
+                    </div>
+                    <div class="form-grid form-grid-1">
+                        <div class="field">
+                            <label>Max Recording Duration (hours)</label>
+                            <input type="number" name="point_recording_duration_h" value="0.5" min="0.1" max="2" step="0.1"
+                                   title="Recording stops automatically after this duration">
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Coverage Prediction Fields -->
+            <div id="coverage-fields" class="conditional-fields">
+                <div class="section-header">Coverage Area</div>
+                <div class="form-grid form-grid-4">
+                    <div class="field">
+                        <label>Country Preset</label>
+                        <select name="country_preset" id="country_preset">
+                            <option value="japan" selected>Japan</option>
+                            <option value="india">India</option>
+                            <option value="usa">USA</option>
+                            <option value="">Custom Area</option>
+                        </select>
+                    </div>
+                    <div class="field" id="center-lat-field" style="display: none;">
+                        <label>Center Latitude</label>
+                        <input type="number" name="coverage_lat" value="36.2" step="0.0001">
+                    </div>
+                    <div class="field" id="center-lon-field" style="display: none;">
+                        <label>Center Longitude</label>
+                        <input type="number" name="coverage_lon" value="138.2" step="0.0001">
+                    </div>
+                    <div class="field" id="side-length-field" style="display: none;">
+                        <label>Side Length (km)</label>
+                        <input type="number" name="coverage_side_km" value="1000" min="20" max="6000" step="10">
+                    </div>
+                </div>
+                <div id="custom-area-hint" style="display: none; font-size: 10px; color: #5a6478; margin-top: 4px;">
+                    Creates a square coverage area centered on the specified coordinates.
+                </div>
+                <div class="form-grid form-grid-3" style="margin-top: 16px;">
+                    <div class="field" id="state-field" style="display: none;">
+                        <label>State/UT</label>
+                        <select name="state_preset" id="state_preset">
+                            <option value="">-- All India --</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="form-grid form-grid-2" style="margin-top: 16px;">
+                    <div class="field">
+                        <label>Grid Granularity (km)</label>
+                        <input type="number" name="grid_granularity_km" value="25" min="0.25" max="100" step="0.25">
+                    </div>
+                    <div class="field">
+                        <label>Min Elevation (deg)</label>
+                        <input type="number" name="coverage_min_el" value="10" min="0" max="90" step="1">
+                    </div>
+                </div>
+                <!-- Playback Settings - HIDDEN but kept for backend/project compatibility -->
+                <!-- Speed can be controlled in the viewer via runtime buttons -->
+                <div id="synthetic-playback-settings" style="display: none;">
+                    <input type="hidden" name="time_multiplier" value="5">
+                    <input type="hidden" name="refresh_sec" value="5">
+                </div>
+
+                <!-- Synthetic-only: Computation Settings -->
+                <div id="synthetic-computation-settings">
+                    <div class="section-header">Computation Settings</div>
+                    <div style="font-size: 10px; color: #5a6478; margin-bottom: 8px;">
+                        Controls how much coverage data to pre-compute.
+                    </div>
+                    <div class="form-grid form-grid-2">
+                        <div class="field">
+                            <label>Duration (hours)</label>
+                            <input type="number" name="coverage_duration_h" value="0.25" min="0.1" max="24" step="0.1"
+                                   title="Time span to pre-compute">
+                        </div>
+                        <div class="field">
+                            <label>Time Step (sec)</label>
+                            <input type="number" name="coverage_step_s" value="30" min="10" max="600" step="10"
+                                   title="Temporal granularity for pre-computation">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Live-only: Recording Settings -->
+                <div id="live-recording-settings">
+                    <div class="section-header">Recording Settings</div>
+                    <div style="font-size: 10px; color: #5a6478; margin-bottom: 8px;">
+                        Data is logged to CSV on each poll. Recording auto-stops after max duration.
+                    </div>
+                    <div class="form-grid form-grid-1">
+                        <div class="field">
+                            <label>Max Recording Duration (hours)</label>
+                            <input type="number" name="live_recording_duration_h" value="0.5" min="0.1" max="2" step="0.1"
+                                   title="Recording stops automatically after this duration">
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Satellite Footprint Fields -->
+            <div id="footprint-fields" class="conditional-fields">
+                <div class="section-header">Footprint Parameters</div>
+                <div class="form-grid form-grid-1">
+                    <div class="field">
+                        <label>Rx Power Threshold (dBm)</label>
+                        <input type="number" name="rx_power_threshold_dbm" value="-110" min="-140" max="-60" step="1"
+                               title="Received power level defining footprint boundary">
+                        <div class="field-hint">Received power level defining footprint boundary</div>
+                    </div>
+                </div>
+                <div id="footprint-loss-warning" class="info-note" style="display: none; margin-top: 12px;">
+                    <strong>Note:</strong> Clutter and atmospheric losses are not used in footprint computation.
+                    Shows theoretical maximum coverage.
+                </div>
+                <div id="footprint-sidelobe-warning" class="info-note warning" style="display: none; margin-top: 12px;">
+                    <strong>Note:</strong> Footprint shows main lobe coverage only. Sidelobe coverage not displayed.
+                </div>
+
+                <!-- Footprint Synthetic: Computation Settings -->
+                <div id="footprint-synthetic-settings">
+                    <div class="section-header">Computation Settings</div>
+                    <div style="font-size: 10px; color: #5a6478; margin-bottom: 8px;">
+                        Controls how much footprint data to pre-compute.
+                    </div>
+                    <div class="form-grid form-grid-2">
+                        <div class="field">
+                            <label>Duration (hours)</label>
+                            <input type="number" name="footprint_duration_h" value="0.25" min="0.1" max="24" step="0.1"
+                                   title="Time span to pre-compute">
+                        </div>
+                        <div class="field">
+                            <label>Time Step (sec)</label>
+                            <input type="number" name="footprint_step_s" value="30" min="10" max="600" step="10"
+                                   title="Temporal granularity for pre-computation">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Footprint Live: Recording Settings -->
+                <div id="footprint-live-settings">
+                    <div class="section-header">Recording Settings</div>
+                    <div style="font-size: 10px; color: #5a6478; margin-bottom: 8px;">
+                        Data is logged to CSV on each poll. Recording auto-stops after max duration.
+                    </div>
+                    <div class="form-grid form-grid-1">
+                        <div class="field">
+                            <label>Max Recording Duration (hours)</label>
+                            <input type="number" name="footprint_recording_duration_h" value="0.5" min="0.1" max="2" step="0.1"
+                                   title="Recording stops automatically after this duration">
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </main>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/form-manager.js') }}" defer></script>
+<script src="{{ url_for('static', filename='js/project-manager.js') }}" defer></script>
+{% endblock %}
