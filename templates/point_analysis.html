@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+
+{% block title %}NetSim Astra - Point Analysis{% endblock %}
+
+{% block head %}
+<script>window.CESIUM_BASE_URL="{{ cesium_base_url }}";</script>
+<link rel="stylesheet" href="{{ cesium_base_url }}Widgets/widgets.css">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/viewer.css') }}">
+<style>
+    #recordingPanel { display: {{ 'block' if const_mode == 'live' else 'none' }}; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div id="cesiumContainer"></div>
+<div id="overlay">
+    <h3>NetSim Astra - Point Analysis</h3>
+    <div>{{ const_info_html|safe }}</div>
+    <div class="info">Ground: {{ "%.4f"|format(point_lat) }}&deg;, {{ "%.4f"|format(point_lon) }}&deg; | Min Elev: {{ "%.0f"|format(min_el_deg) }}&deg;</div>
+    <div class="info">EIRP: {{ "%.0f"|format(eirp_dbw) }} dBW | Rx Gain: {{ "%.0f"|format(rx_gain_dbi) }} dBi | Freq: {{ "%.1f"|format(freq_ghz) }} GHz</div>
+    <div class="info" style="margin-top: 8px;">
+        <a href="#" onclick="window.location.href='/rf_log'; return false;" style="color: #26c6da;">Open Point Analysis</a>
+        {% if const_mode in ('synthetic', 'live') %}
+        <span id="accessReportLink"{% if const_mode == 'live' %} style="display:none;"{% endif %}>
+            &nbsp;|&nbsp;<a href="/access_report" target="_blank" style="color: #26c6da;">Access Report &#8599;</a>
+        </span>
+        {% endif %}
+    </div>
+    <div id="recordingPanel">
+        <span class="recording-dot"></span>
+        <span id="recordingStatus">Recording</span>:
+        <span id="elapsedTime">0:00</span> / <span id="totalTime">{{ "%.0f"|format(duration_h * 60) }}:00</span>
+        <button id="stopBtn" onclick="stopRecording()">Stop</button>
+        <div id="errorMessage"></div>
+    </div>
+</div>
+
+<div id="point-config"
+     data-config='{{ config|tojson }}'
+     style="display:none;"></div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ cesium_base_url }}Cesium.js"></script>
+<script src="{{ url_for('static', filename='js/cesium-helpers.js') }}"></script>
+<script src="{{ url_for('static', filename='js/point-analysis.js') }}"></script>
+{% endblock %}

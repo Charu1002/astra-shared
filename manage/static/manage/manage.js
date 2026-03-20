@@ -1,0 +1,307 @@
+/* manage.js — NetSim Astra Management Dashboard */
+'use strict';
+
+// ── CSRF ──────────────────────────────────────────────────────────────────────
+const CSRF = () => document.querySelector('meta[name="csrf-token"]').content;
+
+// ── State ─────────────────────────────────────────────────────────────────────
+let _deploying = false;
+let _currentHead = '';
+let _lastGoodHash = null;
+let _confirmCallback = null;
+
+// ── DOM helpers ───────────────────────────────────────────────────────────────
+const el  = id => document.getElementById(id);
+const show = id => el(id).classList.add('visible');
+const hide = id => el(id).classList.remove('visible');
+
+function setDeploying(on) {
+  _deploying = on;
+  ['btn-pull', 'btn-rollback-lkg'].forEach(id => {
+    const b = el(id);
+    if (!b) return;
+    b.disabled = on;
+    b.classList.toggle('loading', on);
+  });
+  document.querySelectorAll('.btn-rollback-row').forEach(b => { b.disabled = on; });
+}
+
+// ── Fetch wrapper ─────────────────────────────────────────────────────────────
+async function apiFetch(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { 'X-CSRF-Token': CSRF(), 'Content-Type': 'application/json', ...opts.headers },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
+
+// ── Status refresh ─────────────────────────────────────────────────────────────
+async function refreshStatus() {
+  const { ok, data } = await apiFetch('/manage/api/status');
+  if (!ok) return;
+
+  _currentHead = data.commit_hash || '';
+
+  // Branch badge
+  el('status-branch').textContent = data.branch || '—';
+
+  // State badge
+  const badgeEl = el('status-badge');
+  badgeEl.className = 'badge';
+  if (data.is_dirty) {
+    badgeEl.classList.add('badge-dirty');
+    badgeEl.textContent = 'Uncommitted changes';
+  } else if (data.commits_behind > 0) {
+    badgeEl.classList.add('badge-behind');
+    badgeEl.textContent = `${data.commits_behind} commit${data.commits_behind !== 1 ? 's' : ''} behind`;
+  } else {
+    badgeEl.classList.add('badge-ok');
+    badgeEl.textContent = 'Up to date';
+  }
+
+  // Commit detail
+  el('status-hash').textContent    = (data.short_hash || '').slice(0, 8);
+  el('status-msg').textContent     = data.commit_msg  || '';
+  el('status-author').textContent  = data.author      || '';
+  el('status-date').textContent    = data.date        ? data.date.slice(0, 16) : '';
+}
+
+// ── Log refresh ───────────────────────────────────────────────────────────────
+async function refreshLog() {
+  const { ok, data } = await apiFetch('/manage/api/log');
+  if (!ok || !Array.isArray(data)) return;
+
+  const tbody = el('log-tbody');
+  tbody.innerHTML = '';
+
+  data.forEach(entry => {
+    const isHead = entry.hash === _currentHead;
+    const tr = document.createElement('tr');
+    if (isHead) tr.className = 'current-row';
+
+    tr.innerHTML = `
+      <td class="col-hash">${esc(entry.short_hash)}</td>
+      <td class="col-subject" title="${esc(entry.subject)}">${esc(entry.subject)}</td>
+      <td class="col-author">${esc(entry.author)}</td>
+      <td class="col-date">${esc((entry.date || '').slice(0, 16))}</td>
+      <td class="col-action">
+        <button class="btn btn-secondary btn-sm btn-rollback-row"
+                data-hash="${esc(entry.hash)}"
+                data-short-hash="${esc(entry.short_hash)}"
+                data-subject="${esc(entry.subject)}"
+                ${isHead ? 'disabled title="Already at this commit"' : ''}>
+          Rollback
+        </button>
+      </td>`;
+    tbody.appendChild(tr);
+  });
+
+  if (_deploying) {
+    document.querySelectorAll('.btn-rollback-row').forEach(b => { b.disabled = true; });
+  }
+}
+
+// ── Last-Good refresh ─────────────────────────────────────────────────────────
+async function refreshLastGood() {
+  const { ok, data } = await apiFetch('/manage/api/last_good');
+  if (!ok) return;
+
+  _lastGoodHash = data.commit_hash || null;
+
+  const panel = el('lkg-panel');
+  if (!_lastGoodHash) {
+    panel.classList.add('hidden');
+    return;
+  }
+
+  panel.classList.remove('hidden');
+  el('lkg-hash').textContent = (data.short_hash || _lastGoodHash.slice(0, 8));
+  el('lkg-msg').textContent  = data.commit_msg  || '';
+  el('lkg-ts').textContent   = data.ts          ? data.ts.replace('T', ' ').slice(0, 19) + ' UTC' : '';
+  el('lkg-user').textContent = data.user        || '';
+}
+
+// ── Render deploy result ──────────────────────────────────────────────────────
+function renderResult(result) {
+  // Steps
+  const stepList = el('step-list');
+  stepList.innerHTML = '';
+  (result.steps || []).forEach(step => {
+    const li = document.createElement('li');
+    li.className = 'step-item';
+
+    const iconClass = step.success ? 'ok' : 'fail';
+    const iconChar  = step.success ? '✓' : '✗';
+    li.innerHTML = `
+      <span class="step-icon ${iconClass}">${iconChar}</span>
+      <span class="step-name">${esc(step.name)}</span>
+      <span class="step-message" title="${esc(step.message)}">${esc(step.message)}</span>`;
+    stepList.appendChild(li);
+  });
+  show('progress-panel');
+
+  // Commit summary
+  const from = (result.from_commit || '').slice(0, 8);
+  const to   = (result.to_commit   || '').slice(0, 8);
+  if (from || to) {
+    el('commit-summary').textContent = `${from} → ${to}`;
+    show('git-output');
+  }
+
+  // Banner
+  const banner = el('result-banner');
+  banner.className = 'banner';
+  banner.classList.add('visible');
+
+  if (result.status === 'success') {
+    banner.classList.add('success');
+    banner.textContent = `✓ Deployed successfully  (${from} → ${to})`;
+  } else if (result.status === 'warning') {
+    banner.classList.add('warning');
+    banner.textContent = `⚠ ${result.message || 'Deploy completed with auto-rollback.'}`;
+  } else if (result.status === 'critical') {
+    banner.classList.add('critical');
+    banner.textContent = `✗ ${result.message || 'Critical failure — manual intervention required.'}`;
+  } else {
+    banner.classList.add('error');
+    banner.textContent = `✗ Deploy failed. Check steps above.`;
+  }
+}
+
+// ── Show in-progress steps ────────────────────────────────────────────────────
+function renderPending(label) {
+  el('step-list').innerHTML = `
+    <li class="step-item">
+      <span class="step-icon running">
+        <svg width="10" height="10" viewBox="0 0 10 10">
+          <circle cx="5" cy="5" r="4" fill="none" stroke="currentColor" stroke-width="1.5"
+                  stroke-dasharray="6 14" stroke-linecap="round">
+            <animateTransform attributeName="transform" type="rotate" from="0 5 5" to="360 5 5" dur=".7s" repeatCount="indefinite"/>
+          </circle>
+        </svg>
+      </span>
+      <span class="step-name">${esc(label)}</span>
+    </li>`;
+  show('progress-panel');
+  hide('result-banner');
+  hide('git-output');
+}
+
+// ── Pull Latest ───────────────────────────────────────────────────────────────
+async function pullLatest() {
+  if (_deploying) return;
+  setDeploying(true);
+  renderPending('Connecting to server…');
+
+  try {
+    const { ok, status, data } = await apiFetch('/manage/api/pull', { method: 'POST', body: '{}' });
+    if (status === 409) {
+      renderBannerOnly('error', '✗ Another deploy is already in progress. Try again shortly.');
+      return;
+    }
+    if (!ok && !data.steps) {
+      renderBannerOnly('error', `✗ Server error: ${data.error || 'Unknown error'}`);
+      return;
+    }
+    renderResult(data);
+    await Promise.all([refreshStatus(), refreshLog(), refreshLastGood()]);
+  } catch (err) {
+    renderBannerOnly('error', `✗ Request failed: ${err.message}`);
+  } finally {
+    setDeploying(false);
+  }
+}
+
+// ── Rollback to Last Good (one click) ─────────────────────────────────────────
+async function rollbackToLastGood() {
+  if (_deploying || !_lastGoodHash) return;
+  const lkgMsg = el('lkg-msg').textContent;
+  confirmRollback(_lastGoodHash, _lastGoodHash.slice(0, 8), lkgMsg);
+}
+
+// ── Rollback to specific hash ─────────────────────────────────────────────────
+function confirmRollback(hash, shortHash, subject) {
+  if (_deploying) return;
+  el('confirm-hash').textContent    = shortHash;
+  el('confirm-subject').textContent = subject;
+  _confirmCallback = () => doRollback(hash);
+  el('modal-overlay').classList.add('visible');
+}
+
+function closeModal() {
+  el('modal-overlay').classList.remove('visible');
+  _confirmCallback = null;
+}
+
+function confirmOk() {
+  closeModal();
+  if (_confirmCallback) _confirmCallback();
+}
+
+async function doRollback(hash) {
+  if (_deploying) return;
+  setDeploying(true);
+  renderPending('Initiating rollback…');
+
+  try {
+    const body = JSON.stringify({ commit: hash });
+    const { ok, status, data } = await apiFetch('/manage/api/rollback', { method: 'POST', body });
+    if (status === 409) {
+      renderBannerOnly('error', '✗ Another deploy is already in progress. Try again shortly.');
+      return;
+    }
+    if (status === 400) {
+      renderBannerOnly('error', `✗ ${data.error || 'Invalid commit hash.'}`);
+      return;
+    }
+    renderResult(data);
+    await Promise.all([refreshStatus(), refreshLog(), refreshLastGood()]);
+  } catch (err) {
+    renderBannerOnly('error', `✗ Request failed: ${err.message}`);
+  } finally {
+    setDeploying(false);
+  }
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+function renderBannerOnly(type, msg) {
+  el('step-list').innerHTML = '';
+  hide('progress-panel');
+  const banner = el('result-banner');
+  banner.className = `banner ${type} visible`;
+  banner.textContent = msg;
+}
+
+function esc(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// ── Init ──────────────────────────────────────────────────────────────────────
+document.addEventListener('DOMContentLoaded', async () => {
+  // Static button bindings (no inline onclick — required for CSP)
+  el('btn-pull').addEventListener('click', pullLatest);
+  el('btn-rollback-lkg').addEventListener('click', rollbackToLastGood);
+  el('btn-modal-cancel').addEventListener('click', closeModal);
+  el('btn-modal-confirm').addEventListener('click', confirmOk);
+
+  // Close modal on overlay background click
+  el('modal-overlay').addEventListener('click', e => {
+    if (e.target === el('modal-overlay')) closeModal();
+  });
+
+  // Event delegation for dynamically-created rollback buttons in the log table
+  el('log-tbody').addEventListener('click', e => {
+    const btn = e.target.closest('.btn-rollback-row');
+    if (!btn) return;
+    confirmRollback(btn.dataset.hash, btn.dataset.shortHash, btn.dataset.subject);
+  });
+
+  // Load all panels
+  await refreshStatus();
+  await Promise.all([refreshLog(), refreshLastGood()]);
+});

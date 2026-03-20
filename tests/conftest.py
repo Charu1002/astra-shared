@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""
+Shared pytest fixtures for all tests.
+"""
+
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+# Add project root and tests dir to path
+PROJECT_ROOT = Path(__file__).parent.parent
+TESTS_DIR = Path(__file__).parent
+sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.insert(0, str(TESTS_DIR))
+
+# Mock the settings module BEFORE any test imports satellite_planner
+# This prevents ModuleNotFoundError in CI where settings.py doesn't exist
+mock_settings = MagicMock()
+mock_settings.get_cesium_token = MagicMock(return_value="mock_cesium_token")
+mock_settings.get_n2yo_token = MagicMock(return_value="mock_n2yo_token")
+sys.modules["settings"] = mock_settings
+
+
+@pytest.fixture(scope="session")
+def project_root() -> Path:
+    """Return the project root directory."""
+    return PROJECT_ROOT
+
+
+@pytest.fixture(scope="session")
+def base_dir() -> Path:
+    """Return the base directory for output files."""
+    return PROJECT_ROOT
+
+
+def pytest_addoption(parser):
+    """Add shared command-line options.
+
+    Uses try/except to avoid conflict when the e2e conftest also registers
+    the same option (pytest merges addoption calls from all conftest levels).
+    """
+    try:
+        parser.addoption(
+            "--update-baselines",
+            action="store_true",
+            default=False,
+            help="Update regression/e2e test baselines instead of comparing",
+        )
+    except ValueError:
+        pass  # Already registered by another conftest
+
+
+@pytest.fixture
+def update_baselines(request):
+    """Whether to update baselines instead of comparing against them."""
+    return request.config.getoption("--update-baselines")

@@ -1,0 +1,15 @@
+flask
+flask-compress
+authlib
+click
+numpy
+scipy
+sgp4
+pyproj
+rasterio
+orjson
+pandas
+plotly
+requests
+pytest
+playwright

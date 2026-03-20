@@ -1,0 +1,2045 @@
+/**
+ * Project Manager - Save/Load project configurations
+ * Extracted from templates.py
+ */
+
+// =====================================================================
+// Epoch Helpers
+// =====================================================================
+
+function getCurrentEpochIsoString() {
+    const now = new Date();
+    return now.toISOString().split('.')[0] + 'Z';
+}
+
+function setEpochInputToCurrent(force = false) {
+    const epochInput = document.querySelector('[name="epoch"]');
+    if (!epochInput) return null;
+    const existing = epochInput.value?.trim();
+    if (!force && existing) {
+        return existing;
+    }
+    const isoNow = getCurrentEpochIsoString();
+    epochInput.value = isoNow;
+    if (force) {
+        epochInput.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    return isoNow;
+}
+
+// =====================================================================
+// Form Data Collection/Population
+// =====================================================================
+
+function collectFormData() {
+    const epochInput = document.querySelector('[name="epoch"]');
+    const epochValue = epochInput?.value?.trim();
+    const constMode = document.querySelector('input[name="const_mode"]:checked')?.value || 'synthetic';
+    const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value || 'coverage';
+
+    // Build live section with optional saved TLEs
+    const liveData = {
+        constellation: parseInt(document.querySelector('[name="live_constellation"]')?.value || 52),
+        tle_source: document.querySelector('[name="tle_source"]')?.value || 'celestrak',
+        max_sats: parseInt(document.querySelector('[name="max_sats"]')?.value || 200),
+        polling_interval_s: parseFloat(document.querySelector('[name="polling_interval_s"]')?.value || 5)
+    };
+
+    // Include saved TLEs if checkbox is checked and TLEs are available
+    const saveTlesCheckbox = document.getElementById('save_tles_checkbox');
+    if (constMode === 'live' && saveTlesCheckbox?.checked && window.currentProjectTles) {
+        liveData.saved_tles = window.currentProjectTles;
+    }
+
+    return {
+        constellation: {
+            mode: constMode,
+            synthetic: {
+                num_planes: parseInt(document.querySelector('[name="num_planes"]')?.value || 6),
+                sats_per_plane: parseInt(document.querySelector('[name="sats_per_plane"]')?.value || 11),
+                altitude_km: parseFloat(document.querySelector('[name="altitude_km"]')?.value || 550),
+                inclination_deg: parseFloat(document.querySelector('[name="inclination_deg"]')?.value || 53),
+                raan_spacing: parseFloat(document.querySelector('[name="raan_spacing"]')?.value || 0),
+                phase_offset: parseFloat(document.querySelector('[name="phase_offset"]')?.value || 0),
+                pattern: document.querySelector('[name="constellation_pattern"]')?.value || 'delta',
+                duration_h: parseFloat(document.querySelector('[name="duration_h"]')?.value || 2),
+                step_s: parseFloat(document.querySelector('[name="step_s"]')?.value || 60),
+                epoch: epochValue || getCurrentEpochIsoString()
+            },
+            live: liveData,
+            fixed: {
+                lat: parseFloat(document.querySelector('[name="fixed_sat_lat"]')?.value || 0),
+                lon: parseFloat(document.querySelector('[name="fixed_sat_lon"]')?.value || 0),
+                alt_km: parseFloat(document.querySelector('[name="fixed_sat_alt_km"]')?.value || 35786)
+            },
+            geo: {
+                source: document.querySelector('input[name="geo_source"]:checked')?.value || 'manual',
+                preset: document.querySelector('[name="geo_preset"]')?.value || 'india_insat',
+                category: parseInt(document.querySelector('[name="geo_category"]')?.value || 100),
+                max_sats: parseInt(document.querySelector('[name="max_geo_sats"]')?.value || 50),
+                satellites: JSON.parse(document.getElementById('geo_satellites_json')?.value || '[]'),
+                duration_h: parseFloat(document.querySelector('[name="geo_duration_h"]')?.value || 1),
+                step_s: parseFloat(document.querySelector('[name="geo_step_s"]')?.value || 300),
+                multibeam_enabled: document.getElementById('multibeam_enabled')?.checked || false,
+                multibeam_bandwidth_mhz: parseFloat(document.querySelector('[name="multibeam_bandwidth_mhz"]')?.value || 500),
+                freq_reuse_factor: parseInt(document.getElementById('freq_reuse_factor')?.value || 3),
+                cinr_floor_db: parseFloat(document.getElementById('cinr_floor_db')?.value || '-5'),
+                beams: JSON.parse(document.getElementById('multibeam_json')?.value || '[]')
+            }
+        },
+        rf: {
+            tx_power_dbw: parseFloat(document.querySelector('[name="tx_power_dbw"]')?.value || 40),
+            max_gain_dbi: parseFloat(document.querySelector('[name="max_gain_dbi"]')?.value || 30),
+            eirp_dbw: parseFloat(document.querySelector('[name="eirp_dbw"]')?.value || 50),
+            rx_gain_dbi: parseFloat(document.querySelector('[name="rx_gain_dbi"]')?.value || 0),
+            frequency_band: document.querySelector('[name="frequency_band"]')?.value || 'ku',
+            frequency_ghz: parseFloat(document.querySelector('[name="frequency_ghz"]')?.value || 12),
+            antenna_model: document.querySelector('[name="antenna_model"]')?.value || 'gaussian',
+            beamwidth_deg: parseFloat(document.querySelector('[name="beamwidth_deg"]')?.value || 3),
+            aperture_radius_wl: parseFloat(document.querySelector('[name="aperture_radius_wl"]')?.value || 10),
+            // ITU-R S.672 parameters (ln_db and ellipticity_ratio)
+            ln_db: parseFloat(document.querySelector('[name="ln_db"]')?.value || -20),
+            ellipticity_ratio: parseFloat(document.querySelector('[name="ellipticity_ratio"]')?.value || 1.0),
+            // Phased array parameters
+            num_elements_x: parseInt(document.querySelector('[name="num_elements_x"]')?.value || 8),
+            num_elements_y: parseInt(document.querySelector('[name="num_elements_y"]')?.value || 8),
+            spacing_wl: parseFloat(document.querySelector('[name="spacing_wl"]')?.value || 0.5),
+            element_exponent: parseFloat(document.querySelector('[name="element_exponent"]')?.value || 1.3),
+            clutter_mode: document.querySelector('[name="clutter_mode"]')?.value || 'disable',
+            clutter_values: (() => {
+                const inputs = document.querySelectorAll('#clutter-table-body input[data-class-id]');
+                if (inputs.length === 0) return undefined;
+                const vals = {};
+                inputs.forEach(inp => { vals[inp.dataset.classId] = parseFloat(inp.value) || 0; });
+                return vals;
+            })(),
+            clutter_fallback: parseFloat(document.getElementById('clutter_fallback')?.value) || 3.0,
+            // ITU-R P.618 atmospheric parameters
+            atmospheric_mode: document.querySelector('[name="atmospheric_mode"]')?.value || 'disable',
+            availability_percent: parseFloat(document.querySelector('[name="availability_percent"]')?.value || 99.0),
+            // Additional losses
+            additional_losses_db: parseFloat(document.querySelector('[name="additional_losses_db"]')?.value) || 2.0,
+            polarization_loss_db: parseFloat(document.querySelector('[name="polarization_loss_db"]')?.value) || 0.0
+        },
+        analysis: {
+            mode: analysisMode,
+            point: {
+                lat: parseFloat(document.querySelector('[name="point_lat"]')?.value || 0),
+                lon: parseFloat(document.querySelector('[name="point_lon"]')?.value || 0),
+                min_el: parseFloat(document.querySelector('[name="point_min_el"]')?.value || 10),
+                recording_duration_h: parseFloat(document.querySelector('[name="point_recording_duration_h"]')?.value || 0.5)
+            },
+            coverage: {
+                lat: parseFloat(document.querySelector('[name="coverage_lat"]')?.value || 0),
+                lon: parseFloat(document.querySelector('[name="coverage_lon"]')?.value || 0),
+                country_preset: document.getElementById('country_preset')?.value || '',
+                state_preset: document.getElementById('state_preset')?.value || '',
+                side_length_km: parseFloat(document.querySelector('[name="coverage_side_km"]')?.value || 500),
+                granularity_km: parseFloat(document.querySelector('[name="grid_granularity_km"]')?.value || 25),
+                min_el: parseFloat(document.querySelector('[name="coverage_min_el"]')?.value || 10),
+                time_multiplier: parseFloat(document.querySelector('[name="time_multiplier"]')?.value || 18),
+                refresh_sec: parseFloat(document.querySelector('[name="refresh_sec"]')?.value || 5),
+                duration_h: parseFloat(document.querySelector('[name="coverage_duration_h"]')?.value || 2),
+                step_s: parseFloat(document.querySelector('[name="coverage_step_s"]')?.value || 60),
+                recording_duration_h: parseFloat(document.querySelector('[name="live_recording_duration_h"]')?.value || 0.5),
+                // Multibeam params (also in constellation.geo for backward compat)
+                multibeam_enabled: document.getElementById('multibeam_enabled')?.checked || false,
+                multibeam_bandwidth_mhz: parseFloat(document.querySelector('[name="multibeam_bandwidth_mhz"]')?.value || 500),
+                freq_reuse_factor: parseInt(document.getElementById('freq_reuse_factor')?.value || 3),
+                cinr_floor_db: parseFloat(document.getElementById('cinr_floor_db')?.value || '-5'),
+                beams: JSON.parse(document.getElementById('multibeam_json')?.value || '[]')
+            },
+            footprint: {
+                rx_power_threshold_dbm: parseFloat(document.querySelector('[name="rx_power_threshold_dbm"]')?.value || -110),
+                duration_h: parseFloat(document.querySelector('[name="footprint_duration_h"]')?.value || 0.25),
+                step_s: parseFloat(document.querySelector('[name="footprint_step_s"]')?.value || 30),
+                recording_duration_h: parseFloat(document.querySelector('[name="footprint_recording_duration_h"]')?.value || 0.5)
+            }
+        }
+    };
+}
+
+function populateForm(data) {
+    // Constellation mode
+    const constMode = data.constellation?.mode || 'synthetic';
+    const constRadio = document.querySelector(`input[name="const_mode"][value="${constMode}"]`);
+    if (constRadio) {
+        constRadio.checked = true;
+        constRadio.dispatchEvent(new Event('change'));
+    }
+
+    // Synthetic params
+    const synth = data.constellation?.synthetic || {};
+    if (synth.num_planes !== undefined) document.querySelector('[name="num_planes"]').value = synth.num_planes;
+    if (synth.sats_per_plane !== undefined) document.querySelector('[name="sats_per_plane"]').value = synth.sats_per_plane;
+    if (synth.altitude_km !== undefined) document.querySelector('[name="altitude_km"]').value = synth.altitude_km;
+    if (synth.inclination_deg !== undefined) document.querySelector('[name="inclination_deg"]').value = synth.inclination_deg;
+    if (synth.raan_spacing !== undefined) document.querySelector('[name="raan_spacing"]').value = synth.raan_spacing;
+    if (synth.phase_offset !== undefined) document.querySelector('[name="phase_offset"]').value = synth.phase_offset;
+    if (synth.pattern !== undefined) {
+        const patternSelect = document.querySelector('[name="constellation_pattern"]');
+        if (patternSelect) {
+            patternSelect.value = synth.pattern;
+            patternSelect.dispatchEvent(new Event('change'));
+        }
+    }
+    if (synth.duration_h !== undefined) document.querySelector('[name="duration_h"]').value = synth.duration_h;
+    if (synth.step_s !== undefined) document.querySelector('[name="step_s"]').value = synth.step_s;
+    if (synth.epoch !== undefined) document.querySelector('[name="epoch"]').value = synth.epoch;
+
+    // Live params
+    const live = data.constellation?.live || {};
+    if (live.constellation !== undefined) document.querySelector('[name="live_constellation"]').value = live.constellation;
+    if (live.tle_source !== undefined) document.querySelector('[name="tle_source"]').value = live.tle_source;
+    if (live.max_sats !== undefined) document.querySelector('[name="max_sats"]').value = live.max_sats;
+    if (live.polling_interval_s !== undefined) document.querySelector('[name="polling_interval_s"]').value = live.polling_interval_s;
+
+    // Handle saved TLEs
+    if (live.saved_tles && live.saved_tles.satellites && live.saved_tles.satellites.length > 0) {
+        window.currentProjectTles = live.saved_tles;
+        updateTleStatusDisplay(live.saved_tles);
+    } else {
+        window.currentProjectTles = null;
+        hideTleStatusDisplay();
+    }
+
+    // Handle replay availability (coverage and/or footprint)
+    if (data.replay_error) {
+        window.replayInfo = null;
+        showReplayError(data.replay_error);
+    } else if (data.replay_available && data.replay_info) {
+        window.replayInfo = data.replay_info;
+        window.currentProjectName = data.project_name || data.name;
+        showReplayOptions(data.replay_info);
+    } else {
+        window.replayInfo = null;
+        hideReplayOptions();
+    }
+
+    // Handle footprint replay availability
+    if (data.footprint_replay_available && data.footprint_replay_info) {
+        window.footprintReplayInfo = data.footprint_replay_info;
+        window.currentProjectName = data.project_name || data.name;
+        showFootprintReplayOptions(data.footprint_replay_info);
+    } else {
+        window.footprintReplayInfo = null;
+        hideFootprintReplayOptions();
+    }
+
+    // Fixed satellite params
+    const fixed = data.constellation?.fixed || {};
+    if (fixed.lat !== undefined) document.querySelector('[name="fixed_sat_lat"]').value = fixed.lat;
+    if (fixed.lon !== undefined) document.querySelector('[name="fixed_sat_lon"]').value = fixed.lon;
+    if (fixed.alt_km !== undefined) document.querySelector('[name="fixed_sat_alt_km"]').value = fixed.alt_km;
+
+    // GEO satellite params
+    const geo = data.constellation?.geo || {};
+    if (geo.source !== undefined) {
+        const geoSourceRadio = document.querySelector(`input[name="geo_source"][value="${geo.source}"]`);
+        if (geoSourceRadio) {
+            geoSourceRadio.checked = true;
+            geoSourceRadio.dispatchEvent(new Event('change'));
+        }
+    }
+    if (geo.preset !== undefined) {
+        const presetSelect = document.querySelector('[name="geo_preset"]');
+        if (presetSelect) presetSelect.value = geo.preset;
+    }
+    if (geo.category !== undefined) {
+        const catSelect = document.querySelector('[name="geo_category"]');
+        if (catSelect) catSelect.value = geo.category;
+    }
+    if (geo.max_sats !== undefined) {
+        const maxSatsInput = document.querySelector('[name="max_geo_sats"]');
+        if (maxSatsInput) maxSatsInput.value = geo.max_sats;
+    }
+    if (geo.satellites !== undefined && geo.satellites.length > 0 && typeof window.addGeoSatellite === 'function') {
+        // Clear existing satellites and add loaded ones
+        if (typeof window.clearGeoSatellites === 'function') {
+            window.clearGeoSatellites();
+        }
+        geo.satellites.forEach(sat => {
+            window.addGeoSatellite(sat.name || '', sat.lon || 0, sat.inc || 0);
+        });
+    }
+    if (geo.duration_h !== undefined) {
+        const durInput = document.querySelector('[name="geo_duration_h"]');
+        if (durInput) durInput.value = geo.duration_h;
+    }
+    if (geo.step_s !== undefined) {
+        const stepInput = document.querySelector('[name="geo_step_s"]');
+        if (stepInput) stepInput.value = geo.step_s;
+    }
+
+    // Multibeam CINR restoration — check constellation.geo first (GUI saves), then analysis.coverage (CLI configs)
+    const multibeamSrc = (geo.multibeam_enabled !== undefined) ? geo : (cov || {});
+    if (multibeamSrc.multibeam_enabled !== undefined) {
+        const cb = document.getElementById('multibeam_enabled');
+        if (cb) {
+            cb.checked = multibeamSrc.multibeam_enabled;
+            const cfg = document.getElementById('multibeam-config');
+            if (cfg) cfg.style.display = multibeamSrc.multibeam_enabled ? '' : 'none';
+        }
+    }
+    if (multibeamSrc.multibeam_bandwidth_mhz !== undefined) {
+        const bwInput = document.querySelector('[name="multibeam_bandwidth_mhz"]');
+        if (bwInput) bwInput.value = multibeamSrc.multibeam_bandwidth_mhz;
+    }
+    if (multibeamSrc.freq_reuse_factor !== undefined) {
+        const frSelect = document.getElementById('freq_reuse_factor');
+        if (frSelect) frSelect.value = multibeamSrc.freq_reuse_factor;
+    }
+    if (multibeamSrc.cinr_floor_db !== undefined) {
+        const cinrFloorInput = document.getElementById('cinr_floor_db');
+        if (cinrFloorInput) cinrFloorInput.value = multibeamSrc.cinr_floor_db;
+    }
+    if (multibeamSrc.beams !== undefined && multibeamSrc.beams.length > 0 && typeof window.addBeam === 'function') {
+        if (typeof window.clearBeams === 'function') {
+            window.clearBeams();
+        }
+        multibeamSrc.beams.forEach(beam => {
+            window.addBeam(beam.label || '', beam.target_lat || 0, beam.target_lon || 0, beam.freq_group || 1);
+        });
+    }
+
+    // RF params
+    const rf = data.rf || {};
+    // Handle new TX Power + Max Gain format
+    if (rf.tx_power_dbw !== undefined) {
+        document.querySelector('[name="tx_power_dbw"]').value = rf.tx_power_dbw;
+    }
+    if (rf.max_gain_dbi !== undefined) {
+        document.querySelector('[name="max_gain_dbi"]').value = rf.max_gain_dbi;
+    }
+    // Backward compatibility: if only eirp_dbw is present (old format), derive tx_power
+    if (rf.eirp_dbw !== undefined && rf.tx_power_dbw === undefined) {
+        // Old format with eirp only - assume default max_gain=30 if not stored
+        const maxGain = rf.max_gain_dbi !== undefined ? rf.max_gain_dbi : 30;
+        document.querySelector('[name="tx_power_dbw"]').value = rf.eirp_dbw - maxGain;
+        document.querySelector('[name="max_gain_dbi"]').value = maxGain;
+    }
+    // Trigger EIRP recalculation (if updateEirp is available)
+    if (typeof updateEirp === 'function') {
+        updateEirp();
+    } else {
+        // Fallback: manually set EIRP
+        const txPower = parseFloat(document.querySelector('[name="tx_power_dbw"]').value) || 0;
+        const maxGain = parseFloat(document.querySelector('[name="max_gain_dbi"]').value) || 0;
+        document.querySelector('[name="eirp_dbw"]').value = (txPower + maxGain).toFixed(1);
+    }
+    if (rf.rx_gain_dbi !== undefined) document.querySelector('[name="rx_gain_dbi"]').value = rf.rx_gain_dbi;
+    if (rf.frequency_band !== undefined) document.querySelector('[name="frequency_band"]').value = rf.frequency_band;
+    if (rf.frequency_ghz !== undefined) document.querySelector('[name="frequency_ghz"]').value = rf.frequency_ghz;
+    if (rf.antenna_model !== undefined) {
+        document.querySelector('[name="antenna_model"]').value = rf.antenna_model;
+        document.getElementById('antenna_model').dispatchEvent(new Event('change'));
+    }
+    if (rf.beamwidth_deg !== undefined) document.querySelector('[name="beamwidth_deg"]').value = rf.beamwidth_deg;
+    if (rf.aperture_radius_wl !== undefined) document.querySelector('[name="aperture_radius_wl"]').value = rf.aperture_radius_wl;
+    // ITU-R S.672 parameters
+    if (rf.ln_db !== undefined) document.querySelector('[name="ln_db"]').value = rf.ln_db;
+    if (rf.ellipticity_ratio !== undefined) document.querySelector('[name="ellipticity_ratio"]').value = rf.ellipticity_ratio;
+    // Phased array parameters
+    if (rf.num_elements_x !== undefined) document.querySelector('[name="num_elements_x"]').value = rf.num_elements_x;
+    if (rf.num_elements_y !== undefined) document.querySelector('[name="num_elements_y"]').value = rf.num_elements_y;
+    if (rf.spacing_wl !== undefined) document.querySelector('[name="spacing_wl"]').value = rf.spacing_wl;
+    if (rf.element_exponent !== undefined) document.querySelector('[name="element_exponent"]').value = rf.element_exponent;
+    if (rf.clutter_mode !== undefined) {
+        document.querySelector('[name="clutter_mode"]').value = rf.clutter_mode;
+        // Dispatch change to show/hide clutter values section BEFORE populating inputs
+        document.getElementById('clutter_mode')?.dispatchEvent(new Event('change'));
+    }
+    // Restore custom clutter values (section must be visible first)
+    if (rf.clutter_values !== undefined && typeof rf.clutter_values === 'object') {
+        Object.entries(rf.clutter_values).forEach(([classId, val]) => {
+            const input = document.querySelector(`[data-class-id="${classId}"]`);
+            if (input) input.value = val;
+        });
+    }
+    if (rf.clutter_fallback !== undefined) {
+        const fbInput = document.getElementById('clutter_fallback');
+        if (fbInput) fbInput.value = rf.clutter_fallback;
+    }
+    // Additional losses
+    if (rf.additional_losses_db !== undefined) document.querySelector('[name="additional_losses_db"]').value = rf.additional_losses_db;
+    if (rf.polarization_loss_db !== undefined) document.querySelector('[name="polarization_loss_db"]').value = rf.polarization_loss_db;
+
+    // Analysis mode
+    const analysisMode = data.analysis?.mode || 'point';
+    const analysisRadio = document.querySelector(`input[name="analysis_mode"][value="${analysisMode}"]`);
+    if (analysisRadio) {
+        analysisRadio.checked = true;
+        analysisRadio.dispatchEvent(new Event('change'));
+    }
+
+    // Point params
+    const point = data.analysis?.point || {};
+    if (point.lat !== undefined) document.querySelector('[name="point_lat"]').value = point.lat;
+    if (point.lon !== undefined) document.querySelector('[name="point_lon"]').value = point.lon;
+    if (point.min_el !== undefined) document.querySelector('[name="point_min_el"]').value = point.min_el;
+    if (point.recording_duration_h !== undefined) document.querySelector('[name="point_recording_duration_h"]').value = point.recording_duration_h;
+
+    // Coverage params
+    const cov = data.analysis?.coverage || {};
+    if (cov.lat !== undefined) document.querySelector('[name="coverage_lat"]').value = cov.lat;
+    if (cov.lon !== undefined) document.querySelector('[name="coverage_lon"]').value = cov.lon;
+    // Restore saved country/state. Prefer top-level keys if present in project config.
+    const savedCountry = data.country || cov.country_preset || '';
+    const savedState = data.state || cov.state_preset || '';
+    const countryEl = document.getElementById('country_preset');
+    const stateEl = document.getElementById('state_preset');
+    if (savedCountry) {
+        countryEl.value = savedCountry;
+        // Dispatch change to populate state list asynchronously
+        countryEl.dispatchEvent(new Event('change'));
+
+        if (savedState) {
+            // Poll for the state options to be populated, then set the saved value.
+            let tries = 0;
+            const maxTries = 30;
+            const tid = setInterval(() => {
+                tries += 1;
+                if (Array.from(stateEl.options).some(o => o.value === String(savedState))) {
+                    stateEl.value = String(savedState);
+                    clearInterval(tid);
+                    return;
+                }
+            }, 150);
+        }
+    } 
+    else if (cov.country_preset !== undefined) {
+        document.getElementById('country_preset').value = cov.country_preset;
+        // Trigger change event to update custom area field visibility
+        document.getElementById('country_preset').dispatchEvent(new Event('change'));
+    }
+    if (cov.state_preset !== undefined) {
+        // If no country preset but state preset exists, set state directly (some old projects)
+        document.getElementById('state_preset').value = cov.state_preset;
+        // Trigger change event to update custom area field visibility
+        document.getElementById('state_preset').dispatchEvent(new Event('change'));
+    }
+    if (cov.side_length_km !== undefined) {
+        document.querySelector('[name="coverage_side_km"]').value = cov.side_length_km;
+    } else if (cov.radius_km !== undefined) {
+        // Backward compatibility: old projects stored half-width as "radius"
+        document.querySelector('[name="coverage_side_km"]').value = cov.radius_km * 2;
+    }
+    if (cov.state_preset !== undefined) {
+        document.getElementById('state_preset').value = cov.state_preset;
+    }
+    if (cov.granularity_km !== undefined) document.querySelector('[name="grid_granularity_km"]').value = cov.granularity_km;
+    if (cov.min_el !== undefined) document.querySelector('[name="coverage_min_el"]').value = cov.min_el;
+    if (cov.time_multiplier !== undefined) document.querySelector('[name="time_multiplier"]').value = cov.time_multiplier;
+    if (cov.refresh_sec !== undefined) document.querySelector('[name="refresh_sec"]').value = cov.refresh_sec;
+    if (cov.duration_h !== undefined) document.querySelector('[name="coverage_duration_h"]').value = cov.duration_h;
+    if (cov.step_s !== undefined) document.querySelector('[name="coverage_step_s"]').value = cov.step_s;
+    if (cov.recording_duration_h !== undefined) document.querySelector('[name="live_recording_duration_h"]').value = cov.recording_duration_h;
+
+    // Footprint params
+    const fp = data.analysis?.footprint || {};
+    if (fp.rx_power_threshold_dbm !== undefined) {
+        const thresholdEl = document.querySelector('[name="rx_power_threshold_dbm"]');
+        if (thresholdEl) thresholdEl.value = fp.rx_power_threshold_dbm;
+    }
+    if (fp.duration_h !== undefined) {
+        const durEl = document.querySelector('[name="footprint_duration_h"]');
+        if (durEl) durEl.value = fp.duration_h;
+    }
+    if (fp.step_s !== undefined) {
+        const stepEl = document.querySelector('[name="footprint_step_s"]');
+        if (stepEl) stepEl.value = fp.step_s;
+    }
+    if (fp.recording_duration_h !== undefined) {
+        const recDurEl = document.querySelector('[name="footprint_recording_duration_h"]');
+        if (recDurEl) recDurEl.value = fp.recording_duration_h;
+    }
+
+    updateModeSummary();
+    // Update footprint warnings if function exists
+    if (typeof updateFootprintWarnings === 'function') {
+        updateFootprintWarnings();
+    }
+}
+
+// =============== Project Management State ===============
+let currentProjectName = null;
+let savedFormState = null;
+let projectList = [];
+let isSaving = false;
+let isDeleting = false;
+
+// =============== Confirmation Modal ===============
+
+/**
+ * Show a themed confirmation dialog (replaces native confirm())
+ * @param {string} title - Dialog title
+ * @param {string} message - Dialog message
+ * @param {string} okLabel - OK button label
+ * @param {string} cancelLabel - Cancel button label
+ * @param {boolean} destructive - Use red/destructive style for OK button
+ * @returns {Promise<boolean>} true if confirmed, false if cancelled
+ */
+function showConfirm(title, message, okLabel = 'OK', cancelLabel = 'Cancel', destructive = false) {
+    const overlay = document.getElementById('confirmOverlay');
+    // Re-entry guard: if modal already visible, reject immediately
+    if (overlay.classList.contains('show')) return Promise.resolve(false);
+
+    const titleEl = document.getElementById('confirmTitle');
+    const messageEl = document.getElementById('confirmMessage');
+    const okBtn = document.getElementById('confirmOk');
+    const cancelBtn = document.getElementById('confirmCancel');
+
+    titleEl.textContent = title;
+    messageEl.textContent = message;
+    okBtn.textContent = okLabel;
+    cancelBtn.textContent = cancelLabel;
+
+    if (destructive) {
+        okBtn.classList.add('destructive');
+    } else {
+        okBtn.classList.remove('destructive');
+    }
+
+    overlay.classList.add('show');
+    cancelBtn.focus();
+
+    return new Promise(resolve => {
+        function cleanup() {
+            overlay.classList.remove('show');
+            okBtn.removeEventListener('click', onOk);
+            cancelBtn.removeEventListener('click', onCancel);
+            overlay.removeEventListener('click', onOverlay);
+            document.removeEventListener('keydown', onKey);
+        }
+        function onOk() { cleanup(); resolve(true); }
+        function onCancel() { cleanup(); resolve(false); }
+        function onOverlay(e) {
+            if (e.target === overlay) { cleanup(); resolve(false); }
+        }
+        function onKey(e) {
+            if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cleanup(); resolve(false); }
+            if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); cleanup(); resolve(true); }
+        }
+
+        okBtn.addEventListener('click', onOk);
+        cancelBtn.addEventListener('click', onCancel);
+        overlay.addEventListener('click', onOverlay);
+        document.addEventListener('keydown', onKey);
+    });
+}
+
+// =============== Save Progress Overlay ===============
+
+function showSaveOverlay(message) {
+    const overlay = document.getElementById('saveOverlay');
+    const text = document.getElementById('saveText');
+    const progress = document.getElementById('saveProgress');
+    if (overlay && text) {
+        text.textContent = message || 'Saving project...';
+        overlay.classList.add('show');
+    }
+    // Clear previous progress messages
+    if (progress) {
+        progress.innerHTML = '';
+    }
+}
+
+function hideSaveOverlay() {
+    const overlay = document.getElementById('saveOverlay');
+    if (overlay) {
+        overlay.classList.remove('show');
+    }
+}
+
+function updateSaveProgress(messages) {
+    const progressEl = document.getElementById('saveProgress');
+    const textEl = document.getElementById('saveText');
+    if (!progressEl || !messages || messages.length === 0) return;
+
+    // Update progress message list
+    progressEl.innerHTML = messages
+        .map(m => '<div class="save-progress-msg">' + m + '</div>')
+        .join('');
+
+    // Update main text with latest message
+    if (textEl && messages.length > 0) {
+        textEl.textContent = messages[messages.length - 1];
+    }
+
+    // Auto-scroll to bottom
+    progressEl.scrollTop = progressEl.scrollHeight;
+}
+
+function pollSaveProgress(projectName) {
+    fetch('/save_progress')
+        .then(r => r.json())
+        .then(data => {
+            // Update progress messages
+            if (data.messages && data.messages.length > 0) {
+                updateSaveProgress(data.messages);
+            }
+
+            if (data.complete) {
+                if (data.success && data.result) {
+                    handleSaveSuccess(data.result, projectName);
+                } else {
+                    handleSaveError(data.error || 'Save failed');
+                }
+            } else {
+                // Continue polling
+                setTimeout(() => pollSaveProgress(projectName), 200);
+            }
+        })
+        .catch(err => {
+            console.error('[ProjectManager] Poll error:', err);
+            handleSaveError('Connection error: ' + err.message);
+        });
+}
+
+function handleSaveSuccess(result, projectName) {
+    currentProjectName = projectName;
+    savedFormState = JSON.stringify(collectFormData());
+    updateProjectDisplay();
+    showProjectMessage('Saved');
+    refreshProjectList();
+    document.getElementById('saveInputWrapper').classList.remove('show');
+
+    // Clean up
+    hideSaveOverlay();
+    window.removeEventListener('beforeunload', beforeUnloadHandler);
+    isSaving = false;
+    const saveBtn = document.getElementById('saveConfirmBtn');
+    if (saveBtn) saveBtn.disabled = false;
+}
+
+function handleSaveError(errorMessage) {
+    showProjectMessage(errorMessage || 'Save failed', true);
+
+    // Clean up
+    hideSaveOverlay();
+    window.removeEventListener('beforeunload', beforeUnloadHandler);
+    isSaving = false;
+    const saveBtn = document.getElementById('saveConfirmBtn');
+    if (saveBtn) saveBtn.disabled = false;
+}
+
+function beforeUnloadHandler(e) {
+    e.preventDefault();
+    e.returnValue = 'Save in progress. Are you sure you want to leave?';
+    return e.returnValue;
+}
+
+function showProjectMessage(message, isError = false) {
+    const msgEl = document.getElementById('projectMessage');
+    msgEl.textContent = message;
+    msgEl.className = 'project-message show ' + (isError ? 'error' : 'success');
+    setTimeout(() => {
+        msgEl.className = 'project-message';
+    }, 3000);
+}
+
+function updateProjectDisplay() {
+    const nameEl = document.getElementById('projectDisplayName');
+    const unsavedEl = document.getElementById('projectUnsavedIndicator');
+
+    nameEl.textContent = currentProjectName || 'Unsaved';
+
+    // Check if form has changed since last save/load
+    const currentState = JSON.stringify(collectFormData());
+    const isModified = savedFormState && currentState !== savedFormState;
+    unsavedEl.textContent = isModified ? '[modified]' : '';
+}
+
+function refreshProjectList() {
+    fetch('/list_projects')
+        .then(r => r.json())
+        .then(data => {
+            projectList = data.projects || [];
+            updateProjectDropdown();
+        })
+        .catch(err => console.error('Failed to load projects:', err));
+}
+
+function updateProjectDropdown() {
+    const dropdown = document.getElementById('projectDropdown');
+    if (projectList.length === 0) {
+        dropdown.innerHTML = '<div class="project-dropdown-empty">No saved projects</div>';
+    } else {
+        dropdown.innerHTML = projectList.map(p =>
+            `<div class="project-dropdown-item" data-filename="${p.filename}" data-name="${p.name}">
+                <span class="project-item-name">${p.name}</span>
+                <button type="button" class="project-delete-btn" title="Delete project">
+                    <svg viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
+                </button>
+            </div>`
+        ).join('');
+
+        // Add click handlers for loading
+        dropdown.querySelectorAll('.project-item-name').forEach(nameEl => {
+            nameEl.addEventListener('click', (e) => {
+                const item = e.target.closest('.project-dropdown-item');
+                loadProject(item.dataset.filename);
+                dropdown.classList.remove('show');
+            });
+        });
+
+        // Add click handlers for delete buttons
+        dropdown.querySelectorAll('.project-delete-btn').forEach(btn => {
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const item = e.target.closest('.project-dropdown-item');
+                deleteProject(item.dataset.filename, item.dataset.name);
+            });
+        });
+    }
+}
+
+function loadProject(filename) {
+    console.log('[ProjectManager] Loading project:', filename);
+    return fetch('/load_project/' + encodeURIComponent(filename))
+        .then(r => {
+            if (!r.ok) throw new Error('Project not found');
+            return r.json();
+        })
+        .then(data => {
+            console.log('[ProjectManager] Loaded data:', data);
+            console.log('[ProjectManager] replay_available:', data.replay_available);
+            console.log('[ProjectManager] replay_info:', data.replay_info);
+            populateForm(data);
+            currentProjectName = data.name || filename;
+            savedFormState = JSON.stringify(collectFormData());
+            document.getElementById('projectNameInput').value = currentProjectName;
+            updateProjectDisplay();
+            showProjectMessage('Loaded: ' + currentProjectName);
+        })
+        .catch(err => {
+            console.error('[ProjectManager] Load error:', err);
+            showProjectMessage('Load failed', true);
+        });
+}
+
+/**
+ * Delete a project and its replay file
+ * @param {string} filename - Project filename
+ * @param {string} displayName - Display name for confirmation dialog
+ */
+async function deleteProject(filename, displayName) {
+    // Prevent operations while saving or already deleting
+    if (isSaving || isDeleting) {
+        console.log('[ProjectManager] Operation in progress, ignoring delete');
+        return;
+    }
+
+    isDeleting = true;
+
+    // Show confirmation dialog
+    const confirmed = await showConfirm(
+        'Delete Project',
+        `Delete "${displayName}"?\n\nThis will also delete any associated replay recording.`,
+        'Delete', 'Cancel', true
+    );
+    if (!confirmed) {
+        isDeleting = false;
+        return;
+    }
+
+    // Disable all delete buttons during operation
+    document.querySelectorAll('.project-delete-btn').forEach(btn => {
+        btn.classList.add('disabled');
+    });
+
+    console.log('[ProjectManager] Deleting project:', filename);
+    fetch('/delete_project/' + encodeURIComponent(filename), {
+        method: 'DELETE'
+    })
+    .then(r => r.json().then(data => ({status: r.status, data})))
+    .then(({status, data}) => {
+        if (data.success) {
+            console.log('[ProjectManager] Deleted files:', data.deleted_files);
+            showProjectMessage('Deleted: ' + displayName);
+
+            // If deleted project was currently loaded, reset to new project state
+            if (currentProjectName === displayName) {
+                newProject(true); // Skip confirmation since we just deleted
+            }
+
+            // Refresh the project list
+            refreshProjectList();
+
+            // Notify Project Manager panel (if present) to refresh its table
+            if (typeof window.refreshProjectManagerPanel === 'function') {
+                window.refreshProjectManagerPanel();
+            }
+        } else {
+            console.error('[ProjectManager] Delete error:', data.error);
+            showProjectMessage(data.error || 'Delete failed', true);
+        }
+    })
+    .catch(err => {
+        console.error('[ProjectManager] Delete request failed:', err);
+        showProjectMessage('Delete failed: ' + err.message, true);
+    })
+    .finally(() => {
+        isDeleting = false;
+        // Re-enable delete buttons
+        document.querySelectorAll('.project-delete-btn').forEach(btn => {
+            btn.classList.remove('disabled');
+        });
+    });
+}
+
+/**
+ * Create a new project - reset form to defaults
+ * @param {boolean} skipConfirmation - Skip unsaved changes confirmation
+ */
+async function newProject(skipConfirmation = false) {
+    // Prevent operations while saving or deleting
+    if (isSaving || isDeleting) {
+        console.log('[ProjectManager] Operation in progress, ignoring new project');
+        return;
+    }
+
+    // Check for unsaved changes
+    if (!skipConfirmation && savedFormState) {
+        const currentState = JSON.stringify(collectFormData());
+        if (currentState !== savedFormState) {
+            const confirmed = await showConfirm(
+                'Unsaved Changes',
+                'You have unsaved changes. Discard and create new project?',
+                'Discard', 'Cancel'
+            );
+            if (!confirmed) return;
+        }
+    }
+
+    console.log('[ProjectManager] Creating new project');
+
+    // Clear backend active project state
+    fetch('/clear_active_project', { method: 'POST' })
+        .then(r => r.json())
+        .then(data => {
+            console.log('[ProjectManager] Cleared backend active project:', data);
+        })
+        .catch(err => {
+            console.warn('[ProjectManager] Failed to clear backend state:', err);
+        });
+
+    // Reset form to defaults
+    resetFormToDefaults();
+
+    // Clear project state
+    currentProjectName = null;
+    savedFormState = null;
+    window.currentProjectTles = null;
+    window.replayInfo = null;
+    window.footprintReplayInfo = null;
+
+    // Update UI
+    document.getElementById('projectNameInput').value = '';
+    hideTleStatusDisplay();
+    hideReplayOptions();
+    hideFootprintReplayOptions();
+    updateProjectDisplay();
+
+    // Close any open dropdowns
+    document.getElementById('saveInputWrapper').classList.remove('show');
+    document.getElementById('projectDropdown').classList.remove('show');
+
+    showProjectMessage('New project created');
+}
+
+/**
+ * Reset all form fields to their HTML default values
+ * Uses defaultValue/defaultChecked properties to avoid hardcoding defaults
+ */
+function resetFormToDefaults() {
+    // Reset all inputs to their HTML default values
+    document.querySelectorAll('input, select, textarea').forEach(el => {
+        if (el.type === 'radio' || el.type === 'checkbox') {
+            el.checked = el.defaultChecked;
+        } else if (el.tagName === 'SELECT') {
+            // Reset select to first option or defaultSelected
+            const defaultOption = el.querySelector('option[selected]');
+            if (defaultOption) {
+                el.value = defaultOption.value;
+            } else if (el.options.length > 0) {
+                el.selectedIndex = 0;
+            }
+        } else {
+            el.value = el.defaultValue;
+        }
+    });
+
+    // Trigger change events for dependent UI updates
+    const antennaModel = document.getElementById('antenna_model');
+    if (antennaModel) {
+        antennaModel.dispatchEvent(new Event('change'));
+    }
+
+    const countryPreset = document.getElementById('country_preset');
+    if (countryPreset) {
+        countryPreset.dispatchEvent(new Event('change'));
+    }
+
+    const statePreset = document.getElementById('state_preset');
+    if (statePreset) {
+        statePreset.dispatchEvent(new Event('change'));
+    }
+
+    // Trigger constellation mode change to update UI sections
+    const constModeRadio = document.querySelector('input[name="const_mode"]:checked');
+    if (constModeRadio) {
+        constModeRadio.dispatchEvent(new Event('change'));
+    }
+
+    // Trigger analysis mode change to update UI sections
+    const analysisModeRadio = document.querySelector('input[name="analysis_mode"]:checked');
+    if (analysisModeRadio) {
+        analysisModeRadio.dispatchEvent(new Event('change'));
+    }
+
+    // Update EIRP calculation
+    if (typeof updateEirp === 'function') {
+        updateEirp();
+    }
+
+    // Update mode summary in sidebar
+    if (typeof updateModeSummary === 'function') {
+        updateModeSummary();
+    }
+
+    setEpochInputToCurrent(true);
+    console.log('[ProjectManager] Form reset to defaults');
+}
+
+function saveProject(name, overwrite = false) {
+    console.log('[ProjectManager] saveProject called with name:', name);
+
+    // Prevent double-clicks
+    if (isSaving) {
+        console.log('[ProjectManager] Save already in progress, ignoring');
+        return;
+    }
+
+    let formData;
+    try {
+        formData = collectFormData();
+        console.log('[ProjectManager] Form data collected successfully');
+    } catch (err) {
+        console.error('[ProjectManager] Error collecting form data:', err);
+        showProjectMessage('Error: ' + err.message, true);
+        return;
+    }
+    formData.name = name;
+    if (overwrite) formData.overwrite = true;
+
+    // Start save operation
+    isSaving = true;
+    const saveBtn = document.getElementById('saveConfirmBtn');
+    if (saveBtn) saveBtn.disabled = true;
+
+    // Show overlay
+    showSaveOverlay('Starting save...');
+
+    // Add beforeunload warning
+    window.addEventListener('beforeunload', beforeUnloadHandler);
+
+    console.log('[ProjectManager] Sending save request...');
+    fetch('/save_project', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(formData)
+    })
+    .then(r => {
+        console.log('[ProjectManager] Response status:', r.status);
+        return r.json().then(data => ({status: r.status, data}));
+    })
+    .then(async ({status, data}) => {
+        console.log('[ProjectManager] Response data:', data);
+        if (status === 409 && data.error === 'duplicate') {
+            // Clean up before showing confirm dialog
+            hideSaveOverlay();
+            window.removeEventListener('beforeunload', beforeUnloadHandler);
+            isSaving = false;
+            if (saveBtn) saveBtn.disabled = false;
+
+            const confirmed = await showConfirm(
+                'Overwrite Project',
+                `"${name}" exists. Overwrite?`,
+                'Overwrite', 'Cancel'
+            );
+            if (confirmed) {
+                saveProject(name, true);
+            }
+            return;
+        }
+
+        if (status === 409 && data.error === 'Save already in progress') {
+            // Another save is running
+            showProjectMessage('Save already in progress', true);
+            hideSaveOverlay();
+            window.removeEventListener('beforeunload', beforeUnloadHandler);
+            isSaving = false;
+            if (saveBtn) saveBtn.disabled = false;
+            return;
+        }
+
+        if (data.started) {
+            // Save started in background, begin polling for progress
+            console.log('[ProjectManager] Save started, polling for progress...');
+            pollSaveProgress(name);
+        } else if (data.error) {
+            handleSaveError(data.error);
+        }
+    })
+    .catch(err => {
+        console.error('[ProjectManager] Save request failed:', err);
+        handleSaveError('Save failed: ' + err.message);
+    });
+}
+
+// =============== Event Handlers ===============
+
+// New project button
+document.getElementById('newProjectBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    document.getElementById('saveInputWrapper').classList.remove('show');
+    document.getElementById('projectDropdown').classList.remove('show');
+    newProject();
+});
+
+// Keyboard shortcut: Ctrl+Shift+N for New Project
+document.addEventListener('keydown', (e) => {
+    if (e.ctrlKey && e.shiftKey && e.key === 'N') {
+        e.preventDefault();
+        newProject();
+    }
+});
+
+// Save button - show input
+document.getElementById('saveProjectBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const wrapper = document.getElementById('saveInputWrapper');
+    const dropdown = document.getElementById('projectDropdown');
+    dropdown.classList.remove('show');
+
+    if (currentProjectName) {
+        document.getElementById('projectNameInput').value = currentProjectName;
+    }
+    wrapper.classList.toggle('show');
+    if (wrapper.classList.contains('show')) {
+        document.getElementById('projectNameInput').focus();
+    }
+});
+
+// Save confirm button
+document.getElementById('saveConfirmBtn').addEventListener('click', () => {
+    console.log('[ProjectManager] Save button clicked');
+    const name = document.getElementById('projectNameInput').value.trim();
+    console.log('[ProjectManager] Project name:', name);
+    if (!name) {
+        showProjectMessage('Enter a name', true);
+        return;
+    }
+    saveProject(name);
+});
+
+const epochResetBtn = document.getElementById('epochResetBtn');
+if (epochResetBtn) {
+    epochResetBtn.addEventListener('click', () => {
+        setEpochInputToCurrent(true);
+        showProjectMessage('Epoch reset to current time');
+    });
+}
+
+// Enter key in save input
+document.getElementById('projectNameInput').addEventListener('keypress', (e) => {
+    if (e.key === 'Enter') {
+        document.getElementById('saveConfirmBtn').click();
+    }
+});
+
+// Legacy top-right Load button and dropdown have been removed.
+
+// Logout button - navigate to server logout endpoint
+const logoutBtn = document.getElementById('logoutBtn');
+if (logoutBtn) {
+    logoutBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        window.location.href = '/logout';
+    });
+}
+
+// Close dropdowns on outside click
+document.addEventListener('click', (e) => {
+    if (!e.target.closest('.project-widget')) {
+        document.getElementById('saveInputWrapper').classList.remove('show');
+        document.getElementById('projectDropdown').classList.remove('show');
+    }
+});
+
+// Track form changes for unsaved indicator
+document.querySelectorAll('input, select').forEach(el => {
+    el.addEventListener('change', () => {
+        setTimeout(updateProjectDisplay, 50);
+    });
+});
+
+// Initial load
+refreshProjectList();
+updateProjectDisplay();
+setEpochInputToCurrent();
+
+// =============== URL Query Parameter Auto-Load ===============
+// Supports: /?project=MyProject        (load project into form)
+//           /?project=MyProject&autorun (load and auto-submit)
+(function() {
+    const urlParams = new URLSearchParams(window.location.search);
+    const projectName = urlParams.get('project');
+    if (projectName) {
+        console.log('[ProjectManager] Auto-loading project from URL:', projectName);
+        loadProject(projectName).then(() => {
+            if (urlParams.has('autorun')) {
+                console.log('[ProjectManager] Auto-run triggered from URL');
+                const runBtn = document.getElementById('runSimBtn');
+                if (runBtn) {
+                    runBtn.click();
+                }
+            }
+        });
+    }
+})();
+
+// =============== Project Manager Panel (Table) ===============
+
+// The following IIFE contains the logic originally in
+// project-manager-panel.js, now merged so that a single
+// script manages both the top-right project widget and the
+// Project Manager tab table.
+
+// Project Manager Tab (Project Storage Manager)
+(() => {
+    let pmProjects = [];
+
+    function formatSizeFromMb(sizeMb) {
+        if (!sizeMb || sizeMb <= 0) {
+            return "-";
+        }
+
+        const KB_PER_MB = 1024;
+        const MB_PER_GB = 1024;
+        const MB_PER_TB = MB_PER_GB * 1024;
+
+        let value = sizeMb;
+        let unit = "MB";
+
+        if (sizeMb < 1) {
+            value = sizeMb * KB_PER_MB;
+            unit = "KB";
+        } else if (sizeMb >= MB_PER_TB) {
+            value = sizeMb / MB_PER_TB;
+            unit = "TB";
+        } else if (sizeMb >= MB_PER_GB) {
+            value = sizeMb / MB_PER_GB;
+            unit = "GB";
+        }
+
+        let formatted;
+        if (value >= 100) {
+            formatted = Math.round(value).toString();
+        } else {
+            formatted = value.toFixed(1);
+        }
+        return `${formatted} ${unit}`;
+    }
+
+    function initPanel() {
+        const table = document.getElementById("pmProjectTable");
+        if (!table) {
+            return;
+        }
+
+        wireSearch();
+        wireSort();
+        wireDropdowns();
+        wireImportButton();
+        loadProjects();
+
+        const pmTabButton = document.querySelector('.nav-item[data-tab="project-manager"]');
+        if (pmTabButton && !pmTabButton.dataset.pmBound) {
+            pmTabButton.dataset.pmBound = "1";
+            pmTabButton.addEventListener("click", () => {
+                loadProjects();
+            });
+        }
+    }
+
+    function wireImportButton() {
+        const btn = document.querySelector(".pm-import-btn");
+        if (!btn) return;
+        if (btn.dataset.pmImportBound === "1") return;
+        btn.dataset.pmImportBound = "1";
+
+        btn.addEventListener("click", () => {
+            const input = document.createElement("input");
+            input.type = "file";
+            input.accept = ".json,application/json";
+            input.style.display = "none";
+
+            input.addEventListener("change", () => {
+                const file = input.files && input.files[0];
+                if (!file) {
+                    input.remove();
+                    return;
+                }
+                importConfigFile(file, false);
+                input.remove();
+            });
+
+            document.body.appendChild(input);
+            input.click();
+        });
+    }
+
+    function importConfigFile(file, overwrite) {
+        if (!file) return;
+
+        if (typeof showSaveOverlay === "function") {
+            showSaveOverlay("Importing config...");
+        }
+
+        const formData = new FormData();
+        formData.append("config_file", file);
+
+        const qs = overwrite ? "?overwrite=1" : "";
+
+        fetch("/import_project" + qs, {
+            method: "POST",
+            body: formData,
+        })
+            .then((resp) =>
+                resp
+                    .json()
+                    .catch(() => ({}))
+                    .then((data) => ({ status: resp.status, data })),
+            )
+            .then(async ({ status, data }) => {
+                if (status === 413) {
+                    if (typeof showProjectMessage === "function") {
+                        showProjectMessage("Config file too large (max 200 KB)", true);
+                    }
+                    return;
+                }
+
+                if (status === 409 && data && data.error === "duplicate") {
+                    if (typeof showConfirm === "function") {
+                        const projName = data.name || file.name;
+                        const confirmed = await showConfirm(
+                            "Import Config",
+                            `A project named "${projName}" already exists. Overwrite with imported config?`,
+                            "Overwrite",
+                            "Cancel",
+                            true,
+                        );
+                        if (confirmed) {
+                            importConfigFile(file, true);
+                        }
+                    }
+                    return;
+                }
+
+                if (status === 400) {
+                    const base = data && data.error ? data.error : "Invalid config";
+                    const details = data && Array.isArray(data.messages) && data.messages.length > 0
+                        ? `: ${data.messages[0]}`
+                        : "";
+                    if (typeof showProjectMessage === "function") {
+                        showProjectMessage(base + details, true);
+                    }
+                    return;
+                }
+
+                if (!data || !data.success) {
+                    if (typeof showProjectMessage === "function") {
+                        const msg = (data && data.error) || "Import failed";
+                        showProjectMessage(msg, true);
+                    }
+                    return;
+                }
+
+                if (typeof refreshProjectList === "function") {
+                    refreshProjectList();
+                }
+                if (typeof window.refreshProjectManagerPanel === "function") {
+                    window.refreshProjectManagerPanel();
+                }
+
+                if (typeof showProjectMessage === "function") {
+                    showProjectMessage("Project imported. Run simulation to generate results.");
+                }
+            })
+            .catch((err) => {
+                console.error("[ProjectManagerPanel] Import failed:", err);
+                if (typeof showProjectMessage === "function") {
+                    showProjectMessage("Import failed: " + err.message, true);
+                }
+            })
+            .finally(() => {
+                if (typeof hideSaveOverlay === "function") {
+                    hideSaveOverlay();
+                }
+            });
+    }
+
+    function getRows() {
+        const tbody = document.querySelector("#pmProjectTable tbody");
+        if (!tbody) {
+            return [];
+        }
+        return Array.from(tbody.rows);
+    }
+
+    function updateProjectCount() {
+        const countEl = document.getElementById("pmProjectCount");
+        if (!countEl) return;
+        const rows = getRows();
+        countEl.textContent = String(rows.length);
+    }
+
+    function updateStorageUsage() {
+        const percentEl = document.getElementById("pmStoragePercent");
+        const barEl = document.querySelector(".pm-storage-used");
+        const usedLabelEl = document.getElementById("pmStorageUsedLabel");
+        if (!percentEl || !barEl) return;
+
+        const rows = getRows();
+        let usedMb = 0;
+        for (const row of rows) {
+            const sizeCell = row.querySelector("[data-size]");
+            if (!sizeCell) continue;
+            const value = Number(sizeCell.getAttribute("data-size") || "0");
+            if (!Number.isNaN(value)) {
+                usedMb += value;
+            }
+        }
+
+        const TOTAL_MB = 1024;
+        const percent = TOTAL_MB > 0 ? Math.min(100, Math.round((usedMb / TOTAL_MB) * 100)) : 0;
+        percentEl.textContent = `${percent}%`;
+        barEl.style.width = `${percent}%`;
+
+        if (usedLabelEl) {
+            usedLabelEl.textContent = formatSizeFromMb(usedMb);
+        }
+    }
+
+    function renderProjects() {
+        const tbody = document.querySelector("#pmProjectTable tbody");
+        if (!tbody) return;
+
+        tbody.innerHTML = "";
+
+        if (!pmProjects || pmProjects.length === 0) {
+            const emptyRow = document.createElement("tr");
+            const cell = document.createElement("td");
+            cell.colSpan = 9;
+            cell.textContent = "No projects found";
+            emptyRow.appendChild(cell);
+            tbody.appendChild(emptyRow);
+            updateProjectCount();
+            updateStorageUsage();
+            return;
+        }
+
+        pmProjects.forEach((project, index) => {
+            const tr = document.createElement("tr");
+            tr.dataset.projectFilename = project.filename || "";
+            tr.dataset.matchesSearch = "1";
+
+            const sizeMb = typeof project.size_mb === "number" ? project.size_mb : 0;
+            const sizeLabel = formatSizeFromMb(sizeMb);
+
+            const modifiedRaw = project.modified_at || "";
+            const modifiedLabel = modifiedRaw.split("T")[0] || modifiedRaw;
+
+            const downloadable = Array.isArray(project.downloadable) ? project.downloadable : [];
+
+            const rawStatus = (project.status || "READY").toString();
+            const statusUpper = rawStatus.toUpperCase();
+            let statusLabel = "Ready";
+            let statusClass = "pm-status-ready";
+
+            switch (statusUpper) {
+                case "READY":
+                    statusLabel = "Ready";
+                    statusClass = "pm-status-ready";
+                    break;
+                case "SAVING":
+                    statusLabel = "Saving";
+                    statusClass = "pm-status-pending";
+                    break;
+                case "SYNCING":
+                    statusLabel = "Syncing";
+                    statusClass = "pm-status-pending";
+                    break;
+                case "SYNCED":
+                    statusLabel = "Synced";
+                    statusClass = "pm-status-synced";
+                    break;
+                case "FAILED":
+                case "FAIL":
+                case "ERROR":
+                case "CORRUPTED":
+                case "SYNC_FAILED":
+                    statusLabel = "Error";
+                    statusClass = "pm-status-error";
+                    break;
+                case "DELETED":
+                    statusLabel = "Deleted";
+                    statusClass = "pm-status-deleted";
+                    break;
+                default:
+                    statusLabel = rawStatus.charAt(0).toUpperCase() + rawStatus.slice(1).toLowerCase();
+                    statusClass = "pm-status-unknown";
+                    break;
+            }
+
+            const downloadsHtml = downloadable.length
+                ? downloadable
+                    .map((item) => {
+                        const fname = item && typeof item.filename === "string" ? item.filename : "";
+                        if (!fname) return "";
+                        const safeLabel = fname;
+                        return `<div class="pm-dropdown-item" data-download-filename="${encodeURIComponent(fname)}">${safeLabel}</div>`;
+                    })
+                    .join("")
+                : "<div class=\"pm-dropdown-item\" data-download-disabled=\"1\">No files</div>";
+
+            tr.innerHTML = `
+                <td>${index + 1}</td>
+                <td>${project.name || project.filename || "(unnamed)"}</td>
+                <td>${project.constellation_mode || "-"}</td>
+                <td>${project.analysis_mode || "-"}</td>
+                <td data-size="${sizeMb}">${sizeLabel}</td>
+                <td>${modifiedLabel}</td>
+                <td>
+                    <div class="pm-table-actions">
+                        <div class="pm-dropdown">
+                            <button type="button" class="pm-btn pm-dropdown-toggle">Download</button>
+                            <div class="pm-dropdown-menu">
+                                ${downloadsHtml}
+                            </div>
+                        </div>
+                    </div>
+                </td>
+                <td>
+                    <span class="pm-status ${statusClass}" data-status="${statusUpper}">${statusLabel}</span>
+                </td>
+                <td>
+                    <button type="button" class="project-delete-btn" title="Delete project">
+                        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                            <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"></path>
+                        </svg>
+                    </button>
+                </td>
+            `;
+
+            tbody.appendChild(tr);
+        });
+
+        updateProjectCount();
+        updateStorageUsage();
+        applySearchFilter();
+        wireDropdowns();
+        wireDeleteButtons();
+        wireRowDoubleClick();
+    }
+
+    function loadProjects() {
+        fetch("/list_projects", { method: "GET" })
+            .then((resp) => resp.ok ? resp.json() : Promise.reject(new Error("HTTP " + resp.status)))
+            .then((data) => {
+                if (!data || !Array.isArray(data.projects)) {
+                    pmProjects = [];
+                } else {
+                    pmProjects = data.projects;
+                }
+                renderProjects();
+            })
+            .catch(() => {
+                pmProjects = [];
+                renderProjects();
+            });
+    }
+
+    window.refreshProjectManagerPanel = function refreshProjectManagerPanel() {
+        loadProjects();
+    };
+
+    function wireRowDoubleClick() {
+        const tbody = document.querySelector("#pmProjectTable tbody");
+        if (!tbody) return;
+        if (tbody.dataset.pmDblBound === "1") return;
+        tbody.dataset.pmDblBound = "1";
+
+        tbody.addEventListener("dblclick", (event) => {
+            const row = event.target.closest("tr");
+            if (!row || !row.dataset.projectFilename) return;
+
+            if (event.target.closest(".project-delete-btn") || event.target.closest(".pm-dropdown")) {
+                return;
+            }
+
+            const filename = row.dataset.projectFilename;
+            if (!filename) return;
+
+            if (typeof window.loadProject === "function") {
+                const result = window.loadProject(filename);
+                if (result && typeof result.then === "function") {
+                    result
+                        .then(() => {
+                            const analysisNav = document.querySelector('.nav-item[data-tab="analysis"]');
+                            if (analysisNav) {
+                                analysisNav.click();
+                            }
+                        })
+                        .catch(() => {
+                        });
+                }
+            }
+        });
+    }
+
+    function wireDeleteButtons() {
+        const tbody = document.querySelector("#pmProjectTable tbody");
+        if (!tbody) return;
+        if (tbody.dataset.pmDeleteBound === "1") return;
+        tbody.dataset.pmDeleteBound = "1";
+
+        tbody.addEventListener("click", (event) => {
+            const btn = event.target.closest(".project-delete-btn");
+            if (!btn || !tbody.contains(btn)) return;
+
+            event.stopPropagation();
+            const row = btn.closest("tr");
+            if (!row) return;
+            const filename = row.dataset.projectFilename;
+            if (!filename) return;
+
+            const cells = row.cells;
+            const nameCell = cells && cells.length > 1 ? cells[1] : null;
+            const displayName = nameCell && nameCell.textContent
+                ? nameCell.textContent.trim()
+                : filename;
+
+            if (typeof window.deleteProject === "function") {
+                window.deleteProject(filename, displayName);
+            } else {
+                const ok = window.confirm(`Delete "${displayName}"?`);
+                if (!ok) return;
+
+                fetch(`/delete_project/${encodeURIComponent(filename)}`, { method: "DELETE" })
+                    .then((r) => r.json().then((data) => ({ status: r.status, data })))
+                    .then(({ data }) => {
+                        if (data && data.success) {
+                            loadProjects();
+                        }
+                    })
+                    .catch((err) => {
+                        console.error("[ProjectManagerPanel] Delete failed:", err);
+                    });
+            }
+        });
+    }
+
+    function applySearchFilter() {
+        const input = document.getElementById("pmSearchInput");
+        const query = input ? input.value.trim().toLowerCase() : "";
+
+        const rows = getRows();
+        let matchCount = 0;
+
+        for (const row of rows) {
+            if (!row.dataset.projectFilename) {
+                continue;
+            }
+
+            const cells = row.cells;
+            const nameCell = cells && cells.length > 1 ? cells[1] : null;
+            const nameText = nameCell && nameCell.textContent
+                ? nameCell.textContent.toLowerCase()
+                : "";
+
+            const matches = !query || nameText.includes(query);
+            row.style.display = matches ? "" : "none";
+            if (matches) {
+                matchCount += 1;
+            }
+        }
+
+        const tbody = document.querySelector("#pmProjectTable tbody");
+        if (!tbody) return;
+
+        const prevNoResults = tbody.querySelector("tr.pm-no-results-row");
+        if (prevNoResults) {
+            tbody.removeChild(prevNoResults);
+        }
+
+        if (matchCount === 0 && rows.length > 0) {
+            const row = document.createElement("tr");
+            row.className = "pm-no-results-row";
+            const cell = document.createElement("td");
+            cell.colSpan = 9;
+            cell.textContent = "No matching projects";
+            row.appendChild(cell);
+            tbody.appendChild(row);
+        }
+    }
+
+    function wireSearch() {
+        const input = document.getElementById("pmSearchInput");
+        if (!input) return;
+
+        input.addEventListener("input", () => {
+            applySearchFilter();
+        });
+    }
+
+    function wireSort() {
+        const select = document.getElementById("pmSortSelect");
+        if (!select) return;
+
+        select.addEventListener("change", () => {
+            const order = select.value;
+            if (!order) return;
+
+            const tbody = document.querySelector("#pmProjectTable tbody");
+            if (!tbody) return;
+
+            const rows = getRows();
+            rows.sort((a, b) => {
+                const aCell = a.querySelector("[data-size]");
+                const bCell = b.querySelector("[data-size]");
+                const aVal = aCell ? Number(aCell.getAttribute("data-size") || "0") : 0;
+                const bVal = bCell ? Number(bCell.getAttribute("data-size") || "0") : 0;
+                return order === "asc" ? aVal - bVal : bVal - aVal;
+            });
+
+            for (const row of rows) {
+                tbody.appendChild(row);
+            }
+        });
+    }
+
+    function wireDropdowns() {
+        const dropdownToggles = document.querySelectorAll(".pm-dropdown-toggle");
+        if (!dropdownToggles.length) return;
+
+        dropdownToggles.forEach((btn) => {
+            if (btn.dataset.pmBound === "1") return;
+            btn.dataset.pmBound = "1";
+
+            btn.addEventListener("click", (event) => {
+                event.stopPropagation();
+                const wrapper = btn.closest(".pm-dropdown");
+                if (!wrapper) return;
+                const menu = wrapper.querySelector(".pm-dropdown-menu");
+                if (!menu) return;
+                const isOpen = menu.classList.contains("show");
+
+                document.querySelectorAll(".pm-dropdown-menu.show").forEach((openMenu) => {
+                    openMenu.classList.remove("show");
+                });
+
+                if (!isOpen) {
+                    menu.classList.add("show");
+                }
+            });
+        });
+
+        if (!document.body.dataset.pmDropdownGlobalBound) {
+            document.body.dataset.pmDropdownGlobalBound = "1";
+            document.addEventListener("click", () => {
+                document.querySelectorAll(".pm-dropdown-menu.show").forEach((openMenu) => {
+                    openMenu.classList.remove("show");
+                });
+            });
+        }
+
+        document.querySelectorAll(".pm-dropdown-item[data-download-filename]").forEach((item) => {
+            if (item.dataset.pmBound === "1") return;
+            item.dataset.pmBound = "1";
+
+            item.addEventListener("click", (event) => {
+                event.stopPropagation();
+                const row = item.closest("tr");
+                if (!row) return;
+                const projectName = row.dataset.projectFilename;
+                const encodedFile = item.getAttribute("data-download-filename") || "";
+                if (!projectName || !encodedFile) return;
+
+                const url = `/user_files/${encodeURIComponent(projectName)}/${encodedFile}`;
+                window.open(url, "_blank");
+            });
+        });
+    }
+
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", initPanel);
+    } else {
+        initPanel();
+    }
+})();
+
+// =============== TLE Status Display Functions ===============
+
+/**
+ * Calculate and display the age of saved TLEs
+ * @param {Object} savedTles - The saved_tles object from project
+ */
+function updateTleStatusDisplay(savedTles) {
+    const statusEl = document.getElementById('tle-status');
+    const optionsEl = document.getElementById('tle-options');
+    const warningEl = document.getElementById('tle-warning');
+
+    if (!statusEl || !savedTles?.captured_at) return;
+
+    // Calculate age
+    const capturedDate = new Date(savedTles.captured_at);
+    const now = new Date();
+    const ageMs = now - capturedDate;
+    const ageHours = ageMs / (1000 * 60 * 60);
+
+    // Format age string
+    let ageStr;
+    if (ageHours < 1) {
+        const ageMins = Math.floor(ageMs / (1000 * 60));
+        ageStr = `${ageMins} minute${ageMins !== 1 ? 's' : ''} ago`;
+    } else if (ageHours < 24) {
+        const hours = Math.floor(ageHours);
+        ageStr = `${hours} hour${hours !== 1 ? 's' : ''} ago`;
+    } else {
+        const days = Math.floor(ageHours / 24);
+        ageStr = `${days} day${days !== 1 ? 's' : ''} ago`;
+    }
+
+    // Update status display
+    const count = savedTles.satellites?.length || 0;
+    statusEl.innerHTML = `<span class="tle-count">${count} saved TLEs</span> from ${savedTles.source || 'API'} (captured ${ageStr})`;
+    statusEl.style.display = '';
+
+    // Show options (use saved vs fetch fresh)
+    if (optionsEl) {
+        optionsEl.style.display = '';
+        // Default to using saved TLEs
+        const useSavedRadio = document.getElementById('use_saved_tles');
+        if (useSavedRadio) useSavedRadio.checked = true;
+    }
+
+    // Show warning if TLEs are stale (>24 hours)
+    if (warningEl) {
+        if (ageHours > 24) {
+            warningEl.textContent = `Warning: TLEs are ${Math.floor(ageHours / 24)} day(s) old. Consider fetching fresh TLEs for accurate positions.`;
+            warningEl.style.display = '';
+        } else {
+            warningEl.style.display = 'none';
+        }
+    }
+}
+
+/**
+ * Hide TLE status display when no saved TLEs
+ */
+function hideTleStatusDisplay() {
+    const statusEl = document.getElementById('tle-status');
+    const optionsEl = document.getElementById('tle-options');
+    const warningEl = document.getElementById('tle-warning');
+
+    if (statusEl) statusEl.style.display = 'none';
+    if (optionsEl) optionsEl.style.display = 'none';
+    if (warningEl) warningEl.style.display = 'none';
+}
+
+/**
+ * Show replay options when project has recorded session
+ * @param {Object} sessionData - Replay session info from project
+ */
+function showReplayOptions(sessionData) {
+    console.log('[ProjectManager] showReplayOptions called with:', sessionData);
+    const container = document.getElementById('replay-options');
+    const infoText = document.getElementById('replay-info-text');
+
+    console.log('[ProjectManager] replay-options element:', container);
+    console.log('[ProjectManager] replay-info-text element:', infoText);
+
+    if (!container || !infoText) {
+        console.error('[ProjectManager] Missing replay UI elements!');
+        return;
+    }
+
+    // Clear any error state
+    container.classList.remove('replay-error');
+
+    // Ensure replay choices are visible
+    const choices = container.querySelector('.replay-choices');
+    if (choices) choices.style.display = '';
+
+    // Reset section label
+    const label = container.querySelector('.section-label');
+    if (label) label.textContent = 'Recorded Session Available';
+
+    // Build info text
+    const date = new Date(sessionData.epoch_iso);
+    const duration = sessionData.num_timesteps * sessionData.step_s;
+    const durationMin = Math.round(duration / 60);
+
+    let infoLines = [
+        `${sessionData.num_timesteps} timesteps, ${durationMin} min duration`,
+        `Recorded: ${date.toLocaleDateString()} ${date.toLocaleTimeString()}`
+    ];
+
+    // Add RF settings if available
+    const rf = sessionData.rf_settings;
+    if (rf) {
+        const features = [];
+        if (rf.clutter_enabled) features.push('Clutter');
+        if (rf.atmospheric_mode && rf.atmospheric_mode !== 'disable') {
+            features.push(`Atm: ${rf.atmospheric_mode}`);
+        }
+        if (rf.antenna_model) features.push(`Antenna: ${rf.antenna_model}`);
+        if (features.length > 0) {
+            infoLines.push(`Settings: ${features.join(', ')}`);
+        }
+    }
+
+    infoText.innerHTML = infoLines.join('<br>');
+    container.style.display = 'block';
+
+    // Default to replay mode and lock tabs
+    const replayRadio = document.querySelector('input[name="replay_mode"][value="replay"]');
+    if (replayRadio) {
+        replayRadio.checked = true;
+        updateReplayModeTabs('replay');
+    }
+
+    // Add event listeners for replay mode changes
+    document.querySelectorAll('input[name="replay_mode"]').forEach(radio => {
+        radio.addEventListener('change', (e) => {
+            updateReplayModeTabs(e.target.value);
+        });
+    });
+}
+
+/**
+ * Show error message when replay file is corrupted
+ * @param {Object} errorInfo - Error information object
+ */
+function showReplayError(errorInfo) {
+    const container = document.getElementById('replay-options');
+    const infoText = document.getElementById('replay-info-text');
+
+    if (!container || !infoText) return;
+
+    // Reset any previous state and add error class
+    container.classList.remove('replay-error');
+    container.classList.add('replay-error');
+
+    // Show error state
+    infoText.innerHTML = `
+        <span class="error-icon">&#9888;</span>
+        Recording file is corrupted and cannot be played.<br>
+        <span class="error-details">${errorInfo.message}</span>
+    `;
+
+    // Hide the replay mode radio buttons
+    const choices = container.querySelector('.replay-choices');
+    if (choices) choices.style.display = 'none';
+
+    // Update section label
+    const label = container.querySelector('.section-label');
+    if (label) label.textContent = 'Recording Unavailable';
+
+    container.style.display = 'block';
+
+    // Unlock tabs since replay is not available
+    updateReplayModeTabs(null);
+}
+
+function hideReplayOptions() {
+    const container = document.getElementById('replay-options');
+    if (container) {
+        container.style.display = 'none';
+        container.classList.remove('replay-error');
+    }
+
+    // Unlock tabs when replay options are hidden
+    updateReplayModeTabs(null);
+}
+
+/**
+ * Update tab locking based on replay mode selection
+ * @param {string|null} replayMode - 'replay', 'resimulate', 'fresh', or null to unlock
+ */
+function updateReplayModeTabs(replayMode) {
+    const rfTab = document.querySelector('[data-tab="rf"]');
+    const analysisTab = document.querySelector('[data-tab="analysis"]');
+    const rfContent = document.getElementById('rf-tab');
+    const analysisContent = document.getElementById('analysis-tab');
+
+    // Guard clause - don't break if elements are missing
+    if (!rfTab || !analysisTab) return;
+
+    // Only lock tabs if replay options are visible and replay mode is selected
+    const replayOptions = document.getElementById('replay-options');
+    const shouldLock = replayMode === 'replay' &&
+                       replayOptions &&
+                       replayOptions.style.display !== 'none';
+
+    if (shouldLock) {
+        // Disable tabs
+        rfTab.classList.add('disabled');
+        analysisTab.classList.add('disabled');
+        rfTab.setAttribute('title', 'Parameters locked for replay mode');
+        analysisTab.setAttribute('title', 'Parameters locked for replay mode');
+
+        // Add overlay to tab content
+        if (rfContent) rfContent.classList.add('locked-for-replay');
+        if (analysisContent) analysisContent.classList.add('locked-for-replay');
+    } else {
+        // Re-enable tabs
+        rfTab.classList.remove('disabled');
+        analysisTab.classList.remove('disabled');
+        rfTab.removeAttribute('title');
+        analysisTab.removeAttribute('title');
+
+        if (rfContent) rfContent.classList.remove('locked-for-replay');
+        if (analysisContent) analysisContent.classList.remove('locked-for-replay');
+    }
+}
+
+/**
+ * Store TLEs from API response for later saving with project
+ * Called from coverage/point analysis viewers after successful TLE fetch
+ * @param {Array} tles - Array of TLE objects from API
+ * @param {string} source - TLE source (celestrak or n2yo)
+ */
+window.storeFetchedTles = function(tles, source) {
+    if (!tles || tles.length === 0) return;
+
+    window.currentProjectTles = {
+        captured_at: new Date().toISOString(),
+        source: source,
+        satellites: tles
+    };
+    console.log(`[ProjectManager] Stored ${tles.length} TLEs for project save`);
+};
+
+/**
+ * Check if we should use saved TLEs for simulation
+ * @returns {boolean}
+ */
+window.shouldUseSavedTles = function() {
+    const useSavedRadio = document.getElementById('use_saved_tles');
+    return useSavedRadio?.checked && window.currentProjectTles?.satellites?.length > 0;
+};
+
+/**
+ * Get saved TLEs for pre-loading
+ * @returns {Array|null}
+ */
+window.getSavedTles = function() {
+    if (window.shouldUseSavedTles()) {
+        return window.currentProjectTles.satellites;
+    }
+    return null;
+};
+
+/**
+ * Get saved TLEs with metadata (including captured_at timestamp)
+ * Used for TLE reproducibility - the captured_at timestamp is used
+ * as the simulation epoch to ensure identical satellite positions.
+ * @returns {Object|null} {satellites: Array, captured_at: string} or null
+ */
+window.getSavedTlesWithMetadata = function() {
+    if (window.shouldUseSavedTles()) {
+        return {
+            satellites: window.currentProjectTles.satellites,
+            captured_at: window.currentProjectTles.captured_at
+        };
+    }
+    return null;
+};
+
+// =============== Footprint Replay Functions ===============
+
+/**
+ * Show footprint replay options when project has recorded footprint session
+ * @param {Object} sessionData - Footprint replay session info
+ */
+function showFootprintReplayOptions(sessionData) {
+    console.log('[ProjectManager] showFootprintReplayOptions called with:', sessionData);
+    const container = document.getElementById('footprint-replay-options');
+    const infoText = document.getElementById('footprint-replay-info-text');
+
+    if (!container || !infoText) {
+        console.warn('[ProjectManager] Footprint replay UI elements not found');
+        return;
+    }
+
+    const date = new Date(sessionData.epoch_iso);
+    const duration = sessionData.num_timesteps * sessionData.step_s;
+    const durationMin = Math.round(duration / 60);
+
+    let infoLines = [
+        `${sessionData.num_timesteps} timesteps, ${durationMin} min duration`,
+        `Recorded: ${date.toLocaleDateString()} ${date.toLocaleTimeString()}`,
+        `Rx Threshold: ${sessionData.rx_power_threshold_dbm} dBm`
+    ];
+
+    infoText.innerHTML = infoLines.join('<br>');
+    container.style.display = 'block';
+
+    // Default to replay mode
+    const replayRadio = document.querySelector('input[name="footprint_replay_mode"][value="replay"]');
+    if (replayRadio) {
+        replayRadio.checked = true;
+    }
+}
+
+/**
+ * Hide footprint replay options
+ */
+function hideFootprintReplayOptions() {
+    const container = document.getElementById('footprint-replay-options');
+    if (container) {
+        container.style.display = 'none';
+    }
+}
+
+/**
+ * Load footprint replay data and open viewer
+ * @param {string} projectName - Project name to load replay from
+ */
+function loadFootprintReplay(projectName) {
+    console.log('[ProjectManager] Loading footprint replay for:', projectName);
+
+    fetch(`/load_footprint_replay/${encodeURIComponent(projectName)}`, {
+        method: 'POST'
+    })
+    .then(r => r.json())
+    .then(data => {
+        if (data.success) {
+            console.log(`[ProjectManager] Loaded ${data.num_timesteps} footprint replay timesteps`);
+            window.open('/footprint?replay_mode=1', '_blank');
+        } else {
+            alert('Failed to load footprint replay: ' + (data.error || 'Unknown error'));
+        }
+    })
+    .catch(err => {
+        console.error('[ProjectManager] Footprint replay load error:', err);
+        alert('Failed to load footprint replay: ' + err.message);
+    });
+}
+
+// Expose footprint replay functions
+window.loadFootprintReplay = loadFootprintReplay;

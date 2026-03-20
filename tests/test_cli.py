@@ -1,0 +1,783 @@
+"""Tests for the CLI subsystem (cli.py, cli_config.py, cli_engine.py).
+
+Covers config validation, config loading with overrides, CLI error handling,
+and integration batch runs for coverage and point analysis modes.
+All tests use synthetic constellations (no network) and tmp_path for output.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+import sys
+from pathlib import Path
+
+import pytest
+
+# Ensure project root is importable
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from cli_config import load_config, validate_config
+
+# Expected CSV column lists (source of truth: csv_writers.py and orbit_propagation.py)
+COVERAGE_COLUMNS = [
+    "timestamp",
+    "sat_id",
+    "grid_lat",
+    "grid_lon",
+    "sat_lat",
+    "sat_lon",
+    "sat_alt_km",
+    "distance_km",
+    "elevation_deg",
+    "azimuth_deg",
+    "off_axis_deg",
+    "fspl_db",
+    "pattern_db",
+    "clutter_db",
+    "atm_total_db",
+    "atm_rain_db",
+    "atm_gas_db",
+    "atm_cloud_db",
+    "atm_scint_db",
+    "additional_losses_db",
+    "polarization_loss_db",
+    "received_power_dbm",
+    "doppler_hz",
+]
+
+POINT_COLUMNS = [
+    "timestamp",
+    "sat_id",
+    "rank",
+    "sat_lat_deg",
+    "sat_lon_deg",
+    "sat_alt_km",
+    "elevation_deg",
+    "distance_km",
+    "azimuth_deg",
+    "off_axis_deg",
+    "fspl_db",
+    "pattern_db",
+    "clutter_db",
+    "additional_losses_db",
+    "polarization_loss_db",
+    "received_power_dbm",
+    "doppler_hz",
+]
+
+
+def _make_config(analysis_mode: str = "coverage") -> dict:
+    """Build a minimal synthetic CLI config dict.
+
+    Uses a fixed epoch for determinism, a tiny constellation (2×2),
+    small grid, and short duration. Clutter and atmospheric disabled.
+
+    Args:
+        analysis_mode: 'coverage' or 'point'.
+
+    Returns:
+        Complete config dict ready for validate_config / run_batch.
+    """
+    config: dict = {
+        "constellation": {
+            "mode": "synthetic",
+            "synthetic": {
+                "num_planes": 2,
+                "sats_per_plane": 2,
+                "altitude_km": 550,
+                "inclination_deg": 53,
+                "raan_spacing": 180,
+                "phase_offset": 0,
+                "pattern": "delta",
+                "epoch": "2025-01-15T12:00",
+                "duration_h": 0.05,
+                "step_s": 60,
+            },
+        },
+        "rf": {
+            "frequency_ghz": 12,
+            "tx_power_dbw": 40,
+            "tx_gain_dbi": 30,
+            "eirp_dbw": 70,
+            "rx_gain_dbi": 0,
+            "beamwidth_deg": 4.5,
+            "antenna_model": "gaussian",
+            "clutter_mode": "disable",
+            "additional_losses_db": 0,
+            "polarization_loss_db": 0,
+        },
+        "analysis": {
+            "mode": analysis_mode,
+        },
+    }
+
+    if analysis_mode == "coverage":
+        config["analysis"]["coverage"] = {
+            "lat": 12.97,
+            "lon": 77.59,
+            "side_length_km": 100,
+            "granularity_km": 50,
+            "min_el": 10,
+            "duration_h": 0.05,
+            "step_s": 60,
+        }
+    elif analysis_mode == "point":
+        config["analysis"]["point"] = {
+            "lat": 12.97,
+            "lon": 77.59,
+            "min_el": 10,
+        }
+
+    return config
+
+
+# ---------------------------------------------------------------------------
+# Class 1: Config validation and loading
+# ---------------------------------------------------------------------------
+
+
+class TestCliConfig:
+    """Fast tests for validate_config() and load_config()."""
+
+    def test_validate_config_valid_and_invalid(self):
+        """validate_config returns empty list for valid config,
+        and descriptive errors for various invalid configs."""
+
+        # Valid config → no errors
+        cfg = _make_config("coverage")
+        errors = validate_config(cfg)
+        assert errors == [], f"Expected no errors, got: {errors}"
+
+        # Missing 'constellation' section
+        cfg_no_const = _make_config("coverage")
+        del cfg_no_const["constellation"]
+        errors = validate_config(cfg_no_const)
+        assert len(errors) > 0
+        assert any("constellation" in e.lower() for e in errors)
+
+        # Invalid constellation mode
+        cfg_bad_mode = _make_config("coverage")
+        cfg_bad_mode["constellation"]["mode"] = "bogus"
+        errors = validate_config(cfg_bad_mode)
+        assert len(errors) > 0
+        assert any("bogus" in e or "mode" in e.lower() for e in errors)
+
+        # Coverage mode but missing coverage section
+        cfg_no_cov = _make_config("coverage")
+        del cfg_no_cov["analysis"]["coverage"]
+        errors = validate_config(cfg_no_cov)
+        assert len(errors) > 0
+        assert any("coverage" in e.lower() for e in errors)
+
+    def test_load_config_with_overrides(self, tmp_path: Path):
+        """load_config applies dotted-path overrides with auto-casting."""
+
+        cfg_path = tmp_path / "config.json"
+        cfg_path.write_text(json.dumps(_make_config("coverage")), encoding="utf-8")
+
+        config = load_config(
+            str(cfg_path),
+            overrides=["rf.frequency_ghz=14", "analysis.mode=point"],
+        )
+
+        # int auto-cast
+        assert config["rf"]["frequency_ghz"] == 14
+        assert isinstance(config["rf"]["frequency_ghz"], int)
+
+        # string preserved
+        assert config["analysis"]["mode"] == "point"
+
+        # untouched fields
+        assert config["rf"]["beamwidth_deg"] == 4.5
+        assert config["constellation"]["mode"] == "synthetic"
+
+        # malformed override raises ValueError
+        with pytest.raises(ValueError, match="missing '='"):
+            load_config(str(cfg_path), overrides=["no_equals_sign"])
+
+
+# ---------------------------------------------------------------------------
+# Class 2: CLI runner error handling
+# ---------------------------------------------------------------------------
+
+
+class TestCliRunner:
+    """Tests for the Click CLI entry point error paths."""
+
+    def test_cli_error_handling(self, tmp_path: Path):
+        """satplan run returns correct exit codes for various error cases."""
+
+        from click.testing import CliRunner
+
+        from cli import satplan
+
+        runner = CliRunner()
+
+        # Missing file → exit code 2 (Click's file-not-found for Path(exists=True))
+        result = runner.invoke(satplan, ["run", "nonexistent_xyz.json"])
+        assert result.exit_code == 2
+        assert (
+            "Error" in result.output
+            or "error" in result.output.lower()
+            or "Error" in (result.stderr or "")
+            or "does not exist" in (result.output or "").lower()
+        )
+
+        # Invalid --mode override
+        cfg_path = tmp_path / "valid.json"
+        cfg_path.write_text(json.dumps(_make_config("coverage")), encoding="utf-8")
+        result = runner.invoke(satplan, ["run", str(cfg_path), "--mode=bogus"])
+        assert result.exit_code == 1
+        assert "Invalid --mode" in (result.output + (result.stderr or ""))
+
+        # Invalid config (missing rf section) → validation failure
+        bad_cfg = _make_config("coverage")
+        del bad_cfg["rf"]
+        bad_path = tmp_path / "bad.json"
+        bad_path.write_text(json.dumps(bad_cfg), encoding="utf-8")
+        result = runner.invoke(satplan, ["run", str(bad_path)])
+        assert result.exit_code == 1
+        assert "validation failed" in (result.output + (result.stderr or "")).lower()
+
+
+# ---------------------------------------------------------------------------
+# Class 3: Integration batch runs
+# ---------------------------------------------------------------------------
+
+
+class TestCliBatchRun:
+    """Integration tests that exercise the full computation stack
+    (SGP4 → RF → CSV) via run_batch()."""
+
+    def test_synthetic_coverage_batch(self, tmp_path: Path):
+        """Synthetic coverage produces a valid coverage_grid.csv."""
+
+        from cli_engine import run_batch
+
+        config = _make_config("coverage")
+        result_path = run_batch(config, tmp_path)
+
+        assert result_path.exists()
+        assert result_path.name == "coverage_grid.csv"
+
+        with result_path.open("r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            columns = reader.fieldnames
+            assert columns is not None
+            assert columns == COVERAGE_COLUMNS, (
+                f"Column mismatch.\nExpected: {COVERAGE_COLUMNS}\nGot:      {list(columns)}"
+            )
+
+            rows = list(reader)
+
+        assert len(rows) >= 1, "Expected at least 1 data row in coverage CSV"
+
+        # Filter to rows with an actual serving satellite (grid points with
+        # no visible sat get default zeros and sat_id "NO_VISIBLE_SAT").
+        served_rows = [r for r in rows if r["sat_id"] != "NO_VISIBLE_SAT"]
+
+        for row in served_rows:
+            fspl = float(row["fspl_db"])
+            assert fspl > 100, f"FSPL should be >100 dB for LEO, got {fspl}"
+
+            elev = float(row["elevation_deg"])
+            assert elev >= 0, f"Elevation should be ≥0°, got {elev}"
+
+            alt = float(row["sat_alt_km"])
+            assert alt > 400, f"Sat altitude should be >400 km, got {alt}"
+
+            dist = float(row["distance_km"])
+            assert dist > 0, f"Distance should be >0, got {dist}"
+
+    def test_synthetic_point_analysis_batch(self, tmp_path: Path):
+        """Synthetic point analysis produces a valid point_analysis.csv."""
+
+        from cli_engine import run_batch
+
+        config = _make_config("point")
+        result_path = run_batch(config, tmp_path)
+
+        assert result_path.exists()
+        assert result_path.name == "point_analysis.csv"
+
+        with result_path.open("r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            columns = reader.fieldnames
+            assert columns is not None
+            assert columns == POINT_COLUMNS, f"Column mismatch.\nExpected: {POINT_COLUMNS}\nGot:      {list(columns)}"
+
+            rows = list(reader)
+
+        # Point analysis may produce 0 rows if no sats are visible at this
+        # epoch/geometry — the test is tolerant of this.
+        if rows:
+            for row in rows:
+                rank = int(row["rank"])
+                assert rank >= 1, f"Rank should be ≥1, got {rank}"
+
+                elev = float(row["elevation_deg"])
+                assert elev >= 10, f"Elevation should be ≥ min_el (10°), got {elev}"
+
+                rx = float(row["received_power_dbm"])
+                assert math.isfinite(rx), f"Rx power should be finite, got {rx}"
+
+
+# Expected CSV columns for multibeam CINR (source of truth: csv_writers.py)
+MULTIBEAM_CINR_COLUMNS = [
+    "timestamp",
+    "grid_lat",
+    "grid_lon",
+    "sat_lat",
+    "sat_lon",
+    "sat_alt_km",
+    "serving_beam",
+    "serving_freq_group",
+    "distance_km",
+    "elevation_deg",
+    "azimuth_deg",
+    "off_axis_deg",
+    "fspl_db",
+    "pattern_db",
+    "clutter_db",
+    "c_dbm",
+    "i_dbm",
+    "n_dbm",
+    "cinr_db",
+    "received_power_dbm",
+]
+
+
+def _make_multibeam_config() -> dict:
+    """Build a minimal GEO multibeam CINR config dict.
+
+    Uses 1 manual GEO sat at 83°E, 3 beams (Mumbai/Delhi in group 1,
+    Bangalore in group 2), FR2, 500 MHz, 500 km grid at 100 km step.
+
+    Returns:
+        Complete config dict ready for validate_config / run_batch.
+    """
+    return {
+        "constellation": {
+            "mode": "geo",
+            "geo": {
+                "source": "manual",
+                "satellites": [{"lon": 83.0, "inc": 0.0, "name": "INSAT-4A"}],
+                "epoch": "2025-01-15T12:00",
+            },
+        },
+        "rf": {
+            "frequency_ghz": 12,
+            "tx_power_dbw": 40,
+            "tx_gain_dbi": 30,
+            "eirp_dbw": 70,
+            "rx_gain_dbi": 0,
+            "beamwidth_deg": 4.5,
+            "antenna_model": "gaussian",
+            "clutter_mode": "disable",
+            "additional_losses_db": 0,
+            "polarization_loss_db": 0,
+        },
+        "analysis": {
+            "mode": "coverage",
+            "coverage": {
+                "multibeam_enabled": True,
+                "multibeam_bandwidth_mhz": 500,
+                "freq_reuse_factor": 2,
+                "beams": [
+                    {"target_lat": 19.08, "target_lon": 72.88, "label": "Mumbai", "freq_group": 1},
+                    {"target_lat": 28.61, "target_lon": 77.21, "label": "Delhi", "freq_group": 1},
+                    {"target_lat": 12.97, "target_lon": 77.59, "label": "Bangalore", "freq_group": 2},
+                ],
+                "center_lat": 20.0,
+                "center_lon": 78.0,
+                "side_length_km": 500,
+                "granularity_km": 100,
+                "min_el": 5,
+            },
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Class 4: Multibeam CINR config validation
+# ---------------------------------------------------------------------------
+
+
+class TestCliMultibeamConfig:
+    """Fast tests for multibeam CINR validation in validate_config()."""
+
+    def test_valid_multibeam_config(self):
+        """Valid multibeam config passes validation."""
+        cfg = _make_multibeam_config()
+        errors = validate_config(cfg)
+        assert errors == [], f"Expected no errors, got: {errors}"
+
+    def test_multibeam_requires_geo(self):
+        """Multibeam with non-GEO constellation is rejected."""
+        cfg = _make_multibeam_config()
+        cfg["constellation"]["mode"] = "synthetic"
+        cfg["constellation"]["synthetic"] = {
+            "num_planes": 2,
+            "sats_per_plane": 2,
+            "altitude_km": 550,
+            "inclination_deg": 53,
+        }
+        errors = validate_config(cfg)
+        assert any("geo" in e.lower() for e in errors)
+
+    def test_multibeam_requires_beams(self):
+        """Multibeam with empty beams list is rejected."""
+        cfg = _make_multibeam_config()
+        cfg["analysis"]["coverage"]["beams"] = []
+        errors = validate_config(cfg)
+        assert any("beams" in e.lower() for e in errors)
+
+    def test_beam_missing_fields(self):
+        """Beam missing required fields is detected."""
+        cfg = _make_multibeam_config()
+        cfg["analysis"]["coverage"]["beams"] = [
+            {"target_lat": 19.08, "label": "Incomplete"},  # missing target_lon, freq_group
+        ]
+        errors = validate_config(cfg)
+        assert any("target_lon" in e for e in errors)
+        assert any("freq_group" in e for e in errors)
+
+    def test_invalid_freq_reuse_factor(self):
+        """freq_reuse_factor outside 1-4 is rejected."""
+        cfg = _make_multibeam_config()
+        cfg["analysis"]["coverage"]["freq_reuse_factor"] = 5
+        errors = validate_config(cfg)
+        assert any("freq_reuse_factor" in e for e in errors)
+
+    def test_invalid_bandwidth(self):
+        """Zero bandwidth is rejected."""
+        cfg = _make_multibeam_config()
+        cfg["analysis"]["coverage"]["multibeam_bandwidth_mhz"] = 0
+        errors = validate_config(cfg)
+        assert any("bandwidth" in e.lower() for e in errors)
+
+    def test_multibeam_disabled_skips_validation(self):
+        """multibeam_enabled=false skips all multibeam checks."""
+        cfg = _make_multibeam_config()
+        cfg["analysis"]["coverage"]["multibeam_enabled"] = False
+        # Remove beams — should not trigger error when disabled
+        del cfg["analysis"]["coverage"]["beams"]
+        errors = validate_config(cfg)
+        assert errors == [], f"Expected no errors when disabled, got: {errors}"
+
+
+# ---------------------------------------------------------------------------
+# Class 5: Multibeam CINR integration batch runs
+# ---------------------------------------------------------------------------
+
+
+class TestCliMultibeamBatchRun:
+    """Integration tests for multibeam CINR via run_batch()."""
+
+    def test_multibeam_cinr_produces_csv(self, tmp_path: Path):
+        """Multibeam CINR produces a valid multibeam_cinr.csv."""
+        from cli_engine import run_batch
+
+        config = _make_multibeam_config()
+        result_path = run_batch(config, tmp_path)
+
+        assert result_path.exists()
+        assert result_path.name == "multibeam_cinr.csv"
+
+        with result_path.open("r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            columns = reader.fieldnames
+            assert columns is not None
+            assert columns == MULTIBEAM_CINR_COLUMNS, (
+                f"Column mismatch.\nExpected: {MULTIBEAM_CINR_COLUMNS}\nGot:      {list(columns)}"
+            )
+            rows = list(reader)
+
+        assert len(rows) >= 1, "Expected at least 1 data row in multibeam CSV"
+
+    def test_multibeam_cinr_data_quality(self, tmp_path: Path):
+        """Multibeam CINR values are physically plausible."""
+        from cli_engine import run_batch
+
+        config = _make_multibeam_config()
+        result_path = run_batch(config, tmp_path)
+
+        with result_path.open("r", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+
+        beam_labels = {"Mumbai", "Delhi", "Bangalore"}
+        freq_groups = {1, 2}
+
+        for row in rows:
+            cinr = float(row["cinr_db"])
+            c_dbm = float(row["c_dbm"])
+            n_dbm = float(row["n_dbm"])
+            fspl = float(row["fspl_db"])
+
+            # CINR should be finite (not NaN/Inf) — sentinel -999 allowed for masked
+            assert math.isfinite(cinr) or cinr == -999, f"Bad CINR: {cinr}"
+
+            if cinr != -999:
+                # C should be a plausible received power (negative dBm for GEO)
+                assert c_dbm < 0, f"C_dBm should be negative for GEO, got {c_dbm}"
+                # N should be finite and negative
+                assert math.isfinite(n_dbm), f"Bad N: {n_dbm}"
+                # GEO FSPL should be > 190 dB
+                assert fspl > 190, f"GEO FSPL should be >190 dB, got {fspl}"
+
+            # Serving beam should be one of the defined beams
+            sb = row["serving_beam"]
+            if sb:
+                assert sb in beam_labels, f"Unknown serving beam: {sb}"
+
+            # Freq group should be from our config
+            fg = row["serving_freq_group"]
+            if fg and fg != "0":
+                assert int(fg) in freq_groups, f"Unknown freq group: {fg}"
+
+    def test_multibeam_co_freq_interference(self, tmp_path: Path):
+        """Co-frequency beams produce interference; sole-group beams don't."""
+        from cli_engine import run_batch
+
+        config = _make_multibeam_config()
+        result_path = run_batch(config, tmp_path)
+
+        with result_path.open("r", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+
+        # Points served by Bangalore (sole group 2 member) should have no interference
+        bangalore_rows = [r for r in rows if r["serving_beam"] == "Bangalore"]
+        for row in bangalore_rows:
+            i_dbm = float(row["i_dbm"])
+            assert i_dbm == -999, f"Bangalore (sole group 2) should have i_dbm=-999, got {i_dbm}"
+
+        # Points served by Mumbai or Delhi (group 1, 2 members) should have interference
+        group1_rows = [r for r in rows if r["serving_beam"] in ("Mumbai", "Delhi")]
+        if group1_rows:
+            has_interference = any(float(r["i_dbm"]) != -999 for r in group1_rows)
+            assert has_interference, "Expected co-frequency interference for group 1 beams (Mumbai/Delhi)"
+
+
+# ---------------------------------------------------------------------------
+# Class 6: CLI ↔ GUI config compatibility
+# ---------------------------------------------------------------------------
+
+
+def _make_gui_autosave_config() -> dict:
+    """Build a config dict matching what the GUI auto-save produces.
+
+    Simulates the format emitted by collectFormData() in project-manager.js
+    when running a GEO multibeam coverage analysis. Key differences from
+    CLI canonical format:
+    - Multibeam params in constellation.geo (not analysis.coverage)
+    - GEO source may be "live" (instead of "celestrak")
+    - Includes all constellation sections (synthetic, live, fixed, geo)
+
+    Returns:
+        A GUI-format config dict.
+    """
+    return {
+        "constellation": {
+            "mode": "geo",
+            "synthetic": {
+                "num_planes": 6,
+                "sats_per_plane": 11,
+                "altitude_km": 550,
+                "inclination_deg": 53,
+                "raan_spacing": 0,
+                "phase_offset": 0,
+                "pattern": "delta",
+                "duration_h": 2,
+                "step_s": 60,
+                "epoch": "2025-01-15T12:00",
+            },
+            "live": {
+                "constellation": 52,
+                "tle_source": "celestrak",
+                "max_sats": 200,
+            },
+            "fixed": {"lat": 0, "lon": 0, "alt_km": 35786},
+            "geo": {
+                "source": "manual",
+                "satellites": [{"lon": 83.0, "inc": 0.0, "name": "INSAT-4A"}],
+                "duration_h": 1,
+                "step_s": 300,
+                "multibeam_enabled": True,
+                "multibeam_bandwidth_mhz": 500,
+                "freq_reuse_factor": 2,
+                "beams": [
+                    {"target_lat": 19.08, "target_lon": 72.88, "label": "Mumbai", "freq_group": 1},
+                    {"target_lat": 28.61, "target_lon": 77.21, "label": "Delhi", "freq_group": 1},
+                    {"target_lat": 12.97, "target_lon": 77.59, "label": "Bangalore", "freq_group": 2},
+                ],
+            },
+        },
+        "rf": {
+            "frequency_ghz": 12,
+            "tx_power_dbw": 40,
+            "max_gain_dbi": 30,
+            "eirp_dbw": 70,
+            "rx_gain_dbi": 0,
+            "beamwidth_deg": 4.5,
+            "antenna_model": "gaussian",
+            "clutter_mode": "disable",
+            "additional_losses_db": 0,
+            "polarization_loss_db": 0,
+        },
+        "analysis": {
+            "mode": "coverage",
+            "point": {"lat": 0, "lon": 0, "min_el": 10},
+            "coverage": {
+                "lat": 20,
+                "lon": 78,
+                "side_length_km": 500,
+                "granularity_km": 100,
+                "min_el": 5,
+                "duration_h": 2,
+                "step_s": 60,
+            },
+            "footprint": {
+                "rx_power_threshold_dbm": -110,
+                "duration_h": 0.25,
+                "step_s": 30,
+            },
+        },
+    }
+
+
+class TestCliGuiConfigCompat:
+    """Tests for GUI auto-save ↔ CLI config compatibility."""
+
+    def test_gui_autosave_coverage_validates(self):
+        """Full GUI-format config passes normalize_config() + validate_config()."""
+        from cli_config import normalize_config, validate_config
+
+        cfg = _make_gui_autosave_config()
+        normalize_config(cfg)
+        errors = validate_config(cfg)
+        assert errors == [], f"Expected no errors, got: {errors}"
+
+    def test_gui_multibeam_normalized(self):
+        """Multibeam params in constellation.geo get copied to analysis.coverage."""
+        from cli_config import normalize_config
+
+        cfg = _make_gui_autosave_config()
+        # Before normalization: multibeam in geo but not in coverage
+        assert cfg["constellation"]["geo"]["multibeam_enabled"] is True
+        assert "multibeam_enabled" not in cfg["analysis"]["coverage"]
+
+        normalize_config(cfg)
+
+        # After normalization: multibeam in both locations
+        cov = cfg["analysis"]["coverage"]
+        assert cov["multibeam_enabled"] is True
+        assert cov["freq_reuse_factor"] == 2
+        assert cov["multibeam_bandwidth_mhz"] == 500
+        assert len(cov["beams"]) == 3
+        assert cov["beams"][0]["label"] == "Mumbai"
+
+    def test_gui_geo_live_source_normalized(self):
+        """GEO source "live" is normalized to "celestrak"."""
+        from cli_config import normalize_config
+
+        cfg = _make_gui_autosave_config()
+        cfg["constellation"]["geo"]["source"] = "live"
+
+        normalize_config(cfg)
+
+        assert cfg["constellation"]["geo"]["source"] == "celestrak"
+
+    def test_normalize_idempotent(self):
+        """Calling normalize_config twice produces the same result."""
+        from cli_config import normalize_config
+
+        cfg = _make_gui_autosave_config()
+        normalize_config(cfg)
+        snapshot = json.dumps(cfg, sort_keys=True)
+
+        normalize_config(cfg)
+        assert json.dumps(cfg, sort_keys=True) == snapshot
+
+    def test_cli_canonical_format_unchanged(self):
+        """normalize_config does not alter configs already in CLI format."""
+        from cli_config import normalize_config
+
+        cfg = _make_multibeam_config()
+        snapshot = json.dumps(cfg, sort_keys=True)
+
+        normalize_config(cfg)
+        assert json.dumps(cfg, sort_keys=True) == snapshot
+
+    def test_gui_autosave_synthetic_coverage_roundtrip(self, tmp_path: Path):
+        """GUI auto-save config (synthetic + coverage) runs through the full CLI pipeline."""
+        from click.testing import CliRunner
+
+        from cli import satplan
+
+        # Build a config matching GUI auto-save for synthetic coverage
+        cfg = _make_gui_autosave_config()
+        cfg["constellation"]["mode"] = "synthetic"
+        cfg["constellation"]["synthetic"]["num_planes"] = 2
+        cfg["constellation"]["synthetic"]["sats_per_plane"] = 2
+        cfg["constellation"]["synthetic"]["epoch"] = "2025-01-15T12:00"
+        cfg["constellation"]["synthetic"]["duration_h"] = 0.05
+        cfg["constellation"]["synthetic"]["step_s"] = 60
+        cfg["analysis"]["coverage"]["side_length_km"] = 100
+        cfg["analysis"]["coverage"]["granularity_km"] = 50
+        cfg["analysis"]["coverage"]["duration_h"] = 0.05
+        cfg["analysis"]["coverage"]["step_s"] = 60
+        # Remove multibeam (testing plain coverage)
+        del cfg["constellation"]["geo"]["multibeam_enabled"]
+        # Add auto_saved and saved_at like the real server does
+        cfg["auto_saved"] = True
+        cfg["saved_at"] = "2025-01-15T12:00:00+00:00"
+
+        config_path = tmp_path / "config.json"
+        config_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        out_dir = tmp_path / "output"
+        runner = CliRunner()
+        result = runner.invoke(satplan, ["run", str(config_path), "-o", str(out_dir)])
+
+        assert result.exit_code == 0, f"CLI failed: {result.output}"
+        csv_path = out_dir / "coverage_grid.csv"
+        assert csv_path.exists(), f"Expected coverage_grid.csv in {out_dir}"
+
+        with csv_path.open("r", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        assert len(rows) >= 1, "Expected at least 1 data row"
+
+    def test_gui_autosave_multibeam_roundtrip(self, tmp_path: Path):
+        """GUI auto-save config (GEO + multibeam) runs through the full CLI pipeline."""
+        from click.testing import CliRunner
+
+        from cli import satplan
+
+        # Build exact GUI auto-save format: multibeam ONLY in constellation.geo
+        cfg = _make_gui_autosave_config()
+        cfg["auto_saved"] = True
+        cfg["saved_at"] = "2025-01-15T12:00:00+00:00"
+        # Shrink grid for speed
+        cfg["analysis"]["coverage"]["side_length_km"] = 500
+        cfg["analysis"]["coverage"]["granularity_km"] = 100
+
+        config_path = tmp_path / "config.json"
+        config_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        out_dir = tmp_path / "output"
+        runner = CliRunner()
+        result = runner.invoke(satplan, ["run", str(config_path), "-o", str(out_dir)])
+
+        assert result.exit_code == 0, f"CLI failed: {result.output}"
+        csv_path = out_dir / "multibeam_cinr.csv"
+        assert csv_path.exists(), f"Expected multibeam_cinr.csv in {out_dir}"
+
+        with csv_path.open("r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            columns = reader.fieldnames
+            rows = list(reader)
+
+        assert len(rows) >= 1, "Expected at least 1 data row"
+        assert "cinr_db" in columns, "Expected cinr_db column in multibeam output"

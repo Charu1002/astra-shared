@@ -1,0 +1,395 @@
+/* ── Reset & Root ─────────────────────────────────────────────────────────── */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg:          #0f1117;
+  --surface:     #1a1d27;
+  --surface2:    #22263a;
+  --border:      #2e3349;
+  --text:        #d4d8f0;
+  --text-muted:  #6b7094;
+  --accent:      #4a9eff;
+  --accent-dark: #2d6abf;
+
+  --green:       #2ea84a;
+  --green-bg:    #0d2b17;
+  --green-border:#1a5c30;
+  --amber:       #d48a00;
+  --amber-bg:    #2b1e00;
+  --amber-border:#6e4500;
+  --red:         #d43a3a;
+  --red-bg:      #2b0d0d;
+  --red-border:  #6e1a1a;
+
+  --font: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --mono: 'Cascadia Code', 'Consolas', 'Courier New', monospace;
+}
+
+html, body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 14px;
+  line-height: 1.5;
+  min-height: 100vh;
+}
+
+/* ── Header ───────────────────────────────────────────────────────────────── */
+.header {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 0 24px;
+  height: 52px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  position: sticky;
+  top: 0;
+  z-index: 100;
+}
+
+.header-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.header-title .logo-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  display: inline-block;
+}
+
+.user-strip {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.user-strip .username { color: var(--text); font-weight: 500; }
+
+.btn-logout {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  padding: 4px 12px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+  transition: border-color .15s, color .15s;
+}
+.btn-logout:hover { border-color: var(--text-muted); color: var(--text); }
+
+/* ── Layout ───────────────────────────────────────────────────────────────── */
+.page { max-width: 960px; margin: 0 auto; padding: 28px 24px 60px; }
+
+.section-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-bottom: 10px;
+}
+
+/* ── Card ─────────────────────────────────────────────────────────────────── */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 18px 20px;
+  margin-bottom: 16px;
+}
+
+/* ── Status card ──────────────────────────────────────────────────────────── */
+.status-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 12px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.badge-branch {
+  background: #1a2f4a;
+  border: 1px solid #2a5080;
+  color: var(--accent);
+}
+
+.badge-ok {
+  background: var(--green-bg);
+  border: 1px solid var(--green-border);
+  color: var(--green);
+}
+
+.badge-behind {
+  background: var(--amber-bg);
+  border: 1px solid var(--amber-border);
+  color: var(--amber);
+}
+
+.badge-dirty {
+  background: #1e1a2b;
+  border: 1px solid #4a3070;
+  color: #b89aff;
+}
+
+.commit-info { font-size: 13px; color: var(--text-muted); line-height: 1.8; }
+.commit-info .hash { font-family: var(--mono); color: var(--accent); font-size: 12px; }
+.commit-info .msg  { color: var(--text); font-weight: 500; }
+
+/* ── Actions row ──────────────────────────────────────────────────────────── */
+.actions-row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+/* ── Buttons ──────────────────────────────────────────────────────────────── */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 18px;
+  border-radius: 6px;
+  border: none;
+  font-family: var(--font);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity .15s, background .15s;
+  white-space: nowrap;
+}
+
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+
+.btn-primary {
+  background: var(--accent);
+  color: #fff;
+}
+.btn-primary:hover:not(:disabled) { background: var(--accent-dark); }
+
+.btn-secondary {
+  background: var(--surface2);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+.btn-secondary:hover:not(:disabled) { background: #2a2f44; }
+
+.btn-danger {
+  background: #4a1a1a;
+  color: #ff8080;
+  border: 1px solid #7a2a2a;
+}
+.btn-danger:hover:not(:disabled) { background: #5a2020; }
+
+.btn-sm {
+  padding: 4px 12px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* ── Spinner ──────────────────────────────────────────────────────────────── */
+.spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(255,255,255,.25);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: spin .6s linear infinite;
+  display: none;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.btn.loading .spinner { display: block; }
+.btn.loading .btn-label { opacity: .7; }
+
+/* ── Last Known Good panel ────────────────────────────────────────────────── */
+.lkg-panel {
+  background: var(--green-bg);
+  border: 1px solid var(--green-border);
+  border-radius: 8px;
+  padding: 14px 18px;
+  margin-bottom: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.lkg-panel.hidden { display: none; }
+
+.lkg-info { font-size: 13px; }
+.lkg-info .lkg-title { font-weight: 600; color: var(--green); margin-bottom: 3px; }
+.lkg-info .lkg-hash  { font-family: var(--mono); color: var(--accent); font-size: 12px; }
+.lkg-info .lkg-meta  { color: var(--text-muted); font-size: 12px; }
+
+/* ── Progress panel ───────────────────────────────────────────────────────── */
+.progress-panel { display: none; margin-bottom: 16px; }
+.progress-panel.visible { display: block; }
+
+.step-list { list-style: none; padding: 0; }
+
+.step-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+.step-item:last-child { border-bottom: none; }
+
+.step-icon {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.step-icon.pending  { background: var(--surface2); border: 1px solid var(--border); }
+.step-icon.running  { background: #1a2f4a; border: 1px solid var(--accent); }
+.step-icon.ok       { background: var(--green-bg); border: 1px solid var(--green-border); color: var(--green); }
+.step-icon.fail     { background: var(--red-bg); border: 1px solid var(--red-border); color: var(--red); }
+.step-icon.warn     { background: var(--amber-bg); border: 1px solid var(--amber-border); color: var(--amber); }
+
+.step-name    { flex: 1; color: var(--text); }
+.step-message { color: var(--text-muted); font-size: 12px; font-family: var(--mono); max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ── Result banner ────────────────────────────────────────────────────────── */
+.banner {
+  display: none;
+  padding: 12px 18px;
+  border-radius: 6px;
+  margin-bottom: 16px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+.banner.visible { display: block; }
+.banner.success  { background: var(--green-bg);  border: 1px solid var(--green-border);  color: var(--green); }
+.banner.warning  { background: var(--amber-bg);  border: 1px solid var(--amber-border);  color: var(--amber); }
+.banner.critical { background: var(--red-bg);    border: 1px solid var(--red-border);    color: var(--red); }
+.banner.error    { background: var(--red-bg);    border: 1px solid var(--red-border);    color: var(--red); }
+
+/* ── Git output panel ─────────────────────────────────────────────────────── */
+.git-output {
+  display: none;
+  background: #0a0c14;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 12px 14px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: #8fa0b8;
+  max-height: 200px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin-bottom: 16px;
+}
+.git-output.visible { display: block; }
+
+/* ── Commit log table ─────────────────────────────────────────────────────── */
+.log-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.log-table th {
+  text-align: left;
+  padding: 8px 10px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .05em;
+  text-transform: uppercase;
+  border-bottom: 1px solid var(--border);
+}
+
+.log-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.log-table tr:last-child td { border-bottom: none; }
+.log-table tr:hover td { background: var(--surface2); }
+
+.log-table .col-hash    { font-family: var(--mono); color: var(--accent); font-size: 12px; width: 72px; }
+.log-table .col-subject { color: var(--text); max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-table .col-author  { color: var(--text-muted); width: 130px; }
+.log-table .col-date    { color: var(--text-muted); font-size: 12px; width: 160px; }
+.log-table .col-action  { width: 90px; text-align: right; }
+
+/* ── Commit divider (HEAD marker) ─────────────────────────────────────────── */
+.current-row td { background: #15192b; }
+.current-row .col-hash::after {
+  content: ' HEAD';
+  font-size: 10px;
+  font-weight: 700;
+  background: #1a2f4a;
+  color: var(--accent);
+  border-radius: 3px;
+  padding: 1px 4px;
+  margin-left: 4px;
+}
+
+/* ── Confirmation modal ───────────────────────────────────────────────────── */
+.modal-overlay {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,.65);
+  z-index: 200;
+  align-items: center;
+  justify-content: center;
+}
+.modal-overlay.visible { display: flex; }
+
+.modal {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 28px 32px;
+  width: 420px;
+  max-width: 90vw;
+}
+.modal-title { font-size: 16px; font-weight: 600; margin-bottom: 10px; }
+.modal-body  { color: var(--text-muted); font-size: 13px; margin-bottom: 22px; line-height: 1.6; }
+.modal-body code { font-family: var(--mono); color: var(--accent); background: #1a2030; padding: 1px 5px; border-radius: 3px; }
+.modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
+
+/* ── Utility classes (replaces inline styles — required for CSP) ──────────── */
+.section-title-tight { margin-bottom: 6px; }
+.card-table { padding: 0; overflow: hidden; }
+.log-loading { text-align: center; color: var(--text-muted); padding: 24px; }
+
+/* ── Scrollbar ────────────────────────────────────────────────────────────── */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: var(--bg); }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: #3e4470; }

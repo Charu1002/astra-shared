@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <title>NetSim Astra — Management</title>
+  <link rel="stylesheet" href="/static/manage/manage.css">
+</head>
+<body>
+
+<!-- ── Header ──────────────────────────────────────────────────────────────── -->
+<header class="header">
+  <div class="header-title">
+    <span class="logo-dot"></span>
+    NetSim Astra &mdash; Management
+  </div>
+  <div class="user-strip">
+    <span>Logged in as <span class="username">{{ session.user.username }}</span> (deploy-admin)</span>
+    <a href="/manage/logout" class="btn-logout">Logout</a>
+  </div>
+</header>
+
+<!-- ── Main content ────────────────────────────────────────────────────────── -->
+<main class="page">
+
+  <!-- Result banner (shown after deploy) -->
+  <div id="result-banner" class="banner"></div>
+
+  <!-- ── Status card ──────────────────────────────────────────────────────── -->
+  <p class="section-title">Repository Status</p>
+  <div class="card">
+    <div class="status-row">
+      <span class="badge badge-branch">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor">
+          <path d="M6 2a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm12 0a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM6 18a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm6-10a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM8 4h3a5 5 0 0 1 5 5v3a3 3 0 0 0 3 3v2a5 5 0 0 1-5-5v-3A3 3 0 0 0 8 6V4zm-2 14v-2a5 5 0 0 1 4.9-5H11a3 3 0 0 0-3 3v4H6z"/>
+        </svg>
+        <span id="status-branch">{{ branch }}</span>
+      </span>
+      <span id="status-badge" class="badge">…</span>
+    </div>
+    <div class="commit-info">
+      <span class="hash" id="status-hash">—</span>
+      &nbsp;<span class="msg" id="status-msg">—</span>
+      <br>
+      <span id="status-author">—</span>
+      &nbsp;&middot;&nbsp;
+      <span id="status-date">—</span>
+    </div>
+  </div>
+
+  <!-- ── Actions ──────────────────────────────────────────────────────────── -->
+  <div class="actions-row">
+    <button id="btn-pull" class="btn btn-primary">
+      <div class="spinner"></div>
+      <span class="btn-label">Pull Latest from {{ branch }}</span>
+    </button>
+  </div>
+
+  <!-- ── Last Known Good ──────────────────────────────────────────────────── -->
+  <div id="lkg-panel" class="lkg-panel hidden">
+    <div class="lkg-info">
+      <div class="lkg-title">&#9733; Last Known Good</div>
+      <div>
+        <span class="lkg-hash" id="lkg-hash">—</span>
+        &nbsp;<span id="lkg-msg">—</span>
+      </div>
+      <div class="lkg-meta">
+        <span id="lkg-ts">—</span>
+        &nbsp;&middot;&nbsp;deployed by <span id="lkg-user">—</span>
+      </div>
+    </div>
+    <button id="btn-rollback-lkg" class="btn btn-secondary">
+      <div class="spinner"></div>
+      <span class="btn-label">Rollback to Last Good</span>
+    </button>
+  </div>
+
+  <!-- ── Step progress ────────────────────────────────────────────────────── -->
+  <div id="progress-panel" class="card progress-panel">
+    <p class="section-title section-title-tight">Deploy Progress</p>
+    <ul id="step-list" class="step-list"></ul>
+  </div>
+
+  <!-- ── Git output ───────────────────────────────────────────────────────── -->
+  <div id="git-output" class="git-output">
+    <span id="commit-summary"></span>
+  </div>
+
+  <!-- ── Commit log ───────────────────────────────────────────────────────── -->
+  <p class="section-title">Commit Log</p>
+  <div class="card card-table">
+    <table class="log-table">
+      <thead>
+        <tr>
+          <th>Hash</th>
+          <th>Message</th>
+          <th>Author</th>
+          <th>Date</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="log-tbody">
+        <tr>
+          <td colspan="5" class="log-loading">Loading…</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+</main>
+
+<!-- ── Confirmation modal ───────────────────────────────────────────────────── -->
+<div id="modal-overlay" class="modal-overlay">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-title" id="modal-title">Confirm Rollback</div>
+    <div class="modal-body">
+      Roll back to commit <code id="confirm-hash">—</code>:<br>
+      <em id="confirm-subject">—</em>
+      <br><br>
+      The service will be stopped, the commit checked out, the service restarted, and a health
+      check will run. Auto-rollback is triggered automatically if the health check fails.
+    </div>
+    <div class="modal-actions">
+      <button id="btn-modal-cancel" class="btn btn-secondary">Cancel</button>
+      <button id="btn-modal-confirm" class="btn btn-danger">Yes, Roll Back</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/manage/manage.js"></script>
+</body>
+</html>

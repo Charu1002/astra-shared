@@ -1,0 +1,264 @@
+{% extends "base.html" %}
+
+{% block title %}NetSim Astra - Access Report{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/access-report.css') }}">
+{% endblock %}
+
+{% block content %}
+<div class="report-container">
+    <h1>Access Report</h1>
+
+    {% if error %}
+    <div class="error-banner">{{ error }}</div>
+    {% else %}
+
+    {# --- Header / Metadata --- #}
+    <section class="report-section metadata-section">
+        <div class="metadata-grid">
+            {% if metadata.ground_lat is not none and metadata.ground_lon is not none %}
+            <div class="meta-item">
+                <span class="meta-label">Ground Station</span>
+                <span class="meta-value">{{ "%.4f"|format(metadata.ground_lat) }}&deg;, {{ "%.4f"|format(metadata.ground_lon) }}&deg;</span>
+            </div>
+            {% endif %}
+            {% if metadata.const_description %}
+            <div class="meta-item">
+                <span class="meta-label">Constellation</span>
+                <span class="meta-value">{{ metadata.const_description }}</span>
+            </div>
+            {% endif %}
+            <div class="meta-item">
+                <span class="meta-label">Satellites Observed</span>
+                <span class="meta-value">{{ metadata.num_satellites }}</span>
+            </div>
+            <div class="meta-item">
+                <span class="meta-label">Analysis Duration</span>
+                <span class="meta-value" id="analysisDuration">{{ "%.1f"|format(metadata.actual_duration_s) }}s</span>
+            </div>
+            {% if metadata.min_el_deg is not none %}
+            <div class="meta-item">
+                <span class="meta-label">Min Elevation</span>
+                <span class="meta-value">{{ "%.0f"|format(metadata.min_el_deg) }}&deg;</span>
+            </div>
+            {% endif %}
+            {% if metadata.freq_ghz is not none %}
+            <div class="meta-item">
+                <span class="meta-label">Frequency</span>
+                <span class="meta-value">{{ "%.1f"|format(metadata.freq_ghz) }} GHz</span>
+            </div>
+            {% endif %}
+            <div class="meta-item">
+                <span class="meta-label">Timesteps</span>
+                <span class="meta-value">{{ metadata.num_timesteps }}</span>
+            </div>
+            {% if not metadata.config_available %}
+            <div class="meta-note">Configuration details not available (config.json / LastRunConfig.json not found)</div>
+            {% endif %}
+        </div>
+    </section>
+
+    {# --- KPI Highlight Cards --- #}
+    <section class="kpi-row">
+        <div class="kpi-card kpi-card--cyan">
+            <span class="kpi-label">Coverage</span>
+            <span class="kpi-value" id="kpiCoverage">{{ "%.1f"|format(summary.coverage_pct) }}%</span>
+            <span class="kpi-subtitle">of analysis period</span>
+        </div>
+        <div class="kpi-card kpi-card--violet">
+            <span class="kpi-label">Total Accesses</span>
+            <span class="kpi-value">{{ summary.total_accesses }}</span>
+            <span class="kpi-subtitle">visibility windows</span>
+        </div>
+        <div class="kpi-card kpi-card--amber">
+            <span class="kpi-label">Max Simultaneous</span>
+            <span class="kpi-value">{{ summary.max_simultaneous }}</span>
+            <span class="kpi-subtitle">satellites</span>
+        </div>
+        <div class="kpi-card kpi-card--emerald">
+            <span class="kpi-label">Mean Response Time</span>
+            <span class="kpi-value" id="kpiMeanResp">{{ "%.2f"|format(summary.mean_response_time_s) }}s</span>
+            <span class="kpi-subtitle">average wait</span>
+        </div>
+    </section>
+
+    {# --- Summary Statistics (Grouped Panels) --- #}
+    <section class="report-section accent-section">
+        <h2>Summary Statistics</h2>
+
+        <div class="metric-panels">
+            <div class="metric-panel metric-panel--cyan">
+                <div class="metric-panel-header">Access Duration</div>
+                <div class="metric-trio">
+                    <div class="metric-item">
+                        <span class="metric-item-label">Min</span>
+                        <span class="metric-item-value" id="accessMin" title="Access Duration">{{ "%.1f"|format(summary.access_duration_min_s) }}s</span>
+                    </div>
+                    <div class="metric-item">
+                        <span class="metric-item-label">Mean</span>
+                        <span class="metric-item-value" id="accessMean" title="Access Duration">{{ "%.1f"|format(summary.access_duration_mean_s) }}s</span>
+                    </div>
+                    <div class="metric-item">
+                        <span class="metric-item-label">Max</span>
+                        <span class="metric-item-value" id="accessMax" title="Access Duration">{{ "%.1f"|format(summary.access_duration_max_s) }}s</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="metric-panel metric-panel--coral">
+                <div class="metric-panel-header">Gap Statistics</div>
+                <div class="metric-trio">
+                    <div class="metric-item">
+                        <span class="metric-item-label">Count</span>
+                        <span class="metric-item-value" title="Number of Gaps">{{ summary.num_gaps }}</span>
+                    </div>
+                    {% if summary.num_gaps > 0 %}
+                    <div class="metric-item">
+                        <span class="metric-item-label">Min</span>
+                        <span class="metric-item-value" id="gapMin" title="Revisit Time">{{ "%.1f"|format(summary.gap_duration_min_s) }}s</span>
+                    </div>
+                    <div class="metric-item">
+                        <span class="metric-item-label">Mean</span>
+                        <span class="metric-item-value" id="gapMean" title="Revisit Time">{{ "%.1f"|format(summary.gap_duration_mean_s) }}s</span>
+                    </div>
+                    <div class="metric-item">
+                        <span class="metric-item-label">Max</span>
+                        <span class="metric-item-value" id="gapMax" title="Revisit Time">{{ "%.1f"|format(summary.gap_duration_max_s) }}s</span>
+                    </div>
+                    {% else %}
+                    <div class="metric-item" style="grid-column: span 2;">
+                        <span class="metric-item-label">Status</span>
+                        <span class="metric-item-value" style="color: #66bb6a;">No gaps</span>
+                    </div>
+                    {% endif %}
+                </div>
+            </div>
+
+            <div class="metric-panel metric-panel--violet">
+                <div class="metric-panel-header">Response Times</div>
+                <div class="metric-trio">
+                    <div class="metric-item">
+                        <span class="metric-item-label" title="Time Average Gap">Time Avg Gap</span>
+                        <span class="metric-item-value" id="tagap">{{ "%.2f"|format(summary.time_avg_gap_s) }}s</span>
+                    </div>
+                    <div class="metric-item">
+                        <span class="metric-item-label" title="Response Time (Average)">Mean Response</span>
+                        <span class="metric-item-value" id="meanResp">{{ "%.2f"|format(summary.mean_response_time_s) }}s</span>
+                    </div>
+                    <div class="metric-item">
+                        <span class="metric-item-label" title="Response Time (Maximum)">Max Response</span>
+                        <span class="metric-item-value" id="maxResp">{{ "%.1f"|format(summary.max_response_time_s) }}s</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    {# --- Visibility Timeline --- #}
+    <section class="report-section accent-section">
+        <h2>Visibility Timeline</h2>
+        <div id="ganttChart" class="chart-container"></div>
+        <div id="countChart" class="chart-container count-chart-container"></div>
+    </section>
+
+    {# --- Access Intervals Table (Collapsible) --- #}
+    <section class="report-section accent-section-violet collapsible-section collapsed" id="accessSection">
+        <div class="collapsible-header" role="button" tabindex="0">
+            <h2>
+                <span class="chevron"></span>
+                Access Intervals
+                {% if accesses %}
+                <span class="row-count-badge">({{ accesses|length }} intervals)</span>
+                {% endif %}
+            </h2>
+            {% if accesses %}
+            <a href="?download=access_csv" class="download-btn-icon" title="Download CSV" onclick="event.stopPropagation();">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 1v9m0 0L5 7m3 3 3-3M2 12v1a2 2 0 002 2h8a2 2 0 002-2v-1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </a>
+            {% endif %}
+        </div>
+        <div class="collapsible-body">
+            {% if accesses %}
+            {% if summary.num_gaps == 0 %}
+            <p class="section-note">No gaps &mdash; continuous coverage throughout the analysis period.</p>
+            {% endif %}
+            <div class="table-scroll">
+                <table class="data-table" id="accessTable">
+                    <thead>
+                        <tr>
+                            <th>#</th>
+                            <th>Satellite</th>
+                            <th>Start</th>
+                            <th>End</th>
+                            <th>Duration</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {# Rendered by JS from embedded data #}
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+            <p class="section-note">No satellite access during the analysis period.</p>
+            {% endif %}
+        </div>
+    </section>
+
+    {# --- Gap Intervals Table (Collapsible) --- #}
+    <section class="report-section accent-section-coral collapsible-section collapsed" id="gapSection">
+        <div class="collapsible-header" role="button" tabindex="0">
+            <h2>
+                <span class="chevron"></span>
+                Gap Intervals (System-Level)
+                {% if gaps %}
+                <span class="row-count-badge">({{ gaps|length }} intervals)</span>
+                {% endif %}
+            </h2>
+            {% if gaps %}
+            <a href="?download=gap_csv" class="download-btn-icon" title="Download CSV" onclick="event.stopPropagation();">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 1v9m0 0L5 7m3 3 3-3M2 12v1a2 2 0 002 2h8a2 2 0 002-2v-1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </a>
+            {% endif %}
+        </div>
+        <div class="collapsible-body">
+            {% if gaps %}
+            <div class="table-scroll">
+                <table class="data-table" id="gapTable">
+                    <thead>
+                        <tr>
+                            <th>#</th>
+                            <th>Start</th>
+                            <th>End</th>
+                            <th>Duration</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {# Rendered by JS from embedded data #}
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+            <p class="section-note">No gaps &mdash; continuous coverage throughout the analysis period.</p>
+            {% endif %}
+        </div>
+    </section>
+
+    {% endif %}{# end if not error #}
+</div>
+
+{% if not error %}
+<div id="report-data"
+     data-timeline='{{ timeline|tojson }}'
+     data-accesses='{{ accesses|tojson }}'
+     data-gaps='{{ gaps|tojson }}'
+     data-summary='{{ summary|tojson }}'
+     style="display:none;"></div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if not error %}
+<script src="{{ url_for('static', filename='js/access-report.js') }}"></script>
+{% endif %}
+{% endblock %}

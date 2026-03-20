@@ -1,0 +1,313 @@
+"""CLI configuration: loading, validation, parameter extraction."""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from config_radio import VALID_CLUTTER_CLASS_IDS
+from param_parsing import parse_rf_params
+from worldcover import get_geojson_bounding_box, load_country_boundary
+
+BOUNDARIES_DIR = Path(__file__).parent / "data" / "boundaries"
+
+REQUIRED_SECTIONS = ("constellation", "rf", "analysis")
+
+
+def load_config(path: str | Path, overrides: list[str] | None = None) -> dict:
+    """Load JSON config and apply --set key=value overrides via dotted paths.
+
+    Args:
+        path: Path to JSON config file.
+        overrides: List of "dotted.key=value" strings.
+
+    Returns:
+        Parsed config dict.
+    """
+    with open(path, encoding="utf-8") as f:
+        config = json.load(f)
+
+    for ov in overrides or []:
+        if "=" not in ov:
+            raise ValueError(f"Invalid override (missing '='): {ov}")
+        key, value = ov.split("=", 1)
+        _set_dotted(config, key.strip(), _auto_cast(value.strip()))
+
+    return config
+
+
+def normalize_config(config: dict) -> dict:
+    """Normalize GUI auto-save config to CLI canonical format (in-place).
+
+    Handles format differences between GUI auto-save and CLI-expected config:
+    - Copies multibeam params from constellation.geo → analysis.coverage
+    - Converts GEO source "live" to "celestrak"
+
+    Idempotent — safe to call on configs already in CLI format.
+
+    Args:
+        config: Config dict to normalize (modified in-place).
+
+    Returns:
+        The same config dict (for chaining).
+    """
+    geo = config.get("constellation", {}).get("geo", {})
+
+    # Gap 1: Copy multibeam params from constellation.geo → analysis.coverage
+    cov = config.get("analysis", {}).get("coverage")
+    if cov is None and config.get("analysis", {}).get("mode") == "coverage":
+        config.setdefault("analysis", {})["coverage"] = {}
+        cov = config["analysis"]["coverage"]
+    if cov is not None and geo.get("multibeam_enabled") and not cov.get("multibeam_enabled"):
+        for key in ("multibeam_enabled", "multibeam_bandwidth_mhz", "freq_reuse_factor", "beams", "cinr_floor_db"):
+            if key in geo and key not in cov:
+                cov[key] = geo[key]
+
+    # Gap 2: GEO source "live" → "celestrak"
+    if geo.get("source") == "live":
+        geo["source"] = "celestrak"
+
+    return config
+
+
+def _set_dotted(obj: dict, dotted_key: str, value: Any) -> None:
+    """Set a value in a nested dict via a dotted path like 'rf.freq_hz'."""
+    parts = dotted_key.split(".")
+    for part in parts[:-1]:
+        if part not in obj or not isinstance(obj[part], dict):
+            obj[part] = {}
+        obj = obj[part]
+    obj[parts[-1]] = value
+
+
+def _auto_cast(value: str) -> Any:
+    """Cast string value to appropriate Python type."""
+    if value.lower() == "true":
+        return True
+    if value.lower() == "false":
+        return False
+    try:
+        return int(value)
+    except ValueError:
+        pass
+    try:
+        return float(value)
+    except ValueError:
+        pass
+    return value
+
+
+def validate_config(config: dict) -> list[str]:
+    """Check required fields, return list of error messages (empty = valid).
+
+    Args:
+        config: Loaded config dict.
+
+    Returns:
+        List of error strings; empty if valid.
+    """
+    errors: list[str] = []
+
+    for section in REQUIRED_SECTIONS:
+        if section not in config:
+            errors.append(f"Missing required section: '{section}'")
+
+    if "constellation" in config:
+        c = config["constellation"]
+        mode = c.get("mode")
+        if mode not in ("synthetic", "live", "fixed", "geo"):
+            errors.append(f"constellation.mode must be one of: synthetic, live, fixed, geo (got '{mode}')")
+        if mode == "synthetic" and "synthetic" not in c:
+            errors.append("constellation.mode is 'synthetic' but no 'synthetic' section")
+        if mode == "live" and "live" not in c:
+            errors.append("constellation.mode is 'live' but no 'live' section")
+        if mode == "fixed" and "fixed" not in c:
+            errors.append("constellation.mode is 'fixed' but no 'fixed' section")
+        if mode == "geo" and "geo" not in c:
+            errors.append("constellation.mode is 'geo' but no 'geo' section")
+
+    if "analysis" in config:
+        a = config["analysis"]
+        amode = a.get("mode")
+        if amode not in ("point", "coverage", "footprint"):
+            errors.append(f"analysis.mode must be one of: point, coverage, footprint (got '{amode}')")
+        if amode == "point" and "point" not in a:
+            errors.append("analysis.mode is 'point' but no 'point' section")
+        if amode == "coverage" and "coverage" not in a:
+            errors.append("analysis.mode is 'coverage' but no 'coverage' section")
+        if amode == "footprint" and "footprint" not in a:
+            errors.append("analysis.mode is 'footprint' but no 'footprint' section")
+
+        # Multibeam CINR validation (sub-mode of coverage)
+        if amode == "coverage" and a.get("coverage", {}).get("multibeam_enabled"):
+            cov = a["coverage"]
+            if config.get("constellation", {}).get("mode") != "geo":
+                errors.append(
+                    "Multibeam CINR requires constellation.mode = 'geo' "
+                    f"(got '{config.get('constellation', {}).get('mode')}')"
+                )
+            beams = cov.get("beams")
+            if not beams or not isinstance(beams, list) or len(beams) == 0:
+                errors.append("Multibeam CINR requires a non-empty 'beams' list")
+            else:
+                for i, beam in enumerate(beams):
+                    missing = [k for k in ("target_lat", "target_lon", "freq_group") if k not in beam]
+                    if missing:
+                        errors.append(f"Beam {i}: missing required fields: {', '.join(missing)}")
+            fr = cov.get("freq_reuse_factor", 3)
+            if not isinstance(fr, int) or fr < 1 or fr > 4:
+                errors.append(f"freq_reuse_factor must be int 1-4 (got {fr!r})")
+            bw = cov.get("multibeam_bandwidth_mhz", 500)
+            if not isinstance(bw, (int, float)) or bw <= 0:
+                errors.append(f"multibeam_bandwidth_mhz must be > 0 (got {bw!r})")
+            cinr_floor = cov.get("cinr_floor_db", -5)
+            if not isinstance(cinr_floor, (int, float)) or cinr_floor > 0 or cinr_floor < -60:
+                errors.append(f"cinr_floor_db must be between -60 and 0 (got {cinr_floor!r})")
+
+    # Custom clutter loss values validation
+    rf = config.get("rf", {})
+    clutter_vals = rf.get("clutter_values")
+    if clutter_vals is not None:
+        if not isinstance(clutter_vals, dict):
+            errors.append(f"rf.clutter_values must be a dict (got {type(clutter_vals).__name__})")
+        elif len(clutter_vals) > 15:
+            errors.append(f"rf.clutter_values has too many entries ({len(clutter_vals)}), max 15")
+        else:
+            for k, v in clutter_vals.items():
+                try:
+                    class_id = int(k)
+                except (TypeError, ValueError):
+                    errors.append(f"rf.clutter_values key '{k}' is not a valid integer")
+                    continue
+                if class_id not in VALID_CLUTTER_CLASS_IDS:
+                    errors.append(f"rf.clutter_values key {class_id} is not a valid WorldCover class ID")
+                if not isinstance(v, (int, float)):
+                    errors.append(f"rf.clutter_values[{k}] must be a number (got {type(v).__name__})")
+                elif not math.isfinite(v):
+                    errors.append(f"rf.clutter_values[{k}] must be finite (got {v})")
+                elif v < 0 or v > 30:
+                    errors.append(f"rf.clutter_values[{k}] must be 0-30 dB (got {v})")
+
+    clutter_fb = rf.get("clutter_fallback")
+    if clutter_fb is not None:
+        if not isinstance(clutter_fb, (int, float)):
+            errors.append(f"rf.clutter_fallback must be a number (got {type(clutter_fb).__name__})")
+        elif not math.isfinite(clutter_fb):
+            errors.append(f"rf.clutter_fallback must be finite (got {clutter_fb})")
+        elif clutter_fb < 0 or clutter_fb > 30:
+            errors.append(f"rf.clutter_fallback must be 0-30 dB (got {clutter_fb})")
+
+    return errors
+
+
+def extract_rf_params(config: dict) -> dict:
+    """Extract canonical RF parameters from config via parse_rf_params.
+
+    Args:
+        config: Full config dict (must contain 'rf' section).
+
+    Returns:
+        Canonical RF params dict from parse_rf_params().
+    """
+    return parse_rf_params(config.get("rf", {}))
+
+
+def extract_constellation_params(config: dict) -> tuple[str, dict]:
+    """Extract constellation mode and its mode-specific config section.
+
+    Args:
+        config: Full config dict.
+
+    Returns:
+        Tuple of (mode_str, mode_specific_dict).
+    """
+    c = config["constellation"]
+    mode = c["mode"]
+    return mode, c.get(mode, {})
+
+
+def extract_analysis_params(config: dict) -> tuple[str, dict]:
+    """Extract analysis mode and its mode-specific config section.
+
+    Args:
+        config: Full config dict.
+
+    Returns:
+        Tuple of (analysis_mode_str, analysis_specific_dict).
+    """
+    a = config["analysis"]
+    mode = a["mode"]
+    return mode, a.get(mode, {})
+
+
+def resolve_bbox(
+    analysis_params: dict,
+    progress_cb: Any = None,
+) -> tuple[float, float, float, float] | None:
+    """Resolve country/state preset to a bounding box.
+
+    Checks analysis_params for 'country_preset' and optionally 'state_preset',
+    loads the corresponding GeoJSON boundary, and returns (min_lon, min_lat,
+    max_lon, max_lat) or None if no country preset is configured.
+
+    Args:
+        analysis_params: The analysis-mode-specific dict (e.g. config["analysis"]["coverage"]).
+        progress_cb: Optional progress callback.
+
+    Returns:
+        Bounding box tuple or None.
+    """
+    country = analysis_params.get("country_preset", "")
+    if not country or country == "none":
+        return None
+
+    state = analysis_params.get("state_preset")
+    if state and state.lower() in ("none", ""):
+        state = None
+
+    boundary = load_country_boundary(country, BOUNDARIES_DIR, progress_callback=progress_cb, state_code=state)
+    if boundary is None:
+        return None
+
+    bbox = get_geojson_bounding_box(boundary)
+    if not bbox:
+        return None
+
+    min_lon, min_lat, max_lon, max_lat = bbox
+    padding_lat = (max_lat - min_lat) * 0.05
+    padding_lon = (max_lon - min_lon) * 0.05
+
+    return (
+        min_lon - padding_lon,
+        min_lat - padding_lat,
+        max_lon + padding_lon,
+        max_lat + padding_lat,
+    )
+
+
+def resolve_epoch(config: dict) -> datetime:
+    """Parse constellation epoch from config, falling back to now(UTC).
+
+    Looks in the active constellation mode section for an 'epoch' field
+    (ISO 8601 string). Falls back to current UTC time.
+
+    Args:
+        config: Full config dict.
+
+    Returns:
+        datetime with UTC timezone.
+    """
+    mode, params = extract_constellation_params(config)
+    epoch_str = params.get("epoch", "")
+    if epoch_str:
+        try:
+            dt = datetime.fromisoformat(epoch_str)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt
+        except (ValueError, TypeError):
+            pass
+    return datetime.now(timezone.utc)

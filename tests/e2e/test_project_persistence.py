@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""
+E2E tests for project save/load persistence.
+
+Tests that projects are actually saved to disk and can be loaded back
+with all form values preserved.
+"""
+import json
+from pathlib import Path
+
+import pytest
+from playwright.sync_api import Page, expect
+
+
+def wait_for_save_complete(page: Page, timeout: int = 30000):
+    """Wait for async save operation to complete.
+
+    The save operation now uses a background thread. Wait for the success
+    message to appear indicating save completion.
+
+    Note: Timeout is 30s by default to accommodate large replay files.
+    """
+    # Wait for "Saved" message to appear (class becomes "success")
+    page.wait_for_selector("#projectMessage.success", timeout=timeout)
+
+
+@pytest.mark.e2e
+class TestProjectPersistence:
+    """Test actual project save/load functionality."""
+
+    def test_save_project_creates_file(
+        self, page: Page, base_url: str, project_root: Path, project_cleanup
+    ):
+        """Save a project and verify JSON file is created on disk."""
+        page.goto(base_url)
+
+        # Navigate to constellation tab first
+        page.click("button[data-tab='constellation']")
+
+        # Fill in some distinctive values
+        page.fill("input[name='num_planes']", "7")
+        page.fill("input[name='sats_per_plane']", "11")
+        page.fill("input[name='altitude_km']", "1200")
+
+        # Open save dialog
+        page.click("#saveProjectBtn")
+        page.wait_for_selector("#saveInputWrapper.show", timeout=3000)
+
+        # Enter project name and save
+        page.fill("#projectNameInput", "test_persistence_basic")
+        page.click("#saveConfirmBtn")
+
+        # Wait for save to complete (async operation)
+        wait_for_save_complete(page)
+
+        # Verify folder and config file exist on disk
+        project_folder = project_root / "projects" / "test_persistence_basic"
+        project_file = project_folder / "config.json"
+        assert project_folder.is_dir(), f"Project folder not created: {project_folder}"
+        assert project_file.exists(), f"Config file not created: {project_file}"
+
+        # Verify content (nested structure)
+        with open(project_file) as f:
+            data = json.load(f)
+
+        # Data is stored in nested structure: constellation.synthetic.num_planes
+        assert data["constellation"]["synthetic"]["num_planes"] == 7
+        assert data["constellation"]["synthetic"]["sats_per_plane"] == 11
+        assert data["constellation"]["synthetic"]["altitude_km"] == 1200
+
+    def test_load_project_restores_values(
+        self, page: Page, base_url: str, project_root: Path, project_cleanup
+    ):
+        """Save a project, reload page, load project, verify values restored."""
+        # First save a project
+        page.goto(base_url)
+
+        # Navigate to constellation tab first
+        page.click("button[data-tab='constellation']")
+
+        page.fill("input[name='num_planes']", "5")
+        page.fill("input[name='sats_per_plane']", "8")
+        page.fill("input[name='altitude_km']", "800")
+        page.fill("input[name='inclination_deg']", "53")
+
+        # Save
+        page.click("#saveProjectBtn")
+        page.wait_for_selector("#saveInputWrapper.show", timeout=3000)
+        page.fill("#projectNameInput", "test_load_restore")
+        page.click("#saveConfirmBtn")
+        wait_for_save_complete(page)
+
+        # Reload page (clear form)
+        page.reload()
+        page.wait_for_load_state("networkidle")
+
+        # Load the project
+        page.click("#loadProjectBtn")
+        page.wait_for_selector("#projectDropdown.show", timeout=3000)
+
+        # Select the project from dropdown (use text content selector)
+        page.locator("#projectDropdown").get_by_text("test_load_restore").click()
+
+        # Wait for load to complete (message shows "Loaded: <name>")
+        page.wait_for_selector("#projectMessage.success", timeout=10000)
+
+        # Navigate to constellation tab to verify values
+        page.click("button[data-tab='constellation']")
+
+        # Verify values are restored
+        expect(page.locator("input[name='num_planes']")).to_have_value("5")
+        expect(page.locator("input[name='sats_per_plane']")).to_have_value("8")
+        expect(page.locator("input[name='altitude_km']")).to_have_value("800")
+        expect(page.locator("input[name='inclination_deg']")).to_have_value("53")
+
+    def test_duplicate_project_shows_overwrite(
+        self, page: Page, base_url: str, project_cleanup
+    ):
+        """Try to save with same name, verify overwrite prompt appears."""
+        page.goto(base_url)
+
+        # Save first project
+        page.click("#saveProjectBtn")
+        page.wait_for_selector("#saveInputWrapper.show", timeout=3000)
+        page.fill("#projectNameInput", "test_duplicate")
+        page.click("#saveConfirmBtn")
+        wait_for_save_complete(page)
+
+        # Try to save again with same name
+        page.click("#saveProjectBtn")
+        page.wait_for_selector("#saveInputWrapper.show", timeout=3000)
+        page.fill("#projectNameInput", "test_duplicate")
+        page.click("#saveConfirmBtn")
+
+        # Should show overwrite confirmation or error - wait for message to appear
+        page.wait_for_selector("#projectMessage.show", timeout=5000)
+        message = page.locator("#projectMessage")
+        # Either shows "already exists" message or overwrite option
+        expect(message).to_be_visible()
+
+    def test_project_list_shows_saved_projects(
+        self, page: Page, base_url: str, project_cleanup
+    ):
+        """Save 2 projects, verify both appear in load dropdown."""
+        page.goto(base_url)
+
+        # Save first project
+        page.click("#saveProjectBtn")
+        page.wait_for_selector("#saveInputWrapper.show", timeout=3000)
+        page.fill("#projectNameInput", "test_list_alpha")
+        page.click("#saveConfirmBtn")
+        wait_for_save_complete(page)
+
+        # Navigate to constellation tab to modify value
+        page.click("button[data-tab='constellation']")
+
+        # Save second project
+        page.fill("input[name='altitude_km']", "999")
+        page.click("#saveProjectBtn")
+        page.wait_for_selector("#saveInputWrapper.show", timeout=3000)
+        page.fill("#projectNameInput", "test_list_beta")
+        page.click("#saveConfirmBtn")
+        wait_for_save_complete(page)
+
+        # Open load dropdown
+        page.click("#loadProjectBtn")
+        page.wait_for_selector("#projectDropdown.show", timeout=3000)
+
+        # Verify both projects appear (use data-name attribute for precise match)
+        dropdown = page.locator("#projectDropdown")
+        expect(dropdown.locator(".project-dropdown-item[data-name='test_list_alpha']")).to_be_visible()
+        expect(dropdown.locator(".project-dropdown-item[data-name='test_list_beta']")).to_be_visible()
+
+    def test_save_coverage_project(
+        self, page: Page, base_url: str, project_root: Path, project_cleanup
+    ):
+        """Save coverage mode project, load it, verify coverage fields preserved."""
+        page.goto(base_url)
+
+        # Switch to coverage mode
+        page.click("button[data-tab='analysis']")
+        page.click("label.mode-option:has-text('Coverage Prediction')")
+
+        # Select Japan and configure
+        page.select_option("select[name='country_preset']", "japan")
+        page.wait_for_timeout(500)
+        page.fill("input[name='grid_granularity_km']", "75")
+
+        # Save project
+        page.click("#saveProjectBtn")
+        page.wait_for_selector("#saveInputWrapper.show", timeout=3000)
+        page.fill("#projectNameInput", "test_coverage_mode")
+        page.click("#saveConfirmBtn")
+        wait_for_save_complete(page)
+
+        # Verify folder and config file exist
+        project_folder = project_root / "projects" / "test_coverage_mode"
+        project_file = project_folder / "config.json"
+        assert project_folder.is_dir()
+        assert project_file.exists()
+
+        with open(project_file) as f:
+            data = json.load(f)
+
+        # Data is stored in nested structure
+        assert data["analysis"]["mode"] == "coverage"
+        assert data["analysis"]["coverage"]["country_preset"] == "japan"
+        assert data["analysis"]["coverage"]["granularity_km"] == 75
+
+    def test_save_live_mode_project(
+        self, page: Page, base_url: str, project_root: Path, project_cleanup
+    ):
+        """Save live mode project, verify live constellation settings preserved."""
+        page.goto(base_url)
+
+        # Navigate to constellation tab first
+        page.click("button[data-tab='constellation']")
+
+        # Switch to live mode
+        page.click("label.mode-option:has-text('Use Live Satellites')")
+        expect(page.locator("input[name='const_mode'][value='live']")).to_be_checked()
+
+        # Configure live constellation
+        page.select_option("select[name='live_constellation']", "53")  # OneWeb
+        page.select_option("select[name='tle_source']", "celestrak")
+        page.fill("input[name='max_sats']", "25")
+
+        # Save project
+        page.click("#saveProjectBtn")
+        page.wait_for_selector("#saveInputWrapper.show", timeout=3000)
+        page.fill("#projectNameInput", "test_live_mode")
+        page.click("#saveConfirmBtn")
+        wait_for_save_complete(page)
+
+        # Verify folder and config file exist
+        project_folder = project_root / "projects" / "test_live_mode"
+        project_file = project_folder / "config.json"
+        assert project_folder.is_dir()
+        assert project_file.exists()
+
+        with open(project_file) as f:
+            data = json.load(f)
+
+        # Data is stored in nested structure
+        assert data["constellation"]["mode"] == "live"
+        assert data["constellation"]["live"]["constellation"] == 53
+        assert data["constellation"]["live"]["tle_source"] == "celestrak"
+        assert data["constellation"]["live"]["max_sats"] == 25

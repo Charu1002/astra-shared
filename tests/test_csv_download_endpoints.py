@@ -1,0 +1,119 @@
+"""Test CSV download endpoints on satellite_planner.py.
+
+Verifies that:
+- All 5 CSV endpoints return 404 when no file exists
+- All 5 CSV endpoints return 200 with Content-Disposition: attachment when the file exists
+"""
+
+import os
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+# Ensure repo root is on sys.path
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+# Mock settings before importing server modules
+sys.modules.setdefault("settings", type(sys)("settings"))
+
+CSV_ENDPOINTS = {
+    "/rf_log": "point_analysis.csv",
+    "/coverage_log": "coverage_grid.csv",
+    "/multibeam_log": "multibeam_cinr.csv",
+    "/footprint_log": "satellite_footprint.csv",
+    "/multibeam_footprint_log": "multibeam_footprint.csv",
+}
+
+
+# ---------------------------------------------------------------------------
+# Server tests
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def production_client(tmp_path):
+    """Create a Flask test client for the production server with BASE_DIR pointed at tmp_path."""
+    import satellite_planner as sp
+
+    original_base = sp.BASE_DIR
+    original_repo = sp.REPO_ROOT
+    original_project = sp.ACTIVE_PROJECT_NAME
+
+    sp.BASE_DIR = tmp_path
+    sp.REPO_ROOT = tmp_path
+    sp.ACTIVE_PROJECT_NAME = None
+    sp.APP.config["TESTING"] = True
+
+    with sp.APP.test_client() as client:
+        yield client, tmp_path
+
+    sp.BASE_DIR = original_base
+    sp.REPO_ROOT = original_repo
+    sp.ACTIVE_PROJECT_NAME = original_project
+
+
+class TestCSVEndpoints:
+    """Test all 5 CSV download endpoints on satellite_planner.py."""
+
+    @pytest.mark.parametrize("endpoint,filename", list(CSV_ENDPOINTS.items()))
+    def test_404_when_no_file(self, production_client, endpoint, filename):
+        client, tmp_path = production_client
+        resp = client.get(endpoint)
+        assert resp.status_code == 404, f"{endpoint} should 404 when {filename} missing"
+
+    @pytest.mark.parametrize("endpoint,filename", list(CSV_ENDPOINTS.items()))
+    def test_200_download_when_file_exists(self, production_client, endpoint, filename):
+        client, tmp_path = production_client
+        csv_path = tmp_path / filename
+        csv_path.write_text("col1,col2\nval1,val2\n", encoding="utf-8")
+
+        resp = client.get(endpoint)
+        assert resp.status_code == 200, f"{endpoint} should 200 when {filename} exists"
+
+        cd = resp.headers.get("Content-Disposition", "")
+        assert "attachment" in cd, f"{endpoint} should have Content-Disposition: attachment"
+        assert filename in cd, f"{endpoint} Content-Disposition should reference {filename}"
+
+    @pytest.mark.parametrize("endpoint,filename", list(CSV_ENDPOINTS.items()))
+    def test_download_content_matches(self, production_client, endpoint, filename):
+        client, tmp_path = production_client
+        content = "header1,header2\nfoo,bar\n"
+        csv_path = tmp_path / filename
+        csv_path.write_text(content, encoding="utf-8")
+
+        resp = client.get(endpoint)
+        assert resp.status_code == 200
+        actual = resp.data.decode("utf-8").replace("\r\n", "\n")
+        assert actual == content
+
+
+# ---------------------------------------------------------------------------
+# User Manual endpoint tests
+# ---------------------------------------------------------------------------
+
+class TestUserManual:
+    """Test /docs/user-manual endpoint on satellite_planner.py."""
+
+    def test_200_when_pdf_exists(self, production_client):
+        client, tmp_path = production_client
+        pdf_path = tmp_path / "User-Manual.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4 fake content")
+
+        resp = client.get("/docs/user-manual")
+        assert resp.status_code == 200
+
+    def test_404_when_pdf_missing(self, production_client):
+        client, tmp_path = production_client
+        resp = client.get("/docs/user-manual")
+        assert resp.status_code == 404
+
+    def test_serves_pdf_content_type(self, production_client):
+        client, tmp_path = production_client
+        pdf_path = tmp_path / "User-Manual.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4 fake content")
+
+        resp = client.get("/docs/user-manual")
+        assert "pdf" in resp.content_type.lower()
