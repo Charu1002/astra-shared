@@ -62,5 +62,5 @@ jobs:
           context: .
           push: true
           tags: |
-            ghcr.io/netsimalstra/astra-ui-app:${{ github.sha }}
-            ghcr.io/netsimalstra/astra-ui-app:${{ steps.tag.outputs.label }}
+            ghcr.io/netsimastra/astra-ui-app:${{ github.sha }}
+            ghcr.io/netsimastra/astra-ui-app:${{ steps.tag.outputs.label }}
