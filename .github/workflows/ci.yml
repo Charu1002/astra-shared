@@ -31,7 +31,7 @@ jobs:
         run: python -m pytest tests/ --ignore=tests/e2e --ignore=tests/integration -v
 
       - name: Run integration tests
-        run: python -m pytest tests/integration/ -v -p no:cacheprovider 2>/dev/null || echo "No integration tests yet"
+        run: python -m pytest tests/integration/ -v 2>/dev/null || echo "No integration tests yet"
 
   build:
     needs: test
@@ -39,6 +39,17 @@ jobs:
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set image tag
+        id: tag
+        run: |
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "label=latest" >> $GITHUB_OUTPUT
+          else
+            echo "label=develop" >> $GITHUB_OUTPUT
+          fi
+
+      - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
         with:
@@ -52,4 +63,4 @@ jobs:
           push: true
           tags: |
             ghcr.io/netsimalstra/astra-ui-app:${{ github.sha }}
-            ghcr.io/netsimalstra/astra-ui-app:${{ github.ref == 'refs/heads/main' && 'latest' || 'develop' }}
+            ghcr.io/netsimalstra/astra-ui-app:${{ steps.tag.outputs.label }}
