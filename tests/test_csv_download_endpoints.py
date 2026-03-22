@@ -40,10 +40,12 @@ def production_client(tmp_path):
 
     original_base = sp.BASE_DIR
     original_repo = sp.REPO_ROOT
+    original_manual_dir = sp.USER_MANUAL_DIR
     original_project = sp.ACTIVE_PROJECT_NAME
 
     sp.BASE_DIR = tmp_path
     sp.REPO_ROOT = tmp_path
+    sp.USER_MANUAL_DIR = tmp_path
     sp.ACTIVE_PROJECT_NAME = None
     sp.APP.config["TESTING"] = True
 
@@ -52,6 +54,7 @@ def production_client(tmp_path):
 
     sp.BASE_DIR = original_base
     sp.REPO_ROOT = original_repo
+    sp.USER_MANUAL_DIR = original_manual_dir
     sp.ACTIVE_PROJECT_NAME = original_project
 
 

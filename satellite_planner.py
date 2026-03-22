@@ -87,6 +87,7 @@ except ImportError:
 # Resolve paths relative to repository root
 BASE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BASE_DIR
+USER_MANUAL_DIR = REPO_ROOT.parent / "astra-docs" / "user"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -4538,7 +4539,7 @@ def clear_current():
 @APP.route("/docs/user-manual")
 def serve_user_manual():
     """Serve the User Manual PDF."""
-    return send_from_directory(str(REPO_ROOT.parent / "astra-docs" / "user"), "User-Manual.pdf")
+    return send_from_directory(str(USER_MANUAL_DIR), "User-Manual.pdf")
 
 
 @APP.route("/load_replay/<name>", methods=["POST"])
