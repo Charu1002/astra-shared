@@ -4538,7 +4538,7 @@ def clear_current():
 @APP.route("/docs/user-manual")
 def serve_user_manual():
     """Serve the User Manual PDF."""
-    return send_from_directory(str(REPO_ROOT), "User-Manual.pdf")
+    return send_from_directory(str(REPO_ROOT.parent / "astra-docs" / "user"), "User-Manual.pdf")
 
 
 @APP.route("/load_replay/<name>", methods=["POST"])

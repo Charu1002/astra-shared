@@ -11,3 +11,7 @@ output/
 ToolConfig/certs/
 *.csv
 LastRunConfig.json
+settings_private.py
+settings_template.py
+Cesium/
+config.json
