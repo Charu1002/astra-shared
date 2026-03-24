@@ -1,0 +1,418 @@
+"""
+engine_client.py  —  HTTP client for astra engine services.
+
+Provides wrapper functions that call the radio engine (port 8010) and
+constellation engine (port 8020) over HTTP.
+
+Configuration (environment variables):
+  RADIO_ENGINE_URL          Default: http://localhost:8010
+  CONSTELLATION_ENGINE_URL  Default: http://localhost:8020
+  USE_ENGINE_HTTP           Set to "1" to route compute through HTTP engines.
+                            Default: "0" (use in-process fallback).
+  ENGINE_HTTP_TIMEOUT       Per-request timeout in seconds. Default: 30.
+  ENGINE_POLL_INTERVAL      Polling interval for async jobs in seconds. Default: 0.5.
+  ENGINE_POLL_MAX_WAIT      Max total wait for async jobs in seconds. Default: 120.
+
+Usage:
+    from engine_client import radio_footprint, constellation_pass_analysis
+
+    # When USE_ENGINE_HTTP=1 and engine is reachable, uses HTTP.
+    # Otherwise falls back transparently to the in-process function.
+"""
+from __future__ import annotations
+
+import os
+import time
+import logging
+from typing import Any, Callable
+
+import requests
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+RADIO_ENGINE_URL = os.environ.get("RADIO_ENGINE_URL", "http://localhost:8010").rstrip("/")
+CONSTELLATION_ENGINE_URL = os.environ.get("CONSTELLATION_ENGINE_URL", "http://localhost:8020").rstrip("/")
+USE_ENGINE_HTTP: bool = os.environ.get("USE_ENGINE_HTTP", "0") == "1"
+ENGINE_HTTP_TIMEOUT: float = float(os.environ.get("ENGINE_HTTP_TIMEOUT", "30"))
+ENGINE_POLL_INTERVAL: float = float(os.environ.get("ENGINE_POLL_INTERVAL", "0.5"))
+ENGINE_POLL_MAX_WAIT: float = float(os.environ.get("ENGINE_POLL_MAX_WAIT", "120"))
+
+
+# ---------------------------------------------------------------------------
+# Low-level helpers
+# ---------------------------------------------------------------------------
+
+def _post_sync(base_url: str, path: str, payload: dict, timeout: float = ENGINE_HTTP_TIMEOUT) -> dict:
+    """POST JSON payload, return parsed response dict. Raises on error."""
+    url = f"{base_url}{path}"
+    r = requests.post(url, json=payload, timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+
+def _post_async(
+    base_url: str,
+    path: str,
+    payload: dict,
+    progress_cb: Callable[[int, str | None], None] | None = None,
+    timeout: float = ENGINE_HTTP_TIMEOUT,
+    poll_interval: float = ENGINE_POLL_INTERVAL,
+    max_wait: float = ENGINE_POLL_MAX_WAIT,
+) -> dict:
+    """
+    POST JSON payload to an async job endpoint (expects {"id": "uuid"} back),
+    then poll /jobs/{id}/status until COMPLETED, then fetch /jobs/{id}/result.
+    """
+    url = f"{base_url}{path}"
+    r = requests.post(url, json=payload, timeout=timeout)
+    r.raise_for_status()
+    job = r.json()
+    job_id = job.get("id") or job.get("job_id")
+    if not job_id:
+        # Endpoint returned result directly (sync endpoint)
+        return job
+
+    deadline = time.monotonic() + max_wait
+    while time.monotonic() < deadline:
+        time.sleep(poll_interval)
+        sr = requests.get(f"{base_url}/jobs/{job_id}/status", timeout=timeout)
+        sr.raise_for_status()
+        status = sr.json()
+
+        if progress_cb:
+            pct = status.get("progress_percent", 0)
+            stage = status.get("stage")
+            try:
+                progress_cb(int(pct), stage)
+            except Exception:
+                pass
+
+        if status.get("result_ready") or status.get("status") == "COMPLETED":
+            rr = requests.get(f"{base_url}/jobs/{job_id}/result", timeout=timeout)
+            rr.raise_for_status()
+            return rr.json()
+        if status.get("status") == "FAILED":
+            raise RuntimeError(f"Engine job {job_id} failed: {status.get('error', 'unknown')}")
+
+    raise TimeoutError(f"Engine job {job_id} did not complete within {max_wait}s")
+
+
+def _health_check(base_url: str, timeout: float = 3.0) -> bool:
+    """Return True if the engine's /health endpoint responds OK."""
+    try:
+        r = requests.get(f"{base_url}/health", timeout=timeout)
+        return r.ok and r.json().get("status") == "ok"
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Public health checks
+# ---------------------------------------------------------------------------
+
+def is_radio_available() -> bool:
+    """Return True if the radio engine is reachable."""
+    return _health_check(RADIO_ENGINE_URL)
+
+
+def is_constellation_available() -> bool:
+    """Return True if the constellation engine is reachable."""
+    return _health_check(CONSTELLATION_ENGINE_URL)
+
+
+# ---------------------------------------------------------------------------
+# RF payload builder (matches what satellite_planner.py assembles)
+# ---------------------------------------------------------------------------
+
+def _rf_to_payload(rf_params: dict) -> dict:
+    """
+    Convert an internal rf_params dict (from parse_rf_params) into a flat
+    payload dict that the radio engine endpoints accept.
+    """
+    return {
+        "eirp_dbw":            rf_params.get("eirp_dbw", 70.0),
+        "rx_gain_dbi":         rf_params.get("rx_gain_dbi", 0.0),
+        "frequency_ghz":       rf_params.get("freq_hz", 12e9) / 1e9,
+        "antenna_model":       rf_params.get("antenna_model", "gaussian"),
+        "beamwidth_deg":       rf_params.get("beamwidth_deg", 4.5),
+        "max_gain_dbi":        rf_params.get("max_gain_dbi", 30.0),
+        "ln_db":               rf_params.get("ln_db", -20.0),
+        "ellipticity_ratio":   rf_params.get("ellipticity_ratio", 1.0),
+        "aperture_radius_m":   rf_params.get("aperture_radius_m"),
+        "num_elements_x":      rf_params.get("num_elements_x", 8),
+        "num_elements_y":      rf_params.get("num_elements_y", 8),
+        "spacing_wl":          rf_params.get("spacing_wl", 0.5),
+        "element_exponent":    rf_params.get("element_exponent", 1.3),
+        "additional_losses_db": rf_params.get("additional_losses_db", 0.0),
+        "polarization_loss_db": rf_params.get("polarization_loss_db", 0.0),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Radio engine — footprint
+# ---------------------------------------------------------------------------
+
+def radio_footprint(
+    satellites: list[dict],
+    rf_params: dict,
+    rx_power_threshold_dbm: float,
+    timestamp_iso: str,
+    progress_cb: Callable | None = None,
+) -> list[dict] | None:
+    """
+    Call POST /jobs/footprint on the radio engine.
+
+    Returns list of footprint dicts (same shape as compute_all_footprints),
+    or None on any error (caller should fall back to in-process).
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        payload = {
+            "satellites": [
+                {
+                    "id":     s.get("id", str(i)),
+                    "name":   s.get("name", f"Sat-{i}"),
+                    "lat":    float(s.get("lat", 0.0)),
+                    "lon":    float(s.get("lon", 0.0)),
+                    "alt_km": float(s.get("alt_km", 550.0)),
+                    "vel_x":  float(s.get("vel_x", 0.0)),
+                    "vel_y":  float(s.get("vel_y", 0.0)),
+                    "vel_z":  float(s.get("vel_z", 0.0)),
+                }
+                for i, s in enumerate(satellites)
+            ],
+            "rx_power_threshold_dbm": float(rx_power_threshold_dbm),
+            "timestamp_iso": timestamp_iso,
+            "rf": _rf_to_payload(rf_params),
+        }
+        result = _post_async(
+            RADIO_ENGINE_URL,
+            "/jobs/footprint",
+            payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+        return result.get("footprints")
+    except Exception as exc:
+        logger.warning("radio_footprint HTTP call failed (%s), falling back to in-process", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Radio engine — multibeam CINR
+# ---------------------------------------------------------------------------
+
+def radio_multibeam_cinr(
+    sat_lat: float,
+    sat_lon: float,
+    sat_alt_km: float,
+    beams: list[dict],
+    rf_params: dict,
+    freq_reuse_factor: int = 3,
+    bandwidth_mhz: float = 500.0,
+    noise_temp_k: float = 290.0,
+    center_lat: float = 0.0,
+    center_lon: float = 0.0,
+    span_km: float | None = None,
+    step_km: float = 25.0,
+    bbox: tuple | None = None,
+    min_el_deg: float = 5.0,
+    additional_losses_db: float = 0.0,
+    polarization_loss_db: float = 0.0,
+    progress_callback: Callable | None = None,
+    **kwargs,
+) -> tuple[list[dict], dict] | None:
+    """
+    Call POST /jobs/multibeam-cinr on the radio engine.
+
+    Returns (grid_points, bounds) same as compute_multibeam_cinr_grid,
+    or None on any error.
+
+    NOTE: clutter_func is not transmitted over HTTP — clutter is omitted
+    when using HTTP mode.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        rf = _rf_to_payload(rf_params)
+        rf["eirp_dbw"] = float(kwargs.get("eirp_dbw", rf["eirp_dbw"]))
+        rf["rx_gain_dbi"] = float(kwargs.get("rx_gain_dbi", rf["rx_gain_dbi"]))
+        rf["frequency_ghz"] = float(kwargs.get("freq_hz", rf["frequency_ghz"] * 1e9)) / 1e9
+        rf["antenna_model"] = str(kwargs.get("antenna_model", rf["antenna_model"]))
+        rf["beamwidth_deg"] = float(kwargs.get("beamwidth_deg", rf["beamwidth_deg"]))
+
+        payload = {
+            "sat_lat":          float(sat_lat),
+            "sat_lon":          float(sat_lon),
+            "sat_alt_km":       float(sat_alt_km),
+            "beams":            beams,
+            "freq_reuse_factor": int(freq_reuse_factor),
+            "bandwidth_mhz":    float(bandwidth_mhz),
+            "noise_temp_k":     float(noise_temp_k),
+            "center_lat":       float(center_lat),
+            "center_lon":       float(center_lon),
+            "span_km":          float(span_km) if span_km is not None else None,
+            "step_km":          float(step_km),
+            "rf":               rf,
+        }
+        if bbox is not None:
+            payload["bbox"] = list(bbox)
+
+        result = _post_async(
+            RADIO_ENGINE_URL,
+            "/jobs/multibeam-cinr",
+            payload,
+            progress_cb=_make_progress_adapter(progress_callback),
+        )
+        points = result.get("points", [])
+        bounds = result.get("bounds", {})
+        return points, bounds
+    except Exception as exc:
+        logger.warning("radio_multibeam_cinr HTTP call failed (%s), falling back to in-process", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Radio engine — point analysis (sync)
+# ---------------------------------------------------------------------------
+
+def radio_point_analysis(payload: dict) -> dict | None:
+    """
+    Call POST /jobs/point-analysis on the radio engine.
+    Returns result dict or None on error.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        return _post_sync(RADIO_ENGINE_URL, "/jobs/point-analysis", payload)
+    except Exception as exc:
+        logger.warning("radio_point_analysis HTTP call failed (%s), falling back to in-process", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Radio engine — coverage grid (async)
+# ---------------------------------------------------------------------------
+
+def radio_coverage(
+    satellites: list[dict],
+    rf_params: dict,
+    center_lat: float = 0.0,
+    center_lon: float = 0.0,
+    span_km: float = 500.0,
+    step_km: float = 50.0,
+    progress_cb: Callable | None = None,
+    **kwargs,
+) -> tuple[list[dict], dict] | None:
+    """
+    Call POST /jobs/coverage on the radio engine.
+    Returns (points, {bounds}) or None on error.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        payload = {
+            "center_lat": float(center_lat),
+            "center_lon": float(center_lon),
+            "span_km":    float(span_km),
+            "step_km":    float(step_km),
+            "satellites": satellites,
+            "rf":         _rf_to_payload(rf_params),
+        }
+        result = _post_async(
+            RADIO_ENGINE_URL, "/jobs/coverage", payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+        points = result.get("points", [])
+        bounds = {k: result.get(k) for k in
+                  ("bounds_lat_min", "bounds_lat_max", "bounds_lon_min", "bounds_lon_max")}
+        return points, bounds
+    except Exception as exc:
+        logger.warning("radio_coverage HTTP call failed (%s), falling back to in-process", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Constellation engine — pass analysis (sync)
+# ---------------------------------------------------------------------------
+
+def constellation_pass_analysis(payload: dict) -> dict | None:
+    """
+    Call POST /jobs/pass-analysis on the constellation engine.
+    Returns result dict or None on error.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        return _post_sync(CONSTELLATION_ENGINE_URL, "/jobs/pass-analysis", payload)
+    except Exception as exc:
+        logger.warning("constellation_pass_analysis HTTP call failed (%s), falling back to in-process", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Constellation engine — access report (async)
+# ---------------------------------------------------------------------------
+
+def constellation_access_report(payload: dict, progress_cb: Callable | None = None) -> dict | None:
+    """
+    Call POST /jobs/access-report on the constellation engine.
+    Returns result dict or None on error.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        return _post_async(
+            CONSTELLATION_ENGINE_URL, "/jobs/access-report", payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+    except Exception as exc:
+        logger.warning("constellation_access_report HTTP call failed (%s), falling back to in-process", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Constellation engine — coverage windows (async)
+# ---------------------------------------------------------------------------
+
+def constellation_coverage_windows(payload: dict, progress_cb: Callable | None = None) -> dict | None:
+    """
+    Call POST /jobs/coverage-windows on the constellation engine.
+    Returns result dict or None on error.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        return _post_async(
+            CONSTELLATION_ENGINE_URL, "/jobs/coverage-windows", payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+    except Exception as exc:
+        logger.warning("constellation_coverage_windows HTTP call failed (%s), falling back to in-process", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Internal utility
+# ---------------------------------------------------------------------------
+
+def _make_progress_adapter(cb: Callable | None):
+    """
+    Wrap a satellite_planner.py-style progress callback (takes msg: str)
+    into the (pct: int, stage: str | None) signature expected by _post_async.
+    """
+    if cb is None:
+        return None
+    def _adapted(pct: int, stage: str | None):
+        try:
+            if stage:
+                cb(stage)
+            else:
+                cb(f"Progress: {pct}%")
+        except Exception:
+            pass
+    return _adapted

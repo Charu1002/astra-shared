@@ -216,6 +216,13 @@ except ImportError:
     HAS_FOOTPRINT = False
     print("Note: footprint_computation module not found. Footprint mode disabled.")
 
+# HTTP engine client (Phase 14 migration)
+from engine_client import (
+    radio_footprint as _radio_footprint_http,
+    radio_multibeam_cinr as _radio_multibeam_cinr_http,
+    USE_ENGINE_HTTP,
+)
+
 # =============================================================================
 # Flask App Setup
 # =============================================================================
@@ -2754,11 +2761,12 @@ def globe():
                 _mb_clutter = None
 
             PROGRESS.add_message(f"Computing multibeam CINR grid ({len(multibeam_beams)} beams)...")
-            grid, bounds = _compute_cinr(
+            _http_cinr = _radio_multibeam_cinr_http(
                 sat_lat=sat["lat"],
                 sat_lon=sat["lon"],
                 sat_alt_km=sat["alt_km"],
                 beams=multibeam_beams,
+                rf_params={},
                 freq_reuse_factor=freq_reuse_factor,
                 bandwidth_mhz=multibeam_bandwidth_mhz,
                 center_lat=center_lat,
@@ -2772,7 +2780,6 @@ def globe():
                 freq_hz=frequency_hz,
                 antenna_model=antenna_model,
                 min_el_deg=min_el_deg,
-                clutter_func=_mb_clutter,
                 max_gain_dbi=max_gain_dbi,
                 ln_db=ln_db,
                 ellipticity_ratio=ellipticity_ratio,
@@ -2784,6 +2791,39 @@ def globe():
                 additional_losses_db=additional_losses_db,
                 polarization_loss_db=polarization_loss_db,
             )
+            if _http_cinr is not None:
+                grid, bounds = _http_cinr
+            else:
+                grid, bounds = _compute_cinr(
+                    sat_lat=sat["lat"],
+                    sat_lon=sat["lon"],
+                    sat_alt_km=sat["alt_km"],
+                    beams=multibeam_beams,
+                    freq_reuse_factor=freq_reuse_factor,
+                    bandwidth_mhz=multibeam_bandwidth_mhz,
+                    center_lat=center_lat,
+                    center_lon=center_lon,
+                    span_km=span_km if not coverage_bbox else None,
+                    step_km=step_km,
+                    bbox=coverage_bbox,
+                    eirp_dbw=eirp_dbw,
+                    rx_gain_dbi=rx_gain_dbi,
+                    beamwidth_deg=beamwidth_deg,
+                    freq_hz=frequency_hz,
+                    antenna_model=antenna_model,
+                    min_el_deg=min_el_deg,
+                    clutter_func=_mb_clutter,
+                    max_gain_dbi=max_gain_dbi,
+                    ln_db=ln_db,
+                    ellipticity_ratio=ellipticity_ratio,
+                    aperture_radius_m=aperture_radius_m,
+                    num_elements_x=num_elements_x,
+                    num_elements_y=num_elements_y,
+                    spacing_wl=spacing_wl,
+                    element_exponent=element_exponent,
+                    additional_losses_db=additional_losses_db,
+                    polarization_loss_db=polarization_loss_db,
+                )
             PROGRESS.add_message(f"CINR grid complete: {len(grid)} points")
 
             # Write CSV
@@ -4870,7 +4910,14 @@ def footprint():
         # Compute initial footprints
         PROGRESS.add_message("[Footprint] Computing initial footprints...")
         timestamp_iso = now.isoformat()
-        footprints = compute_all_footprints(satellites, rf_params, rx_power_threshold_dbm, timestamp_iso, progress_cb)
+        _http_result = _radio_footprint_http(
+            satellites, rf_params, rx_power_threshold_dbm, timestamp_iso,
+            progress_cb=progress_cb,
+        )
+        if _http_result is not None:
+            footprints = _http_result
+        else:
+            footprints = compute_all_footprints(satellites, rf_params, rx_power_threshold_dbm, timestamp_iso, progress_cb)
 
         # Store for initial display
         PRECOMPUTED_FOOTPRINTS = [
@@ -5041,11 +5088,12 @@ def footprint():
                     PROGRESS.add_message("[Footprint] Computing CINR overlay...")
                     from multibeam_cinr import compute_multibeam_cinr_grid as _compute_cinr_fp
 
-                    cinr_grid, cinr_bounds = _compute_cinr_fp(
-                        sat_lat_mb,
-                        sat_lon_mb,
-                        sat_alt_mb,
-                        multibeam_beams,
+                    _http_cinr_fp = _radio_multibeam_cinr_http(
+                        sat_lat=sat_lat_mb,
+                        sat_lon=sat_lon_mb,
+                        sat_alt_km=sat_alt_mb,
+                        beams=multibeam_beams,
+                        rf_params={},
                         freq_reuse_factor=freq_reuse_factor,
                         bandwidth_mhz=multibeam_bandwidth_mhz,
                         bbox=bbox,
@@ -5068,6 +5116,36 @@ def footprint():
                         polarization_loss_db=rf_params.get("polarization_loss_db", 0.0),
                         progress_callback=lambda pct: PROGRESS.add_message(f"[Footprint] CINR: {pct}%"),
                     )
+                    if _http_cinr_fp is not None:
+                        cinr_grid, cinr_bounds = _http_cinr_fp
+                    else:
+                        cinr_grid, cinr_bounds = _compute_cinr_fp(
+                            sat_lat_mb,
+                            sat_lon_mb,
+                            sat_alt_mb,
+                            multibeam_beams,
+                            freq_reuse_factor=freq_reuse_factor,
+                            bandwidth_mhz=multibeam_bandwidth_mhz,
+                            bbox=bbox,
+                            step_km=25.0,
+                            eirp_dbw=rf_params.get("eirp_dbw", 70.0),
+                            rx_gain_dbi=rf_params.get("rx_gain_dbi", 0.0),
+                            beamwidth_deg=rf_params.get("beamwidth_deg", 4.5),
+                            freq_hz=rf_params.get("freq_hz", 12e9),
+                            antenna_model=rf_params.get("antenna_model", "gaussian"),
+                            min_el_deg=5.0,
+                            max_gain_dbi=rf_params.get("max_gain_dbi", 30.0),
+                            ln_db=rf_params.get("ln_db", -20.0),
+                            ellipticity_ratio=rf_params.get("ellipticity_ratio", 1.0),
+                            aperture_radius_m=rf_params.get("aperture_radius_m", 1.0),
+                            num_elements_x=rf_params.get("num_elements_x", 8),
+                            num_elements_y=rf_params.get("num_elements_y", 8),
+                            spacing_wl=rf_params.get("spacing_wl", 0.5),
+                            element_exponent=rf_params.get("element_exponent", 1.3),
+                            additional_losses_db=rf_params.get("additional_losses_db", 0.0),
+                            polarization_loss_db=rf_params.get("polarization_loss_db", 0.0),
+                            progress_callback=lambda pct: PROGRESS.add_message(f"[Footprint] CINR: {pct}%"),
+                        )
 
                 # 4. Write multibeam_footprint.csv
                 PROGRESS.add_message("[Footprint] Writing multibeam_footprint.csv...")
@@ -5280,9 +5358,16 @@ def footprint():
             else:
                 current_sats = satellites
 
-            footprints = compute_all_footprints(
-                current_sats, rf_params, rx_power_threshold_dbm, timestamp_iso, progress_cb
+            _http_result = _radio_footprint_http(
+                current_sats, rf_params, rx_power_threshold_dbm, timestamp_iso,
+                progress_cb=progress_cb,
             )
+            if _http_result is not None:
+                footprints = _http_result
+            else:
+                footprints = compute_all_footprints(
+                    current_sats, rf_params, rx_power_threshold_dbm, timestamp_iso, progress_cb
+                )
 
             PRECOMPUTED_FOOTPRINTS.append(
                 {
@@ -5402,7 +5487,14 @@ def footprint_poll():
             )
 
     # Compute footprints
-    footprints = compute_all_footprints(satellites, FOOTPRINT_RF_PARAMS, FOOTPRINT_RX_POWER_THRESHOLD, timestamp_iso)
+    _http_result = _radio_footprint_http(
+        satellites, FOOTPRINT_RF_PARAMS, FOOTPRINT_RX_POWER_THRESHOLD, timestamp_iso,
+        progress_cb=None,
+    )
+    if _http_result is not None:
+        footprints = _http_result
+    else:
+        footprints = compute_all_footprints(satellites, FOOTPRINT_RF_PARAMS, FOOTPRINT_RX_POWER_THRESHOLD, timestamp_iso)
 
     # Write to CSV
     _write_footprint_csv(footprints, timestamp_iso, mode="a", output_dir=resolve_output_dir())
