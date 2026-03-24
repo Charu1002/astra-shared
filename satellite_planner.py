@@ -328,6 +328,11 @@ def login_required(fn):
         return fn(*args, **kwargs)
     return wrapper
 
+@APP.get("/health")
+def health():
+    return jsonify({"status": "ok", "service": "ui-app"})
+
+
 @APP.route("/login")
 def login():
     next_url = request.args.get("next")
