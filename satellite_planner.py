@@ -239,13 +239,6 @@ if not APP.secret_key:
 
 PUBLIC_SCHEME = os.environ.get("PUBLIC_SCHEME", "https").lower()
 
-APP.config.update(
-    SESSION_COOKIE_NAME="satplan_session",
-    SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SECURE=(PUBLIC_SCHEME == "https"),
-    SESSION_COOKIE_SAMESITE="None" if PUBLIC_SCHEME == "https" else "Lax",
-)
-
 DEV_AUTH_BYPASS = os.environ.get("DEV_AUTH_BYPASS", "").strip().lower() in {"1", "true", "yes", "on"}
 DEV_BYPASS_USER = {
     "sub": os.environ.get("DEV_AUTH_USER_SUB", "dev-local-user"),
@@ -256,22 +249,61 @@ DEV_BYPASS_USER = {
     "username": os.environ.get("DEV_AUTH_USER_NAME", "localdev"),
 }
 
+# PUBLIC_HOST allows overriding the externally-visible base URL (scheme + host).
+# When set, we treat the application as running over HTTP for that host.
+PUBLIC_HOST = os.environ.get("PUBLIC_HOST", "").strip()
+
+# Determine the externally visible scheme for redirects and cookies.
+if PUBLIC_HOST:
+    # If PUBLIC_HOST is provided without a scheme (e.g. "10.0.0.5"),
+    # assume HTTP; if a scheme is included ("http://10.0.0.5"), use it.
+    if "://" in PUBLIC_HOST:
+        _parsed_public = urlparse(PUBLIC_HOST)
+        EXTERNAL_SCHEME = (_parsed_public.scheme or "http").lower()
+    else:
+        EXTERNAL_SCHEME = "http"
+elif DEV_AUTH_BYPASS:
+    EXTERNAL_SCHEME = "http"
+else:
+    # Default to PUBLIC_SCHEME (usually "https") when no PUBLIC_HOST override.
+    EXTERNAL_SCHEME = PUBLIC_SCHEME
+
 from werkzeug.middleware.proxy_fix import ProxyFix
 APP.wsgi_app = ProxyFix(APP.wsgi_app, x_for=1, x_proto=1, x_host=1)
-APP.config["PREFERRED_URL_SCHEME"] = "http" if DEV_AUTH_BYPASS else "https"
-APP.config["SESSION_COOKIE_SECURE"] = not DEV_AUTH_BYPASS
-APP.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+APP.config.update(
+    SESSION_COOKIE_NAME="satplan_session",
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SECURE=(EXTERNAL_SCHEME == "https"),
+    SESSION_COOKIE_SAMESITE="None" if EXTERNAL_SCHEME == "https" else "Lax",
+    PREFERRED_URL_SCHEME=EXTERNAL_SCHEME,
+)
 
 
 # ========== Keycloak Config ==========
-PUBLIC_HOST = os.environ.get("PUBLIC_HOST")
 #KEYCLOAK_BASE = f"{PUBLIC_HOST}/auth"
 REALM = "Tetcos"
 CLIENT_ID = "heatmap-web"
 CLIENT_SECRET = os.environ.get("KC_CLIENT_SECRET")
-#ISSUER = f"{KEYCLOAK_BASE}/realms/Tetcos"
-KEYCLOAK_PUBLIC_BASE = "https://auth.netsim-astra.com/auth"
-ISSUER = f"{KEYCLOAK_PUBLIC_BASE}/realms/Tetcos"
+
+# KEYCLOAK_PUBLIC_BASE determines where the browser is sent for login.
+# Resolution order:
+#   1) Explicit KEYCLOAK_PUBLIC_BASE env (highest priority)
+#   2) PUBLIC_HOST (same host as UI) with "/auth" suffix
+#   3) Default hosted Keycloak at netsim-astra.com
+_kc_base_env = os.environ.get("KEYCLOAK_PUBLIC_BASE", "").strip().rstrip("/")
+if _kc_base_env:
+    KEYCLOAK_PUBLIC_BASE = _kc_base_env
+elif PUBLIC_HOST:
+    if "://" in PUBLIC_HOST:
+        _kc_host = PUBLIC_HOST.rstrip("/")
+    else:
+        _kc_host = f"http://{PUBLIC_HOST.strip('/')}"
+    KEYCLOAK_PUBLIC_BASE = f"{_kc_host}/auth"
+else:
+    KEYCLOAK_PUBLIC_BASE = "https://auth.netsim-astra.com/auth"
+
+ISSUER = f"{KEYCLOAK_PUBLIC_BASE}/realms/{REALM}"
 
 oauth = OAuth(APP)
 if DEV_AUTH_BYPASS:
@@ -347,7 +379,8 @@ def login():
     nonce = secrets.token_urlsafe(16)
     session["oidc_nonce"] = nonce
 
-    redirect_uri = url_for("callback", _external=True, _scheme="https")
+    # Use externally visible scheme so HTTP deployments work when PUBLIC_HOST is set.
+    redirect_uri = url_for("callback", _external=True, _scheme=APP.config.get("PREFERRED_URL_SCHEME", "https"))
     # Force Keycloak to prompt for credentials on each login attempt
     # so that after logout the user must log in again.
     return oauth.keycloak.authorize_redirect(redirect_uri, nonce=nonce, prompt="login")
