@@ -220,11 +220,18 @@ POINT_SCENARIOS = [
 
 
 class TestPointBaselines:
-    """Golden-master baselines for point analysis scenarios."""
+    """Pipeline tests for point analysis scenarios.
+
+    Verifies that the CLI constellation-setup → engine-call → CSV-write pipeline
+    produces a non-empty file with the correct schema.  Physics correctness of
+    the underlying RF computations is covered by astra-radio-engine's
+    tests/test_physics_regression.py.
+    """
 
     @pytest.mark.parametrize("scenario", POINT_SCENARIOS)
     def test_point_baseline(self, scenario, tmp_path, update_baselines):
-        result_csv = _run_scenario(scenario, tmp_path, update_baselines)
+        with patch("cli_engine._radio_rf_log_http", side_effect=_fake_rf_log_response):
+            result_csv = _run_scenario(scenario, tmp_path, update_baselines)
 
         baseline = BASELINE_DIR / f"{scenario}.csv"
         if not baseline.exists():
@@ -277,7 +284,15 @@ class TestFootprintBaselines:
 
 
 class TestPhysicsRelationships:
-    """Cross-scenario physics assertions that don't depend on baselines."""
+    """In-process physics assertions using coverage (computed locally in the UI app).
+
+    Coverage grid computation still runs in-process via rf_vectorized.py, so
+    these tests exercise real physics end-to-end without mocking.
+
+    Point-analysis and footprint physics (EIRP linearity, link-budget formula,
+    beamwidth vs footprint area) are validated in astra-radio-engine's
+    tests/test_physics_regression.py against the real engine modules.
+    """
 
     def test_frequency_increases_fspl(self, tmp_path):
         """28 GHz should have ~7.35 dB higher FSPL than 12 GHz (same geometry)."""
@@ -329,110 +344,6 @@ class TestPhysicsRelationships:
             )
 
         assert matched > 0, "No same-satellite matches found between 12/28 GHz"
-
-    def test_eirp_reduces_rx_power(self, tmp_path):
-        """EIRP 60 dBW should give exactly 10 dB less Rx power than EIRP 70 dBW."""
-        with patch("cli_engine._radio_rf_log_http", side_effect=_fake_rf_log_response):
-            csv_70 = _run_fresh("point_bangalore_gaussian_12ghz", tmp_path)
-            csv_60 = _run_fresh("point_bangalore_gaussian_eirp60", tmp_path)
-
-        rows_70 = _load_csv(csv_70)
-        rows_60 = _load_csv(csv_60)
-
-        # Match by (timestamp, sat_id)
-        def _key(r: dict) -> tuple[str, str]:
-            return (r["timestamp"], r["sat_id"])
-
-        idx_70 = {_key(r): r for r in rows_70}
-        idx_60 = {_key(r): r for r in rows_60}
-
-        common = set(idx_70) & set(idx_60)
-        assert len(common) > 0, "No matching rows between EIRP 70 and EIRP 60"
-
-        for key in common:
-            r70, r60 = idx_70[key], idx_60[key]
-
-            # FSPL should be identical
-            fspl_70 = float(r70["fspl_db"])
-            fspl_60 = float(r60["fspl_db"])
-            assert abs(fspl_70 - fspl_60) < 0.01, f"FSPL mismatch: {fspl_70} vs {fspl_60} at {key}"
-
-            # Pattern should be identical
-            pat_70 = float(r70["pattern_db"])
-            pat_60 = float(r60["pattern_db"])
-            assert abs(pat_70 - pat_60) < 0.01, f"Pattern mismatch: {pat_70} vs {pat_60} at {key}"
-
-            # Rx power should differ by exactly 10 dB
-            rx_70 = float(r70["received_power_dbm"])
-            rx_60 = float(r60["received_power_dbm"])
-            rx_diff = rx_70 - rx_60
-            assert abs(rx_diff - 10.0) < 0.01, f"Rx diff {rx_diff:.4f} dB != expected 10.0 dB at {key}"
-
-    def test_losses_formula(self, tmp_path):
-        """Verify link budget formula for fixed satellite with known losses."""
-        with patch("cli_engine._radio_rf_log_http", side_effect=_fake_rf_log_response):
-            csv_path = _run_fresh("point_bangalore_fixed_losses", tmp_path)
-        rows = _load_csv(csv_path)
-        assert len(rows) > 0, "No rows in fixed-satellite output"
-
-        config = _load_config("point_bangalore_fixed_losses")
-        eirp_dbw = config["rf"]["eirp_dbw"]
-        rx_gain_dbi = config["rf"]["rx_gain_dbi"]
-        add_loss = config["rf"]["additional_losses_db"]
-        pol_loss = config["rf"]["polarization_loss_db"]
-
-        for i, row in enumerate(rows):
-            fspl = float(row["fspl_db"])
-            pattern = float(row["pattern_db"])
-            clutter = float(row["clutter_db"])
-            rx_actual = float(row["received_power_dbm"])
-
-            # Rx = EIRP + rx_gain + pattern - FSPL - clutter - add_loss - pol_loss + 30
-            rx_expected = eirp_dbw + rx_gain_dbi + pattern - fspl - clutter - add_loss - pol_loss + 30
-
-            assert abs(rx_actual - rx_expected) < 0.05, (
-                f"Row {i}: Rx {rx_actual:.2f} != expected {rx_expected:.2f} "
-                f"(EIRP={eirp_dbw}, pattern={pattern:.2f}, FSPL={fspl:.2f}, "
-                f"clutter={clutter:.2f}, add_loss={add_loss}, pol_loss={pol_loss})"
-            )
-
-    def test_beamwidth_increases_footprint(self, tmp_path):
-        """Wider beamwidth (9 deg) should produce larger footprints than 4.5 deg."""
-        with patch("cli_engine._radio_footprint_http", side_effect=_fake_footprint_response):
-            csv_bw45 = _run_fresh("fp_synthetic_gaussian_12ghz", tmp_path)
-            csv_bw9 = _run_fresh("fp_synthetic_gaussian_bw9", tmp_path)
-
-        rows_bw45 = _load_csv(csv_bw45)
-        rows_bw9 = _load_csv(csv_bw9)
-
-        assert len(rows_bw45) > 0, "No footprints with BW 4.5 deg"
-        assert len(rows_bw9) > 0, "No footprints with BW 9 deg"
-
-        # Match by (timestamp, sat_id)
-        def _key(r: dict) -> tuple[str, str]:
-            return (r["timestamp"], r["sat_id"])
-
-        idx_45 = {_key(r): r for r in rows_bw45}
-        idx_9 = {_key(r): r for r in rows_bw9}
-
-        common = set(idx_45) & set(idx_9)
-        assert len(common) > 0, "No matching satellites between BW 4.5 and BW 9"
-
-        strictly_larger = 0
-        for key in common:
-            area_45 = float(idx_45[key]["footprint_area_km2"])
-            area_9 = float(idx_9[key]["footprint_area_km2"])
-            # BW 9 area must be >= BW 4.5 area (equal when both hit Earth-edge ceiling)
-            assert area_9 >= area_45, (
-                f"BW 9 area ({area_9:.0f} km²) smaller than BW 4.5 area ({area_45:.0f} km²) for {key}"
-            )
-            if area_9 > area_45:
-                strictly_larger += 1
-
-        assert strictly_larger > 0, (
-            "All matched footprints have identical area — "
-            "expected at least one to be strictly larger with wider beamwidth"
-        )
 
     def test_geo_vs_leo_fspl(self, tmp_path):
         """GEO average FSPL should exceed LEO average FSPL by at least 30 dB."""
