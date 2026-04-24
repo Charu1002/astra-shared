@@ -1224,17 +1224,17 @@ def build_coverage_grid_multi_sat(
         if progress_callback:
             progress_callback(96)
         try:
-            from link_budget import atmospheric_attenuation_db_vectorized, derive_antenna_diameter_m
+            from engine_client import radio_atmospheric_attenuation
 
-            print("[Atmospheric] Computing ITU-R P.618 atmospheric losses (vectorized)...")
+            print("[Atmospheric] Computing ITU-R P.618 atmospheric losses via radio engine...")
 
-            # Derive antenna diameter from existing parameters
-            antenna_diameter_m = derive_antenna_diameter_m(
-                freq_hz=freq_hz,
-                beamwidth_deg=beamwidth_deg,
-                aperture_radius_wl=aperture_radius_wl,
-                antenna_model=antenna_model,
-            )
+            # Derive antenna diameter from RF params (inlined — pure math, no import needed)
+            _c = 3.0e8
+            _wl = _c / freq_hz
+            if antenna_model.lower() == "bessel":
+                antenna_diameter_m = 2.0 * aperture_radius_wl * _wl
+            else:
+                antenna_diameter_m = 70.0 * _wl / max(0.1, beamwidth_deg)
 
             # Build valid mask (ITU-R P.618 requires elevation >= 5 deg)
             valid_mask = (best_elevation >= 5.0) & (best_elevation > -900)
@@ -1242,32 +1242,30 @@ def build_coverage_grid_multi_sat(
             print(f"[Atmospheric] {n_valid} grid points with valid elevation (>= 5 deg)")
 
             if n_valid > 0:
-                # Single vectorized call to itur - much faster than loop
-                atm = atmospheric_attenuation_db_vectorized(
+                atm_result = radio_atmospheric_attenuation(
                     lat_arr=lat_arr[valid_mask],
                     lon_arr=lon_arr[valid_mask],
-                    freq_hz=freq_hz,
                     elevation_arr=best_elevation[valid_mask],
+                    freq_hz=freq_hz,
                     availability_percent=availability_percent,
                     antenna_diameter_m=antenna_diameter_m,
                 )
 
-                # Assign results back to full arrays
-                atm_total_arr[valid_mask] = atm['total_db']
-                atm_rain_arr[valid_mask] = atm['rain_db']
-                atm_gas_arr[valid_mask] = atm['gas_db']
-                atm_cloud_arr[valid_mask] = atm['cloud_db']
-                atm_scint_arr[valid_mask] = atm['scint_db']
+                if atm_result is not None:
+                    atm_total_arr[valid_mask] = np.asarray(atm_result['total_db'], dtype=np.float64)
+                    atm_rain_arr[valid_mask]  = np.asarray(atm_result['rain_db'],  dtype=np.float64)
+                    atm_gas_arr[valid_mask]   = np.asarray(atm_result['gas_db'],   dtype=np.float64)
+                    atm_cloud_arr[valid_mask] = np.asarray(atm_result['cloud_db'], dtype=np.float64)
+                    atm_scint_arr[valid_mask] = np.asarray(atm_result['scint_db'], dtype=np.float64)
+                else:
+                    print("[Atmospheric] WARNING: radio engine unavailable, skipping atmospheric losses")
 
-            print(f"[Atmospheric] Complete ({n_valid} points computed in single vectorized call)")
+            print(f"[Atmospheric] Complete ({n_valid} points processed)")
             if progress_callback:
                 progress_callback(98)
 
             # Subtract atmospheric loss from received power (before dBW to dBm conversion)
             best_received_power = best_received_power - atm_total_arr
-        except ImportError:
-            # itur not installed - continue without atmospheric losses
-            print("[Atmospheric] WARNING: itur library not installed, skipping atmospheric losses")
         except Exception as e:
             print(f"[Atmospheric] ERROR: {e}, skipping atmospheric losses")
 

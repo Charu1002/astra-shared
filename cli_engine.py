@@ -26,7 +26,7 @@ from config_constellation import GEO_MEAN_MOTION
 from config_ui import GEO_PRESETS
 from coverage_grid import build_coverage_constellation, latlon_to_ecef
 from csv_writers import write_all_footprints_csv, write_coverage_grid_csv
-from footprint_computation import compute_all_footprints
+from engine_client import radio_footprint as _radio_footprint_http
 from orbit_propagation import (
     build_geo_constellation,
     build_live_constellation,
@@ -35,8 +35,8 @@ from orbit_propagation import (
     format_tle,
     teme_to_ecef,
     teme_vel_to_ecef,
-    write_rf_log_csv,
 )
+from engine_client import radio_rf_log as _radio_rf_log_http
 from param_parsing import _get_float, _get_int
 from rf_vectorized import build_coverage_grid_multi_sat
 from worldcover import clutter_loss_db, set_active_bbox
@@ -70,7 +70,7 @@ class ConstellationState:
     """'synthetic', 'live', 'fixed', or 'geo'."""
 
     sat_payload: list[dict] | None = None
-    """Flat positions array for point analysis via write_rf_log_csv()."""
+    """Flat positions array for point analysis."""
 
     start_iso: str = ""
     """ISO-8601 start time from orbit propagation builders."""
@@ -341,7 +341,7 @@ def _setup_fixed(
     state.start_iso = start_iso
 
     if analysis_mode == "point":
-        # Build flat positions array for write_rf_log_csv
+        # Build flat positions array for point analysis
         x_km, y_km, z_km = latlon_to_ecef(lat, lon, alt_km)
         x_m, y_m, z_m = x_km * 1000.0, y_km * 1000.0, z_km * 1000.0
 
@@ -658,14 +658,11 @@ def compute_footprint_timestep(
         k: v for k, v in rf_params.items() if k not in ("clutter_enable", "atmospheric_mode", "availability_percent")
     }
 
-    footprints = compute_all_footprints(
-        positions,
-        fp_rf,
-        threshold_dbm,
-        sim_time.isoformat(),
-    )
+    _fp_result = _radio_footprint_http(positions, fp_rf, threshold_dbm, sim_time.isoformat())
+    if "error" in _fp_result:
+        return {"timestamp": sim_time.isoformat(), "footprints": [], "error": _fp_result["error"]}
 
-    return {"timestamp": sim_time.isoformat(), "footprints": footprints}
+    return {"timestamp": sim_time.isoformat(), "footprints": _fp_result["footprints"]}
 
 
 # ---------------------------------------------------------------------------
@@ -723,14 +720,19 @@ def run_point_analysis(
     log(f"Writing point analysis: {len(state.sat_payload)} sats, ground ({ground_lat}, {ground_lon}), min_el {min_el}°")
 
     point_rf = {**rf_params, "min_el_deg": min_el}
-    write_rf_log_csv(
-        sat_data=state.sat_payload,
-        ground_lat_deg=ground_lat,
-        ground_lon_deg=ground_lon,
-        out_path=out_path,
-        rf_params=point_rf,
-        clutter_func=clutter_func_arg,
-    )
+    _http_result = _radio_rf_log_http(state.sat_payload, ground_lat, ground_lon, point_rf)
+    if "error" in _http_result:
+        with out_path.open("w", encoding="utf-8") as _f:
+            _f.write(_http_result["error"] + "\n")
+            if _http_result.get("detail"):
+                _f.write(_http_result["detail"] + "\n")
+        log(f"RF log error: {_http_result['error']}")
+    else:
+        import csv as _csv
+        with out_path.open("w", newline="", encoding="utf-8") as _f:
+            _w = _csv.writer(_f)
+            _w.writerow(_http_result["columns"])
+            _w.writerows(_http_result["rows"])
 
     log(f"Point analysis written to {out_path}")
     return out_path
