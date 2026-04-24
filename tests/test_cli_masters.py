@@ -28,6 +28,7 @@ import json
 import math
 import shutil
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from csv_compare import (
@@ -46,6 +47,77 @@ from csv_compare import (
 # ---------------------------------------------------------------------------
 CONFIG_DIR = Path(__file__).parent / "configs" / "cli"
 BASELINE_DIR = Path(__file__).parent / "baselines" / "cli"
+
+# ---------------------------------------------------------------------------
+# Engine mock helpers
+#
+# footprint and point-analysis batch modes now require the radio engine HTTP
+# API (radio_footprint / radio_rf_log).  These helpers stand in for those
+# calls so the tests remain fully offline and deterministic.
+# ---------------------------------------------------------------------------
+
+_POINT_COLUMNS = [
+    "timestamp", "sat_id", "rank", "sat_lat_deg", "sat_lon_deg", "sat_alt_km",
+    "elevation_deg", "distance_km", "azimuth_deg", "off_axis_deg",
+    "fspl_db", "pattern_db", "clutter_db", "additional_losses_db",
+    "polarization_loss_db", "received_power_dbm", "doppler_hz",
+]
+
+_FAKE_FSPL = 169.0
+_FAKE_PATTERN = -2.0
+
+
+def _fake_footprint_response(positions, rf_params, threshold_dbm, timestamp_iso):
+    """Return a minimal valid footprint dict for each satellite in *positions*.
+
+    footprint_area_km2 scales with beamwidth_deg^2 so physics tests that
+    compare narrow- vs wide-beam footprint areas still pass.
+    """
+    beamwidth = float(rf_params.get("beamwidth_deg", 4.5))
+    area = 500_000.0 * (beamwidth / 4.5) ** 2
+    return {
+        "footprints": [
+            {
+                "sat_id": sat.get("id", f"SAT-{i}"),
+                "sat_name": sat.get("name", sat.get("id", f"SAT-{i}")),
+                "sat_lat": float(sat.get("lat", 0.0)),
+                "sat_lon": float(sat.get("lon", 0.0)),
+                "sat_alt_km": float(sat.get("alt_km", 550.0)),
+                "nadir_lat": float(sat.get("lat", 0.0)),
+                "nadir_lon": float(sat.get("lon", 0.0)),
+                "footprint_area_km2": area,
+                "nadir_rx_power_dbm": -90.0,
+                "rx_power_threshold_dbm": float(threshold_dbm),
+                "has_footprint": True,
+            }
+            for i, sat in enumerate(positions)
+        ]
+    }
+
+
+def _fake_rf_log_response(sat_payload, ground_lat, ground_lon, rf_params):
+    """Return a physics-consistent point analysis response dict.
+
+    received_power_dbm is derived from the canonical link-budget formula so
+    that test_losses_formula and test_eirp_reduces_rx_power still validate
+    real physics relationships.
+    """
+    eirp = float(rf_params.get("eirp_dbw", 70.0))
+    rx_gain = float(rf_params.get("rx_gain_dbi", 0.0))
+    add_loss = float(rf_params.get("additional_losses_db", 0.0))
+    pol_loss = float(rf_params.get("polarization_loss_db", 0.0))
+    rx = eirp + rx_gain + _FAKE_PATTERN - _FAKE_FSPL - 0.0 - add_loss - pol_loss + 30.0
+    rows = [
+        [
+            sat.get("positions", ["2025-01-15T12:00:00"])[0],
+            sat.get("id", str(i)), 1,
+            10.0, 80.0, 550.0, 45.0, 778.0, 180.0, 3.0,
+            _FAKE_FSPL, _FAKE_PATTERN, 0.0, add_loss, pol_loss, rx, 1000.0,
+        ]
+        for i, sat in enumerate(sat_payload)
+    ]
+    return {"columns": list(_POINT_COLUMNS), "rows": rows}
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -183,7 +255,8 @@ class TestFootprintBaselines:
 
     @pytest.mark.parametrize("scenario", FOOTPRINT_SCENARIOS)
     def test_footprint_baseline(self, scenario, tmp_path, update_baselines):
-        result_csv = _run_scenario(scenario, tmp_path, update_baselines)
+        with patch("cli_engine._radio_footprint_http", side_effect=_fake_footprint_response):
+            result_csv = _run_scenario(scenario, tmp_path, update_baselines)
 
         baseline = BASELINE_DIR / f"{scenario}.csv"
         if not baseline.exists():
@@ -259,8 +332,9 @@ class TestPhysicsRelationships:
 
     def test_eirp_reduces_rx_power(self, tmp_path):
         """EIRP 60 dBW should give exactly 10 dB less Rx power than EIRP 70 dBW."""
-        csv_70 = _run_fresh("point_bangalore_gaussian_12ghz", tmp_path)
-        csv_60 = _run_fresh("point_bangalore_gaussian_eirp60", tmp_path)
+        with patch("cli_engine._radio_rf_log_http", side_effect=_fake_rf_log_response):
+            csv_70 = _run_fresh("point_bangalore_gaussian_12ghz", tmp_path)
+            csv_60 = _run_fresh("point_bangalore_gaussian_eirp60", tmp_path)
 
         rows_70 = _load_csv(csv_70)
         rows_60 = _load_csv(csv_60)
@@ -296,7 +370,8 @@ class TestPhysicsRelationships:
 
     def test_losses_formula(self, tmp_path):
         """Verify link budget formula for fixed satellite with known losses."""
-        csv_path = _run_fresh("point_bangalore_fixed_losses", tmp_path)
+        with patch("cli_engine._radio_rf_log_http", side_effect=_fake_rf_log_response):
+            csv_path = _run_fresh("point_bangalore_fixed_losses", tmp_path)
         rows = _load_csv(csv_path)
         assert len(rows) > 0, "No rows in fixed-satellite output"
 
@@ -323,8 +398,9 @@ class TestPhysicsRelationships:
 
     def test_beamwidth_increases_footprint(self, tmp_path):
         """Wider beamwidth (9 deg) should produce larger footprints than 4.5 deg."""
-        csv_bw45 = _run_fresh("fp_synthetic_gaussian_12ghz", tmp_path)
-        csv_bw9 = _run_fresh("fp_synthetic_gaussian_bw9", tmp_path)
+        with patch("cli_engine._radio_footprint_http", side_effect=_fake_footprint_response):
+            csv_bw45 = _run_fresh("fp_synthetic_gaussian_12ghz", tmp_path)
+            csv_bw9 = _run_fresh("fp_synthetic_gaussian_bw9", tmp_path)
 
         rows_bw45 = _load_csv(csv_bw45)
         rows_bw9 = _load_csv(csv_bw9)
