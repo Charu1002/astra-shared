@@ -91,6 +91,11 @@ USER_MANUAL_DIR = REPO_ROOT.parent / "astra-docs" / "user"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+# astra-shared contains link_budget and geo_math used by all services
+_SHARED = REPO_ROOT.parent / "astra-shared"
+if str(_SHARED) not in sys.path:
+    sys.path.insert(0, str(_SHARED))
+
 from config_radio import CLUTTER_CLASS_LABELS, CLUTTER_FALLBACK_DB, CLUTTER_LOSS_DB
 from config_ui import (
     DEFAULT_COVERAGE_DURATION_H,
@@ -112,7 +117,10 @@ from config_ui import (
 from cli_config import normalize_config, validate_config
 from coverage_grid import build_coverage_constellation as _build_cov_constellation
 from csv_writers import write_coverage_grid_csv
-from link_budget import antenna_pattern_db, azimuth_deg, fspl_db
+from engine_client import (
+    radio_point_analysis_bulk as _radio_point_analysis_bulk,
+    radio_antenna_pattern as _radio_antenna_pattern,
+)
 from orbit_propagation import (
     HAS_SGP4,
 )
@@ -137,9 +145,7 @@ from orbit_propagation import (
 from orbit_propagation import (
     teme_vel_to_ecef as _teme_vel_to_ecef,
 )
-from orbit_propagation import (
-    write_rf_log_csv as _write_rf_log_csv,
-)
+from engine_client import radio_rf_log as _radio_rf_log_http
 
 # Settings module (optional - falls back to environment variables for CI)
 try:
@@ -203,20 +209,6 @@ except ImportError:
     HAS_VECTORIZED = False
     print("Note: rf_vectorized module not found. Using scalar implementation.")
 
-# Footprint computation module
-try:
-    from footprint_computation import (
-        compute_all_footprints,
-        compute_multibeam_footprints,
-        compute_satellite_footprint,
-    )
-
-    HAS_FOOTPRINT = True
-except ImportError:
-    HAS_FOOTPRINT = False
-    print("Note: footprint_computation module not found. Footprint mode disabled.")
-
-# HTTP engine client (Phase 14 migration)
 from engine_client import (
     radio_footprint as _radio_footprint_http,
     radio_multibeam_cinr as _radio_multibeam_cinr_http,
@@ -645,7 +637,7 @@ from param_parsing import _get_float, _get_int, _get_str, _parse_eirp, parse_rf_
 # =============================================================================
 # Functions imported from orbit_propagation.py:
 # - _checksum, _format_tle, _teme_to_ecef, _teme_vel_to_ecef, _ecef_to_geodetic
-# - _build_synthetic_constellation, _build_live_constellation, _write_rf_log_csv
+# - _build_synthetic_constellation, _build_live_constellation
 
 
 # =============================================================================
@@ -1205,6 +1197,7 @@ def write_point_analysis_live_csv(
     Write point analysis data to CSV for live mode polling.
 
     Logs all visible satellites at each poll with their RF parameters.
+    RF metrics are computed by the radio engine via POST /utils/point-analysis-bulk.
 
     Args:
         satellites: List of satellite dicts from propagate_satellite_positions()
@@ -1212,158 +1205,22 @@ def write_point_analysis_live_csv(
         ground_lon: Ground station longitude in degrees
         time_iso: ISO 8601 timestamp string
         out_path: Output CSV file path
-        rf_params: Dict of RF parameters (from POINT_ANALYSIS_RF_PARAMS)
+        rf_params: Dict of RF parameters
         append: If True, append to existing file
     """
-    min_el_deg = rf_params.get("min_el_deg", 5.0)
-    freq_hz = rf_params.get("freq_hz", 12e9)
-    eirp_dbw = rf_params.get("eirp_dbw", 70.0)
-    rx_gain_dbi = rf_params.get("rx_gain_dbi", 0.0)
-    beamwidth_deg = rf_params.get("beamwidth_deg", 4.5)
-    antenna_model = rf_params.get("antenna_model", "gaussian")
-    aperture_radius_m = rf_params.get("aperture_radius_m", 1.0)
-    max_gain_dbi = rf_params.get("max_gain_dbi", 30.0)
-    ln_db = rf_params.get("ln_db", -20.0)
-    ellipticity_ratio = rf_params.get("ellipticity_ratio", 1.0)
-    num_elements_x = rf_params.get("num_elements_x", 8)
-    num_elements_y = rf_params.get("num_elements_y", 8)
-    spacing_wl = rf_params.get("spacing_wl", 0.5)
-    element_exponent = rf_params.get("element_exponent", 1.3)
-    clutter_enable = rf_params.get("clutter_enable", False)
-    clutter_db = rf_params.get("clutter_db", 0.0)
-    additional_losses_db = rf_params.get("additional_losses_db", 0.0)
-    polarization_loss_db = rf_params.get("polarization_loss_db", 0.0)
-    headers = [
-        "timestamp",
-        "sat_name",
-        "sat_lat",
-        "sat_lon",
-        "sat_alt_km",
-        "elevation_deg",
-        "azimuth_deg",
-        "distance_km",
-        "fspl_db",
-        "off_axis_deg",
-        "pattern_db",
-        "clutter_db",
-        "additional_losses_db",
-        "polarization_loss_db",
-        "received_power_dbm",
-    ]
+    _result = _radio_point_analysis_bulk(satellites, ground_lat, ground_lon, rf_params)
+    if "error" in _result:
+        return  # silently skip — error already logged by engine_client
 
+    import csv as _csv
     mode = "a" if append else "w"
     include_header = not append or not out_path.exists()
-
     with out_path.open(mode, newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
+        writer = _csv.writer(f)
         if include_header:
-            writer.writerow(headers)
-
-        for sat in satellites:
-            # Compute elevation angle
-            elev = compute_elevation(ground_lat, ground_lon, sat["lat"], sat["lon"], sat["alt_km"])
-
-            # Skip satellites below minimum elevation
-            if elev < min_el_deg:
-                continue
-
-            # Calculate distance (km)
-            earth_radius_km = 6378.137
-            obs_lat_rad = math.radians(ground_lat)
-            obs_lon_rad = math.radians(ground_lon)
-            sat_lat_rad = math.radians(sat["lat"])
-            sat_lon_rad = math.radians(sat["lon"])
-            sat_alt_km = sat["alt_km"]
-
-            # Observer ECEF
-            gx = earth_radius_km * math.cos(obs_lat_rad) * math.cos(obs_lon_rad)
-            gy = earth_radius_km * math.cos(obs_lat_rad) * math.sin(obs_lon_rad)
-            gz = earth_radius_km * math.sin(obs_lat_rad)
-
-            # Satellite ECEF
-            sat_r = earth_radius_km + sat_alt_km
-            sx = sat_r * math.cos(sat_lat_rad) * math.cos(sat_lon_rad)
-            sy = sat_r * math.cos(sat_lat_rad) * math.sin(sat_lon_rad)
-            sz = sat_r * math.sin(sat_lat_rad)
-
-            distance_km = math.sqrt((sx - gx) ** 2 + (sy - gy) ** 2 + (sz - gz) ** 2)
-
-            # FSPL calculation
-            distance_m = distance_km * 1000
-            fspl = 20 * math.log10(distance_m) + 20 * math.log10(freq_hz) - 147.55
-
-            # Off-axis angle (satellite boresight = nadir)
-            # Vector from satellite to subsatellite point (nadir)
-            nadir_x = earth_radius_km * math.cos(sat_lat_rad) * math.cos(sat_lon_rad) - sx
-            nadir_y = earth_radius_km * math.cos(sat_lat_rad) * math.sin(sat_lon_rad) - sy
-            nadir_z = earth_radius_km * math.sin(sat_lat_rad) - sz
-
-            # Vector from satellite to ground station
-            tgt_x = gx - sx
-            tgt_y = gy - sy
-            tgt_z = gz - sz
-
-            # Angle between vectors
-            dot = nadir_x * tgt_x + nadir_y * tgt_y + nadir_z * tgt_z
-            mag_nadir = math.sqrt(nadir_x**2 + nadir_y**2 + nadir_z**2)
-            mag_tgt = math.sqrt(tgt_x**2 + tgt_y**2 + tgt_z**2)
-            if mag_nadir > 0 and mag_tgt > 0:
-                cos_angle = max(-1.0, min(1.0, dot / (mag_nadir * mag_tgt)))
-                off_axis_deg = math.degrees(math.acos(cos_angle))
-            else:
-                off_axis_deg = 0.0
-
-            # Normalized antenna pattern (dispatches to selected model)
-            # Returns 0 dB at boresight, negative off-axis
-            pattern_db = antenna_pattern_db(
-                off_axis_deg=off_axis_deg,
-                beamwidth_deg=beamwidth_deg,
-                antenna_model=antenna_model,
-                aperture_radius_m=aperture_radius_m,
-                freq_hz=freq_hz,
-                max_gain_dbi=max_gain_dbi,
-                ln_db=ln_db,
-                ellipticity_ratio=ellipticity_ratio,
-                num_elements_x=num_elements_x,
-                num_elements_y=num_elements_y,
-                spacing_wl=spacing_wl,
-                element_exponent=element_exponent,
-            )
-
-            # Azimuth calculation
-            az = azimuth_deg(ground_lat, ground_lon, sat["lat"], sat["lon"], sat_alt_km)
-
-            # Clutter loss (only applied if enabled)
-            clutter_applied = clutter_db if clutter_enable else 0.0
-
-            # Total additional losses (implementation, pointing, cable, polarization)
-            total_additional_losses = additional_losses_db + polarization_loss_db
-
-            # RSSI (dBm) = EIRP (dBW) + RX_Gain (dBi) + pattern_db - FSPL - Clutter - Additional_Losses + 30 (dBW to dBm)
-            received_power_dbm = (
-                eirp_dbw + rx_gain_dbi + pattern_db - fspl - clutter_applied - total_additional_losses + 30
-            )
-
-            writer.writerow(
-                [
-                    time_iso,
-                    sat["name"],
-                    f"{sat['lat']:.6f}",
-                    f"{sat['lon']:.6f}",
-                    f"{sat_alt_km:.2f}",
-                    f"{elev:.2f}",
-                    f"{az:.2f}",
-                    f"{distance_km:.2f}",
-                    f"{fspl:.2f}",
-                    f"{off_axis_deg:.2f}",
-                    f"{pattern_db:.2f}",
-                    f"{clutter_applied:.2f}",
-                    f"{additional_losses_db:.2f}",
-                    f"{polarization_loss_db:.2f}",
-                    f"{received_power_dbm:.2f}",
-                ]
-            )
-
+            writer.writerow(["timestamp"] + _result["columns"])
+        for row in _result["rows"]:
+            writer.writerow([time_iso] + row)
 
 def compute_temporal_coverage_grid(
     start_time: _dt.datetime,
@@ -1626,7 +1483,8 @@ def compute_live_samples(
             continue
 
         slant_km = alt_km / math.sin(math.radians(max(el, 1)))
-        path_loss = fspl_db(slant_km * 1000, frequency_hz)
+        d_m = slant_km * 1000.0
+        path_loss = 20.0 * math.log10(d_m) + 20.0 * math.log10(frequency_hz) - 147.55
         clutter = clutter_loss_db(lat, lon)
         # Pattern = 0 for nadir-pointing (assume on-boresight for simplicity)
         rx_power = eirp_dbw + rx_gain_dbi - path_loss - clutter
@@ -1691,29 +1549,29 @@ def _render_antenna_pattern(params: dict) -> str:
     wavelength_m = c / freq_hz
     aperture_m = aperture_wl * wavelength_m
 
-    # Compute pattern data using the existing Python function
-    # Calculate normalized antenna pattern (0 dB at boresight)
-    angles = []
-    gains = []
-    for theta in range(-90, 91, 1):
-        # antenna_pattern_db returns normalized pattern (0 at boresight)
-        pattern = antenna_pattern_db(
-            off_axis_deg=abs(theta),
-            beamwidth_deg=beamwidth,
-            antenna_model=model,
-            aperture_radius_m=aperture_m,
-            freq_hz=freq_hz,
-            max_gain_dbi=max_gain_dbi,
-            ln_db=ln_db,
-            ellipticity_ratio=ellipticity_ratio,
-            phi_deg=phi_deg,
-            num_elements_x=num_elements_x,
-            num_elements_y=num_elements_y,
-            spacing_wl=spacing_wl,
-            element_exponent=element_exponent,
-        )
-        angles.append(theta)
-        gains.append(round(pattern, 2))
+    # Fetch pattern data from radio engine
+    _ap_result = _radio_antenna_pattern({
+        "antenna_model":    model,
+        "beamwidth_deg":    beamwidth,
+        "aperture_radius_m": aperture_m,
+        "frequency_ghz":    freq_ghz,
+        "max_gain_dbi":     max_gain_dbi,
+        "ln_db":            ln_db,
+        "ellipticity_ratio": ellipticity_ratio,
+        "phi_deg":          phi_deg,
+        "num_elements_x":   num_elements_x,
+        "num_elements_y":   num_elements_y,
+        "spacing_wl":       spacing_wl,
+        "element_exponent": element_exponent,
+    })
+    if "error" in _ap_result:
+        return f"""<html><body style="background:#0a0f1a;color:#e8f0ff;padding:40px;font-family:Arial;">
+            <h3 style='color:#ff6b6b;'>Radio engine unavailable</h3>
+            <p>{_ap_result['error']}</p>
+            <p>{_ap_result.get('detail', '')}</p>
+        </body></html>"""
+    angles = _ap_result["angles"]
+    gains  = _ap_result["gains"]
 
     # Determine display name
     if model == "itu_s672":
@@ -2049,7 +1907,7 @@ def view():
         sat_y_m = sat_y_km * 1000.0
         sat_z_m = sat_z_km * 1000.0
 
-        # Build sat_data with positions array format (compatible with _write_rf_log_csv)
+        # Build sat_data with positions array format [iso, x, y, z, vx, vy, vz] per timestep
         # positions array format: [iso, x, y, z, vx, vy, vz] for each timestep
         # Generate multiple timesteps (same position) so Cesium has a valid timeline
         n_steps = max(1, int(duration_h * 3600 / step_s))
@@ -2217,9 +2075,18 @@ def view():
                 return clutter_loss_db(lat, lon, 0, loss_table=_pcv, fallback_db=_pcf)
 
         point_rf = {**rf, "min_el_deg": min_el_deg, "clutter_enable": point_clutter_enable}
-        _write_rf_log_csv(
-            sat_data, point_lat, point_lon, rf_log_csv, rf_params=point_rf, clutter_func=point_clutter_func
-        )
+        _http_result = _radio_rf_log_http(sat_data, point_lat, point_lon, point_rf)
+        if "error" in _http_result:
+            with rf_log_csv.open("w", encoding="utf-8") as _f:
+                _f.write(_http_result["error"] + "\n")
+                if _http_result.get("detail"):
+                    _f.write(_http_result["detail"] + "\n")
+        else:
+            import csv as _csv
+            with rf_log_csv.open("w", newline="", encoding="utf-8") as _f:
+                _w = _csv.writer(_f)
+                _w.writerow(_http_result["columns"])
+                _w.writerows(_http_result["rows"])
 
     # Cache data and return JSON for prepare mode (live satellites only)
     if prepare_mode and const_mode == "live":
@@ -4780,8 +4647,8 @@ def footprint():
     global CACHED_RF_PARAMS, MULTIBEAM_FOOTPRINT_DATA
     global LIVE_FOOTPRINT_TIMESTEPS, CACHED_FOOTPRINT_POLLING_INTERVAL, FOOTPRINT_REPLAY_EPOCH
 
-    if not HAS_FOOTPRINT:
-        return "Footprint module not available", 500
+    if not USE_ENGINE_HTTP:
+        return jsonify({"error": "Radio engine HTTP routing is disabled", "detail": "Set USE_ENGINE_HTTP=1"}), 503
 
     params = request.args
 
@@ -4948,14 +4815,13 @@ def footprint():
         # Compute initial footprints
         PROGRESS.add_message("[Footprint] Computing initial footprints...")
         timestamp_iso = now.isoformat()
-        _http_result = _radio_footprint_http(
+        _fp_result = _radio_footprint_http(
             satellites, rf_params, rx_power_threshold_dbm, timestamp_iso,
             progress_cb=progress_cb,
         )
-        if _http_result is not None:
-            footprints = _http_result
-        else:
-            footprints = compute_all_footprints(satellites, rf_params, rx_power_threshold_dbm, timestamp_iso, progress_cb)
+        if "error" in _fp_result:
+            return jsonify({"error": _fp_result["error"], "detail": _fp_result.get("detail", "")}), 503
+        footprints = _fp_result["footprints"]
 
         # Store for initial display
         PRECOMPUTED_FOOTPRINTS = [
@@ -5088,16 +4954,14 @@ def footprint():
 
                 # 1. Compute per-beam footprint contours
                 PROGRESS.add_message(f"[Footprint] Computing multibeam footprints ({len(multibeam_beams)} beams)...")
-                beam_footprints = compute_multibeam_footprints(
-                    sat_lat_mb,
-                    sat_lon_mb,
-                    sat_alt_mb,
-                    multibeam_beams,
-                    rf_params,
-                    rx_power_threshold_dbm,
-                    timestamp_iso,
-                    progress_cb,
+                _mb_sat = [{"lat": sat_lat_mb, "lon": sat_lon_mb, "alt_km": sat_alt_mb}]
+                _mb_result = _radio_footprint_http(
+                    _mb_sat, rf_params, rx_power_threshold_dbm, timestamp_iso,
+                    beams=multibeam_beams, progress_cb=progress_cb,
                 )
+                if "error" in _mb_result:
+                    return jsonify({"error": _mb_result["error"], "detail": _mb_result.get("detail", "")}), 503
+                beam_footprints = _mb_result["footprints"]
 
                 # 2. Auto-derive bounding box from all beam footprint boundaries (+1° padding)
                 all_lats = []
@@ -5396,16 +5260,13 @@ def footprint():
             else:
                 current_sats = satellites
 
-            _http_result = _radio_footprint_http(
+            _fp_result = _radio_footprint_http(
                 current_sats, rf_params, rx_power_threshold_dbm, timestamp_iso,
                 progress_cb=progress_cb,
             )
-            if _http_result is not None:
-                footprints = _http_result
-            else:
-                footprints = compute_all_footprints(
-                    current_sats, rf_params, rx_power_threshold_dbm, timestamp_iso, progress_cb
-                )
+            if "error" in _fp_result:
+                return jsonify({"error": _fp_result["error"], "detail": _fp_result.get("detail", "")}), 503
+            footprints = _fp_result["footprints"]
 
             PRECOMPUTED_FOOTPRINTS.append(
                 {
@@ -5441,8 +5302,8 @@ def footprint_poll():
     """Poll endpoint for live footprint updates."""
     global FOOTPRINT_SESSION_ACTIVE, PRECOMPUTED_FOOTPRINTS, LIVE_FOOTPRINT_TIMESTEPS
 
-    if not HAS_FOOTPRINT:
-        return jsonify({"error": "Footprint module not available"}), 500
+    if not USE_ENGINE_HTTP:
+        return jsonify({"error": "Radio engine HTTP routing is disabled", "detail": "Set USE_ENGINE_HTTP=1"}), 503
 
     # Check session status
     if not FOOTPRINT_SESSION_ACTIVE:
@@ -5525,14 +5386,12 @@ def footprint_poll():
             )
 
     # Compute footprints
-    _http_result = _radio_footprint_http(
+    _fp_result = _radio_footprint_http(
         satellites, FOOTPRINT_RF_PARAMS, FOOTPRINT_RX_POWER_THRESHOLD, timestamp_iso,
-        progress_cb=None,
     )
-    if _http_result is not None:
-        footprints = _http_result
-    else:
-        footprints = compute_all_footprints(satellites, FOOTPRINT_RF_PARAMS, FOOTPRINT_RX_POWER_THRESHOLD, timestamp_iso)
+    if "error" in _fp_result:
+        return jsonify({"error": _fp_result["error"], "detail": _fp_result.get("detail", "")}), 503
+    footprints = _fp_result["footprints"]
 
     # Write to CSV
     _write_footprint_csv(footprints, timestamp_iso, mode="a", output_dir=resolve_output_dir())

@@ -9,9 +9,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
-# Add project root and tests dir to path
+# Add project root, astra-shared, and tests dir to path
 PROJECT_ROOT = Path(__file__).parent.parent
 TESTS_DIR = Path(__file__).parent
+SHARED_ROOT = PROJECT_ROOT.parent / "astra-shared"
+sys.path.insert(0, str(SHARED_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(TESTS_DIR))
 

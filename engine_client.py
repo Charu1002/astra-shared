@@ -161,16 +161,30 @@ def radio_footprint(
     rf_params: dict,
     rx_power_threshold_dbm: float,
     timestamp_iso: str,
+    beams: list[dict] | None = None,
     progress_cb: Callable | None = None,
-) -> list[dict] | None:
+) -> dict:
     """
     Call POST /jobs/footprint on the radio engine.
 
-    Returns list of footprint dicts (same shape as compute_all_footprints),
-    or None on any error (caller should fall back to in-process).
+    Standard mode (beams=None): one footprint polygon per satellite.
+    Multibeam mode (beams=[...]): one footprint polygon per beam, steered
+    from the first satellite.
+
+    Always returns a dict:
+      Success: {"footprints": [...], ...}
+      Failure: {"error": "<reason>", "detail": "<extra info>"}
     """
     if not USE_ENGINE_HTTP:
-        return None
+        return {
+            "error": "Radio engine HTTP routing is disabled",
+            "detail": "Set USE_ENGINE_HTTP=1 to enable radio engine calls.",
+        }
+    if not is_radio_available():
+        return {
+            "error": "Radio engine is not online",
+            "detail": f"Could not reach {RADIO_ENGINE_URL}/health — start the radio engine and retry.",
+        }
     try:
         payload = {
             "satellites": [
@@ -190,16 +204,20 @@ def radio_footprint(
             "timestamp_iso": timestamp_iso,
             "rf": _rf_to_payload(rf_params),
         }
-        result = _post_async(
+        if beams is not None:
+            payload["beams"] = beams
+        return _post_async(
             RADIO_ENGINE_URL,
             "/jobs/footprint",
             payload,
             progress_cb=_make_progress_adapter(progress_cb),
         )
-        return result.get("footprints")
     except Exception as exc:
-        logger.warning("radio_footprint HTTP call failed (%s), falling back to in-process", exc)
-        return None
+        logger.error("radio_footprint HTTP call failed: %s", exc)
+        return {
+            "error": "Radio engine request failed",
+            "detail": str(exc),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -394,6 +412,167 @@ def constellation_coverage_windows(payload: dict, progress_cb: Callable | None =
     except Exception as exc:
         logger.warning("constellation_coverage_windows HTTP call failed (%s), falling back to in-process", exc)
         return None
+
+
+# ---------------------------------------------------------------------------
+# Radio engine — point analysis bulk (live mode polling)
+# ---------------------------------------------------------------------------
+
+def radio_point_analysis_bulk(
+    satellites: list[dict],
+    ground_lat_deg: float,
+    ground_lon_deg: float,
+    rf_params: dict,
+) -> dict:
+    """
+    Call POST /utils/point-analysis-bulk on the radio engine (synchronous).
+
+    Computes RF metrics for each currently-visible satellite from the ground point.
+    Accepts lat/lon snapshot positions (N2YO format), not ECEF time-series.
+
+    Returns {"columns": [...], "rows": [[...], ...]} on success,
+            {"error": "...", "detail": "..."} on failure.
+    """
+    if not USE_ENGINE_HTTP:
+        return {
+            "error": "Radio engine HTTP routing is disabled",
+            "detail": "Set USE_ENGINE_HTTP=1 to enable radio engine calls.",
+        }
+    if not is_radio_available():
+        return {
+            "error": "Radio engine is not online",
+            "detail": f"Could not reach {RADIO_ENGINE_URL}/health — start the radio engine and retry.",
+        }
+    try:
+        payload = {
+            "satellites":     satellites,
+            "ground_lat_deg": float(ground_lat_deg),
+            "ground_lon_deg": float(ground_lon_deg),
+            "rf_params":      rf_params,
+        }
+        return _post_sync(RADIO_ENGINE_URL, "/utils/point-analysis-bulk", payload)
+    except Exception as exc:
+        logger.error("radio_point_analysis_bulk failed: %s", exc)
+        return {"error": "Radio engine request failed", "detail": str(exc)}
+
+
+def radio_atmospheric_attenuation(
+    lat_arr,
+    lon_arr,
+    elevation_arr,
+    freq_hz: float,
+    availability_percent: float = 99.0,
+    antenna_diameter_m: float = 1.0,
+) -> dict | None:
+    """
+    Call POST /utils/atmospheric-attenuation on the radio engine (synchronous).
+
+    Returns dict with keys total_db, rain_db, gas_db, cloud_db, scint_db
+    (each a list of floats matching the input arrays), or None on any failure
+    (caller should skip atmospheric losses gracefully).
+    """
+    if not USE_ENGINE_HTTP or not is_radio_available():
+        return None
+    try:
+        payload = {
+            "lat_arr":            list(lat_arr),
+            "lon_arr":            list(lon_arr),
+            "elevation_arr":      list(elevation_arr),
+            "freq_hz":            float(freq_hz),
+            "availability_percent": float(availability_percent),
+            "antenna_diameter_m": float(antenna_diameter_m),
+        }
+        return _post_sync(RADIO_ENGINE_URL, "/utils/atmospheric-attenuation", payload)
+    except Exception as exc:
+        logger.warning("radio_atmospheric_attenuation failed: %s", exc)
+        return None
+
+
+def radio_antenna_pattern(rf_params: dict) -> dict:
+    """
+    Call POST /utils/antenna-pattern on the radio engine (synchronous).
+
+    Returns gain values at integer angles from -90 to +90 degrees for
+    antenna pattern visualization.
+
+    Returns {"angles": [...], "gains": [...]} on success,
+            {"error": "...", "detail": "..."} on failure.
+    """
+    if not USE_ENGINE_HTTP:
+        return {
+            "error": "Radio engine HTTP routing is disabled",
+            "detail": "Set USE_ENGINE_HTTP=1 to enable radio engine calls.",
+        }
+    if not is_radio_available():
+        return {
+            "error": "Radio engine is not online",
+            "detail": f"Could not reach {RADIO_ENGINE_URL}/health — start the radio engine and retry.",
+        }
+    try:
+        return _post_sync(RADIO_ENGINE_URL, "/utils/antenna-pattern", rf_params)
+    except Exception as exc:
+        logger.error("radio_antenna_pattern failed: %s", exc)
+        return {"error": "Radio engine request failed", "detail": str(exc)}
+
+
+# ---------------------------------------------------------------------------
+# Radio engine — RF log (per-pass link budget CSV)
+# ---------------------------------------------------------------------------
+
+def radio_rf_log(
+    sat_data: list[dict],
+    ground_lat_deg: float,
+    ground_lon_deg: float,
+    rf_params: dict,
+    progress_cb: Callable | None = None,
+) -> dict:
+    """
+    Call POST /jobs/rf-log on the radio engine.
+
+    Always returns a dict — either results or an error description:
+      Success: {"columns": [...], "rows": [[...], ...]}
+      Failure: {"error": "<reason>", "detail": "<extra info>"}
+
+    The caller must check for the "error" key. There is no local fallback —
+    rf-log computation is the radio engine's responsibility.
+
+    Args:
+        sat_data:        List of satellite dicts with "id" and "positions" keys.
+                         positions is a flat array [iso, x_m, y_m, z_m, vx, vy, vz, ...].
+        ground_lat_deg:  Ground station latitude (degrees).
+        ground_lon_deg:  Ground station longitude (degrees).
+        rf_params:       RF parameter dict (from parse_rf_params or equivalent).
+        progress_cb:     Optional progress callback(msg: str).
+    """
+    if not USE_ENGINE_HTTP:
+        return {
+            "error": "Radio engine HTTP routing is disabled",
+            "detail": "Set USE_ENGINE_HTTP=1 to enable radio engine calls.",
+        }
+    if not is_radio_available():
+        return {
+            "error": "Radio engine is not online",
+            "detail": f"Could not reach {RADIO_ENGINE_URL}/health — start the radio engine and retry.",
+        }
+    try:
+        payload = {
+            "satellites":      sat_data,
+            "ground_lat_deg":  float(ground_lat_deg),
+            "ground_lon_deg":  float(ground_lon_deg),
+            "rf_params":       rf_params,
+        }
+        return _post_async(
+            RADIO_ENGINE_URL,
+            "/jobs/rf-log",
+            payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+    except Exception as exc:
+        logger.error("radio_rf_log HTTP call failed: %s", exc)
+        return {
+            "error": "Radio engine request failed",
+            "detail": str(exc),
+        }
 
 
 # ---------------------------------------------------------------------------

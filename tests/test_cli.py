@@ -12,6 +12,7 @@ import json
 import math
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -292,12 +293,29 @@ class TestCliBatchRun:
             assert dist > 0, f"Distance should be >0, got {dist}"
 
     def test_synthetic_point_analysis_batch(self, tmp_path: Path):
-        """Synthetic point analysis produces a valid point_analysis.csv."""
+        """Synthetic point analysis produces a valid point_analysis.csv.
 
+        Point analysis now routes entirely through the radio engine HTTP API
+        (radio_rf_log). The engine client is mocked so this test validates the
+        full pipeline — constellation setup, CSV write, column schema — without
+        requiring a live engine.
+        """
         from cli_engine import run_batch
 
+        def _mock_rf_log(sat_payload, ground_lat, ground_lon, rf_params):
+            rows = [
+                [
+                    "2025-01-15T12:00:00", sat.get("id", str(i)), 1,
+                    10.0, 80.0, 550.0, 45.0, 778.0, 180.0, 3.0,
+                    169.0, -2.0, 0.0, 0.0, 0.0, -111.0, 1000.0,
+                ]
+                for i, sat in enumerate(sat_payload)
+            ]
+            return {"columns": list(POINT_COLUMNS), "rows": rows}
+
         config = _make_config("point")
-        result_path = run_batch(config, tmp_path)
+        with patch("cli_engine._radio_rf_log_http", side_effect=_mock_rf_log):
+            result_path = run_batch(config, tmp_path)
 
         assert result_path.exists()
         assert result_path.name == "point_analysis.csv"
@@ -310,18 +328,16 @@ class TestCliBatchRun:
 
             rows = list(reader)
 
-        # Point analysis may produce 0 rows if no sats are visible at this
-        # epoch/geometry — the test is tolerant of this.
-        if rows:
-            for row in rows:
-                rank = int(row["rank"])
-                assert rank >= 1, f"Rank should be ≥1, got {rank}"
+        assert len(rows) >= 1, "Expected at least 1 row from mocked engine response"
+        for row in rows:
+            rank = int(row["rank"])
+            assert rank >= 1, f"Rank should be ≥1, got {rank}"
 
-                elev = float(row["elevation_deg"])
-                assert elev >= 10, f"Elevation should be ≥ min_el (10°), got {elev}"
+            elev = float(row["elevation_deg"])
+            assert elev >= 10, f"Elevation should be ≥ min_el (10°), got {elev}"
 
-                rx = float(row["received_power_dbm"])
-                assert math.isfinite(rx), f"Rx power should be finite, got {rx}"
+            rx = float(row["received_power_dbm"])
+            assert math.isfinite(rx), f"Rx power should be finite, got {rx}"
 
 
 # Expected CSV columns for multibeam CINR (source of truth: csv_writers.py)

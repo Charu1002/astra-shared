@@ -66,13 +66,18 @@ def _async_sequence(job_id: str, result_data: dict):
 # ---------------------------------------------------------------------------
 
 class TestUseEngineHttpFalse:
-    """When USE_ENGINE_HTTP is False, all client functions return None immediately."""
+    """When USE_ENGINE_HTTP is False, most client functions return None immediately.
 
-    def test_radio_footprint_returns_none(self, monkeypatch):
+    Exception: radio_footprint always returns a dict (either results or an error
+    description), so when disabled it returns an error dict instead of None.
+    """
+
+    def test_radio_footprint_disabled_returns_error_dict(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", False)
         with patch("requests.post") as mock_post:
             result = radio_footprint([], {}, -100.0, "2024-01-01T00:00:00")
-            assert result is None
+            assert isinstance(result, dict)
+            assert result.get("error") == "Radio engine HTTP routing is disabled"
             mock_post.assert_not_called()
 
     def test_radio_multibeam_cinr_returns_none(self, monkeypatch):
@@ -126,9 +131,12 @@ class TestRadioFootprint:
         post_resp, status_resp, result_resp = _async_sequence(
             job_id, {"footprints": expected_footprints}
         )
+        # radio_footprint calls is_radio_available() first, so the health GET must
+        # be the first entry in the requests.get side_effect sequence.
+        health_resp = _mock_response({"status": "ok"})
 
         with patch("requests.post", return_value=post_resp), \
-             patch("requests.get", side_effect=[status_resp, result_resp]):
+             patch("requests.get", side_effect=[health_resp, status_resp, result_resp]):
             result = radio_footprint(
                 satellites=[{"id": "1", "lat": 10.0, "lon": 20.0, "alt_km": 550.0}],
                 rf_params={"freq_hz": 12e9, "eirp_dbw": 70.0},
@@ -136,24 +144,31 @@ class TestRadioFootprint:
                 timestamp_iso="2024-01-01T00:00:00",
             )
 
-        assert result == expected_footprints
+        # radio_footprint returns the full engine response dict, not just the list.
+        assert result.get("footprints") == expected_footprints
 
-    def test_radio_footprint_http_error_returns_none(self, monkeypatch):
+    def test_radio_footprint_request_error_returns_error_dict(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+        health_resp = _mock_response({"status": "ok"})
 
-        with patch("requests.post", side_effect=requests.ConnectionError("refused")):
+        with patch("requests.get", return_value=health_resp), \
+             patch("requests.post", side_effect=requests.ConnectionError("refused")):
             result = radio_footprint([], {}, -100.0, "2024-01-01T00:00:00")
 
-        assert result is None
+        assert isinstance(result, dict)
+        assert "error" in result
 
-    def test_radio_footprint_http_500_returns_none(self, monkeypatch):
+    def test_radio_footprint_http_500_returns_error_dict(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
-
+        health_resp = _mock_response({"status": "ok"})
         err_resp = _mock_response({}, status_code=500, ok=False)
-        with patch("requests.post", return_value=err_resp):
+
+        with patch("requests.get", return_value=health_resp), \
+             patch("requests.post", return_value=err_resp):
             result = radio_footprint([], {}, -100.0, "2024-01-01T00:00:00")
 
-        assert result is None
+        assert isinstance(result, dict)
+        assert "error" in result
 
 
 # ---------------------------------------------------------------------------
