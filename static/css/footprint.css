@@ -8,8 +8,8 @@ body {
     font-family: 'Segoe UI', -apple-system, sans-serif;
     margin: 0;
     padding: 0;
-    background: #0a0f1a;
-    color: #e8f0ff;
+    background: var(--color-bg, #050816);
+    color: var(--color-text, #e5f0ff);
     overflow: hidden;
 }
 
@@ -23,10 +23,11 @@ body {
     position: absolute;
     top: 12px;
     left: 12px;
-    background: rgba(10, 15, 26, 0.9);
+    background: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 92%, transparent);
     padding: 14px 18px;
     border-radius: 8px;
-    border: 1px solid rgba(255,255,255,0.08);
+    border: 1px solid var(--color-border-subtle, #101827);
+    box-shadow: var(--shadow-elevated, 0 32px 70px rgba(0, 0, 0, 0.85));
     max-width: 280px;
     z-index: 100;
 }
@@ -34,18 +35,18 @@ body {
 #info .metrics {
     font-size: 15px;
     font-weight: 600;
-    color: #26c6da;
+    color: var(--color-accent, #26c6da);
     margin-bottom: 6px;
 }
 
 #info .coords {
     font-size: 11px;
-    color: #8a9eb5;
+    color: var(--color-text-muted, #8b9ab4);
     margin-bottom: 4px;
 }
 
 #info a {
-    color: #26c6da;
+    color: var(--color-accent, #26c6da);
     text-decoration: none;
 }
 
@@ -56,7 +57,7 @@ body {
 .timestep-display {
     margin-top: 8px;
     font-size: 11px;
-    color: #5a6478;
+    color: var(--color-text-muted, #8b9ab4);
 }
 
 /* Click Info Panel */
@@ -64,12 +65,12 @@ body {
     position: absolute;
     bottom: 80px;
     left: 12px;
-    background: rgba(10, 15, 26, 0.9);
+    background: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 92%, transparent);
     padding: 10px 14px;
     border-radius: 6px;
-    border: 1px solid rgba(255,255,255,0.08);
+    border: 1px solid var(--color-border-subtle, #101827);
     font-size: 11px;
-    color: #8a9eb5;
+    color: var(--color-text-muted, #8b9ab4);
     display: none;
     max-width: 300px;
     z-index: 100;
@@ -81,12 +82,13 @@ body {
     top: 50%;
     left: 50%;
     transform: translate(-50%, -50%);
-    background: rgba(10, 15, 26, 0.95);
+    background: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 96%, transparent);
     padding: 20px 32px;
     border-radius: 8px;
-    border: 1px solid rgba(38, 198, 218, 0.3);
+    border: 1px solid var(--color-border-subtle, #101827);
     font-size: 14px;
-    color: #26c6da;
+    color: var(--color-accent, #26c6da);
+    box-shadow: var(--shadow-elevated, 0 32px 70px rgba(0, 0, 0, 0.85));
     z-index: 200;
 }
 
@@ -95,10 +97,10 @@ body {
     position: absolute;
     top: 12px;
     right: 12px;
-    background: rgba(10, 15, 26, 0.9);
+    background: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 92%, transparent);
     padding: 10px 16px;
     border-radius: 8px;
-    border: 1px solid rgba(244, 67, 54, 0.4);
+    border: 1px solid color-mix(in srgb, var(--color-danger, #ef4444) 35%, transparent);
     display: flex;
     align-items: center;
     gap: 16px;
@@ -110,11 +112,11 @@ body {
     align-items: center;
     gap: 8px;
     font-size: 12px;
-    color: #e8f0ff;
+    color: var(--color-text, #e5f0ff);
 }
 
 .rec-indicator {
-    color: #f44336;
+    color: var(--color-danger, #ef4444);
     animation: blink 1s infinite;
     font-size: 14px;
 }
@@ -126,14 +128,14 @@ body {
 
 .rec-time {
     font-family: monospace;
-    color: #26c6da;
+    color: var(--color-accent, #26c6da);
 }
 
 #recording-panel button,
 #stopped-panel button {
     padding: 6px 14px;
-    background: linear-gradient(135deg, #f44336, #d32f2f);
-    color: #fff;
+    background: var(--color-danger, #ef4444);
+    color: var(--color-text, #e5f0ff);
     border: none;
     border-radius: 4px;
     cursor: pointer;
@@ -148,7 +150,7 @@ body {
 }
 
 #stopped-panel button {
-    background: linear-gradient(135deg, #26c6da, #00acc1);
+    background: var(--color-accent, #26c6da);
 }
 
 /* Stopped Panel */
@@ -156,10 +158,10 @@ body {
     position: absolute;
     top: 12px;
     right: 12px;
-    background: rgba(10, 15, 26, 0.9);
+    background: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 92%, transparent);
     padding: 10px 16px;
     border-radius: 8px;
-    border: 1px solid rgba(38, 198, 218, 0.4);
+    border: 1px solid color-mix(in srgb, var(--color-accent, #26c6da) 35%, transparent);
     display: none;
     align-items: center;
     gap: 16px;
@@ -171,11 +173,11 @@ body {
     align-items: center;
     gap: 8px;
     font-size: 12px;
-    color: #e8f0ff;
+    color: var(--color-text, #e5f0ff);
 }
 
 .stop-indicator {
-    color: #26c6da;
+    color: var(--color-accent, #26c6da);
     font-size: 12px;
 }
 
@@ -184,19 +186,21 @@ body {
     position: absolute;
     top: 160px;
     left: 12px;
-    background: rgba(10, 15, 26, 0.9);
+    background: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 92%, transparent);
     padding: 12px 16px;
     border-radius: 8px;
-    border: 1px solid rgba(255,255,255,0.08);
+    border: 1px solid var(--color-border-subtle, #101827);
     max-width: 220px;
     z-index: 100;
     font-size: 11px;
+    color: var(--color-text, #e5f0ff);
+    display: none;
 }
 
 .legend-title {
     font-size: 12px;
     font-weight: 600;
-    color: #26c6da;
+    color: var(--color-accent, #26c6da);
     margin-bottom: 6px;
 }
 
@@ -205,7 +209,7 @@ body {
     align-items: center;
     gap: 8px;
     margin-bottom: 3px;
-    color: #8a9eb5;
+    color: var(--color-text-muted, #8b9ab4);
 }
 
 .legend-swatch {
@@ -218,7 +222,7 @@ body {
 
 .legend-range {
     font-size: 10px;
-    color: #5a6478;
+    color: var(--color-text-muted, #8b9ab4);
 }
 
 /* CINR Quality Scale (Multibeam Tessellation Legend) */
@@ -241,11 +245,11 @@ body {
     position: absolute;
     top: 12px;
     right: 12px;
-    background: rgba(10, 15, 26, 0.9);
-    color: #e8f0ff;
+    background: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 92%, transparent);
+    color: var(--color-text, #e5f0ff);
     padding: 10px 16px;
     border-radius: 8px;
-    border: 1px solid rgba(255,255,255,0.08);
+    border: 1px solid var(--color-border-subtle, #101827);
     font-size: 12px;
     box-shadow: 0 2px 8px rgba(0,0,0,0.3);
     z-index: 100;
@@ -259,12 +263,12 @@ body {
     display: flex;
     align-items: center;
     gap: 5px;
-    color: #8a9eb5;
+    color: var(--color-text-muted, #8b9ab4);
     font-size: 11px;
 }
 
 #cinr-toggle input[type="radio"]:checked + span {
-    color: #e8f0ff;
+    color: var(--color-text, #e5f0ff);
 }
 
 /* Cesium Widget Overrides */
@@ -275,7 +279,11 @@ body {
 
 /* Animation controls */
 .cesium-viewer-animationContainer {
-    background: rgba(10, 15, 26, 0.9);
+    background: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 92%, transparent);
     border-radius: 8px;
-    border: 1px solid rgba(255,255,255,0.08);
+    border: 1px solid var(--color-border-subtle, #101827);
+}
+
+.footprint-link-row {
+    margin-top: 8px;
 }
