@@ -26,11 +26,11 @@
         {% endif %}
     </div>
     {% if const_mode != 'live' %}
-    <div class="coords" style="margin-top:8px;">
+    <div class="coords coverage-link-row">
         {% if multibeam %}
-        <a href="#" onclick="window.location.href='/multibeam_log'; return false;" style="color:#26c6da;">Open Multibeam CINR CSV in Excel</a>
+        <a href="#" onclick="window.location.href='/multibeam_log'; return false;">Open Multibeam CINR CSV in Excel</a>
         {% else %}
-        <a href="#" onclick="window.location.href='/coverage_log'; return false;" style="color:#26c6da;">Open Coverage CSV in Excel</a>
+        <a href="#" onclick="window.location.href='/coverage_log'; return false;">Open Coverage CSV in Excel</a>
         {% endif %}
     </div>
     {% endif %}
@@ -41,30 +41,30 @@
 
 <div id="legend">
     {% if multibeam %}
-    <div style="display:flex; align-items:center;">
-        <div class="bar" id="legend-bar" style="flex:1; background:linear-gradient(to right, #0000ff, #00ffff, #00ff00, #ffff00, #ff0000);"></div>
-        <span id="legend-label" style="margin-left:6px;">CINR (dB)</span>
+    <div class="coverage-legend-row">
+        <div class="bar coverage-legend-bar" id="legend-bar" style="background:linear-gradient(to right, #0000ff, #00ffff, #00ff00, #ffff00, #ff0000);"></div>
+        <span id="legend-label" class="coverage-legend-label">CINR (dB)</span>
     </div>
-    <div id="legend-range" style="margin-top:4px;">{{ cinr_floor_db|default(-5)|int }} dB (blue) to 30 dB (red)</div>
+    <div id="legend-range" class="coverage-legend-note">{{ cinr_floor_db|default(-5)|int }} dB (blue) to 30 dB (red)</div>
     {% else %}
-    <div style="display:flex; align-items:center;">
-        <div class="bar" id="legend-bar" style="flex:1; background:linear-gradient(to right, #ff0000, #ffff00, #00ff00);"></div>
-        <span id="legend-label" style="margin-left:6px;">Rx (dBm)</span>
+    <div class="coverage-legend-row">
+        <div class="bar coverage-legend-bar" id="legend-bar" style="background:linear-gradient(to right, #ff0000, #ffff00, #00ff00);"></div>
+        <span id="legend-label" class="coverage-legend-label">Rx (dBm)</span>
     </div>
-    <div id="legend-range" style="margin-top:4px;">-130 dBm (red) to -60 dBm (green)</div>
+    <div id="legend-range" class="coverage-legend-note">-130 dBm (red) to -60 dBm (green)</div>
     {% endif %}
-    <div style="margin-top:4px; display:flex; align-items:center;">
-        <div style="width:16px; height:12px; background:#505050; margin-right:6px;"></div>
+    <div class="coverage-no-data-row">
+        <div class="coverage-no-data-swatch"></div>
         No coverage
     </div>
-    <div id="scale-controls" style="margin-top:8px; border-top:1px solid #444; padding-top:8px;">
-        <div style="display:grid; grid-template-columns:auto 1fr auto 1fr; gap:4px 6px; align-items:center; margin-bottom:6px;">
-            <label style="font-size:10px;">Min</label>
+    <div id="scale-controls">
+        <div class="coverage-scale-grid">
+            <label>Min</label>
             <input type="number" id="scale-min" value="-130" step="1">
-            <label style="font-size:10px;">Max</label>
+            <label>Max</label>
             <input type="number" id="scale-max" value="-60" step="1">
         </div>
-        <div style="display:flex; gap:4px;">
+        <div class="coverage-button-row">
             <button id="scale-apply">Apply</button>
             <button id="scale-reset">Reset</button>
         </div>
@@ -110,4 +110,5 @@
 <script src="{{ url_for('static', filename='js/cesium-helpers.js') }}"></script>
 <script src="{{ url_for('static', filename='js/heatmap-generator.js') }}"></script>
 <script src="{{ url_for('static', filename='js/coverage-viewer.js') }}"></script>
+<script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 {% endblock %}

@@ -4,10 +4,42 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{% block title %}NetSim Astra{% endblock %}</title>
+
+  <script>
+    (function() {
+      function getStoredTheme() {
+        try {
+          var storedTheme = localStorage.getItem('ui-theme');
+          if (storedTheme === 'light' || storedTheme === 'dark' || storedTheme === 'system') {
+            return storedTheme;
+          }
+        } catch (e) {
+          // Ignore storage read failures and fall back to system.
+        }
+        return 'system';
+      }
+
+      function getEffectiveTheme(theme) {
+        if (theme === 'light' || theme === 'dark') {
+          return theme;
+        }
+
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        return prefersDark ? 'dark' : 'light';
+      }
+
+      try {
+        document.documentElement.dataset.theme = getEffectiveTheme(getStoredTheme());
+      } catch (e) {
+        document.documentElement.dataset.theme = 'light';
+      }
+    })();
+  </script>
+
   <link rel="stylesheet" href="{{ url_for('static', filename='css/base.css') }}">
   {% block head %}{% endblock %}
 </head>
-<body class="dark-theme">
+<body>
   {% block content %}{% endblock %}
   {% block scripts %}{% endblock %}
 </body>

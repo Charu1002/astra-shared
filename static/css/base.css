@@ -1,1 +1,237 @@
-/* Base CSS - Dark theme styles will be extracted here */
+/*
+ * Base theme styles using CSS variables.
+ * Supports light, dark and system (prefers-color-scheme) themes.
+ *
+ * HOW TO READ THIS FILE
+ * ---------------------
+ * - :root               = default base palette, also used as the system/default fallback.
+ * - :root[data-theme=*] = theme-specific overrides for Light and Dark modes.
+ *
+ * THEME TOKEN USAGE TABLE
+ * -------------------------------------------------------------------------------------------------------------------------------
+ * | Token                  | Base / System Default                  | Light Override                     | Dark Override                      |
+ * |------------------------|----------------------------------------|------------------------------------|------------------------------------|
+ * | --color-bg             | #0b1220                                | #f3f4f6                            | #050816                            |
+ * | --color-bg-elevated    | #111827                                | #ffffff                            | #070f1f                            |
+ * | --color-border-subtle  | #1f2937                                | #e5e7eb                            | #101827                            |
+ * | --color-border-strong  | #374151                                | #9ca3af                            | #1f2937                            |
+ * | --color-text           | #e5e7eb                                | #111827                            | #e5f0ff                            |
+ * | --color-text-muted     | #9ca3af                                | #6b7280                            | #8b9ab4                            |
+ * | --color-accent         | #26c6da                                | #2563eb                            | #26c6da                            |
+ * | --color-accent-soft    | rgba(59, 130, 246, 0.15)               | rgba(37, 99, 235, 0.12)            | rgba(38, 198, 218, 0.14)           |
+ * | --color-danger         | #ef4444                                | #dc2626                            | #ef4444                            |
+ * | --color-success        | #22c55e                                | #16a34a                            | #22c55e                            |
+ * | --shadow-elevated      | 0 18px 40px rgba(15, 23, 42, 0.9)      | 0 18px 40px rgba(15, 23, 42, 0.18) | 0 32px 70px rgba(0, 0, 0, 0.85)    |
+ * -------------------------------------------------------------------------------------------------------------------------------
+ * | Token                  | Primary Purpose                  | Main Usage Surfaces                                                 |
+ * |------------------------|----------------------------------|---------------------------------------------------------------------|
+ * | --color-bg             | App/page background              | body, app layout, Cesium pages                                      |
+ * | --color-bg-elevated    | Raised panel/card background     | sidebars, dialogs, viewer cards                                     |
+ * | --color-border-subtle  | Low-emphasis borders/dividers    | inputs, panels, separators                                          |
+ * | --color-border-strong  | High-emphasis borders            | stronger field/table outlines                                       |
+ * | --color-text           | Primary readable text            | body copy, headings, values                                         |
+ * | --color-text-muted     | Secondary/helper text            | hints, labels, timestamps                                           |
+ * | --color-accent         | Main interactive/accent color    | links, active states, buttons                                       |
+ * | --color-accent-soft    | Soft accent background/tint      | selected tabs, chips, highlights                                    |
+ * | --color-danger         | Error/destructive state color    | stop buttons, warnings, errors                                      |
+ * | --color-success        | Success/positive state color     | success badges, ok states                                           |
+ * | --shadow-elevated      | Shared elevation shadow          | cards, overlays, modal surfaces                                     |
+ * -------------------------------------------------------------------------------------------------------------------------------
+ *
+ * QUICK CROSS-FILE GUIDE
+ * -------------------------------------------------------------------------------------------
+ * | Token                  | Frequently Used In                                            |
+ * |------------------------|---------------------------------------------------------------|
+ * | --color-bg             | form.css, loading.css, coverage.css, footprint.css, viewer.css|
+ * | --color-bg-elevated    | form.css, coverage.css, footprint.css, loading.css            |
+ * | --color-border-subtle  | form.css, coverage.css, footprint.css, loading.css, base.css  |
+ * | --color-border-strong  | coverage.css, loading.css, project-manager.css                |
+ * | --color-text           | all themed pages; especially form.css and viewer pages        |
+ * | --color-text-muted     | form.css, coverage.css, footprint.css, loading.css            |
+ * | --color-accent         | base.css, form.css, coverage.css, footprint.css, loading.css  |
+ * | --color-accent-soft    | form.css, base.css                                            |
+ * | --color-danger         | coverage.css, footprint.css, loading.css, form.css            |
+ * | --color-success        | form.css, project-manager.css                                 |
+ * | --shadow-elevated      | coverage.css, footprint.css, loading.css, form.css            |
+ * -------------------------------------------------------------------------------------------
+ *
+ * MAINTENANCE NOTES
+ * -----------------
+ * - Prefer reusing these tokens before introducing page-local color variables.
+ * - If a new shared semantic color is needed, document it in this table when adding it.
+ * - For page-specific derived values (for example translucent panel backgrounds), build them
+ *   from these base tokens so Light/Dark/System behavior stays consistent.
+ */
+
+/* Base palette (mostly used for "system" or initial load) */
+:root {
+	color-scheme: light dark;
+
+	/* Backgrounds & borders */
+	--color-bg: #0b1220;
+	--color-bg-elevated: #111827;
+	--color-border-subtle: #1f2937;
+	--color-border-strong: #374151;
+
+	/* Text colors */
+	--color-text: #e5e7eb;
+	--color-text-muted: #9ca3af;
+
+	/* Accent and semantic colors */
+	--color-accent: #26c6da;
+	--color-accent-soft: rgba(59, 130, 246, 0.15);
+	--color-danger: #ef4444;
+	--color-success: #22c55e;
+
+	/* Elevation */
+	--shadow-elevated: 0 18px 40px rgba(15, 23, 42, 0.9);
+}
+
+/* Light theme overrides (used when html[data-theme="light"]) */
+:root[data-theme="light"] {
+	--color-bg: #f3f4f6;
+	--color-bg-elevated: #ffffff;
+	--color-border-subtle: #e5e7eb;
+	--color-border-strong: #9ca3af;
+	--color-text: #111827;
+	--color-text-muted: #6b7280;
+	--color-accent: #2563eb;
+	--color-accent-soft: rgba(37, 99, 235, 0.12);
+	--color-danger: #dc2626;
+	--color-success: #16a34a;
+	--shadow-elevated: 0 18px 40px rgba(15, 23, 42, 0.18);
+}
+
+/* Dark theme overrides (used when html[data-theme="dark"]) */
+:root[data-theme="dark"] {
+	/* Slightly warmer, softer background for cards and content */
+	--color-bg: #050816;
+	--color-bg-elevated: #070f1f;
+	--color-border-subtle: #101827;
+	--color-border-strong: #1f2937;
+
+	/* Text remains high-contrast on dark */
+	--color-text: #e5f0ff;
+	--color-text-muted: #8b9ab4;
+
+	/* Accent tuned to match legacy teal/cyan UI (see old design) */
+	--color-accent: #26c6da;
+	--color-accent-soft: rgba(38, 198, 218, 0.14);
+
+	--color-danger: #ef4444;
+	--color-success: #22c55e;
+	--shadow-elevated: 0 32px 70px rgba(0, 0, 0, 0.85);
+}
+
+html,
+body {
+	margin: 0;
+	padding: 0;
+	height: 100%;
+}
+
+body {
+	font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+	background-color: var(--color-bg, #050816);
+	color: var(--color-text, #e5f0ff);
+}
+
+.visually-hidden {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	padding: 0;
+	margin: -1px;
+	overflow: hidden;
+	clip: rect(0, 0, 0, 0);
+	white-space: nowrap;
+	border: 0;
+}
+
+/* Simple default layout helpers; individual pages can override. */
+
+body > .app-root,
+body > .app-layout,
+body > #cesiumContainer {
+	background-color: var(--color-bg, #050816);
+}
+
+/* Theme switcher control (placed in shared layout) */
+
+.theme-switcher {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.4rem;
+	padding: 0.2rem 0.35rem;
+	border-radius: 8px;
+	border: 1px solid var(--color-border-subtle, #101827);
+	background: var(--color-bg-elevated, #070f1f);
+	box-shadow: 0 2px 6px rgba(15, 23, 42, 0.25);
+	font-size: 11px;
+	color: var(--color-text-muted, #8b9ab4);
+}
+
+:root[data-theme="light"] .theme-switcher {
+	background: #f9fafb;
+	box-shadow: 0 3px 10px rgba(15, 23, 42, 0.15);
+}
+
+.theme-switcher-label {
+	text-transform: uppercase;
+	letter-spacing: 0.08em;
+	font-weight: 600;
+}
+
+.theme-switcher-options {
+	display: inline-flex;
+	align-items: center;
+	gap: 0;
+}
+
+.theme-switcher-option {
+	border-radius: 0;
+	border: none;
+	background: transparent;
+	padding: 0.18rem 0.8rem;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	height: 28px;
+	gap: 0.25rem;
+	cursor: pointer;
+	font-size: 11px;
+	color: var(--color-text-muted, #8b9ab4);
+}
+
+.theme-switcher-option .theme-icon svg {
+	width: 14px;
+	height: 14px;
+}
+
+.theme-switcher-option + .theme-switcher-option {
+	border-left: 1px solid var(--color-border-subtle, #101827);
+}
+
+.theme-switcher-option.active {
+	background: rgba(148, 163, 184, 0.2);
+	color: var(--color-text, #e5f0ff);
+}
+
+.theme-switcher-option:focus-visible {
+	outline: 2px solid var(--color-accent, #26c6da);
+	outline-offset: 1px;
+}
+
+.theme-option-label {
+	font-size: 10px;
+}
+
+@media (max-width: 768px) {
+	.theme-switcher-label {
+		display: none;
+	}
+
+	.theme-option-label {
+		display: none;
+	}
+}

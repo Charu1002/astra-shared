@@ -21,13 +21,13 @@
     <div class="coords">Live tracking | Refresh: {{ refresh_sec }}s</div>
     {% endif %}
     {% if const_mode != 'live' %}
-    <div class="coords" style="margin-top:8px;">
+    <div class="coords footprint-link-row">
         {% if multibeam %}
-        <a href="#" onclick="window.location.href='/multibeam_footprint_log'; return false;" style="color:#26c6da;">Open Multibeam Footprint CSV</a>
+        <a href="#" onclick="window.location.href='/multibeam_footprint_log'; return false;">Open Multibeam Footprint CSV</a>
         <br>
-        <a href="#" onclick="window.location.href='/multibeam_log'; return false;" style="color:#26c6da;">Open CINR Grid CSV</a>
+        <a href="#" onclick="window.location.href='/multibeam_log'; return false;">Open CINR Grid CSV</a>
         {% else %}
-        <a href="#" onclick="window.location.href='/footprint_log'; return false;" style="color:#26c6da;">Open Footprint CSV in Excel</a>
+        <a href="#" onclick="window.location.href='/footprint_log'; return false;">Open Footprint CSV in Excel</a>
         {% endif %}
     </div>
     {% endif %}
@@ -38,7 +38,7 @@
 
 <div id="loading">Computing footprints...</div>
 
-<div id="legend" style="display:none;"></div>
+<div id="legend"></div>
 
 {% if const_mode == 'live' %}
 <div id="recording-panel">
@@ -81,4 +81,5 @@
 <script src="{{ url_for('static', filename='js/heatmap-generator.js') }}"></script>
 {% endif %}
 <script src="{{ url_for('static', filename='js/footprint-viewer.js') }}"></script>
+<script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 {% endblock %}

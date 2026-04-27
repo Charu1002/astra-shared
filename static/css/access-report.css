@@ -6,15 +6,15 @@
     --accent-amber: #ffd740;
     --accent-emerald: #69f0ae;
     --accent-coral: #ff8a80;
-    --bg-deep: #0c1220;
-    --bg-panel: rgba(14, 22, 40, 0.7);
-    --bg-panel-strong: rgba(14, 22, 40, 0.85);
-    --bg-inset: rgba(8, 14, 28, 0.5);
-    --bg-header: rgba(20, 28, 50, 0.9);
-    --text-primary: #d9e7ff;
-    --text-muted: #7b8faa;
-    --text-dim: #546e8a;
-    --border-subtle: rgba(255, 255, 255, 0.05);
+    --bg-deep: var(--color-bg, #050816);
+    --bg-panel: var(--color-bg-elevated, #070f1f);
+    --bg-panel-strong: var(--color-bg-elevated, #070f1f);
+    --bg-inset: var(--color-bg, #050816);
+    --bg-header: var(--color-bg-elevated, #070f1f);
+    --text-primary: var(--color-text, #e5f0ff);
+    --text-muted: var(--color-text-muted, #8b9ab4);
+    --text-dim: var(--color-text-muted, #8b9ab4);
+    --border-subtle: var(--color-border-subtle, #101827);
 }
 
 html, body {
