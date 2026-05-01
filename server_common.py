@@ -222,17 +222,6 @@ def select_best_satellite(
     return best_sat
 
 
-def latlon_to_ecef_coverage(lat_deg: float, lon_deg: float, alt_km: float = 0.0) -> tuple[float, float, float]:
-    """Convert lat/lon/alt to ECEF coordinates (km)."""
-    R = 6371.0 + alt_km
-    lat_rad = math.radians(lat_deg)
-    lon_rad = math.radians(lon_deg)
-    x = R * math.cos(lat_rad) * math.cos(lon_rad)
-    y = R * math.cos(lat_rad) * math.sin(lon_rad)
-    z = R * math.sin(lat_rad)
-    return x, y, z
-
-
 def distance_3d(p1: tuple[float, float, float], p2: tuple[float, float, float]) -> float:
     """Calculate 3D distance between two points."""
     return math.sqrt((p1[0] - p2[0]) ** 2 + (p1[1] - p2[1]) ** 2 + (p1[2] - p2[2]) ** 2)

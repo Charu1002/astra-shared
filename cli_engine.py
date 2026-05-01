@@ -24,7 +24,7 @@ from cli_config import (
 )
 from config_constellation import GEO_MEAN_MOTION
 from config_ui import GEO_PRESETS
-from coverage_grid import build_coverage_constellation, latlon_to_ecef
+from coverage_grid import build_coverage_constellation
 from csv_writers import write_all_footprints_csv, write_coverage_grid_csv
 from engine_client import radio_coverage as _radio_coverage_http
 from engine_client import radio_footprint as _radio_footprint_http
@@ -35,6 +35,7 @@ from orbit_propagation import (
     build_synthetic_constellation,
     ecef_to_geodetic,
     format_tle,
+    latlon_to_ecef,
     teme_to_ecef,
     teme_vel_to_ecef,
 )

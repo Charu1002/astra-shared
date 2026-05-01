@@ -64,7 +64,6 @@ from server_common import (
     distance_3d,
     fast_json_response,
     haversine_km,
-    latlon_to_ecef_coverage,
     sanitize_project_name,
     select_best_satellite,
 )
@@ -143,6 +142,7 @@ from orbit_propagation import (
     teme_to_ecef as _teme_to_ecef,
 )
 from orbit_propagation import (
+    latlon_to_ecef,
     teme_vel_to_ecef as _teme_vel_to_ecef,
 )
 from engine_client import radio_rf_log as _radio_rf_log_http
@@ -1879,7 +1879,7 @@ def view():
         period = 0.0  # No orbital period for fixed satellite
 
         # Convert geodetic to ECEF coordinates (in meters for RF log compatibility)
-        sat_x_km, sat_y_km, sat_z_km = latlon_to_ecef_coverage(fixed_sat_lat, fixed_sat_lon, fixed_sat_alt_km)
+        sat_x_km, sat_y_km, sat_z_km = latlon_to_ecef(fixed_sat_lat, fixed_sat_lon, fixed_sat_alt_km)
         sat_x_m = sat_x_km * 1000.0
         sat_y_m = sat_y_km * 1000.0
         sat_z_m = sat_z_km * 1000.0
