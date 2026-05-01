@@ -2604,7 +2604,7 @@ def globe():
         # This computes a single-timestep CINR grid and skips the normal temporal flow.
         if const_mode == "geo" and locals().get("multibeam_enabled") and locals().get("multibeam_beams"):
             from csv_writers import write_multibeam_cinr_csv
-            from multibeam_cinr import compute_multibeam_cinr_grid as _compute_cinr
+            from multibeam_cinr_client import compute_multibeam_cinr_grid as _compute_cinr
 
             # Get satellite position: propagate GEO constellation to get first sat
             all_sats = propagate_satellite_positions(CONSTELLATION_EPOCH or _dt.datetime.now(_dt.timezone.utc))
@@ -4954,7 +4954,7 @@ def footprint():
 
                     # 3. Compute CINR overlay
                     PROGRESS.add_message("[Footprint] Computing CINR overlay...")
-                    from multibeam_cinr import compute_multibeam_cinr_grid as _compute_cinr_fp
+                    from multibeam_cinr_client import compute_multibeam_cinr_grid as _compute_cinr_fp
 
                     _http_cinr_fp = _radio_multibeam_cinr_http(
                         sat_lat=sat_lat_mb,

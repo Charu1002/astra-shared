@@ -585,7 +585,7 @@ class TestCliMultibeamBatchRun:
         from cli_engine import run_batch
 
         config = _make_multibeam_config()
-        with patch("multibeam_cinr._radio_multibeam_cinr_http",
+        with patch("multibeam_cinr_client._radio_multibeam_cinr_http",
                    side_effect=_mock_multibeam_cinr_http):
             result_path = run_batch(config, tmp_path)
 
@@ -608,7 +608,7 @@ class TestCliMultibeamBatchRun:
         from cli_engine import run_batch
 
         config = _make_multibeam_config()
-        with patch("multibeam_cinr._radio_multibeam_cinr_http",
+        with patch("multibeam_cinr_client._radio_multibeam_cinr_http",
                    side_effect=_mock_multibeam_cinr_http):
             result_path = run_batch(config, tmp_path)
 
@@ -650,7 +650,7 @@ class TestCliMultibeamBatchRun:
         from cli_engine import run_batch
 
         config = _make_multibeam_config()
-        with patch("multibeam_cinr._radio_multibeam_cinr_http",
+        with patch("multibeam_cinr_client._radio_multibeam_cinr_http",
                    side_effect=_mock_multibeam_cinr_http):
             result_path = run_batch(config, tmp_path)
 
@@ -879,7 +879,7 @@ class TestCliGuiConfigCompat:
 
         out_dir = tmp_path / "output"
         runner = CliRunner()
-        with patch("multibeam_cinr._radio_multibeam_cinr_http",
+        with patch("multibeam_cinr_client._radio_multibeam_cinr_http",
                    side_effect=_mock_multibeam_cinr_http):
             result = runner.invoke(satplan, ["run", str(config_path), "-o", str(out_dir)])
 

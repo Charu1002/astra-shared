@@ -875,7 +875,7 @@ def run_multibeam_cinr(
         Path to the output CSV file.
     """
     from csv_writers import write_multibeam_cinr_csv
-    from multibeam_cinr import compute_multibeam_cinr_grid
+    from multibeam_cinr_client import compute_multibeam_cinr_grid
 
     log = progress_cb or _noop_progress
     out_path = output_dir / "multibeam_cinr.csv"
