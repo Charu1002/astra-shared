@@ -36,9 +36,9 @@ from orbit_propagation import (
     teme_to_ecef,
     teme_vel_to_ecef,
 )
+from engine_client import radio_coverage as _radio_coverage_http
 from engine_client import radio_rf_log as _radio_rf_log_http
 from param_parsing import _get_float, _get_int
-from rf_vectorized import build_coverage_grid_multi_sat
 from worldcover import clutter_loss_db, set_active_bbox
 
 # ---------------------------------------------------------------------------
@@ -613,22 +613,27 @@ def compute_coverage_timestep(
     step_km = float(analysis_params.get("granularity_km", 25))
     min_el_deg = float(analysis_params.get("min_el", 10))
 
-    # Build kwargs from rf_params, excluding clutter keys (handled via clutter_func)
-    _exclude_cov = {"clutter_enable", "clutter_values", "clutter_fallback"}
-    rf_kwargs = {k: v for k, v in rf_params.items() if k not in _exclude_cov}
+    _exclude = {"clutter_enable", "clutter_values", "clutter_fallback"}
+    rf_params_clean = {k: v for k, v in rf_params.items() if k not in _exclude}
 
-    grid, bounds = build_coverage_grid_multi_sat(
+    result = _radio_coverage_http(
         satellites=positions,
+        rf_params=rf_params_clean,
         center_lat=center_lat,
         center_lon=center_lon,
         span_km=span_km,
         step_km=step_km,
         bbox=bbox,
         min_el_deg=min_el_deg,
-        clutter_func=clutter_func,
-        **rf_kwargs,
+        atmospheric_mode=rf_params.get("atmospheric_mode", "disable"),
+        availability_percent=float(rf_params.get("availability_percent", 99.0)),
+        aperture_radius_wl=float(rf_params.get("aperture_radius_wl", 10.0)),
     )
-
+    if result is None:
+        raise RuntimeError(
+            "Coverage computation requires the radio engine (USE_ENGINE_HTTP=1)"
+        )
+    grid, _bounds = result
     return {"time_iso": sim_time.isoformat(), "grid": grid}
 
 

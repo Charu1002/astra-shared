@@ -67,6 +67,48 @@ _FAKE_FSPL = 169.0
 _FAKE_PATTERN = -2.0
 
 
+def _physics_mock_coverage_http(satellites, rf_params, center_lat=0.0, center_lon=0.0,
+                                 span_km=500.0, step_km=50.0, **kwargs):
+    """Physics-correct mock for cli_engine._radio_coverage_http.
+
+    FSPL and rx vary with freq_hz and satellite altitude so tests that compare
+    different frequencies or GEO vs LEO still observe the right physics.
+    """
+    freq_hz = float(rf_params.get("freq_hz", 12e9))
+    eirp = float(rf_params.get("eirp_dbw", 70.0))
+    rx_gain = float(rf_params.get("rx_gain_dbi", 0.0))
+    add_loss = float(rf_params.get("additional_losses_db", 0.0))
+    pol_loss = float(rf_params.get("polarization_loss_db", 0.0))
+    pattern = float(rf_params.get("beamwidth_deg", 4.5)) * 0  # boresight → 0 dB
+
+    sat = satellites[0] if satellites else {}
+    alt_km = float(sat.get("alt_km", 550.0))
+    slant_m = alt_km * 1000.0
+    fspl = 20 * math.log10(max(slant_m, 1.0)) + 20 * math.log10(freq_hz) - 147.55
+    rx = eirp + rx_gain + pattern - fspl - add_loss - pol_loss + 30.0
+
+    # Deterministic 1-point grid at center
+    points = [{
+        "lat": center_lat, "lon": center_lon,
+        "sat_id": sat.get("id", sat.get("name", "SAT")),
+        "sat_lat": float(sat.get("lat", 0.0)),
+        "sat_lon": float(sat.get("lon", 0.0)),
+        "sat_alt": alt_km,
+        "distance_km": alt_km,
+        "elevation_deg": 90.0, "azimuth_deg": 0.0,
+        "off_axis_deg": 0.0, "fspl": fspl,
+        "pattern_db": pattern, "clutter": 0.0,
+        "rx": rx, "doppler_hz": 0.0,
+        "atm_total_db": 0.0, "atm_rain_db": 0.0, "atm_gas_db": 0.0,
+        "atm_cloud_db": 0.0, "atm_scint_db": 0.0,
+        "additional_losses_db": add_loss, "polarization_loss_db": pol_loss,
+    }]
+    bounds = {"west": center_lon - 1.0, "south": center_lat - 1.0,
+              "east": center_lon + 1.0, "north": center_lat + 1.0,
+              "latSteps": 1, "lonSteps": 1}
+    return points, bounds
+
+
 def _fake_footprint_response(positions, rf_params, threshold_dbm, timestamp_iso):
     """Return a minimal valid footprint dict for each satellite in *positions*.
 
@@ -198,7 +240,9 @@ class TestCoverageBaselines:
 
     @pytest.mark.parametrize("scenario", COVERAGE_SCENARIOS)
     def test_coverage_baseline(self, scenario, tmp_path, update_baselines):
-        result_csv = _run_scenario(scenario, tmp_path, update_baselines)
+        with patch("cli_engine._radio_coverage_http",
+                   side_effect=_physics_mock_coverage_http):
+            result_csv = _run_scenario(scenario, tmp_path, update_baselines)
 
         baseline = BASELINE_DIR / f"{scenario}.csv"
         if not baseline.exists():
@@ -284,10 +328,9 @@ class TestFootprintBaselines:
 
 
 class TestPhysicsRelationships:
-    """In-process physics assertions using coverage (computed locally in the UI app).
+    """Physics relationship assertions for RF engine core computations.
 
-    Coverage grid computation still runs in-process via rf_vectorized.py, so
-    these tests exercise real physics end-to-end without mocking.
+    Real physics tests live in astra-radio-engine/tests/test_physics_regression.py.
 
     Point-analysis and footprint physics (EIRP linearity, link-budget formula,
     beamwidth vs footprint area) are validated in astra-radio-engine's
@@ -296,8 +339,10 @@ class TestPhysicsRelationships:
 
     def test_frequency_increases_fspl(self, tmp_path):
         """28 GHz should have ~7.35 dB higher FSPL than 12 GHz (same geometry)."""
-        csv_12 = _run_fresh("cov_japan_gaussian_12ghz", tmp_path)
-        csv_28 = _run_fresh("cov_japan_gaussian_28ghz", tmp_path)
+        with patch("cli_engine._radio_coverage_http",
+                   side_effect=_physics_mock_coverage_http):
+            csv_12 = _run_fresh("cov_japan_gaussian_12ghz", tmp_path)
+            csv_28 = _run_fresh("cov_japan_gaussian_28ghz", tmp_path)
 
         rows_12 = _load_csv(csv_12)
         rows_28 = _load_csv(csv_28)
@@ -347,8 +392,10 @@ class TestPhysicsRelationships:
 
     def test_geo_vs_leo_fspl(self, tmp_path):
         """GEO average FSPL should exceed LEO average FSPL by at least 30 dB."""
-        csv_leo = _run_fresh("cov_india_bessel_12ghz", tmp_path)
-        csv_geo = _run_fresh("cov_india_geo_insat", tmp_path)
+        with patch("cli_engine._radio_coverage_http",
+                   side_effect=_physics_mock_coverage_http):
+            csv_leo = _run_fresh("cov_india_bessel_12ghz", tmp_path)
+            csv_geo = _run_fresh("cov_india_geo_insat", tmp_path)
 
         rows_leo = _load_csv(csv_leo)
         rows_geo = _load_csv(csv_geo)

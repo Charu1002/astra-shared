@@ -22,6 +22,74 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from cli_config import load_config, validate_config
 
 # Expected CSV column lists (source of truth: csv_writers.py and orbit_propagation.py)
+def _mock_coverage_http(satellites, rf_params, center_lat=0.0, center_lon=0.0,
+                         span_km=500.0, step_km=50.0, **kwargs):
+    """Simple stub for cli_engine._radio_coverage_http."""
+    sat = satellites[0] if satellites else {}
+    points = [{
+        "lat": center_lat, "lon": center_lon,
+        "sat_id": sat.get("id", sat.get("name", "SAT")),
+        "sat_lat": float(sat.get("lat", 0.0)),
+        "sat_lon": float(sat.get("lon", 0.0)),
+        "sat_alt": float(sat.get("alt_km", 550.0)),
+        "distance_km": max(float(sat.get("alt_km", 550.0)), 550.0),
+        "elevation_deg": 70.0, "azimuth_deg": 180.0, "off_axis_deg": 2.0,
+        "fspl": 169.0, "pattern_db": -2.0, "clutter": 0.0,
+        "rx": -95.0, "doppler_hz": 1000.0,
+        "atm_total_db": 0.0, "atm_rain_db": 0.0, "atm_gas_db": 0.0,
+        "atm_cloud_db": 0.0, "atm_scint_db": 0.0,
+        "additional_losses_db": float(rf_params.get("additional_losses_db", 0.0)),
+        "polarization_loss_db": float(rf_params.get("polarization_loss_db", 0.0)),
+    }]
+    bounds = {"west": center_lon - 1.0, "south": center_lat - 1.0,
+              "east": center_lon + 1.0, "north": center_lat + 1.0,
+              "latSteps": 1, "lonSteps": 1}
+    return points, bounds
+
+
+def _mock_multibeam_cinr_http(sat_lat, sat_lon, sat_alt_km, beams, rf_params, **kwargs):
+    """Minimal stub for multibeam_cinr._radio_multibeam_cinr_http.
+
+    Returns one point per beam with GEO-plausible CINR values.
+    Co-frequency beams get non-zero interference; sole-group beams get i_dbm=-999.
+    """
+    if not beams:
+        return [], {}
+    freq_hz = float(rf_params.get("freq_hz", 12e9))
+    slant_m = sat_alt_km * 1000.0
+    fspl = 20 * math.log10(max(slant_m, 1.0)) + 20 * math.log10(freq_hz) - 147.55
+    eirp = float(rf_params.get("eirp_dbw", 70.0))
+    c_dbm = eirp - fspl + 30.0
+    n_dbm = -130.0
+
+    from collections import Counter
+    fg_count = Counter(b.get("freq_group", 1) for b in beams)
+
+    points = []
+    for beam in beams:
+        fg = beam.get("freq_group", 1)
+        i_dbm = c_dbm - 20.0 if fg_count[fg] > 1 else -999.0
+        if i_dbm != -999.0:
+            i_lin = 10 ** (i_dbm / 10)
+            n_lin = 10 ** (n_dbm / 10)
+            cinr_db = c_dbm - 10 * math.log10(i_lin + n_lin)
+        else:
+            cinr_db = c_dbm - n_dbm
+        points.append({
+            "lat": float(beam.get("target_lat", 0.0)),
+            "lon": float(beam.get("target_lon", 0.0)),
+            "serving_beam": beam.get("label", ""),
+            "serving_freq_group": fg,
+            "distance_km": sat_alt_km,
+            "elevation_deg": 45.0, "azimuth_deg": 180.0, "off_axis_deg": 1.0,
+            "fspl": fspl, "pattern_db": -2.0, "clutter": 0.0,
+            "c_dbm": c_dbm, "i_dbm": i_dbm, "n_dbm": n_dbm, "cinr_db": cinr_db,
+            "rx": c_dbm,
+        })
+    bounds = {"west": 60.0, "south": 10.0, "east": 100.0, "north": 40.0}
+    return points, bounds
+
+
 COVERAGE_COLUMNS = [
     "timestamp",
     "sat_id",
@@ -257,8 +325,28 @@ class TestCliBatchRun:
 
         from cli_engine import run_batch
 
+        def _mock_coverage(satellites, rf_params, center_lat, center_lon,
+                           span_km, step_km, **kwargs):
+            points = [{
+                "lat": center_lat, "lon": center_lon,
+                "sat_id": satellites[0].get("id", "SAT0") if satellites else "SAT0",
+                "sat_lat": satellites[0].get("lat", 0.0) if satellites else 0.0,
+                "sat_lon": satellites[0].get("lon", 0.0) if satellites else 0.0,
+                "sat_alt": satellites[0].get("alt_km", 550.0) if satellites else 550.0,
+                "distance_km": 600.0, "elevation_deg": 70.0, "azimuth_deg": 180.0,
+                "off_axis_deg": 2.0, "fspl": 169.0, "pattern_db": -2.0, "clutter": 0.0,
+                "rx": -95.0, "doppler_hz": 1000.0,
+                "atm_total_db": 0.0, "atm_rain_db": 0.0, "atm_gas_db": 0.0,
+                "atm_cloud_db": 0.0, "atm_scint_db": 0.0,
+                "additional_losses_db": 0.0, "polarization_loss_db": 0.0,
+            }]
+            bounds = {"west": -10.0, "south": -10.0, "east": 10.0, "north": 10.0,
+                      "latSteps": 1, "lonSteps": 1}
+            return points, bounds
+
         config = _make_config("coverage")
-        result_path = run_batch(config, tmp_path)
+        with patch("cli_engine._radio_coverage_http", side_effect=_mock_coverage):
+            result_path = run_batch(config, tmp_path)
 
         assert result_path.exists()
         assert result_path.name == "coverage_grid.csv"
@@ -497,7 +585,9 @@ class TestCliMultibeamBatchRun:
         from cli_engine import run_batch
 
         config = _make_multibeam_config()
-        result_path = run_batch(config, tmp_path)
+        with patch("multibeam_cinr._radio_multibeam_cinr_http",
+                   side_effect=_mock_multibeam_cinr_http):
+            result_path = run_batch(config, tmp_path)
 
         assert result_path.exists()
         assert result_path.name == "multibeam_cinr.csv"
@@ -518,7 +608,9 @@ class TestCliMultibeamBatchRun:
         from cli_engine import run_batch
 
         config = _make_multibeam_config()
-        result_path = run_batch(config, tmp_path)
+        with patch("multibeam_cinr._radio_multibeam_cinr_http",
+                   side_effect=_mock_multibeam_cinr_http):
+            result_path = run_batch(config, tmp_path)
 
         with result_path.open("r", encoding="utf-8") as f:
             rows = list(csv.DictReader(f))
@@ -558,7 +650,9 @@ class TestCliMultibeamBatchRun:
         from cli_engine import run_batch
 
         config = _make_multibeam_config()
-        result_path = run_batch(config, tmp_path)
+        with patch("multibeam_cinr._radio_multibeam_cinr_http",
+                   side_effect=_mock_multibeam_cinr_http):
+            result_path = run_batch(config, tmp_path)
 
         with result_path.open("r", encoding="utf-8") as f:
             rows = list(csv.DictReader(f))
@@ -755,7 +849,8 @@ class TestCliGuiConfigCompat:
 
         out_dir = tmp_path / "output"
         runner = CliRunner()
-        result = runner.invoke(satplan, ["run", str(config_path), "-o", str(out_dir)])
+        with patch("cli_engine._radio_coverage_http", side_effect=_mock_coverage_http):
+            result = runner.invoke(satplan, ["run", str(config_path), "-o", str(out_dir)])
 
         assert result.exit_code == 0, f"CLI failed: {result.output}"
         csv_path = out_dir / "coverage_grid.csv"
@@ -784,7 +879,9 @@ class TestCliGuiConfigCompat:
 
         out_dir = tmp_path / "output"
         runner = CliRunner()
-        result = runner.invoke(satplan, ["run", str(config_path), "-o", str(out_dir)])
+        with patch("multibeam_cinr._radio_multibeam_cinr_http",
+                   side_effect=_mock_multibeam_cinr_http):
+            result = runner.invoke(satplan, ["run", str(config_path), "-o", str(out_dir)])
 
         assert result.exit_code == 0, f"CLI failed: {result.output}"
         csv_path = out_dir / "multibeam_cinr.csv"

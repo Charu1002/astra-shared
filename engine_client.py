@@ -324,30 +324,40 @@ def radio_coverage(
     span_km: float = 500.0,
     step_km: float = 50.0,
     progress_cb: Callable | None = None,
+    bbox: tuple | None = None,
+    min_el_deg: float = 10.0,
+    atmospheric_mode: str = "disable",
+    availability_percent: float = 99.0,
+    aperture_radius_wl: float = 10.0,
     **kwargs,
 ) -> tuple[list[dict], dict] | None:
     """
     Call POST /jobs/coverage on the radio engine.
-    Returns (points, {bounds}) or None on error.
+    Returns (points, bounds) or None on error.
     """
     if not USE_ENGINE_HTTP:
         return None
     try:
         payload = {
-            "center_lat": float(center_lat),
-            "center_lon": float(center_lon),
-            "span_km":    float(span_km),
-            "step_km":    float(step_km),
-            "satellites": satellites,
-            "rf":         _rf_to_payload(rf_params),
+            "center_lat":           float(center_lat),
+            "center_lon":           float(center_lon),
+            "span_km":              float(span_km),
+            "step_km":              float(step_km),
+            "satellites":           satellites,
+            "rf":                   _rf_to_payload(rf_params),
+            "min_el_deg":           float(min_el_deg),
+            "atmospheric_mode":     atmospheric_mode,
+            "availability_percent": float(availability_percent),
+            "aperture_radius_wl":   float(aperture_radius_wl),
         }
+        if bbox is not None:
+            payload["bbox"] = list(bbox)
         result = _post_async(
             RADIO_ENGINE_URL, "/jobs/coverage", payload,
             progress_cb=_make_progress_adapter(progress_cb),
         )
         points = result.get("points", [])
-        bounds = {k: result.get(k) for k in
-                  ("bounds_lat_min", "bounds_lat_max", "bounds_lon_min", "bounds_lon_max")}
+        bounds = result.get("bounds", {})
         return points, bounds
     except Exception as exc:
         logger.warning("radio_coverage HTTP call failed (%s), falling back to in-process", exc)

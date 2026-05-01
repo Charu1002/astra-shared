@@ -200,16 +200,9 @@ except ImportError:
 # N2YO API key for coverage mode
 N2YO_KEY = get_n2yo_token() if HAS_N2YO else None
 
-# Vectorized RF calculations (optional - for faster coverage computation)
-try:
-    from rf_vectorized import build_coverage_grid_multi_sat, build_coverage_grid_vectorized
-
-    HAS_VECTORIZED = True
-except ImportError:
-    HAS_VECTORIZED = False
-    print("Note: rf_vectorized module not found. Using scalar implementation.")
 
 from engine_client import (
+    radio_coverage as _radio_coverage_http,
     radio_footprint as _radio_footprint_http,
     radio_multibeam_cinr as _radio_multibeam_cinr_http,
     USE_ENGINE_HTTP,
@@ -1036,62 +1029,55 @@ def build_coverage_grid(
     if not satellites:
         return [], {}
 
-    if not HAS_VECTORIZED:
-        raise RuntimeError("rf_vectorized module required for coverage grid computation")
-
-    # Only report progress if not in silent mode (temporal mode uses outer loop progress)
-    if silent:
-        progress_cb = None
-    else:
-        sat_label = "single-sat" if len(satellites) == 1 else f"{len(satellites)} satellites"
-
-        def progress_cb(pct):
-            PROGRESS.add_message(f"Building coverage grid ({sat_label})... {pct}%")
-
-    if clutter_enable:
-        _cv = clutter_values
-        _cf = clutter_fallback
-
-        def clutter_func(lat, lon):
-            return clutter_loss_db(lat, lon, 0, loss_table=_cv, fallback_db=_cf)
-    else:
-        clutter_func = None
-
     if not silent:
-        if clutter_func is not None:
+        sat_label = "single-sat" if len(satellites) == 1 else f"{len(satellites)} satellites"
+        PROGRESS.add_message(f"Building coverage grid ({sat_label})...")
+        if clutter_enable:
             PROGRESS.add_message("Computing clutter losses (WorldCover)...")
         if atmospheric_mode == "enable":
             PROGRESS.add_message("Atmospheric losses enabled (ITU-R P.618)...")
 
-    return build_coverage_grid_multi_sat(
+    rf_params = {
+        "eirp_dbw":            eirp_dbw,
+        "rx_gain_dbi":         rx_gain_dbi,
+        "beamwidth_deg":       beamwidth_deg,
+        "freq_hz":             frequency_hz,
+        "antenna_model":       antenna_model,
+        "max_gain_dbi":        max_gain_dbi,
+        "ln_db":               ln_db,
+        "ellipticity_ratio":   ellipticity_ratio,
+        "aperture_radius_m":   aperture_radius_m,
+        "num_elements_x":      num_elements_x,
+        "num_elements_y":      num_elements_y,
+        "spacing_wl":          spacing_wl,
+        "element_exponent":    element_exponent,
+        "additional_losses_db": additional_losses_db,
+        "polarization_loss_db": polarization_loss_db,
+    }
+
+    def _progress_cb(pct):
+        if not silent:
+            PROGRESS.add_message(f"Building coverage grid... {pct}%")
+
+    result = _radio_coverage_http(
         satellites=satellites,
+        rf_params=rf_params,
         center_lat=center_lat,
         center_lon=center_lon,
         span_km=radius_km if radius_km else 500,
         step_km=step_km,
         bbox=bbox,
-        eirp_dbw=eirp_dbw,
-        rx_gain_dbi=rx_gain_dbi,
-        beamwidth_deg=beamwidth_deg,
-        freq_hz=frequency_hz,
         min_el_deg=min_el_deg,
-        antenna_model=antenna_model,
-        aperture_radius_m=aperture_radius_m,
-        clutter_func=clutter_func,
-        progress_callback=progress_cb,
-        max_gain_dbi=max_gain_dbi,
-        ln_db=ln_db,
-        ellipticity_ratio=ellipticity_ratio,
         atmospheric_mode=atmospheric_mode,
         availability_percent=availability_percent,
         aperture_radius_wl=aperture_radius_wl,
-        num_elements_x=num_elements_x,
-        num_elements_y=num_elements_y,
-        spacing_wl=spacing_wl,
-        element_exponent=element_exponent,
-        additional_losses_db=additional_losses_db,
-        polarization_loss_db=polarization_loss_db,
+        progress_cb=_progress_cb,
     )
+    if result is None:
+        raise RuntimeError(
+            "Coverage grid requires the radio engine (USE_ENGINE_HTTP=1 with engine running)"
+        )
+    return result
 
 
 def build_na_grid(
@@ -1323,15 +1309,6 @@ def compute_temporal_coverage_grid(
         )
 
     _progress(f"Time-series mode: {total_steps} timesteps, est. {estimated_rows:,} CSV rows")
-
-    # Clear atmospheric cache for new simulation (allows cache reuse within this simulation)
-    if atmospheric_mode == "enable":
-        try:
-            from rf_vectorized import clear_atmospheric_cache
-
-            clear_atmospheric_cache()
-        except ImportError:
-            pass
 
     if clutter_enable:
         _progress("Clutter losses enabled (WorldCover terrain data)")
@@ -2623,14 +2600,6 @@ def globe():
                 "polarization_loss_db": polarization_loss_db,
             }
             PROGRESS.add_message(f"Live session started (duration: {duration_h}h)")
-            # Clear atmospheric cache for new live session
-            if atmospheric_mode == "enable":
-                try:
-                    from rf_vectorized import clear_atmospheric_cache
-
-                    clear_atmospheric_cache()
-                except ImportError:
-                    pass
         else:
             LIVE_SESSION_ACTIVE = False
 
