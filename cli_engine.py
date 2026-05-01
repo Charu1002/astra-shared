@@ -28,6 +28,7 @@ from csv_writers import write_all_footprints_csv, write_coverage_grid_csv
 from engine_client import radio_coverage as _radio_coverage_http
 from engine_client import radio_footprint as _radio_footprint_http
 from engine_client import radio_rf_log as _radio_rf_log_http
+from astra_shared.geo_math import latlon_to_ecef
 from orbit_propagation import (
     build_coverage_constellation,
     build_geo_constellation,
@@ -35,7 +36,6 @@ from orbit_propagation import (
     build_synthetic_constellation,
     ecef_to_geodetic,
     format_tle,
-    latlon_to_ecef,
     teme_to_ecef,
     teme_vel_to_ecef,
 )

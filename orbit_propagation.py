@@ -104,17 +104,6 @@ def format_tle(
 # =============================================================================
 
 
-def latlon_to_ecef(lat_deg: float, lon_deg: float, alt_km: float = 0.0) -> tuple[float, float, float]:
-    """Convert lat/lon/altitude to ECEF Cartesian coordinates (km), spherical Earth."""
-    R = 6371.0 + alt_km
-    lat_rad = math.radians(lat_deg)
-    lon_rad = math.radians(lon_deg)
-    x = R * math.cos(lat_rad) * math.cos(lon_rad)
-    y = R * math.cos(lat_rad) * math.sin(lon_rad)
-    z = R * math.sin(lat_rad)
-    return x, y, z
-
-
 def compute_elevation(
     obs_lat: float, obs_lon: float, sat_lat: float, sat_lon: float,
     sat_alt_km: float, obs_alt_km: float = 0.0,
