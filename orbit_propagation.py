@@ -115,6 +115,30 @@ def latlon_to_ecef(lat_deg: float, lon_deg: float, alt_km: float = 0.0) -> tuple
     return x, y, z
 
 
+def compute_elevation(
+    obs_lat: float, obs_lon: float, sat_lat: float, sat_lon: float,
+    sat_alt_km: float, obs_alt_km: float = 0.0,
+) -> float:
+    """Compute elevation angle in degrees from observer to satellite nadir."""
+    obs_lat_rad = math.radians(obs_lat)
+    obs_lon_rad = math.radians(obs_lon)
+    sat_lat_rad = math.radians(sat_lat)
+    sat_lon_rad = math.radians(sat_lon)
+    dlon = sat_lon_rad - obs_lon_rad
+    d_sigma = math.acos(max(-1.0, min(1.0,
+        math.sin(obs_lat_rad) * math.sin(sat_lat_rad)
+        + math.cos(obs_lat_rad) * math.cos(sat_lat_rad) * math.cos(dlon),
+    )))
+    R = 6371.0
+    R_obs = R + obs_alt_km
+    Rs = R + sat_alt_km
+    slant_km = math.sqrt(Rs**2 + R_obs**2 - 2 * Rs * R_obs * math.cos(d_sigma))
+    try:
+        return math.degrees(math.asin((Rs * math.cos(d_sigma) - R_obs) / slant_km))
+    except Exception:
+        return 0.0
+
+
 def teme_to_ecef(x: float, y: float, z: float, jd: float) -> tuple[float, float, float]:
     """
     Convert TEME (True Equator Mean Equinox) coordinates to ECEF.
@@ -589,4 +613,62 @@ def build_geo_constellation(
     ring_series: list[dict] = []
 
     return period, start_iso, sat_payload, plane_meta, ring_series
+
+
+# =============================================================================
+# Coverage Constellation (Walker, for CLI coverage mode)
+# =============================================================================
+
+
+def build_coverage_constellation(
+    planes: int,
+    sats_per_plane: int,
+    alt_km: float,
+    inc_deg: float,
+    raan_spacing_deg: float,
+    phase_offset_deg: float,
+    progress=None,
+    epoch: _dt.datetime | None = None,
+    constellation_pattern: str = "delta",
+) -> tuple[list[dict], _dt.datetime]:
+    """Build a Walker constellation with Satrec objects for coverage grid computation."""
+    def log(msg: str) -> None:
+        if progress:
+            progress(msg)
+
+    if not HAS_SGP4:
+        return [], _dt.datetime.now(_dt.timezone.utc)
+
+    if epoch is None:
+        epoch = _dt.datetime.now(_dt.timezone.utc)
+
+    mu = 3.986004418e14
+    earth_radius_km = 6378.137
+    a_km = earth_radius_km + alt_km
+    period_s = 2 * math.pi * math.sqrt((a_km * 1000) ** 3 / mu)
+    mean_motion = 86400.0 / period_s
+
+    if constellation_pattern == "star":
+        raan_spacing = raan_spacing_deg if raan_spacing_deg > 0 else (180.0 / max(1, planes))
+    else:
+        raan_spacing = raan_spacing_deg if raan_spacing_deg > 0 else (360.0 / max(1, planes))
+
+    satellites = []
+    for p_idx in range(planes):
+        base_raan = raan_spacing * p_idx
+        for s_idx in range(sats_per_plane):
+            satnum = p_idx * sats_per_plane + s_idx + 1
+            mean_anom = (s_idx * 360.0 / sats_per_plane + p_idx * phase_offset_deg) % 360.0
+            line1, line2 = format_tle(satnum, epoch, inc_deg, base_raan, mean_anom, mean_motion)
+            satrec = Satrec.twoline2rv(line1, line2, WGS72)
+            satellites.append({
+                "id": f"PL-{p_idx + 1}-SAT-{s_idx + 1}",
+                "satnum": satnum,
+                "satrec": satrec,
+                "base_raan_deg": base_raan,
+            })
+
+    log(f"Created {len(satellites)} satellites ({planes} planes x {sats_per_plane} sats)")
+    log(f"Altitude: {alt_km} km, Inclination: {inc_deg}°, Period: {period_s / 60:.1f} min")
+    return satellites, epoch
 

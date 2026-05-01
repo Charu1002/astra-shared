@@ -133,51 +133,6 @@ class ProgressState:
         }
 
 
-# =============================================================================
-# Pure math / geometry helpers
-# =============================================================================
-
-
-def compute_elevation(
-    obs_lat: float, obs_lon: float, sat_lat: float, sat_lon: float, sat_alt_km: float, obs_alt_km: float = 0.0
-) -> float:
-    """Compute elevation angle from observer to satellite.
-
-    Args:
-        obs_lat, obs_lon: Observer position in degrees
-        sat_lat, sat_lon: Satellite nadir position in degrees
-        sat_alt_km: Satellite altitude in km
-        obs_alt_km: Observer altitude in km (default 0 for sea level)
-    """
-    obs_lat_rad = math.radians(obs_lat)
-    obs_lon_rad = math.radians(obs_lon)
-    sat_lat_rad = math.radians(sat_lat)
-    sat_lon_rad = math.radians(sat_lon)
-
-    dlon = sat_lon_rad - obs_lon_rad
-    d_sigma = math.acos(
-        max(
-            -1.0,
-            min(
-                1.0,
-                math.sin(obs_lat_rad) * math.sin(sat_lat_rad)
-                + math.cos(obs_lat_rad) * math.cos(sat_lat_rad) * math.cos(dlon),
-            ),
-        )
-    )
-
-    R = 6371.0
-    R_obs = R + obs_alt_km  # Observer radius from Earth center
-    Rs = R + sat_alt_km
-    slant_km = math.sqrt(Rs**2 + R_obs**2 - 2 * Rs * R_obs * math.cos(d_sigma))
-
-    try:
-        el = math.degrees(math.asin((Rs * math.cos(d_sigma) - R_obs) / slant_km))
-    except Exception:
-        el = 0.0
-    return el
-
-
 
 
 # =============================================================================

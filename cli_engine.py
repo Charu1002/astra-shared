@@ -24,12 +24,12 @@ from cli_config import (
 )
 from config_constellation import GEO_MEAN_MOTION
 from config_ui import GEO_PRESETS
-from coverage_grid import build_coverage_constellation
 from csv_writers import write_all_footprints_csv, write_coverage_grid_csv
 from engine_client import radio_coverage as _radio_coverage_http
 from engine_client import radio_footprint as _radio_footprint_http
 from engine_client import radio_rf_log as _radio_rf_log_http
 from orbit_propagation import (
+    build_coverage_constellation,
     build_geo_constellation,
     build_live_constellation,
     build_synthetic_constellation,

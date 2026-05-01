@@ -60,7 +60,6 @@ from server_common import (
     _slim_grid,
     _write_all_footprints_csv,
     _write_footprint_csv,
-    compute_elevation,
     fast_json_response,
     sanitize_project_name,
 )
@@ -111,7 +110,6 @@ from config_ui import (
     WORLDCOVER_DIR,
 )
 from cli_config import normalize_config, validate_config
-from coverage_grid import build_coverage_constellation as _build_cov_constellation
 from csv_writers import write_coverage_grid_csv
 from engine_client import (
     radio_point_analysis_bulk as _radio_point_analysis_bulk,
@@ -139,6 +137,8 @@ from orbit_propagation import (
     teme_to_ecef as _teme_to_ecef,
 )
 from orbit_propagation import (
+    build_coverage_constellation as _build_cov_constellation,
+    compute_elevation,
     latlon_to_ecef,
     teme_vel_to_ecef as _teme_vel_to_ecef,
 )
