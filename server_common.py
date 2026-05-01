@@ -178,49 +178,6 @@ def compute_elevation(
     return el
 
 
-def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Calculate great-circle distance between two points in km."""
-    R = 6371.0
-    lat1_rad, lat2_rad = math.radians(lat1), math.radians(lat2)
-    dlat = math.radians(lat2 - lat1)
-    dlon = math.radians(lon2 - lon1)
-    a = math.sin(dlat / 2) ** 2 + math.cos(lat1_rad) * math.cos(lat2_rad) * math.sin(dlon / 2) ** 2
-    return 2 * R * math.asin(math.sqrt(a))
-
-
-def select_best_satellite(
-    satellites: list[dict], target_lat: float, target_lon: float, min_el_deg: float = 0.0,
-    progress: ProgressState | None = None,
-) -> dict | None:
-    """Select satellite whose nadir is closest to target AND is visible."""
-    if not satellites:
-        return None
-
-    best_sat = None
-    best_dist = float("inf")
-
-    for sat in satellites:
-        nadir_lat = sat.get("lat", 0)
-        nadir_lon = sat.get("lon", 0)
-        sat_alt = sat.get("alt_km", 550)
-
-        el = compute_elevation(target_lat, target_lon, nadir_lat, nadir_lon, sat_alt)
-        if el < min_el_deg:
-            continue
-
-        sat["el"] = el
-        dist = haversine_km(target_lat, target_lon, nadir_lat, nadir_lon)
-        if dist < best_dist:
-            best_dist = dist
-            best_sat = sat
-
-    if best_sat and progress is not None:
-        progress.add_message(
-            f"Selected satellite: {best_sat.get('name', 'Unknown')} - nadir {best_dist:.0f} km from center"
-        )
-
-    return best_sat
-
 
 
 # =============================================================================

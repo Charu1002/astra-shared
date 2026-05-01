@@ -63,7 +63,6 @@ from server_common import (
     compute_elevation,
     fast_json_response,
     sanitize_project_name,
-    select_best_satellite,
 )
 
 from authlib.integrations.flask_client import OAuth
