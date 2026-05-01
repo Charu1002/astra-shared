@@ -61,7 +61,6 @@ from server_common import (
     _write_all_footprints_csv,
     _write_footprint_csv,
     compute_elevation,
-    distance_3d,
     fast_json_response,
     haversine_km,
     sanitize_project_name,

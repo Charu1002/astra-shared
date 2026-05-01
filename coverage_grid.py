@@ -44,10 +44,6 @@ ProgressCallback = Optional[Callable[[str], None]]
 # =============================================================================
 
 
-def distance_3d(p1: tuple[float, float, float], p2: tuple[float, float, float]) -> float:
-    """Calculate 3D Euclidean distance between two points."""
-    return math.sqrt((p1[0] - p2[0]) ** 2 + (p1[1] - p2[1]) ** 2 + (p1[2] - p2[2]) ** 2)
-
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """

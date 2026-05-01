@@ -222,10 +222,6 @@ def select_best_satellite(
     return best_sat
 
 
-def distance_3d(p1: tuple[float, float, float], p2: tuple[float, float, float]) -> float:
-    """Calculate 3D distance between two points."""
-    return math.sqrt((p1[0] - p2[0]) ** 2 + (p1[1] - p2[1]) ** 2 + (p1[2] - p2[2]) ** 2)
-
 
 # =============================================================================
 # Display helpers
