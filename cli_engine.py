@@ -39,7 +39,7 @@ from orbit_propagation import (
     teme_to_ecef,
     teme_vel_to_ecef,
 )
-from param_parsing import _get_float, _get_int
+from astra_shared.param_parsing import _get_float, _get_int
 from worldcover import clutter_loss_db, set_active_bbox
 
 # ---------------------------------------------------------------------------

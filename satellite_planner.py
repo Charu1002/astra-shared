@@ -620,7 +620,7 @@ PROGRESS = ProgressState(
 # =============================================================================
 # Parameter Parsing Helpers (imported from param_parsing.py)
 # =============================================================================
-from param_parsing import _get_float, _get_int, _get_str, _parse_eirp, parse_rf_params
+from astra_shared.param_parsing import _get_float, _get_int, _get_str, _parse_eirp, parse_rf_params
 
 # =============================================================================
 # TLE Generation and Orbit Propagation - MOVED TO orbit_propagation.py

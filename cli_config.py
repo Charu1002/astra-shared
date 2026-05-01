@@ -8,8 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from config_radio import VALID_CLUTTER_CLASS_IDS
-from param_parsing import parse_rf_params
+from astra_shared.defaults import VALID_CLUTTER_CLASS_IDS
+from astra_shared.param_parsing import parse_rf_params
 from worldcover import get_geojson_bounding_box, load_country_boundary
 
 BOUNDARIES_DIR = Path(__file__).parent / "data" / "boundaries"

@@ -24,6 +24,9 @@ jobs:
           python-version: "3.11"
           cache: pip
 
+      - name: Install astra-shared
+        run: pip install "git+https://${{ github.token }}@github.com/NetsimAstra/astra-shared.git"
+
       - name: Install dependencies
         run: pip install -r requirements.txt
 
