@@ -26,7 +26,9 @@ from config_constellation import GEO_MEAN_MOTION
 from config_ui import GEO_PRESETS
 from coverage_grid import build_coverage_constellation, latlon_to_ecef
 from csv_writers import write_all_footprints_csv, write_coverage_grid_csv
+from engine_client import radio_coverage as _radio_coverage_http
 from engine_client import radio_footprint as _radio_footprint_http
+from engine_client import radio_rf_log as _radio_rf_log_http
 from orbit_propagation import (
     build_geo_constellation,
     build_live_constellation,
@@ -36,8 +38,6 @@ from orbit_propagation import (
     teme_to_ecef,
     teme_vel_to_ecef,
 )
-from engine_client import radio_coverage as _radio_coverage_http
-from engine_client import radio_rf_log as _radio_rf_log_http
 from param_parsing import _get_float, _get_int
 from worldcover import clutter_loss_db, set_active_bbox
 
@@ -703,11 +703,7 @@ def run_point_analysis(
     ground_lon = float(analysis_params.get("lon", 77.5946))
     min_el = float(analysis_params.get("min_el", 10))
 
-    clutter_func_arg = None
     if rf_params.get("clutter_enable"):
-        _cv = rf_params.get("clutter_values")
-        _cf = rf_params.get("clutter_fallback")
-        clutter_func_arg = lambda lat, lon: clutter_loss_db(lat, lon, 0, loss_table=_cv, fallback_db=_cf)  # noqa: E731
         # Set bbox around ground station for efficient tile loading
         set_active_bbox(
             (
