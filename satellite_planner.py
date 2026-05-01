@@ -62,7 +62,6 @@ from server_common import (
     _write_footprint_csv,
     compute_elevation,
     fast_json_response,
-    haversine_km,
     sanitize_project_name,
     select_best_satellite,
 )
