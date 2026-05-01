@@ -696,6 +696,11 @@ function updateProjectDropdown() {
 
 function loadProject(filename) {
     console.log('[ProjectManager] Loading project:', filename);
+    // Reuse the save progress overlay while opening a project
+    if (typeof showSaveOverlay === 'function') {
+        showSaveOverlay('Loading project...');
+    }
+
     return fetch('/load_project/' + encodeURIComponent(filename))
         .then(r => {
             if (!r.ok) throw new Error('Project not found');
@@ -715,6 +720,11 @@ function loadProject(filename) {
         .catch(err => {
             console.error('[ProjectManager] Load error:', err);
             showProjectMessage('Load failed', true);
+        })
+        .finally(() => {
+            if (typeof hideSaveOverlay === 'function') {
+                hideSaveOverlay();
+            }
         });
 }
 
@@ -1066,7 +1076,10 @@ const logoutBtn = document.getElementById('logoutBtn');
 if (logoutBtn) {
     logoutBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        window.location.href = '/logout';
+        // Replace the current history entry so Back doesn't return to
+        // the authenticated page after logout.
+        e.preventDefault();
+        window.location.replace('/logout');
     });
 }
 
@@ -1120,6 +1133,7 @@ setEpochInputToCurrent();
 // Project Manager Tab (Project Storage Manager)
 (() => {
     let pmProjects = [];
+    const PROJECT_MANAGER_LIMIT_MB = 5 * 1024;
 
     function formatSizeFromMb(sizeMb) {
         if (!sizeMb || sizeMb <= 0) {
@@ -1306,12 +1320,7 @@ setEpochInputToCurrent();
         countEl.textContent = String(rows.length);
     }
 
-    function updateStorageUsage() {
-        const percentEl = document.getElementById("pmStoragePercent");
-        const barEl = document.querySelector(".pm-storage-used");
-        const usedLabelEl = document.getElementById("pmStorageUsedLabel");
-        if (!percentEl || !barEl) return;
-
+    function computeStorageUsage() {
         const rows = getRows();
         let usedMb = 0;
         for (const row of rows) {
@@ -1323,13 +1332,24 @@ setEpochInputToCurrent();
             }
         }
 
-        const TOTAL_MB = 1024;
-        const percent = TOTAL_MB > 0 ? Math.min(100, Math.round((usedMb / TOTAL_MB) * 100)) : 0;
-        percentEl.textContent = `${percent}%`;
-        barEl.style.width = `${percent}%`;
+        const limitMb = PROJECT_MANAGER_LIMIT_MB;
+        const percent = limitMb > 0 ? Math.min(100, Math.round((usedMb / limitMb) * 100)) : 0;
+
+        return { usedMb, limitMb, percent };
+    }
+
+    function updateStorageUsage() {
+        const percentEl = document.getElementById("pmStoragePercent");
+        const barEl = document.querySelector(".pm-storage-used");
+        const usedLabelEl = document.getElementById("pmStorageUsedLabel");
+        if (!percentEl || !barEl) return;
+
+        const metrics = computeStorageUsage();
+        percentEl.textContent = `${metrics.percent}%`;
+        barEl.style.width = `${metrics.percent}%`;
 
         if (usedLabelEl) {
-            usedLabelEl.textContent = formatSizeFromMb(usedMb);
+            usedLabelEl.textContent = formatSizeFromMb(metrics.usedMb);
         }
     }
 
@@ -1364,45 +1384,8 @@ setEpochInputToCurrent();
 
             const downloadable = Array.isArray(project.downloadable) ? project.downloadable : [];
 
-            const rawStatus = (project.status || "READY").toString();
-            const statusUpper = rawStatus.toUpperCase();
-            let statusLabel = "Ready";
-            let statusClass = "pm-status-ready";
-
-            switch (statusUpper) {
-                case "READY":
-                    statusLabel = "Ready";
-                    statusClass = "pm-status-ready";
-                    break;
-                case "SAVING":
-                    statusLabel = "Saving";
-                    statusClass = "pm-status-pending";
-                    break;
-                case "SYNCING":
-                    statusLabel = "Syncing";
-                    statusClass = "pm-status-pending";
-                    break;
-                case "SYNCED":
-                    statusLabel = "Synced";
-                    statusClass = "pm-status-synced";
-                    break;
-                case "FAILED":
-                case "FAIL":
-                case "ERROR":
-                case "CORRUPTED":
-                case "SYNC_FAILED":
-                    statusLabel = "Error";
-                    statusClass = "pm-status-error";
-                    break;
-                case "DELETED":
-                    statusLabel = "Deleted";
-                    statusClass = "pm-status-deleted";
-                    break;
-                default:
-                    statusLabel = rawStatus.charAt(0).toUpperCase() + rawStatus.slice(1).toLowerCase();
-                    statusClass = "pm-status-unknown";
-                    break;
-            }
+            // Status from config.json is no longer displayed in the Project Manager table.
+            // We hardcode a "Load" column with an "Open" link for each project.
 
             const downloadsHtml = downloadable.length
                 ? downloadable
@@ -1433,7 +1416,7 @@ setEpochInputToCurrent();
                     </div>
                 </td>
                 <td>
-                    <span class="pm-status ${statusClass}" data-status="${statusUpper}">${statusLabel}</span>
+                    <a href="#" class="pm-load-link" title="Open" data-filename="${project.filename || ""}">Open</a>
                 </td>
                 <td>
                     <button type="button" class="project-delete-btn" title="Delete project">
@@ -1453,6 +1436,7 @@ setEpochInputToCurrent();
         wireDropdowns();
         wireDeleteButtons();
         wireRowDoubleClick();
+        wireLoadLinks();
     }
 
     function loadProjects() {
@@ -1476,6 +1460,25 @@ setEpochInputToCurrent();
         loadProjects();
     };
 
+    function handleProjectLoad(filename) {
+        if (!filename) return;
+        if (typeof window.loadProject === "function") {
+            const result = window.loadProject(filename);
+            if (result && typeof result.then === "function") {
+                result
+                    .then(() => {
+                        const analysisNav = document.querySelector('.nav-item[data-tab="analysis"]');
+                        if (analysisNav) {
+                            analysisNav.click();
+                        }
+                    })
+                    .catch(() => {
+                        // Swallow errors here; loadProject already reports failures.
+                    });
+            }
+        }
+    }
+
     function wireRowDoubleClick() {
         const tbody = document.querySelector("#pmProjectTable tbody");
         if (!tbody) return;
@@ -1492,21 +1495,27 @@ setEpochInputToCurrent();
 
             const filename = row.dataset.projectFilename;
             if (!filename) return;
+            handleProjectLoad(filename);
+        });
+    }
 
-            if (typeof window.loadProject === "function") {
-                const result = window.loadProject(filename);
-                if (result && typeof result.then === "function") {
-                    result
-                        .then(() => {
-                            const analysisNav = document.querySelector('.nav-item[data-tab="analysis"]');
-                            if (analysisNav) {
-                                analysisNav.click();
-                            }
-                        })
-                        .catch(() => {
-                        });
-                }
-            }
+    function wireLoadLinks() {
+        const tbody = document.querySelector("#pmProjectTable tbody");
+        if (!tbody) return;
+        if (tbody.dataset.pmLoadBound === "1") return;
+        tbody.dataset.pmLoadBound = "1";
+
+        tbody.addEventListener("click", (event) => {
+            const link = event.target.closest(".pm-load-link");
+            if (!link || !tbody.contains(link)) return;
+            event.preventDefault();
+
+            const row = link.closest("tr");
+            if (!row || !row.dataset.projectFilename) return;
+            const filename = row.dataset.projectFilename;
+            if (!filename) return;
+
+            handleProjectLoad(filename);
         });
     }
 
@@ -1647,12 +1656,47 @@ setEpochInputToCurrent();
                 if (!menu) return;
                 const isOpen = menu.classList.contains("show");
 
+                // Close any other open menus and reset their inline styles
                 document.querySelectorAll(".pm-dropdown-menu.show").forEach((openMenu) => {
                     openMenu.classList.remove("show");
+                    openMenu.style.position = "";
+                    openMenu.style.top = "";
+                    openMenu.style.left = "";
+                    openMenu.style.minWidth = "";
                 });
 
                 if (!isOpen) {
+                    // Show the menu and position it as a fixed overlay so it
+                    // is not clipped by the table's scroll container.
                     menu.classList.add("show");
+
+                    const buttonRect = btn.getBoundingClientRect();
+
+                    menu.style.position = "fixed";
+                    menu.style.left = `${Math.round(buttonRect.left)}px`;
+                    menu.style.minWidth = `${Math.round(buttonRect.width)}px`;
+
+                    // Temporarily set top to compute height, then decide whether
+                    // to open below or above the button based on viewport space.
+                    menu.style.top = `${Math.round(buttonRect.bottom + 4)}px`;
+                    const menuRect = menu.getBoundingClientRect();
+                    const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+                    const spaceBelow = viewportHeight - buttonRect.bottom;
+                    const spaceAbove = buttonRect.top;
+
+                    let top;
+                    if (spaceBelow >= menuRect.height + 8 || spaceBelow >= spaceAbove) {
+                        // Open below the button
+                        top = buttonRect.bottom + 4;
+                    } else {
+                        // Open above the button
+                        top = buttonRect.top - menuRect.height - 4;
+                    }
+
+                    // Clamp within viewport bounds with a small margin
+                    const margin = 4;
+                    top = Math.max(margin, Math.min(top, viewportHeight - menuRect.height - margin));
+                    menu.style.top = `${Math.round(top)}px`;
                 }
             });
         });
@@ -1662,6 +1706,10 @@ setEpochInputToCurrent();
             document.addEventListener("click", () => {
                 document.querySelectorAll(".pm-dropdown-menu.show").forEach((openMenu) => {
                     openMenu.classList.remove("show");
+                    openMenu.style.position = "";
+                    openMenu.style.top = "";
+                    openMenu.style.left = "";
+                    openMenu.style.minWidth = "";
                 });
             });
         }

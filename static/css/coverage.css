@@ -1,5 +1,10 @@
 /* Coverage Viewer Styles */
 
+:root {
+    --coverage-panel-bg: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 88%, transparent);
+    --coverage-panel-bg-strong: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 94%, transparent);
+}
+
 html, body, #cesiumContainer {
     width: 100%;
     height: 100%;
@@ -8,17 +13,33 @@ html, body, #cesiumContainer {
     overflow: hidden;
 }
 
+html, body {
+    background: var(--color-bg, #050816);
+    color: var(--color-text, #e5f0ff);
+}
+
+.cesium-viewer-toolbar {
+    top: 10px;
+    right: 10px;
+    z-index: 20;
+}
+
+.cesium-baseLayerPicker-dropDown {
+    z-index: 21;
+}
+
 #info {
     position: absolute;
     top: 10px;
     left: 10px;
-    background: rgba(26, 26, 26, 0.85);
-    color: #fff;
+    background: var(--coverage-panel-bg, rgba(7, 15, 31, 0.88));
+    color: var(--color-text, #e5f0ff);
     padding: 12px 16px;
     border-radius: 8px;
     font-family: 'Segoe UI', sans-serif;
     font-size: 13px;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+    border: 1px solid var(--color-border-subtle, #101827);
+    box-shadow: var(--shadow-elevated, 0 32px 70px rgba(0, 0, 0, 0.85));
     z-index: 2;
     min-width: 300px;
 }
@@ -26,23 +47,29 @@ html, body, #cesiumContainer {
 #info .metrics {
     margin-bottom: 6px;
     font-weight: 500;
+    color: var(--color-accent, #26c6da);
 }
 
 #info .coords {
     font-size: 11px;
-    color: #aaa;
+    color: var(--color-text-muted, #8b9ab4);
+}
+
+#info a {
+    color: var(--color-accent, #26c6da);
 }
 
 #legend {
     position: absolute;
     top: 140px;
     left: 10px;
-    background: rgba(26, 26, 26, 0.85);
-    color: #fff;
+    background: var(--coverage-panel-bg, rgba(7, 15, 31, 0.88));
+    color: var(--color-text, #e5f0ff);
     padding: 10px 12px;
     border-radius: 6px;
     font-family: 'Segoe UI', sans-serif;
     font-size: 11px;
+    border: 1px solid var(--color-border-subtle, #101827);
     z-index: 2;
     width: 160px;
 }
@@ -57,11 +84,13 @@ html, body, #cesiumContainer {
     top: 50%;
     left: 50%;
     transform: translate(-50%, -50%);
-    background: rgba(26, 26, 26, 0.9);
-    color: #fff;
+    background: var(--coverage-panel-bg-strong, rgba(7, 15, 31, 0.94));
+    color: var(--color-text, #e5f0ff);
     padding: 20px 30px;
     border-radius: 8px;
     font-family: 'Segoe UI', sans-serif;
+    border: 1px solid var(--color-border-subtle, #101827);
+    box-shadow: var(--shadow-elevated, 0 32px 70px rgba(0, 0, 0, 0.85));
     z-index: 10;
     display: none;
 }
@@ -70,13 +99,14 @@ html, body, #cesiumContainer {
     position: absolute;
     top: 10px;
     left: 340px;
-    background: rgba(26, 26, 26, 0.85);
-    color: #fff;
+    background: var(--coverage-panel-bg, rgba(7, 15, 31, 0.88));
+    color: var(--color-text, #e5f0ff);
     padding: 12px 16px;
     border-radius: 8px;
     font-family: 'Segoe UI', sans-serif;
     font-size: 13px;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+    border: 1px solid var(--color-border-subtle, #101827);
+    box-shadow: var(--shadow-elevated, 0 32px 70px rgba(0, 0, 0, 0.85));
     z-index: 2;
     min-width: 200px;
     display: none;
@@ -89,21 +119,22 @@ html, body, #cesiumContainer {
 
 #click-info .coords {
     font-size: 11px;
-    color: #aaa;
+    color: var(--color-text-muted, #8b9ab4);
 }
 
 /* Recording Panel */
 #recording-panel {
     position: absolute;
-    top: 10px;
+    top: 56px;
     right: 10px;
-    background: rgba(26, 26, 26, 0.9);
-    color: #fff;
+    background: var(--coverage-panel-bg-strong, rgba(7, 15, 31, 0.94));
+    color: var(--color-text, #e5f0ff);
     padding: 12px 16px;
     border-radius: 8px;
     font-family: 'Segoe UI', sans-serif;
     font-size: 13px;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+    border: 1px solid var(--color-border-subtle, #101827);
+    box-shadow: var(--shadow-elevated, 0 32px 70px rgba(0, 0, 0, 0.85));
     z-index: 3;
     min-width: 220px;
 }
@@ -116,7 +147,7 @@ html, body, #cesiumContainer {
 }
 
 #recording-panel .rec-indicator {
-    color: #e74c3c;
+    color: var(--color-danger, #ef4444);
     font-size: 16px;
     animation: blink 1s infinite;
 }
@@ -127,8 +158,8 @@ html, body, #cesiumContainer {
 }
 
 #recording-panel button {
-    background: #e74c3c;
-    color: #fff;
+    background: var(--color-danger, #ef4444);
+    color: var(--color-text, #e5f0ff);
     border: none;
     padding: 8px 16px;
     border-radius: 4px;
@@ -138,21 +169,22 @@ html, body, #cesiumContainer {
 }
 
 #recording-panel button:hover {
-    background: #c0392b;
+    filter: brightness(0.92);
 }
 
 /* Stopped Panel */
 #stopped-panel {
     position: absolute;
-    top: 10px;
+    top: 56px;
     right: 10px;
-    background: rgba(26, 26, 26, 0.9);
-    color: #fff;
+    background: var(--coverage-panel-bg-strong, rgba(7, 15, 31, 0.94));
+    color: var(--color-text, #e5f0ff);
     padding: 12px 16px;
     border-radius: 8px;
     font-family: 'Segoe UI', sans-serif;
     font-size: 13px;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+    border: 1px solid var(--color-border-subtle, #101827);
+    box-shadow: var(--shadow-elevated, 0 32px 70px rgba(0, 0, 0, 0.85));
     z-index: 3;
     min-width: 220px;
     display: none;
@@ -166,13 +198,13 @@ html, body, #cesiumContainer {
 }
 
 #stopped-panel .stop-indicator {
-    color: #95a5a6;
+    color: var(--color-text-muted, #8b9ab4);
     font-size: 16px;
 }
 
 #stopped-panel button {
-    background: #26c6da;
-    color: #fff;
+    background: var(--color-accent, #26c6da);
+    color: var(--color-text, #e5f0ff);
     border: none;
     padding: 8px 12px;
     border-radius: 4px;
@@ -182,7 +214,7 @@ html, body, #cesiumContainer {
 }
 
 #stopped-panel button:hover {
-    background: #00acc1;
+    filter: brightness(0.94);
 }
 
 @keyframes blink {
@@ -193,15 +225,16 @@ html, body, #cesiumContainer {
 /* CINR/Rx toggle panel */
 #cinr-toggle {
     position: absolute;
-    top: 10px;
+    top: 56px;
     right: 10px;
-    background: rgba(26, 26, 26, 0.85);
-    color: #fff;
+    background: var(--coverage-panel-bg, rgba(7, 15, 31, 0.88));
+    color: var(--color-text, #e5f0ff);
     padding: 10px 16px;
     border-radius: 8px;
     font-family: 'Segoe UI', sans-serif;
     font-size: 13px;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+    border: 1px solid var(--color-border-subtle, #101827);
+    box-shadow: var(--shadow-elevated, 0 32px 70px rgba(0, 0, 0, 0.85));
     z-index: 3;
     display: flex;
     align-items: center;
@@ -213,21 +246,21 @@ html, body, #cesiumContainer {
     display: flex;
     align-items: center;
     gap: 5px;
-    color: #aaa;
+    color: var(--color-text-muted, #8b9ab4);
     font-size: 11px;
 }
 
 #cinr-toggle input[type="radio"]:checked + span {
-    color: #fff;
+    color: var(--color-text, #e5f0ff);
 }
 
 /* Timestep display in info panel */
 #info .timestep-display {
     font-size: 10px;
-    color: #888;
+    color: var(--color-text-muted, #8b9ab4);
     margin-top: 8px;
     padding-top: 6px;
-    border-top: 1px solid #333;
+    border-top: 1px solid var(--color-border-subtle, #101827);
 }
 
 #info .timestep-display:empty {
@@ -239,13 +272,14 @@ html, body, #cesiumContainer {
     width: 100%;
     min-width: 0;
     box-sizing: border-box;
-    background: #2a2a2a;
-    color: #fff;
-    border: 1px solid #555;
+    background: var(--color-bg, #050816);
+    color: var(--color-text, #e5f0ff);
+    border: 1px solid var(--color-border-strong, #1f2937);
     border-radius: 3px;
     padding: 3px 4px;
     font-size: 11px;
     font-family: 'Segoe UI', sans-serif;
+    appearance: textfield;
     -moz-appearance: textfield;
 }
 #scale-controls input::-webkit-outer-spin-button,
@@ -254,12 +288,71 @@ html, body, #cesiumContainer {
 }
 #scale-controls button {
     flex: 1;
-    background: #26c6da;
-    color: #fff;
+    background: var(--color-accent, #26c6da);
+    color: var(--color-text, #e5f0ff);
     border: none;
     padding: 4px 8px;
     border-radius: 3px;
     cursor: pointer;
     font-size: 10px;
 }
-#scale-controls button:hover { background: #00acc1; }
+#scale-controls button:hover { filter: brightness(0.94); }
+
+.coverage-link-row {
+    margin-top: 8px;
+}
+
+.coverage-legend-row {
+    display: flex;
+    align-items: center;
+}
+
+.coverage-legend-bar {
+    flex: 1;
+}
+
+.coverage-legend-label {
+    margin-left: 6px;
+}
+
+.coverage-legend-note {
+    margin-top: 4px;
+}
+
+.coverage-no-data-row {
+    margin-top: 4px;
+    display: flex;
+    align-items: center;
+}
+
+.coverage-no-data-swatch {
+    width: 16px;
+    height: 12px;
+    background: color-mix(in srgb, var(--color-text-muted, #8b9ab4) 55%, transparent);
+    margin-right: 6px;
+    border: 1px solid var(--color-border-subtle, #101827);
+}
+
+#scale-controls {
+    margin-top: 8px;
+    border-top: 1px solid var(--color-border-subtle, #101827);
+    padding-top: 8px;
+}
+
+.coverage-scale-grid {
+    display: grid;
+    grid-template-columns: auto 1fr auto 1fr;
+    gap: 4px 6px;
+    align-items: center;
+    margin-bottom: 6px;
+}
+
+.coverage-scale-grid label {
+    font-size: 10px;
+    color: var(--color-text-muted, #8b9ab4);
+}
+
+.coverage-button-row {
+    display: flex;
+    gap: 4px;
+}
