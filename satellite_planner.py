@@ -136,10 +136,9 @@ from orbit_propagation import (
 from orbit_propagation import (
     teme_to_ecef as _teme_to_ecef,
 )
-from astra_shared.geo_math import latlon_to_ecef
+from astra_shared.geo_math import compute_elevation, latlon_to_ecef
 from orbit_propagation import (
     build_coverage_constellation as _build_cov_constellation,
-    compute_elevation,
     teme_vel_to_ecef as _teme_vel_to_ecef,
 )
 from engine_client import radio_rf_log as _radio_rf_log_http
