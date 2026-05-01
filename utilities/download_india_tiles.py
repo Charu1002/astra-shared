@@ -16,7 +16,7 @@ from pathlib import Path
 # Add project root to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from worldcover import ensure_worldcover_tile, get_tile_name
+from astra_shared.worldcover import ensure_worldcover_tile, get_tile_name
 
 WORLDCOVER_DIR = Path(__file__).parent.parent / "data" / "worldcover"
 

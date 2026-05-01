@@ -40,7 +40,7 @@ from orbit_propagation import (
     teme_vel_to_ecef,
 )
 from astra_shared.param_parsing import _get_float, _get_int
-from worldcover import clutter_loss_db, set_active_bbox
+from astra_shared.worldcover import clutter_loss_db, set_active_bbox
 
 # ---------------------------------------------------------------------------
 # Progress helper

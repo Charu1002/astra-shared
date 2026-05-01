@@ -91,7 +91,7 @@ _SHARED = REPO_ROOT.parent / "astra-shared"
 if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
 
-from config_radio import CLUTTER_CLASS_LABELS, CLUTTER_FALLBACK_DB, CLUTTER_LOSS_DB
+from astra_shared.defaults import CLUTTER_CLASS_LABELS, CLUTTER_FALLBACK_DB, CLUTTER_LOSS_DB
 from config_ui import (
     DEFAULT_COVERAGE_DURATION_H,
     DEFAULT_COVERAGE_STEP_S,
@@ -157,7 +157,7 @@ except ImportError:
         return os.environ.get("N2YO_TOKEN", "")
 
 
-from worldcover import (
+from astra_shared.worldcover import (
     clear_active_bbox,
     clear_clutter_cache,
     clear_tile_cache,
