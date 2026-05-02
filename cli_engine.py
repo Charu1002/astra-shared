@@ -26,6 +26,7 @@ from csv_writers import write_all_footprints_csv, write_coverage_grid_csv
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_geo_build as _constellation_geo_build_http
 from engine_client import constellation_geo_positions as _constellation_geo_positions_http
+from engine_client import constellation_live_positions as _constellation_live_positions_http
 from engine_client import constellation_live_build as _constellation_live_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import radio_coverage as _radio_coverage_http
@@ -255,26 +256,14 @@ def _setup_live(
         state.period_s = result["period_s"]
         log(f"Live point: {len(state.sat_payload)} sats, {duration_h}h @ {step_s}s")
     else:
-        # coverage / footprint — Satrec objects still built locally for per-timestep propagation
-        if preloaded_tles:
-            tles = preloaded_tles
-        else:
-            from celestrak_api import get_constellation_tles
-            tles = get_constellation_tles(category_id, max_sats, progress_callback=log)
-            log(f"Fetched {len(tles)} TLEs via {tle_source}")
-
-        satellites = []
-        for tle_info in tles:
-            norad_id = tle_info.get("norad_id", 0)
-            satname = tle_info.get("satname", f"SAT-{norad_id}")
-            try:
-                satrec = Satrec.twoline2rv(tle_info["line1"], tle_info["line2"], WGS72)
-            except Exception:
-                continue
-            satellites.append({"id": satname, "satnum": norad_id, "satrec": satrec, "base_raan_deg": 0.0})
-
-        state.satellites = satellites
-        log(f"Live {analysis_mode}: {len(satellites)} sats with Satrec objects")
+        # coverage / footprint — positions fetched from CONST per run
+        log(f"Live {analysis_mode}: positions via CONST engine (category {category_id})")
+        state.constellation_params = {
+            "mode": "live",
+            "category_id": category_id,
+            "max_sats": max_sats,
+            "tle_source": tle_source,
+        }
 
         # sat_payload via CONST engine
         result = _fetch_live(epoch)
@@ -366,27 +355,13 @@ def _setup_geo(
             state.period_s = result["period_s"]
             log(f"GEO (CelesTrak) point: {len(state.sat_payload)} sats")
         else:
-            from celestrak_api import get_constellation_tles
-
-            tles = get_constellation_tles(category, max_sats, progress_callback=log)
-            satellites = []
-            for tle_info in tles:
-                norad_id = tle_info.get("norad_id", 0)
-                satname = tle_info.get("satname", f"GEO-{norad_id}")
-                try:
-                    satrec = Satrec.twoline2rv(tle_info["line1"], tle_info["line2"], WGS72)
-                except Exception:
-                    continue
-                satellites.append(
-                    {
-                        "id": satname,
-                        "satnum": norad_id,
-                        "satrec": satrec,
-                        "base_raan_deg": 0.0,
-                    }
-                )
-            state.satellites = satellites
-            log(f"GEO (CelesTrak) {analysis_mode}: {len(satellites)} sats")
+            log(f"GEO (CelesTrak) {analysis_mode}: positions via CONST engine (category {category})")
+            state.constellation_params = {
+                "mode": "live",
+                "category_id": category,
+                "max_sats": max_sats,
+                "tle_source": "celestrak",
+            }
     else:
         # Manual or preset GEO
         if source == "preset":
@@ -728,6 +703,11 @@ def run_coverage(
             precomputed = _constellation_geo_positions_http(
                 satellites=p["satellites"], epoch_iso=p["epoch_iso"], timesteps=timestep_isos,
             )
+        elif p.get("mode") == "live":
+            precomputed = _constellation_live_positions_http(
+                category_id=p["category_id"], max_sats=p["max_sats"],
+                tle_source=p.get("tle_source", "celestrak"), timesteps=timestep_isos,
+            )
         else:
             precomputed = _constellation_positions_http(
                 planes=p["planes"], sats_per_plane=p["sats_per_plane"],
@@ -805,6 +785,11 @@ def run_footprint(
         if p.get("mode") == "geo":
             precomputed = _constellation_geo_positions_http(
                 satellites=p["satellites"], epoch_iso=p["epoch_iso"], timesteps=timestep_isos,
+            )
+        elif p.get("mode") == "live":
+            precomputed = _constellation_live_positions_http(
+                category_id=p["category_id"], max_sats=p["max_sats"],
+                tle_source=p.get("tle_source", "celestrak"), timesteps=timestep_isos,
             )
         else:
             precomputed = _constellation_positions_http(

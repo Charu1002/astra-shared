@@ -425,6 +425,69 @@ def constellation_coverage_windows(payload: dict, progress_cb: Callable | None =
 
 
 # ---------------------------------------------------------------------------
+# Constellation engine — live TLE positions (per-timestep, async)
+# ---------------------------------------------------------------------------
+
+def constellation_live_positions(
+    category_id: int,
+    max_sats: int,
+    tle_source: str,
+    timesteps: list[str],
+    progress_cb: Callable | None = None,
+) -> dict[str, list[dict]] | None:
+    """
+    Call POST /jobs/live-positions on the constellation engine.
+
+    Returns {iso_timestamp: [{id, lat, lon, alt_km, vel_x, vel_y, vel_z}]} or None.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        payload = {
+            "category_id": int(category_id),
+            "max_sats":    int(max_sats),
+            "tle_source":  tle_source,
+            "timesteps":   timesteps,
+        }
+        result = _post_async(
+            CONSTELLATION_ENGINE_URL, "/jobs/live-positions", payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+        return result.get("positions", {})
+    except Exception as exc:
+        logger.warning("constellation_live_positions HTTP call failed (%s)", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Constellation engine — raw TLE fetch (sync, for real-time live sessions)
+# ---------------------------------------------------------------------------
+
+def constellation_fetch_tles(
+    category_id: int,
+    max_sats: int,
+    tle_source: str = "celestrak",
+) -> list[dict] | None:
+    """
+    Call GET /api/tles on the constellation engine.
+
+    Returns [{norad_id, satname, line1, line2}] or None on error.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        url = f"{CONSTELLATION_ENGINE_URL}/api/tles"
+        params = {"category_id": category_id, "max_sats": max_sats, "tle_source": tle_source}
+        import requests as _requests
+        r = _requests.get(url, params=params, timeout=ENGINE_HTTP_TIMEOUT)
+        r.raise_for_status()
+        return r.json()
+    except Exception as exc:
+        logger.warning("constellation_fetch_tles HTTP call failed (%s)", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Constellation engine — GEO positions (per-timestep propagation)
 # ---------------------------------------------------------------------------
 

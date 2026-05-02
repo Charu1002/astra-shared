@@ -125,7 +125,9 @@ from astra_shared.geo_math import (
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_geo_build as _constellation_geo_build_http
 from engine_client import constellation_geo_positions as _constellation_geo_positions_http
+from engine_client import constellation_fetch_tles as _constellation_fetch_tles_http
 from engine_client import constellation_live_build as _constellation_live_build_http
+from engine_client import constellation_live_positions as _constellation_live_positions_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import radio_rf_log as _radio_rf_log_http
 
@@ -152,35 +154,6 @@ from astra_shared.worldcover import (
     set_active_bbox,
 )
 
-# N2YO API for live satellite tracking
-try:
-    import n2yo_api
-    from n2yo_api import RateLimitError
-
-    HAS_N2YO = True
-except ImportError:
-    HAS_N2YO = False
-
-    # Define dummy RateLimitError so code doesn't fail when N2YO is not available
-    class RateLimitError(Exception):
-        """Placeholder for N2YO RateLimitError when module not available."""
-
-        def __init__(self, message: str = ""):
-            self.message = message
-
-    print("Warning: n2yo_api module not found. Live satellite tracking disabled.")
-
-# CelesTrak API for live satellite TLEs
-try:
-    import celestrak_api
-
-    HAS_CELESTRAK = True
-except ImportError:
-    HAS_CELESTRAK = False
-    print("Warning: celestrak_api module not found.")
-
-# N2YO API key for coverage mode
-N2YO_KEY = get_n2yo_token() if HAS_N2YO else None
 
 
 from engine_client import (
@@ -691,57 +664,14 @@ def build_live_coverage_constellation(
     # Use preloaded TLEs if provided (from saved project)
     if preloaded_tles:
         PROGRESS.add_message(f"Using {len(preloaded_tles)} saved TLEs from project file...")
-        tles = preloaded_tles[:max_sats]  # Respect max_sats limit
-        # Clear SAVED_PROJECT_TLES after use to prevent stale data
+        tles = preloaded_tles[:max_sats]
         SAVED_PROJECT_TLES = None
     else:
         using_fresh_tles = True
-        # Select TLE provider (no automatic fallback - show clear error messages)
-        if tle_source == "celestrak":
-            if not HAS_CELESTRAK:
-                PROGRESS.add_message(
-                    "ERROR: CelesTrak module not installed. Please use N2YO or install celestrak_api.py."
-                )
-                return []
-            provider = celestrak_api
-            provider_name = "CelesTrak"
-        elif tle_source == "n2yo":
-            if not HAS_N2YO:
-                PROGRESS.add_message("ERROR: N2YO module not installed. Please use CelesTrak or install n2yo_api.py.")
-                return []
-            # Check for API key
-            if not N2YO_KEY:
-                PROGRESS.add_message("ERROR: N2YO requires an API key. Configure in Settings or use CelesTrak instead.")
-                return []
-            provider = n2yo_api
-            provider_name = "N2YO"
-        else:
-            PROGRESS.add_message(f"ERROR: Unknown TLE source: {tle_source}. Use 'celestrak' or 'n2yo'.")
-            return []
-
-        # Fetch TLEs
-        PROGRESS.add_message(f"Fetching TLEs from {provider_name} (category {category_id}, max {max_sats})...")
-        try:
-            tles = provider.get_constellation_tles(category_id, limit=max_sats, progress_callback=PROGRESS.add_message)
-        except RateLimitError as e:
-            PROGRESS.add_message(f"ERROR: {provider_name} rate limited. {e.message}. Wait a few minutes and try again.")
-            return []
-        except ConnectionError as e:
-            PROGRESS.add_message(f"ERROR: Cannot connect to {provider_name}. Check your internet connection. ({e})")
-            return []
-        except TimeoutError as e:
-            PROGRESS.add_message(f"ERROR: {provider_name} request timed out. Try again later. ({e})")
-            return []
-        except Exception as e:
-            error_msg = str(e)
-            if "rate" in error_msg.lower() or "limit" in error_msg.lower():
-                PROGRESS.add_message(f"ERROR: {provider_name} rate limited. Wait a few minutes and try again.")
-            elif "timeout" in error_msg.lower():
-                PROGRESS.add_message(f"ERROR: {provider_name} request timed out. Try again later.")
-            elif "connection" in error_msg.lower() or "network" in error_msg.lower():
-                PROGRESS.add_message(f"ERROR: Cannot connect to {provider_name}. Check your internet connection.")
-            else:
-                PROGRESS.add_message(f"ERROR: {provider_name} API failed: {e}")
+        PROGRESS.add_message(f"Fetching TLEs from constellation engine (category {category_id}, max {max_sats})...")
+        tles = _constellation_fetch_tles_http(category_id, max_sats, tle_source)
+        if tles is None:
+            PROGRESS.add_message("ERROR: Constellation engine unavailable (USE_ENGINE_HTTP=1 required)")
             return []
 
     if not tles:
@@ -854,6 +784,11 @@ def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict]
         if p.get("mode") == "geo":
             result = _constellation_geo_positions_http(
                 satellites=p["satellites"], epoch_iso=p["epoch_iso"], timesteps=[ts_iso],
+            )
+        elif p.get("mode") == "live":
+            result = _constellation_live_positions_http(
+                category_id=p["category_id"], max_sats=p["max_sats"],
+                tle_source=p.get("tle_source", "celestrak"), timesteps=[ts_iso],
             )
         else:
             result = _constellation_positions_http(
@@ -4681,14 +4616,12 @@ def footprint():
                 USING_SAVED_EPOCH = True
             constellation_name = f"Saved TLEs ({len(tles)} sats)"
         else:
-            # Fetch from API
+            # Fetch TLEs via CONST engine
             USING_SAVED_EPOCH = False
-            if tle_source == "celestrak" and HAS_CELESTRAK:
-                tles = celestrak_api.get_constellation_tles(category_id, max_sats, progress_cb)
-            elif HAS_N2YO:
-                tles = n2yo_api.get_constellation_tles(category_id, max_sats, progress_cb)
-            else:
-                return "No TLE source available", 500
+            PROGRESS.add_message("[Footprint] Fetching TLEs from constellation engine...")
+            tles = _constellation_fetch_tles_http(category_id, max_sats, tle_source)
+            if tles is None:
+                return "Constellation engine unavailable (USE_ENGINE_HTTP=1 required)", 503
 
             CONSTELLATION_EPOCH = _dt.datetime.now(_dt.timezone.utc)
             constellation_name = f"Live ({len(tles)} sats)"
