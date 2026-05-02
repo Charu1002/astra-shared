@@ -47,6 +47,18 @@ def _mock_coverage_http(satellites, rf_params, center_lat=0.0, center_lon=0.0,
     return points, bounds
 
 
+def _mock_constellation_positions_http(planes, sats_per_plane, alt_km, inc_deg,
+                                        raan_spacing_deg, phase_offset_deg, pattern,
+                                        epoch_iso, timesteps, **kwargs):
+    """Stub for cli_engine._constellation_positions_http — returns one fake sat per timestep."""
+    positions = [{
+        "id": "PL-1-SAT-1", "name": "PL-1-SAT-1",
+        "lat": 35.0, "lon": 120.0, "alt_km": alt_km,
+        "vel_x": 7500.0, "vel_y": 0.0, "vel_z": 0.0,
+    }]
+    return {ts: positions for ts in timesteps}
+
+
 def _mock_multibeam_cinr_http(sat_lat, sat_lon, sat_alt_km, beams, rf_params, **kwargs):
     """Minimal stub for multibeam_cinr._radio_multibeam_cinr_http.
 
@@ -345,7 +357,8 @@ class TestCliBatchRun:
             return points, bounds
 
         config = _make_config("coverage")
-        with patch("cli_engine._radio_coverage_http", side_effect=_mock_coverage):
+        with patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http), \
+             patch("cli_engine._radio_coverage_http", side_effect=_mock_coverage):
             result_path = run_batch(config, tmp_path)
 
         assert result_path.exists()
@@ -849,7 +862,8 @@ class TestCliGuiConfigCompat:
 
         out_dir = tmp_path / "output"
         runner = CliRunner()
-        with patch("cli_engine._radio_coverage_http", side_effect=_mock_coverage_http):
+        with patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http), \
+             patch("cli_engine._radio_coverage_http", side_effect=_mock_coverage_http):
             result = runner.invoke(satplan, ["run", str(config_path), "-o", str(out_dir)])
 
         assert result.exit_code == 0, f"CLI failed: {result.output}"

@@ -137,8 +137,8 @@ from orbit_propagation import (
     teme_to_ecef as _teme_to_ecef,
 )
 from astra_shared.geo_math import compute_elevation, latlon_to_ecef
+from engine_client import constellation_coverage_positions as _constellation_positions_http
 from orbit_propagation import (
-    build_coverage_constellation as _build_cov_constellation,
     teme_vel_to_ecef as _teme_vel_to_ecef,
 )
 from engine_client import radio_rf_log as _radio_rf_log_http
@@ -426,6 +426,7 @@ CESIUM_LOCAL = REPO_ROOT / "Cesium/Build/Cesium"
 # Global constellation state for coverage mode
 CONSTELLATION_EPOCH: _dt.datetime | None = None
 CONSTELLATION_SATS: list[dict] = []
+CONSTELLATION_PARAMS: dict | None = None  # Walker params for synthetic mode (CONST engine)
 SIM_START_TIME: _dt.datetime | None = None
 COVERAGE_AOI: dict | None = None
 PRECOMPUTED_TIMESTEPS: list[dict] = []  # Pre-computed timesteps for synthetic playback
@@ -651,30 +652,25 @@ def build_coverage_constellation(
     constellation_pattern: str = "delta",
     epoch: _dt.datetime | None = None,
 ) -> list[dict]:
-    """
-    Build constellation with Satrec objects for coverage mode.
-    Thin wrapper: delegates to coverage_grid and sets Flask globals.
+    """Store Walker constellation params for coverage mode — positions fetched from CONST engine per timestep."""
+    global CONSTELLATION_EPOCH, CONSTELLATION_SATS, CONSTELLATION_PARAMS
 
-    Args:
-        constellation_pattern: "delta" (RAAN across 360°) or "star" (RAAN across 180°)
-        epoch: Optional epoch for TLE generation. If None, uses current time.
-    """
-    global CONSTELLATION_EPOCH, CONSTELLATION_SATS
-
-    satellites, resolved_epoch = _build_cov_constellation(
-        planes,
-        sats_per_plane,
-        alt_km,
-        inc_deg,
-        raan_spacing_deg,
-        phase_offset_deg,
-        progress=lambda msg: PROGRESS.add_message(msg),
-        epoch=epoch,
-        constellation_pattern=constellation_pattern,
-    )
+    resolved_epoch = epoch or _dt.datetime.now(_dt.timezone.utc)
     CONSTELLATION_EPOCH = resolved_epoch
-    CONSTELLATION_SATS = satellites
-    return satellites
+    CONSTELLATION_PARAMS = {
+        "planes": planes,
+        "sats_per_plane": sats_per_plane,
+        "alt_km": alt_km,
+        "inc_deg": inc_deg,
+        "raan_spacing_deg": raan_spacing_deg,
+        "phase_offset_deg": phase_offset_deg,
+        "pattern": constellation_pattern,
+        "epoch_iso": resolved_epoch.isoformat(),
+    }
+    CONSTELLATION_SATS = []  # No Satrec objects — CONST engine handles propagation
+    n = planes * sats_per_plane
+    PROGRESS.add_message(f"Walker constellation: {planes} planes × {sats_per_plane} sats = {n} total")
+    return []
 
 
 def build_live_coverage_constellation(
@@ -904,7 +900,7 @@ def build_geo_coverage_constellation(
     return constellation_sats
 
 
-def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict] | None = None) -> list[dict]:
+def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict] | None = None) -> list[dict]:  # noqa: C901
     """Propagate all constellation satellites to given simulation time.
 
     Args:
@@ -912,11 +908,27 @@ def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict]
         satellites: List of satellite dicts with 'satrec' objects.
             If None, falls back to global CONSTELLATION_SATS.
     """
+    # Synthetic mode: delegate to constellation engine
+    if satellites is None and CONSTELLATION_PARAMS is not None:
+        if sim_time.tzinfo is None:
+            sim_time = sim_time.replace(tzinfo=_dt.timezone.utc)
+        ts_iso = sim_time.isoformat()
+        p = CONSTELLATION_PARAMS
+        result = _constellation_positions_http(
+            planes=p["planes"], sats_per_plane=p["sats_per_plane"],
+            alt_km=p["alt_km"], inc_deg=p["inc_deg"],
+            raan_spacing_deg=p["raan_spacing_deg"], phase_offset_deg=p["phase_offset_deg"],
+            pattern=p["pattern"], epoch_iso=p["epoch_iso"],
+            timesteps=[ts_iso],
+        )
+        if result is not None:
+            return result.get(ts_iso, [])
+        # Fall through to local propagation if engine unavailable
+
     sats = satellites if satellites is not None else CONSTELLATION_SATS
     if not sats:
         return []
 
-    # Ensure sim_time is UTC-aware for consistent propagation
     if sim_time.tzinfo is None:
         sim_time = sim_time.replace(tzinfo=_dt.timezone.utc)
 
@@ -931,9 +943,10 @@ def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict]
 
     results = []
     for sat_info in sats:
-        satrec = sat_info["satrec"]
+        satrec = sat_info.get("satrec")
+        if not satrec:
+            continue
         e, r_teme, v_teme = satrec.sgp4(jd, fr)
-
         if e != 0:
             continue
 
@@ -941,23 +954,19 @@ def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict]
         vxe, vye, vze = _teme_vel_to_ecef(v_teme[0], v_teme[1], v_teme[2], jd + fr)
         lat, lon, alt_m = _ecef_to_geodetic(xe * 1000, ye * 1000, ze * 1000)
 
-        results.append(
-            {
-                "name": sat_info["id"],
-                "id": sat_info["satnum"],
-                "lat": lat,
-                "lon": lon,
-                "alt_km": alt_m / 1000.0,
-                # ECEF position in meters (for Doppler calculation)
-                "ecef_x": xe * 1000.0,
-                "ecef_y": ye * 1000.0,
-                "ecef_z": ze * 1000.0,
-                # ECEF velocity in m/s (for Doppler calculation)
-                "vel_x": vxe * 1000.0,
-                "vel_y": vye * 1000.0,
-                "vel_z": vze * 1000.0,
-            }
-        )
+        results.append({
+            "name": sat_info["id"],
+            "id": sat_info.get("satnum", sat_info["id"]),
+            "lat": lat,
+            "lon": lon,
+            "alt_km": alt_m / 1000.0,
+            "ecef_x": xe * 1000.0,
+            "ecef_y": ye * 1000.0,
+            "ecef_z": ze * 1000.0,
+            "vel_x": vxe * 1000.0,
+            "vel_y": vye * 1000.0,
+            "vel_z": vze * 1000.0,
+        })
 
     return results
 

@@ -425,6 +425,53 @@ def constellation_coverage_windows(payload: dict, progress_cb: Callable | None =
 
 
 # ---------------------------------------------------------------------------
+# Constellation engine — coverage positions (Walker propagation, async)
+# ---------------------------------------------------------------------------
+
+def constellation_coverage_positions(
+    planes: int,
+    sats_per_plane: int,
+    alt_km: float,
+    inc_deg: float,
+    raan_spacing_deg: float,
+    phase_offset_deg: float,
+    pattern: str,
+    epoch_iso: str,
+    timesteps: list[str],
+    progress_cb: Callable | None = None,
+) -> dict[str, list[dict]] | None:
+    """
+    Call POST /jobs/coverage-positions on the constellation engine.
+
+    Propagates a Walker constellation for each ISO timestamp in *timesteps*.
+    Returns {iso_timestamp: [{id, lat, lon, alt_km, vel_x, vel_y, vel_z}]}
+    or None on error.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        payload = {
+            "planes":            int(planes),
+            "sats_per_plane":    int(sats_per_plane),
+            "alt_km":            float(alt_km),
+            "inc_deg":           float(inc_deg),
+            "raan_spacing_deg":  float(raan_spacing_deg),
+            "phase_offset_deg":  float(phase_offset_deg),
+            "pattern":           pattern,
+            "epoch_iso":         epoch_iso,
+            "timesteps":         timesteps,
+        }
+        result = _post_async(
+            CONSTELLATION_ENGINE_URL, "/jobs/coverage-positions", payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+        return result.get("positions", {})
+    except Exception as exc:
+        logger.warning("constellation_coverage_positions HTTP call failed (%s)", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Radio engine — point analysis bulk (live mode polling)
 # ---------------------------------------------------------------------------
 

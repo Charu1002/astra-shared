@@ -25,12 +25,12 @@ from cli_config import (
 from config_constellation import GEO_MEAN_MOTION
 from config_ui import GEO_PRESETS
 from csv_writers import write_all_footprints_csv, write_coverage_grid_csv
+from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import radio_coverage as _radio_coverage_http
 from engine_client import radio_footprint as _radio_footprint_http
 from engine_client import radio_rf_log as _radio_rf_log_http
 from astra_shared.geo_math import latlon_to_ecef
 from orbit_propagation import (
-    build_coverage_constellation,
     build_geo_constellation,
     build_live_constellation,
     build_synthetic_constellation,
@@ -62,7 +62,7 @@ class ConstellationState:
     """Holds the result of constellation setup for use across analysis modes."""
 
     satellites: list[dict] = field(default_factory=list)
-    """Satrec-bearing dicts for coverage/footprint propagation."""
+    """Satrec-bearing dicts for non-synthetic coverage/footprint propagation."""
 
     epoch: _dt.datetime = field(default_factory=lambda: _dt.datetime.now(_dt.timezone.utc))
     """Constellation epoch (UTC)."""
@@ -78,6 +78,12 @@ class ConstellationState:
 
     period_s: float = 0.0
     """Orbital period in seconds (approximate for live)."""
+
+    precomputed_positions: dict[str, list[dict]] | None = None
+    """timestep_iso → satellite positions — pre-fetched from constellation engine."""
+
+    constellation_params: dict | None = None
+    """Walker params stored for synthetic mode (planes, sats_per_plane, etc.)."""
 
 
 # ---------------------------------------------------------------------------
@@ -183,23 +189,23 @@ def _setup_synthetic(
         state.period_s = period
         log(f"Synthetic point: {len(sat_payload)} sats, {duration_h}h @ {step_s}s")
     else:
-        # coverage / footprint — need Satrec objects
-        satellites, cov_epoch = build_coverage_constellation(
-            planes,
-            sats_per_plane,
-            alt_km,
-            inc_deg,
-            raan_spacing,
-            phase_offset,
-            progress=log,
-            epoch=epoch,
-            constellation_pattern=pattern,
-        )
-        state.satellites = satellites
-        state.epoch = cov_epoch
-        log(f"Synthetic {analysis_mode}: {len(satellites)} sats with Satrec objects")
+        # coverage / footprint — store Walker params; positions fetched from CONST per run
+        n_steps = max(1, int(duration_h * 3600 / step_s))
+        log(f"Synthetic {analysis_mode}: {planes}p x {sats_per_plane}s, {n_steps} timesteps")
+        state.constellation_params = {
+            "planes": planes,
+            "sats_per_plane": sats_per_plane,
+            "alt_km": alt_km,
+            "inc_deg": inc_deg,
+            "raan_spacing_deg": raan_spacing,
+            "phase_offset_deg": phase_offset,
+            "pattern": pattern,
+            "epoch_iso": epoch.isoformat(),
+            "duration_h": duration_h,
+            "step_s": step_s,
+        }
 
-        # Also build sat_payload for potential dual use
+        # Also build sat_payload for potential dual use (point analysis)
         period, start_iso, sat_payload, _, _ = build_synthetic_constellation(
             planes,
             sats_per_plane,
@@ -604,7 +610,11 @@ def compute_coverage_timestep(
     Returns:
         Dict with 'time_iso' and 'grid' keys.
     """
-    positions = propagate_with_velocity(state.satellites, sim_time)
+    # Use pre-fetched positions (synthetic) or local propagation (live/fixed/geo)
+    if state.precomputed_positions is not None:
+        positions = state.precomputed_positions.get(sim_time.isoformat(), [])
+    else:
+        positions = propagate_with_velocity(state.satellites, sim_time)
     if not positions:
         return {"time_iso": sim_time.isoformat(), "grid": []}
 
@@ -655,7 +665,10 @@ def compute_footprint_timestep(
     Returns:
         Dict with 'timestamp' and 'footprints' keys.
     """
-    positions = propagate_with_velocity(state.satellites, sim_time)
+    if state.precomputed_positions is not None:
+        positions = state.precomputed_positions.get(sim_time.isoformat(), [])
+    else:
+        positions = propagate_with_velocity(state.satellites, sim_time)
     if not positions:
         return {"timestamp": sim_time.isoformat(), "footprints": []}
 
@@ -780,9 +793,32 @@ def run_coverage(
         if bbox:
             set_active_bbox(bbox)
 
-    log(f"Coverage: {n_steps} timesteps, {duration_h}h @ {step_s}s, {len(state.satellites)} sats")
+    sat_count = state.constellation_params.get("sats_per_plane", 0) * state.constellation_params.get("planes", 0) if state.constellation_params else len(state.satellites)
+    log(f"Coverage: {n_steps} timesteps, {duration_h}h @ {step_s}s, {sat_count} sats")
     if bbox:
         log(f"  Bbox: {bbox}")
+
+    # Pre-fetch all satellite positions from constellation engine (synthetic mode)
+    if state.constellation_params is not None:
+        timestep_isos = [
+            (state.epoch + _dt.timedelta(seconds=i * step_s)).isoformat()
+            for i in range(n_steps)
+        ]
+        p = state.constellation_params
+        log("Fetching satellite positions from constellation engine...")
+        precomputed = _constellation_positions_http(
+            planes=p["planes"], sats_per_plane=p["sats_per_plane"],
+            alt_km=p["alt_km"], inc_deg=p["inc_deg"],
+            raan_spacing_deg=p["raan_spacing_deg"], phase_offset_deg=p["phase_offset_deg"],
+            pattern=p["pattern"], epoch_iso=p["epoch_iso"],
+            timesteps=timestep_isos,
+        )
+        if precomputed is None:
+            raise RuntimeError(
+                "Coverage requires the constellation engine (USE_ENGINE_HTTP=1)"
+            )
+        state.precomputed_positions = precomputed
+        log(f"Positions fetched for {len(precomputed)} timesteps")
 
     timesteps: list[dict] = []
     for i in range(n_steps):
@@ -833,10 +869,28 @@ def run_footprint(
     step_s = float(analysis_params.get("step_s", 30))
     n_steps = max(1, int(duration_h * 3600 / step_s))
 
-    log(
-        f"Footprint: {n_steps} timesteps, {duration_h}h @ {step_s}s, "
-        f"{len(state.satellites)} sats, threshold {threshold_dbm} dBm"
-    )
+    sat_count = state.constellation_params.get("sats_per_plane", 0) * state.constellation_params.get("planes", 0) if state.constellation_params else len(state.satellites)
+    log(f"Footprint: {n_steps} timesteps, {duration_h}h @ {step_s}s, {sat_count} sats, threshold {threshold_dbm} dBm")
+
+    # Pre-fetch all satellite positions from constellation engine (synthetic mode)
+    if state.constellation_params is not None:
+        timestep_isos = [
+            (state.epoch + _dt.timedelta(seconds=i * step_s)).isoformat()
+            for i in range(n_steps)
+        ]
+        p = state.constellation_params
+        precomputed = _constellation_positions_http(
+            planes=p["planes"], sats_per_plane=p["sats_per_plane"],
+            alt_km=p["alt_km"], inc_deg=p["inc_deg"],
+            raan_spacing_deg=p["raan_spacing_deg"], phase_offset_deg=p["phase_offset_deg"],
+            pattern=p["pattern"], epoch_iso=p["epoch_iso"],
+            timesteps=timestep_isos,
+        )
+        if precomputed is None:
+            raise RuntimeError(
+                "Footprint requires the constellation engine (USE_ENGINE_HTTP=1)"
+            )
+        state.precomputed_positions = precomputed
 
     timesteps: list[dict] = []
     for i in range(n_steps):

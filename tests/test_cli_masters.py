@@ -67,6 +67,18 @@ _FAKE_FSPL = 169.0
 _FAKE_PATTERN = -2.0
 
 
+def _mock_constellation_positions_http(planes, sats_per_plane, alt_km, inc_deg,
+                                        raan_spacing_deg, phase_offset_deg, pattern,
+                                        epoch_iso, timesteps, **kwargs):
+    """Stub for cli_engine._constellation_positions_http."""
+    positions = [{
+        "id": "PL-1-SAT-1", "name": "PL-1-SAT-1",
+        "lat": 35.0, "lon": 77.0, "alt_km": alt_km,
+        "vel_x": 7500.0, "vel_y": 0.0, "vel_z": 0.0,
+    }]
+    return {ts: positions for ts in timesteps}
+
+
 def _physics_mock_coverage_http(satellites, rf_params, center_lat=0.0, center_lon=0.0,
                                  span_km=500.0, step_km=50.0, **kwargs):
     """Physics-correct mock for cli_engine._radio_coverage_http.
@@ -240,7 +252,9 @@ class TestCoverageBaselines:
 
     @pytest.mark.parametrize("scenario", COVERAGE_SCENARIOS)
     def test_coverage_baseline(self, scenario, tmp_path, update_baselines):
-        with patch("cli_engine._radio_coverage_http",
+        with patch("cli_engine._constellation_positions_http",
+                   side_effect=_mock_constellation_positions_http), \
+             patch("cli_engine._radio_coverage_http",
                    side_effect=_physics_mock_coverage_http):
             result_csv = _run_scenario(scenario, tmp_path, update_baselines)
 
@@ -306,7 +320,9 @@ class TestFootprintBaselines:
 
     @pytest.mark.parametrize("scenario", FOOTPRINT_SCENARIOS)
     def test_footprint_baseline(self, scenario, tmp_path, update_baselines):
-        with patch("cli_engine._radio_footprint_http", side_effect=_fake_footprint_response):
+        with patch("cli_engine._constellation_positions_http",
+                   side_effect=_mock_constellation_positions_http), \
+             patch("cli_engine._radio_footprint_http", side_effect=_fake_footprint_response):
             result_csv = _run_scenario(scenario, tmp_path, update_baselines)
 
         baseline = BASELINE_DIR / f"{scenario}.csv"
@@ -339,7 +355,9 @@ class TestPhysicsRelationships:
 
     def test_frequency_increases_fspl(self, tmp_path):
         """28 GHz should have ~7.35 dB higher FSPL than 12 GHz (same geometry)."""
-        with patch("cli_engine._radio_coverage_http",
+        with patch("cli_engine._constellation_positions_http",
+                   side_effect=_mock_constellation_positions_http), \
+             patch("cli_engine._radio_coverage_http",
                    side_effect=_physics_mock_coverage_http):
             csv_12 = _run_fresh("cov_japan_gaussian_12ghz", tmp_path)
             csv_28 = _run_fresh("cov_japan_gaussian_28ghz", tmp_path)
@@ -392,7 +410,9 @@ class TestPhysicsRelationships:
 
     def test_geo_vs_leo_fspl(self, tmp_path):
         """GEO average FSPL should exceed LEO average FSPL by at least 30 dB."""
-        with patch("cli_engine._radio_coverage_http",
+        with patch("cli_engine._constellation_positions_http",
+                   side_effect=_mock_constellation_positions_http), \
+             patch("cli_engine._radio_coverage_http",
                    side_effect=_physics_mock_coverage_http):
             csv_leo = _run_fresh("cov_india_bessel_12ghz", tmp_path)
             csv_geo = _run_fresh("cov_india_geo_insat", tmp_path)
