@@ -425,6 +425,40 @@ def constellation_coverage_windows(payload: dict, progress_cb: Callable | None =
 
 
 # ---------------------------------------------------------------------------
+# Constellation engine — GEO constellation build (longitude slots)
+# ---------------------------------------------------------------------------
+
+def constellation_geo_build(
+    satellites: list[dict],
+    duration_h: float,
+    step_s: float,
+    epoch_iso: str,
+    progress_cb: Callable | None = None,
+) -> dict | None:
+    """
+    Call POST /jobs/geo-constellation on the constellation engine.
+
+    Returns {period_s, start_iso, sat_payload, plane_meta, ring_series} or None on error.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        payload = {
+            "satellites": satellites,
+            "duration_h": float(duration_h),
+            "step_s":     float(step_s),
+            "epoch_iso":  epoch_iso,
+        }
+        return _post_async(
+            CONSTELLATION_ENGINE_URL, "/jobs/geo-constellation", payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+    except Exception as exc:
+        logger.warning("constellation_geo_build HTTP call failed (%s)", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Constellation engine — live constellation build (TLE fetch + propagation)
 # ---------------------------------------------------------------------------
 

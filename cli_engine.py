@@ -26,6 +26,7 @@ from config_constellation import GEO_MEAN_MOTION
 from config_ui import GEO_PRESETS
 from csv_writers import write_all_footprints_csv, write_coverage_grid_csv
 from engine_client import constellation_build as _constellation_build_http
+from engine_client import constellation_geo_build as _constellation_geo_build_http
 from engine_client import constellation_live_build as _constellation_live_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import radio_coverage as _radio_coverage_http
@@ -33,7 +34,6 @@ from engine_client import radio_footprint as _radio_footprint_http
 from engine_client import radio_rf_log as _radio_rf_log_http
 from astra_shared.geo_math import latlon_to_ecef
 from orbit_propagation import (
-    build_geo_constellation,
     ecef_to_geodetic,
     format_tle,
     teme_to_ecef,
@@ -408,16 +408,16 @@ def _setup_geo(
             return state
 
         if analysis_mode == "point":
-            period, start_iso, sat_payload, _, _ = build_geo_constellation(
-                geo_sats,
-                duration_h,
-                step_s,
-                epoch,
+            result = _constellation_geo_build_http(
+                satellites=geo_sats, duration_h=duration_h,
+                step_s=step_s, epoch_iso=epoch.isoformat(),
             )
-            state.sat_payload = sat_payload
-            state.start_iso = start_iso
-            state.period_s = period
-            log(f"GEO ({source}) point: {len(sat_payload)} sats")
+            if result is None:
+                raise RuntimeError("GEO constellation requires the constellation engine (USE_ENGINE_HTTP=1)")
+            state.sat_payload = result["sat_payload"]
+            state.start_iso = result["start_iso"]
+            state.period_s = result["period_s"]
+            log(f"GEO ({source}) point: {len(state.sat_payload)} sats")
         else:
             # Build Satrec objects from GEO TLEs
             # Calculate GMST at epoch for correct RAAN positioning

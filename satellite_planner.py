@@ -119,9 +119,6 @@ from orbit_propagation import (
     HAS_SGP4,
 )
 from orbit_propagation import (
-    build_geo_constellation as _build_geo_constellation,
-)
-from orbit_propagation import (
     ecef_to_geodetic as _ecef_to_geodetic,
 )
 from orbit_propagation import (
@@ -132,6 +129,7 @@ from orbit_propagation import (
 )
 from astra_shared.geo_math import compute_elevation, latlon_to_ecef
 from engine_client import constellation_build as _constellation_build_http
+from engine_client import constellation_geo_build as _constellation_geo_build_http
 from engine_client import constellation_live_build as _constellation_live_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from orbit_propagation import (
@@ -1990,11 +1988,16 @@ def view():
             except ValueError:
                 start_dt = _dt.datetime.now(_dt.timezone.utc)
 
-            period, start_iso, sat_data, plane_meta, ring_series = _build_geo_constellation(
-                satellites=geo_satellites,
-                duration_h=duration_h,
-                step_s=step_s,
-                start_dt=start_dt,
+            _geo_result = _constellation_geo_build_http(
+                satellites=geo_satellites, duration_h=duration_h,
+                step_s=step_s, epoch_iso=start_dt.isoformat(),
+            )
+            if _geo_result is None:
+                raise RuntimeError("Constellation engine unavailable (USE_ENGINE_HTTP=1 required)")
+            period, start_iso, sat_data, plane_meta, ring_series = (
+                _geo_result["period_s"], _geo_result["start_iso"],
+                _geo_result["sat_payload"], _geo_result["plane_meta"],
+                _geo_result["ring_series"],
             )
             inc_deg = 0.0
             num_planes = 1
