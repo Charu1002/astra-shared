@@ -67,6 +67,17 @@ _FAKE_FSPL = 169.0
 _FAKE_PATTERN = -2.0
 
 
+def _mock_constellation_geo_positions_http(satellites, epoch_iso, timesteps, **kwargs):
+    """Stub for cli_engine._constellation_geo_positions_http."""
+    sat = satellites[0] if satellites else {"lon": 83.0, "inc": 0.0, "name": "GEO-1"}
+    positions = [{
+        "id": sat.get("name", "GEO-1"), "name": sat.get("name", "GEO-1"),
+        "lat": 0.0, "lon": float(sat.get("lon", 83.0)),
+        "alt_km": 35786.0, "vel_x": 0.0, "vel_y": 0.0, "vel_z": 0.0,
+    }]
+    return {ts: positions for ts in timesteps}
+
+
 def _mock_constellation_build_http(planes, sats_per_plane, alt_km, inc_deg,
                                     raan_spacing_deg, phase_spacing_deg, duration_h,
                                     step_s, epoch_iso, pattern="delta", **kwargs):
@@ -276,6 +287,8 @@ class TestCoverageBaselines:
                    side_effect=_mock_constellation_build_http), \
              patch("cli_engine._constellation_positions_http",
                    side_effect=_mock_constellation_positions_http), \
+             patch("cli_engine._constellation_geo_positions_http",
+                   side_effect=_mock_constellation_geo_positions_http), \
              patch("cli_engine._radio_coverage_http",
                    side_effect=_physics_mock_coverage_http):
             result_csv = _run_scenario(scenario, tmp_path, update_baselines)
@@ -348,6 +361,8 @@ class TestFootprintBaselines:
                    side_effect=_mock_constellation_build_http), \
              patch("cli_engine._constellation_positions_http",
                    side_effect=_mock_constellation_positions_http), \
+             patch("cli_engine._constellation_geo_positions_http",
+                   side_effect=_mock_constellation_geo_positions_http), \
              patch("cli_engine._radio_footprint_http", side_effect=_fake_footprint_response):
             result_csv = _run_scenario(scenario, tmp_path, update_baselines)
 
@@ -385,6 +400,8 @@ class TestPhysicsRelationships:
                    side_effect=_mock_constellation_build_http), \
              patch("cli_engine._constellation_positions_http",
                    side_effect=_mock_constellation_positions_http), \
+             patch("cli_engine._constellation_geo_positions_http",
+                   side_effect=_mock_constellation_geo_positions_http), \
              patch("cli_engine._radio_coverage_http",
                    side_effect=_physics_mock_coverage_http):
             csv_12 = _run_fresh("cov_japan_gaussian_12ghz", tmp_path)
@@ -442,6 +459,8 @@ class TestPhysicsRelationships:
                    side_effect=_mock_constellation_build_http), \
              patch("cli_engine._constellation_positions_http",
                    side_effect=_mock_constellation_positions_http), \
+             patch("cli_engine._constellation_geo_positions_http",
+                   side_effect=_mock_constellation_geo_positions_http), \
              patch("cli_engine._radio_coverage_http",
                    side_effect=_physics_mock_coverage_http):
             csv_leo = _run_fresh("cov_india_bessel_12ghz", tmp_path)

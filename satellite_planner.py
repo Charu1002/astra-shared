@@ -122,14 +122,12 @@ from orbit_propagation import (
     ecef_to_geodetic as _ecef_to_geodetic,
 )
 from orbit_propagation import (
-    format_tle as _format_tle,
-)
-from orbit_propagation import (
     teme_to_ecef as _teme_to_ecef,
 )
 from astra_shared.geo_math import compute_elevation, latlon_to_ecef
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_geo_build as _constellation_geo_build_http
+from engine_client import constellation_geo_positions as _constellation_geo_positions_http
 from engine_client import constellation_live_build as _constellation_live_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from orbit_propagation import (
@@ -825,10 +823,7 @@ def build_geo_coverage_constellation(
     Returns:
         List of satellite dicts with Satrec objects
     """
-    global CONSTELLATION_EPOCH, CONSTELLATION_SATS
-
-    if not HAS_SGP4:
-        return []
+    global CONSTELLATION_EPOCH, CONSTELLATION_SATS, CONSTELLATION_PARAMS
 
     if not satellites:
         PROGRESS.add_message("No GEO satellites defined")
@@ -838,60 +833,16 @@ def build_geo_coverage_constellation(
         epoch = _dt.datetime.now(_dt.timezone.utc)
     CONSTELLATION_EPOCH = epoch
 
-    # GEO mean motion (sidereal day)
-    geo_mean_motion = 1.0027379093  # rev/day
-
-    # Calculate GMST at epoch (in degrees) for GEO longitude positioning
-    jd_epoch, fr_epoch = jday(
-        epoch.year, epoch.month, epoch.day, epoch.hour, epoch.minute, epoch.second + epoch.microsecond * 1e-6
-    )
-    gmst_rad = gstime(jd_epoch + fr_epoch)
-    gmst_deg = math.degrees(gmst_rad)
-
-    constellation_sats = []
-    for idx, sat_def in enumerate(satellites):
-        lon_deg = float(sat_def.get("lon", 0.0))
-        inc_deg = float(sat_def.get("inc", 0.0))
-        sat_name = sat_def.get("name", f"GEO-{idx + 1}")
-
-        # Clamp inclination to valid IGSO range (0-15 degrees)
-        inc_deg = max(0.0, min(15.0, inc_deg))
-
-        # For GEO satellites: RAAN = desired_longitude + GMST
-        # This places the satellite at the correct subsatellite longitude
-        raan_deg = (lon_deg + gmst_deg) % 360.0
-        mean_anom_deg = 0.0
-        satnum = 90000 + idx
-
-        line1, line2 = _format_tle(
-            satnum=satnum,
-            epoch=epoch,
-            inc_deg=inc_deg,
-            raan_deg=raan_deg,
-            mean_anom_deg=mean_anom_deg,
-            mean_motion_rev_per_day=geo_mean_motion,
-        )
-
-        try:
-            satrec = Satrec.twoline2rv(line1, line2, WGS72)
-        except Exception as e:
-            PROGRESS.add_message(f"Warning: Failed to create GEO satellite {sat_name}: {e}")
-            continue
-
-        constellation_sats.append(
-            {
-                "id": sat_name,
-                "satnum": satnum,
-                "satrec": satrec,
-                "base_raan_deg": raan_deg,
-                "lon_slot": lon_deg,
-                "inclination": inc_deg,
-            }
-        )
-
-    CONSTELLATION_SATS = constellation_sats
-    PROGRESS.add_message(f"Built {len(constellation_sats)} GEO satellites for coverage")
-    return constellation_sats
+    # Store params — positions fetched per-poll from constellation engine
+    CONSTELLATION_PARAMS = {
+        "mode": "geo",
+        "satellites": satellites,
+        "epoch_iso": epoch.isoformat(),
+    }
+    CONSTELLATION_SATS = []
+    n = len(satellites)
+    PROGRESS.add_message(f"GEO constellation: {n} satellite(s), positions via CONST engine")
+    return []
 
 
 def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict] | None = None) -> list[dict]:  # noqa: C901
@@ -902,19 +853,24 @@ def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict]
         satellites: List of satellite dicts with 'satrec' objects.
             If None, falls back to global CONSTELLATION_SATS.
     """
-    # Synthetic mode: delegate to constellation engine
+    # Synthetic/GEO mode: delegate to constellation engine
     if satellites is None and CONSTELLATION_PARAMS is not None:
         if sim_time.tzinfo is None:
             sim_time = sim_time.replace(tzinfo=_dt.timezone.utc)
         ts_iso = sim_time.isoformat()
         p = CONSTELLATION_PARAMS
-        result = _constellation_positions_http(
-            planes=p["planes"], sats_per_plane=p["sats_per_plane"],
-            alt_km=p["alt_km"], inc_deg=p["inc_deg"],
-            raan_spacing_deg=p["raan_spacing_deg"], phase_offset_deg=p["phase_offset_deg"],
-            pattern=p["pattern"], epoch_iso=p["epoch_iso"],
-            timesteps=[ts_iso],
-        )
+        if p.get("mode") == "geo":
+            result = _constellation_geo_positions_http(
+                satellites=p["satellites"], epoch_iso=p["epoch_iso"], timesteps=[ts_iso],
+            )
+        else:
+            result = _constellation_positions_http(
+                planes=p["planes"], sats_per_plane=p["sats_per_plane"],
+                alt_km=p["alt_km"], inc_deg=p["inc_deg"],
+                raan_spacing_deg=p["raan_spacing_deg"], phase_offset_deg=p["phase_offset_deg"],
+                pattern=p["pattern"], epoch_iso=p["epoch_iso"],
+                timesteps=[ts_iso],
+            )
         if result is not None:
             return result.get(ts_iso, [])
         # Fall through to local propagation if engine unavailable

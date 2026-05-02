@@ -45,61 +45,6 @@ except ImportError:
     HAS_CELESTRAK = False
 
 # =============================================================================
-# TLE Generation
-# =============================================================================
-
-
-def checksum(line: str) -> str:
-    """Calculate TLE line checksum."""
-    total = 0
-    for c in line:
-        if c.isdigit():
-            total += int(c)
-        elif c == "-":
-            total += 1
-    return str(total % 10)
-
-
-def format_tle(
-    satnum: int,
-    epoch: _dt.datetime,
-    inc_deg: float,
-    raan_deg: float,
-    mean_anom_deg: float,
-    mean_motion_rev_per_day: float,
-) -> tuple[str, str]:
-    """
-    Generate synthetic TLE lines for a satellite.
-
-    Args:
-        satnum: Satellite catalog number
-        epoch: TLE epoch datetime
-        inc_deg: Inclination in degrees
-        raan_deg: Right ascension of ascending node in degrees
-        mean_anom_deg: Mean anomaly in degrees
-        mean_motion_rev_per_day: Mean motion in revolutions per day
-
-    Returns:
-        Tuple of (line1, line2) TLE strings
-    """
-    epoch = epoch.replace(tzinfo=_dt.timezone.utc)
-    year = epoch.year % 100
-    day_of_year = (epoch - _dt.datetime(epoch.year, 1, 1, tzinfo=_dt.timezone.utc)).total_seconds() / 86400.0 + 1
-    epoch_field = f"{year:02d}{day_of_year:012.8f}"
-    satnum_str = f"{satnum:05d}"
-    line1_core = f"1 {satnum_str}U 24001A   {epoch_field}  .00000000  00000-0  00000-0 0  999"
-    line1 = line1_core + checksum(line1_core)
-
-    ecc_str = "0000000"
-    argp = 0.0
-    mean_motion = mean_motion_rev_per_day
-    rev_num = 0
-    line2_core = f"2 {satnum_str} {inc_deg:8.4f} {raan_deg:8.4f} {ecc_str} {argp:8.4f} {mean_anom_deg:8.4f} {mean_motion:11.8f} {rev_num:05d}"
-    line2 = line2_core + checksum(line2_core)
-    return line1, line2
-
-
-# =============================================================================
 # Coordinate Transformations
 # =============================================================================
 

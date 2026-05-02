@@ -47,6 +47,17 @@ def _mock_coverage_http(satellites, rf_params, center_lat=0.0, center_lon=0.0,
     return points, bounds
 
 
+def _mock_constellation_geo_positions_http(satellites, epoch_iso, timesteps, **kwargs):
+    """Stub for cli_engine._constellation_geo_positions_http."""
+    sat = satellites[0] if satellites else {"lon": 83.0, "name": "GEO-1"}
+    positions = [{
+        "id": sat.get("name", "GEO-1"), "name": sat.get("name", "GEO-1"),
+        "lat": 0.0, "lon": float(sat.get("lon", 83.0)),
+        "alt_km": 35786.0, "vel_x": 0.0, "vel_y": 0.0, "vel_z": 0.0,
+    }]
+    return {ts: positions for ts in timesteps}
+
+
 def _mock_constellation_build_http(planes, sats_per_plane, alt_km, inc_deg,
                                     raan_spacing_deg, phase_spacing_deg, duration_h,
                                     step_s, epoch_iso, pattern="delta", **kwargs):
@@ -615,7 +626,9 @@ class TestCliMultibeamBatchRun:
         from cli_engine import run_batch
 
         config = _make_multibeam_config()
-        with patch("multibeam_cinr_client._radio_multibeam_cinr_http",
+        with patch("cli_engine._constellation_geo_positions_http",
+                   side_effect=_mock_constellation_geo_positions_http), \
+             patch("multibeam_cinr_client._radio_multibeam_cinr_http",
                    side_effect=_mock_multibeam_cinr_http):
             result_path = run_batch(config, tmp_path)
 
@@ -638,7 +651,9 @@ class TestCliMultibeamBatchRun:
         from cli_engine import run_batch
 
         config = _make_multibeam_config()
-        with patch("multibeam_cinr_client._radio_multibeam_cinr_http",
+        with patch("cli_engine._constellation_geo_positions_http",
+                   side_effect=_mock_constellation_geo_positions_http), \
+             patch("multibeam_cinr_client._radio_multibeam_cinr_http",
                    side_effect=_mock_multibeam_cinr_http):
             result_path = run_batch(config, tmp_path)
 
@@ -680,7 +695,9 @@ class TestCliMultibeamBatchRun:
         from cli_engine import run_batch
 
         config = _make_multibeam_config()
-        with patch("multibeam_cinr_client._radio_multibeam_cinr_http",
+        with patch("cli_engine._constellation_geo_positions_http",
+                   side_effect=_mock_constellation_geo_positions_http), \
+             patch("multibeam_cinr_client._radio_multibeam_cinr_http",
                    side_effect=_mock_multibeam_cinr_http):
             result_path = run_batch(config, tmp_path)
 
@@ -911,7 +928,9 @@ class TestCliGuiConfigCompat:
 
         out_dir = tmp_path / "output"
         runner = CliRunner()
-        with patch("multibeam_cinr_client._radio_multibeam_cinr_http",
+        with patch("cli_engine._constellation_geo_positions_http",
+                   side_effect=_mock_constellation_geo_positions_http), \
+             patch("multibeam_cinr_client._radio_multibeam_cinr_http",
                    side_effect=_mock_multibeam_cinr_http):
             result = runner.invoke(satplan, ["run", str(config_path), "-o", str(out_dir)])
 
