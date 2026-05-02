@@ -31,12 +31,7 @@ from engine_client import constellation_coverage_positions as _constellation_pos
 from engine_client import radio_coverage as _radio_coverage_http
 from engine_client import radio_footprint as _radio_footprint_http
 from engine_client import radio_rf_log as _radio_rf_log_http
-from astra_shared.geo_math import latlon_to_ecef
-from orbit_propagation import (
-    ecef_to_geodetic,
-    teme_to_ecef,
-    teme_vel_to_ecef,
-)
+from astra_shared.geo_math import ecef_to_geodetic, latlon_to_ecef, teme_to_ecef, teme_vel_to_ecef
 from astra_shared.param_parsing import _get_float, _get_int
 from astra_shared.worldcover import clutter_loss_db, set_active_bbox
 

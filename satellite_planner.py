@@ -115,24 +115,18 @@ from engine_client import (
     radio_point_analysis_bulk as _radio_point_analysis_bulk,
     radio_antenna_pattern as _radio_antenna_pattern,
 )
-from orbit_propagation import (
-    HAS_SGP4,
-)
-from orbit_propagation import (
+from astra_shared.geo_math import (
+    compute_elevation,
     ecef_to_geodetic as _ecef_to_geodetic,
-)
-from orbit_propagation import (
+    latlon_to_ecef,
     teme_to_ecef as _teme_to_ecef,
+    teme_vel_to_ecef as _teme_vel_to_ecef,
 )
-from astra_shared.geo_math import compute_elevation, latlon_to_ecef
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_geo_build as _constellation_geo_build_http
 from engine_client import constellation_geo_positions as _constellation_geo_positions_http
 from engine_client import constellation_live_build as _constellation_live_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
-from orbit_propagation import (
-    teme_vel_to_ecef as _teme_vel_to_ecef,
-)
 from engine_client import radio_rf_log as _radio_rf_log_http
 
 # Settings module (optional - falls back to environment variables for CI)
@@ -617,8 +611,6 @@ from astra_shared.param_parsing import _get_float, _get_int, _get_str, _parse_ei
 # =============================================================================
 # TLE Generation and Orbit Propagation - MOVED TO orbit_propagation.py
 # =============================================================================
-# Functions imported from orbit_propagation.py:
-# - _checksum, _format_tle, _teme_to_ecef, _teme_vel_to_ecef, _ecef_to_geodetic
 # - _build_synthetic_constellation, _build_live_constellation
 
 
