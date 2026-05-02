@@ -67,6 +67,26 @@ _FAKE_FSPL = 169.0
 _FAKE_PATTERN = -2.0
 
 
+def _mock_constellation_build_http(planes, sats_per_plane, alt_km, inc_deg,
+                                    raan_spacing_deg, phase_spacing_deg, duration_h,
+                                    step_s, epoch_iso, pattern="delta", **kwargs):
+    """Stub for cli_engine/satellite_planner._constellation_build_http."""
+    import math as _math
+    mu = 3.986004418e14
+    a_km = 6378.137 + alt_km
+    period_s = 2 * _math.pi * _math.sqrt((a_km * 1000) ** 3 / mu)
+    sat_id = "PL-1-SAT-1"
+    return {
+        "period_s": period_s,
+        "start_iso": epoch_iso,
+        "sat_payload": [{"id": sat_id, "base_raan_deg": 0.0, "positions": [
+            epoch_iso, 0.0, 0.0, a_km * 1000, 0.0, 7500.0, 0.0,
+        ]}],
+        "plane_meta": [{"base_raan_deg": 0.0}],
+        "ring_series": [],
+    }
+
+
 def _mock_constellation_positions_http(planes, sats_per_plane, alt_km, inc_deg,
                                         raan_spacing_deg, phase_offset_deg, pattern,
                                         epoch_iso, timesteps, **kwargs):
@@ -252,7 +272,9 @@ class TestCoverageBaselines:
 
     @pytest.mark.parametrize("scenario", COVERAGE_SCENARIOS)
     def test_coverage_baseline(self, scenario, tmp_path, update_baselines):
-        with patch("cli_engine._constellation_positions_http",
+        with patch("cli_engine._constellation_build_http",
+                   side_effect=_mock_constellation_build_http), \
+             patch("cli_engine._constellation_positions_http",
                    side_effect=_mock_constellation_positions_http), \
              patch("cli_engine._radio_coverage_http",
                    side_effect=_physics_mock_coverage_http):
@@ -288,7 +310,9 @@ class TestPointBaselines:
 
     @pytest.mark.parametrize("scenario", POINT_SCENARIOS)
     def test_point_baseline(self, scenario, tmp_path, update_baselines):
-        with patch("cli_engine._radio_rf_log_http", side_effect=_fake_rf_log_response):
+        with patch("cli_engine._constellation_build_http",
+                   side_effect=_mock_constellation_build_http), \
+             patch("cli_engine._radio_rf_log_http", side_effect=_fake_rf_log_response):
             result_csv = _run_scenario(scenario, tmp_path, update_baselines)
 
         baseline = BASELINE_DIR / f"{scenario}.csv"
@@ -320,7 +344,9 @@ class TestFootprintBaselines:
 
     @pytest.mark.parametrize("scenario", FOOTPRINT_SCENARIOS)
     def test_footprint_baseline(self, scenario, tmp_path, update_baselines):
-        with patch("cli_engine._constellation_positions_http",
+        with patch("cli_engine._constellation_build_http",
+                   side_effect=_mock_constellation_build_http), \
+             patch("cli_engine._constellation_positions_http",
                    side_effect=_mock_constellation_positions_http), \
              patch("cli_engine._radio_footprint_http", side_effect=_fake_footprint_response):
             result_csv = _run_scenario(scenario, tmp_path, update_baselines)
@@ -355,7 +381,9 @@ class TestPhysicsRelationships:
 
     def test_frequency_increases_fspl(self, tmp_path):
         """28 GHz should have ~7.35 dB higher FSPL than 12 GHz (same geometry)."""
-        with patch("cli_engine._constellation_positions_http",
+        with patch("cli_engine._constellation_build_http",
+                   side_effect=_mock_constellation_build_http), \
+             patch("cli_engine._constellation_positions_http",
                    side_effect=_mock_constellation_positions_http), \
              patch("cli_engine._radio_coverage_http",
                    side_effect=_physics_mock_coverage_http):
@@ -410,7 +438,9 @@ class TestPhysicsRelationships:
 
     def test_geo_vs_leo_fspl(self, tmp_path):
         """GEO average FSPL should exceed LEO average FSPL by at least 30 dB."""
-        with patch("cli_engine._constellation_positions_http",
+        with patch("cli_engine._constellation_build_http",
+                   side_effect=_mock_constellation_build_http), \
+             patch("cli_engine._constellation_positions_http",
                    side_effect=_mock_constellation_positions_http), \
              patch("cli_engine._radio_coverage_http",
                    side_effect=_physics_mock_coverage_http):

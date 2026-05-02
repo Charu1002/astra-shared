@@ -47,6 +47,21 @@ def _mock_coverage_http(satellites, rf_params, center_lat=0.0, center_lon=0.0,
     return points, bounds
 
 
+def _mock_constellation_build_http(planes, sats_per_plane, alt_km, inc_deg,
+                                    raan_spacing_deg, phase_spacing_deg, duration_h,
+                                    step_s, epoch_iso, pattern="delta", **kwargs):
+    """Stub for cli_engine._constellation_build_http."""
+    return {
+        "period_s": 5760.0,
+        "start_iso": epoch_iso,
+        "sat_payload": [{"id": "PL-1-SAT-1", "base_raan_deg": 0.0, "positions": [
+            epoch_iso, 0.0, 0.0, 6928000.0, 0.0, 7500.0, 0.0,
+        ]}],
+        "plane_meta": [{"base_raan_deg": 0.0}],
+        "ring_series": [],
+    }
+
+
 def _mock_constellation_positions_http(planes, sats_per_plane, alt_km, inc_deg,
                                         raan_spacing_deg, phase_offset_deg, pattern,
                                         epoch_iso, timesteps, **kwargs):
@@ -357,7 +372,8 @@ class TestCliBatchRun:
             return points, bounds
 
         config = _make_config("coverage")
-        with patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http), \
+        with patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http), \
+             patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http), \
              patch("cli_engine._radio_coverage_http", side_effect=_mock_coverage):
             result_path = run_batch(config, tmp_path)
 
@@ -415,7 +431,8 @@ class TestCliBatchRun:
             return {"columns": list(POINT_COLUMNS), "rows": rows}
 
         config = _make_config("point")
-        with patch("cli_engine._radio_rf_log_http", side_effect=_mock_rf_log):
+        with patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http), \
+             patch("cli_engine._radio_rf_log_http", side_effect=_mock_rf_log):
             result_path = run_batch(config, tmp_path)
 
         assert result_path.exists()
@@ -862,7 +879,8 @@ class TestCliGuiConfigCompat:
 
         out_dir = tmp_path / "output"
         runner = CliRunner()
-        with patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http), \
+        with patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http), \
+             patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http), \
              patch("cli_engine._radio_coverage_http", side_effect=_mock_coverage_http):
             result = runner.invoke(satplan, ["run", str(config_path), "-o", str(out_dir)])
 

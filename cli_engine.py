@@ -25,6 +25,7 @@ from cli_config import (
 from config_constellation import GEO_MEAN_MOTION
 from config_ui import GEO_PRESETS
 from csv_writers import write_all_footprints_csv, write_coverage_grid_csv
+from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import radio_coverage as _radio_coverage_http
 from engine_client import radio_footprint as _radio_footprint_http
@@ -33,7 +34,6 @@ from astra_shared.geo_math import latlon_to_ecef
 from orbit_propagation import (
     build_geo_constellation,
     build_live_constellation,
-    build_synthetic_constellation,
     ecef_to_geodetic,
     format_tle,
     teme_to_ecef,
@@ -172,22 +172,17 @@ def _setup_synthetic(
     state = ConstellationState()
 
     if analysis_mode == "point":
-        period, start_iso, sat_payload, _, _ = build_synthetic_constellation(
-            planes,
-            sats_per_plane,
-            alt_km,
-            inc_deg,
-            raan_spacing,
-            phase_offset,
-            duration_h,
-            step_s,
-            epoch,
-            constellation_pattern=pattern,
+        result = _constellation_build_http(
+            planes=planes, sats_per_plane=sats_per_plane, alt_km=alt_km, inc_deg=inc_deg,
+            raan_spacing_deg=raan_spacing, phase_spacing_deg=phase_offset,
+            duration_h=duration_h, step_s=step_s, epoch_iso=epoch.isoformat(), pattern=pattern,
         )
-        state.sat_payload = sat_payload
-        state.start_iso = start_iso
-        state.period_s = period
-        log(f"Synthetic point: {len(sat_payload)} sats, {duration_h}h @ {step_s}s")
+        if result is None:
+            raise RuntimeError("Synthetic constellation requires the constellation engine (USE_ENGINE_HTTP=1)")
+        state.sat_payload = result["sat_payload"]
+        state.start_iso = result["start_iso"]
+        state.period_s = result["period_s"]
+        log(f"Synthetic point: {len(state.sat_payload)} sats, {duration_h}h @ {step_s}s")
     else:
         # coverage / footprint — store Walker params; positions fetched from CONST per run
         n_steps = max(1, int(duration_h * 3600 / step_s))
@@ -205,22 +200,17 @@ def _setup_synthetic(
             "step_s": step_s,
         }
 
-        # Also build sat_payload for potential dual use (point analysis)
-        period, start_iso, sat_payload, _, _ = build_synthetic_constellation(
-            planes,
-            sats_per_plane,
-            alt_km,
-            inc_deg,
-            raan_spacing,
-            phase_offset,
-            duration_h,
-            step_s,
-            epoch,
-            constellation_pattern=pattern,
+        # Also fetch sat_payload for potential dual use (point analysis)
+        result = _constellation_build_http(
+            planes=planes, sats_per_plane=sats_per_plane, alt_km=alt_km, inc_deg=inc_deg,
+            raan_spacing_deg=raan_spacing, phase_spacing_deg=phase_offset,
+            duration_h=duration_h, step_s=step_s, epoch_iso=epoch.isoformat(), pattern=pattern,
         )
-        state.sat_payload = sat_payload
-        state.start_iso = start_iso
-        state.period_s = period
+        if result is None:
+            raise RuntimeError("Synthetic constellation requires the constellation engine (USE_ENGINE_HTTP=1)")
+        state.sat_payload = result["sat_payload"]
+        state.start_iso = result["start_iso"]
+        state.period_s = result["period_s"]
 
     return state
 

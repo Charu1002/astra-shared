@@ -425,6 +425,52 @@ def constellation_coverage_windows(payload: dict, progress_cb: Callable | None =
 
 
 # ---------------------------------------------------------------------------
+# Constellation engine — constellation build (Walker setup, async)
+# ---------------------------------------------------------------------------
+
+def constellation_build(
+    planes: int,
+    sats_per_plane: int,
+    alt_km: float,
+    inc_deg: float,
+    raan_spacing_deg: float,
+    phase_spacing_deg: float,
+    duration_h: float,
+    step_s: float,
+    epoch_iso: str,
+    pattern: str = "delta",
+    progress_cb: Callable | None = None,
+) -> dict | None:
+    """
+    Call POST /jobs/constellation-build on the constellation engine.
+
+    Returns {period_s, start_iso, sat_payload, plane_meta, ring_series} or None on error.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        payload = {
+            "planes":            int(planes),
+            "sats_per_plane":    int(sats_per_plane),
+            "alt_km":            float(alt_km),
+            "inc_deg":           float(inc_deg),
+            "raan_spacing_deg":  float(raan_spacing_deg),
+            "phase_spacing_deg": float(phase_spacing_deg),
+            "duration_h":        float(duration_h),
+            "step_s":            float(step_s),
+            "epoch_iso":         epoch_iso,
+            "pattern":           pattern,
+        }
+        return _post_async(
+            CONSTELLATION_ENGINE_URL, "/jobs/constellation-build", payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+    except Exception as exc:
+        logger.warning("constellation_build HTTP call failed (%s)", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Constellation engine — coverage positions (Walker propagation, async)
 # ---------------------------------------------------------------------------
 

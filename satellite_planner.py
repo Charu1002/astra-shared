@@ -125,9 +125,6 @@ from orbit_propagation import (
     build_live_constellation as _build_live_constellation,
 )
 from orbit_propagation import (
-    build_synthetic_constellation as _build_synthetic_constellation,
-)
-from orbit_propagation import (
     ecef_to_geodetic as _ecef_to_geodetic,
 )
 from orbit_propagation import (
@@ -137,6 +134,7 @@ from orbit_propagation import (
     teme_to_ecef as _teme_to_ecef,
 )
 from astra_shared.geo_math import compute_elevation, latlon_to_ecef
+from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from orbit_propagation import (
     teme_vel_to_ecef as _teme_vel_to_ecef,
@@ -2021,17 +2019,19 @@ def view():
         except ValueError:
             start_dt = _dt.datetime.now(_dt.timezone.utc)
 
-        period, start_iso, sat_data, plane_meta, ring_series = _build_synthetic_constellation(
-            planes=num_planes,
-            sats_per_plane=sats_per_plane,
-            alt_km=alt_km,
-            inc_deg=inc_deg,
-            raan_spacing_deg=raan_spacing,
-            phase_spacing_deg=phase_offset,
-            duration_h=duration_h,
-            step_s=step_s,
-            start_dt=start_dt,
-            constellation_pattern=constellation_pattern,
+        _result = _constellation_build_http(
+            planes=num_planes, sats_per_plane=sats_per_plane, alt_km=alt_km, inc_deg=inc_deg,
+            raan_spacing_deg=raan_spacing, phase_spacing_deg=phase_offset,
+            duration_h=duration_h, step_s=step_s, epoch_iso=start_dt.isoformat(),
+            pattern=constellation_pattern,
+        )
+        if _result is None:
+            PROGRESS.error = "Constellation engine unavailable (USE_ENGINE_HTTP=1 required)"
+            PROGRESS.complete = True
+            return jsonify({"ready": False, "error": "Constellation engine unavailable"})
+        period, start_iso, sat_data, plane_meta, ring_series = (
+            _result["period_s"], _result["start_iso"], _result["sat_payload"],
+            _result["plane_meta"], _result["ring_series"],
         )
 
     if not sat_data:
@@ -5128,17 +5128,17 @@ def footprint():
 
             # Build constellation
             PROGRESS.add_message("[Footprint] Building synthetic constellation...")
-            period, start_iso, sat_data, plane_meta, ring_series = _build_synthetic_constellation(
-                planes=num_planes,
-                sats_per_plane=sats_per_plane,
-                alt_km=alt_km,
-                inc_deg=inc_deg,
-                raan_spacing_deg=raan_spacing,
-                phase_spacing_deg=phase_offset,
-                duration_h=duration_h,
-                step_s=step_s,
-                start_dt=CONSTELLATION_EPOCH,
-                constellation_pattern=pattern,
+            _result = _constellation_build_http(
+                planes=num_planes, sats_per_plane=sats_per_plane, alt_km=alt_km, inc_deg=inc_deg,
+                raan_spacing_deg=raan_spacing, phase_spacing_deg=phase_offset,
+                duration_h=duration_h, step_s=step_s, epoch_iso=CONSTELLATION_EPOCH.isoformat(),
+                pattern=pattern,
+            )
+            if _result is None:
+                return jsonify({"error": "Constellation engine unavailable (USE_ENGINE_HTTP=1 required)"}), 503
+            period, start_iso, sat_data, plane_meta, ring_series = (
+                _result["period_s"], _result["start_iso"], _result["sat_payload"],
+                _result["plane_meta"], _result["ring_series"],
             )
 
             constellation_name = f"{num_planes}p x {sats_per_plane}s @ {alt_km}km"
