@@ -34,12 +34,21 @@ logger = logging.getLogger(__name__)
 # Config
 # ---------------------------------------------------------------------------
 
-RADIO_ENGINE_URL = os.environ.get("RADIO_ENGINE_URL", "http://localhost:8010").rstrip("/")
-CONSTELLATION_ENGINE_URL = os.environ.get("CONSTELLATION_ENGINE_URL", "http://localhost:8020").rstrip("/")
+_radio_url_from_env = os.environ.get("RADIO_ENGINE_URL")
+_const_url_from_env = os.environ.get("CONSTELLATION_ENGINE_URL")
+
+RADIO_ENGINE_URL = (_radio_url_from_env or "http://localhost:8010").rstrip("/")
+CONSTELLATION_ENGINE_URL = (_const_url_from_env or "http://localhost:8020").rstrip("/")
 USE_ENGINE_HTTP: bool = os.environ.get("USE_ENGINE_HTTP", "0") == "1"
 ENGINE_HTTP_TIMEOUT: float = float(os.environ.get("ENGINE_HTTP_TIMEOUT", "30"))
 ENGINE_POLL_INTERVAL: float = float(os.environ.get("ENGINE_POLL_INTERVAL", "0.5"))
 ENGINE_POLL_MAX_WAIT: float = float(os.environ.get("ENGINE_POLL_MAX_WAIT", "120"))
+
+if USE_ENGINE_HTTP:
+    if not _radio_url_from_env:
+        print(f"[engine_client] WARNING: RADIO_ENGINE_URL not set — falling back to {RADIO_ENGINE_URL}")
+    if not _const_url_from_env:
+        print(f"[engine_client] WARNING: CONSTELLATION_ENGINE_URL not set — falling back to {CONSTELLATION_ENGINE_URL}")
 
 
 # ---------------------------------------------------------------------------
