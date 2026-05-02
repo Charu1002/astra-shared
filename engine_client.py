@@ -425,6 +425,44 @@ def constellation_coverage_windows(payload: dict, progress_cb: Callable | None =
 
 
 # ---------------------------------------------------------------------------
+# Constellation engine — live constellation build (TLE fetch + propagation)
+# ---------------------------------------------------------------------------
+
+def constellation_live_build(
+    category_id: int,
+    max_sats: int,
+    duration_h: float,
+    step_s: float,
+    epoch_iso: str,
+    tle_source: str = "celestrak",
+    progress_cb: Callable | None = None,
+) -> dict | None:
+    """
+    Call POST /jobs/live-constellation on the constellation engine.
+
+    Returns {period_s, start_iso, sat_payload, plane_meta, ring_series} or None on error.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        payload = {
+            "category_id": int(category_id),
+            "max_sats":    int(max_sats),
+            "duration_h":  float(duration_h),
+            "step_s":      float(step_s),
+            "epoch_iso":   epoch_iso,
+            "tle_source":  tle_source,
+        }
+        return _post_async(
+            CONSTELLATION_ENGINE_URL, "/jobs/live-constellation", payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+    except Exception as exc:
+        logger.warning("constellation_live_build HTTP call failed (%s)", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Constellation engine — constellation build (Walker setup, async)
 # ---------------------------------------------------------------------------
 

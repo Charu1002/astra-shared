@@ -122,9 +122,6 @@ from orbit_propagation import (
     build_geo_constellation as _build_geo_constellation,
 )
 from orbit_propagation import (
-    build_live_constellation as _build_live_constellation,
-)
-from orbit_propagation import (
     ecef_to_geodetic as _ecef_to_geodetic,
 )
 from orbit_propagation import (
@@ -135,6 +132,7 @@ from orbit_propagation import (
 )
 from astra_shared.geo_math import compute_elevation, latlon_to_ecef
 from engine_client import constellation_build as _constellation_build_http
+from engine_client import constellation_live_build as _constellation_live_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from orbit_propagation import (
     teme_vel_to_ecef as _teme_vel_to_ecef,
@@ -1943,14 +1941,18 @@ def view():
 
             # Use live constellation builder for GEO TLEs
             try:
-                period, start_iso, sat_data, plane_meta, ring_series = _build_live_constellation(
-                    category_id=geo_category_id,
-                    max_sats=max_geo_sats,
-                    duration_h=duration_h,
-                    step_s=step_s,
-                    start_dt=_dt.datetime.now(_dt.timezone.utc),
-                    progress_callback=lambda msg: PROGRESS.add_message(msg) if prepare_mode else None,
+                _live_result = _constellation_live_build_http(
+                    category_id=geo_category_id, max_sats=max_geo_sats,
+                    duration_h=duration_h, step_s=step_s,
+                    epoch_iso=_dt.datetime.now(_dt.timezone.utc).isoformat(),
                     tle_source="celestrak",
+                )
+                if _live_result is None:
+                    raise RuntimeError("Constellation engine unavailable (USE_ENGINE_HTTP=1 required)")
+                period, start_iso, sat_data, plane_meta, ring_series = (
+                    _live_result["period_s"], _live_result["start_iso"],
+                    _live_result["sat_payload"], _live_result["plane_meta"],
+                    _live_result["ring_series"],
                 )
                 inc_deg = 0.0
                 num_planes = 1

@@ -26,6 +26,7 @@ from config_constellation import GEO_MEAN_MOTION
 from config_ui import GEO_PRESETS
 from csv_writers import write_all_footprints_csv, write_coverage_grid_csv
 from engine_client import constellation_build as _constellation_build_http
+from engine_client import constellation_live_build as _constellation_live_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import radio_coverage as _radio_coverage_http
 from engine_client import radio_footprint as _radio_footprint_http
@@ -33,7 +34,6 @@ from engine_client import radio_rf_log as _radio_rf_log_http
 from astra_shared.geo_math import latlon_to_ecef
 from orbit_propagation import (
     build_geo_constellation,
-    build_live_constellation,
     ecef_to_geodetic,
     format_tle,
     teme_to_ecef,
@@ -245,40 +245,28 @@ def _setup_live(
                 pass
         log(f"Using {len(preloaded_tles)} saved TLEs (captured {captured_at_str})")
 
+    def _fetch_live(ep: _dt.datetime) -> dict:
+        result = _constellation_live_build_http(
+            category_id=category_id, max_sats=max_sats,
+            duration_h=duration_h, step_s=step_s,
+            epoch_iso=ep.isoformat(), tle_source=tle_source,
+        )
+        if result is None:
+            raise RuntimeError("Live constellation requires the constellation engine (USE_ENGINE_HTTP=1)")
+        return result
+
     if analysis_mode == "point":
-        if preloaded_tles:
-            # Build sat_payload from saved TLEs by using build_live_constellation
-            # with preloaded data
-            period, start_iso, sat_payload, _, _ = build_live_constellation(
-                category_id,
-                max_sats,
-                duration_h,
-                step_s,
-                epoch,
-                progress_callback=log,
-                tle_source=tle_source,
-            )
-        else:
-            period, start_iso, sat_payload, _, _ = build_live_constellation(
-                category_id,
-                max_sats,
-                duration_h,
-                step_s,
-                epoch,
-                progress_callback=log,
-                tle_source=tle_source,
-            )
-        state.sat_payload = sat_payload
-        state.start_iso = start_iso
-        state.period_s = period
-        log(f"Live point: {len(sat_payload)} sats, {duration_h}h @ {step_s}s")
+        result = _fetch_live(epoch)
+        state.sat_payload = result["sat_payload"]
+        state.start_iso = result["start_iso"]
+        state.period_s = result["period_s"]
+        log(f"Live point: {len(state.sat_payload)} sats, {duration_h}h @ {step_s}s")
     else:
-        # coverage / footprint — need Satrec objects
+        # coverage / footprint — Satrec objects still built locally for per-timestep propagation
         if preloaded_tles:
             tles = preloaded_tles
         else:
             from celestrak_api import get_constellation_tles
-
             tles = get_constellation_tles(category_id, max_sats, progress_callback=log)
             log(f"Fetched {len(tles)} TLEs via {tle_source}")
 
@@ -290,31 +278,16 @@ def _setup_live(
                 satrec = Satrec.twoline2rv(tle_info["line1"], tle_info["line2"], WGS72)
             except Exception:
                 continue
-            satellites.append(
-                {
-                    "id": satname,
-                    "satnum": norad_id,
-                    "satrec": satrec,
-                    "base_raan_deg": 0.0,
-                }
-            )
+            satellites.append({"id": satname, "satnum": norad_id, "satrec": satrec, "base_raan_deg": 0.0})
 
         state.satellites = satellites
         log(f"Live {analysis_mode}: {len(satellites)} sats with Satrec objects")
 
-        # Also build sat_payload for potential dual use
-        period, start_iso, sat_payload, _, _ = build_live_constellation(
-            category_id,
-            max_sats,
-            duration_h,
-            step_s,
-            epoch,
-            progress_callback=log,
-            tle_source=tle_source,
-        )
-        state.sat_payload = sat_payload
-        state.start_iso = start_iso
-        state.period_s = period
+        # sat_payload via CONST engine
+        result = _fetch_live(epoch)
+        state.sat_payload = result["sat_payload"]
+        state.start_iso = result["start_iso"]
+        state.period_s = result["period_s"]
 
     return state
 
@@ -389,19 +362,16 @@ def _setup_geo(
         max_sats = int(c_params.get("max_sats", 50))
 
         if analysis_mode == "point":
-            period, start_iso, sat_payload, _, _ = build_live_constellation(
-                category,
-                max_sats,
-                duration_h,
-                step_s,
-                epoch,
-                progress_callback=log,
-                tle_source="celestrak",
+            result = _constellation_live_build_http(
+                category_id=category, max_sats=max_sats, duration_h=duration_h,
+                step_s=step_s, epoch_iso=epoch.isoformat(), tle_source="celestrak",
             )
-            state.sat_payload = sat_payload
-            state.start_iso = start_iso
-            state.period_s = period
-            log(f"GEO (CelesTrak) point: {len(sat_payload)} sats")
+            if result is None:
+                raise RuntimeError("GEO constellation requires the constellation engine (USE_ENGINE_HTTP=1)")
+            state.sat_payload = result["sat_payload"]
+            state.start_iso = result["start_iso"]
+            state.period_s = result["period_s"]
+            log(f"GEO (CelesTrak) point: {len(state.sat_payload)} sats")
         else:
             from celestrak_api import get_constellation_tles
 
