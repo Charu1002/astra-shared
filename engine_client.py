@@ -34,12 +34,21 @@ logger = logging.getLogger(__name__)
 # Config
 # ---------------------------------------------------------------------------
 
-RADIO_ENGINE_URL = os.environ.get("RADIO_ENGINE_URL", "http://localhost:8010").rstrip("/")
-CONSTELLATION_ENGINE_URL = os.environ.get("CONSTELLATION_ENGINE_URL", "http://localhost:8020").rstrip("/")
+_radio_url_from_env = os.environ.get("RADIO_ENGINE_URL")
+_const_url_from_env = os.environ.get("CONSTELLATION_ENGINE_URL")
+
+RADIO_ENGINE_URL = (_radio_url_from_env or "http://localhost:8010").rstrip("/")
+CONSTELLATION_ENGINE_URL = (_const_url_from_env or "http://localhost:8020").rstrip("/")
 USE_ENGINE_HTTP: bool = os.environ.get("USE_ENGINE_HTTP", "0") == "1"
 ENGINE_HTTP_TIMEOUT: float = float(os.environ.get("ENGINE_HTTP_TIMEOUT", "30"))
 ENGINE_POLL_INTERVAL: float = float(os.environ.get("ENGINE_POLL_INTERVAL", "0.5"))
 ENGINE_POLL_MAX_WAIT: float = float(os.environ.get("ENGINE_POLL_MAX_WAIT", "120"))
+
+if USE_ENGINE_HTTP:
+    if not _radio_url_from_env:
+        print(f"[engine_client] WARNING: RADIO_ENGINE_URL not set — falling back to {RADIO_ENGINE_URL}")
+    if not _const_url_from_env:
+        print(f"[engine_client] WARNING: CONSTELLATION_ENGINE_URL not set — falling back to {CONSTELLATION_ENGINE_URL}")
 
 
 # ---------------------------------------------------------------------------
@@ -324,30 +333,40 @@ def radio_coverage(
     span_km: float = 500.0,
     step_km: float = 50.0,
     progress_cb: Callable | None = None,
+    bbox: tuple | None = None,
+    min_el_deg: float = 10.0,
+    atmospheric_mode: str = "disable",
+    availability_percent: float = 99.0,
+    aperture_radius_wl: float = 10.0,
     **kwargs,
 ) -> tuple[list[dict], dict] | None:
     """
     Call POST /jobs/coverage on the radio engine.
-    Returns (points, {bounds}) or None on error.
+    Returns (points, bounds) or None on error.
     """
     if not USE_ENGINE_HTTP:
         return None
     try:
         payload = {
-            "center_lat": float(center_lat),
-            "center_lon": float(center_lon),
-            "span_km":    float(span_km),
-            "step_km":    float(step_km),
-            "satellites": satellites,
-            "rf":         _rf_to_payload(rf_params),
+            "center_lat":           float(center_lat),
+            "center_lon":           float(center_lon),
+            "span_km":              float(span_km),
+            "step_km":              float(step_km),
+            "satellites":           satellites,
+            "rf":                   _rf_to_payload(rf_params),
+            "min_el_deg":           float(min_el_deg),
+            "atmospheric_mode":     atmospheric_mode,
+            "availability_percent": float(availability_percent),
+            "aperture_radius_wl":   float(aperture_radius_wl),
         }
+        if bbox is not None:
+            payload["bbox"] = list(bbox)
         result = _post_async(
             RADIO_ENGINE_URL, "/jobs/coverage", payload,
             progress_cb=_make_progress_adapter(progress_cb),
         )
         points = result.get("points", [])
-        bounds = {k: result.get(k) for k in
-                  ("bounds_lat_min", "bounds_lat_max", "bounds_lon_min", "bounds_lon_max")}
+        bounds = result.get("bounds", {})
         return points, bounds
     except Exception as exc:
         logger.warning("radio_coverage HTTP call failed (%s), falling back to in-process", exc)
@@ -411,6 +430,267 @@ def constellation_coverage_windows(payload: dict, progress_cb: Callable | None =
         )
     except Exception as exc:
         logger.warning("constellation_coverage_windows HTTP call failed (%s), falling back to in-process", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Constellation engine — live TLE positions (per-timestep, async)
+# ---------------------------------------------------------------------------
+
+def constellation_live_positions(
+    category_id: int,
+    max_sats: int,
+    tle_source: str,
+    timesteps: list[str],
+    progress_cb: Callable | None = None,
+) -> dict[str, list[dict]] | None:
+    """
+    Call POST /jobs/live-positions on the constellation engine.
+
+    Returns {iso_timestamp: [{id, lat, lon, alt_km, vel_x, vel_y, vel_z}]} or None.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        payload = {
+            "category_id": int(category_id),
+            "max_sats":    int(max_sats),
+            "tle_source":  tle_source,
+            "timesteps":   timesteps,
+        }
+        result = _post_async(
+            CONSTELLATION_ENGINE_URL, "/jobs/live-positions", payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+        return result.get("positions", {})
+    except Exception as exc:
+        logger.warning("constellation_live_positions HTTP call failed (%s)", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Constellation engine — raw TLE fetch (sync, for real-time live sessions)
+# ---------------------------------------------------------------------------
+
+def constellation_fetch_tles(
+    category_id: int,
+    max_sats: int,
+    tle_source: str = "celestrak",
+) -> list[dict] | None:
+    """
+    Call GET /api/tles on the constellation engine.
+
+    Returns [{norad_id, satname, line1, line2}] or None on error.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        url = f"{CONSTELLATION_ENGINE_URL}/api/tles"
+        params = {"category_id": category_id, "max_sats": max_sats, "tle_source": tle_source}
+        import requests as _requests
+        r = _requests.get(url, params=params, timeout=ENGINE_HTTP_TIMEOUT)
+        r.raise_for_status()
+        return r.json()
+    except Exception as exc:
+        logger.warning("constellation_fetch_tles HTTP call failed (%s)", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Constellation engine — GEO positions (per-timestep propagation)
+# ---------------------------------------------------------------------------
+
+def constellation_geo_positions(
+    satellites: list[dict],
+    epoch_iso: str,
+    timesteps: list[str],
+    progress_cb: Callable | None = None,
+) -> dict[str, list[dict]] | None:
+    """
+    Call POST /jobs/geo-positions on the constellation engine.
+
+    Returns {iso_timestamp: [{id, lat, lon, alt_km, vel_x, vel_y, vel_z}]} or None.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        payload = {
+            "satellites": satellites,
+            "epoch_iso":  epoch_iso,
+            "timesteps":  timesteps,
+        }
+        result = _post_async(
+            CONSTELLATION_ENGINE_URL, "/jobs/geo-positions", payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+        return result.get("positions", {})
+    except Exception as exc:
+        logger.warning("constellation_geo_positions HTTP call failed (%s)", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Constellation engine — GEO constellation build (longitude slots)
+# ---------------------------------------------------------------------------
+
+def constellation_geo_build(
+    satellites: list[dict],
+    duration_h: float,
+    step_s: float,
+    epoch_iso: str,
+    progress_cb: Callable | None = None,
+) -> dict | None:
+    """
+    Call POST /jobs/geo-constellation on the constellation engine.
+
+    Returns {period_s, start_iso, sat_payload, plane_meta, ring_series} or None on error.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        payload = {
+            "satellites": satellites,
+            "duration_h": float(duration_h),
+            "step_s":     float(step_s),
+            "epoch_iso":  epoch_iso,
+        }
+        return _post_async(
+            CONSTELLATION_ENGINE_URL, "/jobs/geo-constellation", payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+    except Exception as exc:
+        logger.warning("constellation_geo_build HTTP call failed (%s)", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Constellation engine — live constellation build (TLE fetch + propagation)
+# ---------------------------------------------------------------------------
+
+def constellation_live_build(
+    category_id: int,
+    max_sats: int,
+    duration_h: float,
+    step_s: float,
+    epoch_iso: str,
+    tle_source: str = "celestrak",
+    progress_cb: Callable | None = None,
+) -> dict | None:
+    """
+    Call POST /jobs/live-constellation on the constellation engine.
+
+    Returns {period_s, start_iso, sat_payload, plane_meta, ring_series} or None on error.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        payload = {
+            "category_id": int(category_id),
+            "max_sats":    int(max_sats),
+            "duration_h":  float(duration_h),
+            "step_s":      float(step_s),
+            "epoch_iso":   epoch_iso,
+            "tle_source":  tle_source,
+        }
+        return _post_async(
+            CONSTELLATION_ENGINE_URL, "/jobs/live-constellation", payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+    except Exception as exc:
+        logger.warning("constellation_live_build HTTP call failed (%s)", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Constellation engine — constellation build (Walker setup, async)
+# ---------------------------------------------------------------------------
+
+def constellation_build(
+    planes: int,
+    sats_per_plane: int,
+    alt_km: float,
+    inc_deg: float,
+    raan_spacing_deg: float,
+    phase_spacing_deg: float,
+    duration_h: float,
+    step_s: float,
+    epoch_iso: str,
+    pattern: str = "delta",
+    progress_cb: Callable | None = None,
+) -> dict | None:
+    """
+    Call POST /jobs/constellation-build on the constellation engine.
+
+    Returns {period_s, start_iso, sat_payload, plane_meta, ring_series} or None on error.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        payload = {
+            "planes":            int(planes),
+            "sats_per_plane":    int(sats_per_plane),
+            "alt_km":            float(alt_km),
+            "inc_deg":           float(inc_deg),
+            "raan_spacing_deg":  float(raan_spacing_deg),
+            "phase_spacing_deg": float(phase_spacing_deg),
+            "duration_h":        float(duration_h),
+            "step_s":            float(step_s),
+            "epoch_iso":         epoch_iso,
+            "pattern":           pattern,
+        }
+        return _post_async(
+            CONSTELLATION_ENGINE_URL, "/jobs/constellation-build", payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+    except Exception as exc:
+        logger.warning("constellation_build HTTP call failed (%s)", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Constellation engine — coverage positions (Walker propagation, async)
+# ---------------------------------------------------------------------------
+
+def constellation_coverage_positions(
+    planes: int,
+    sats_per_plane: int,
+    alt_km: float,
+    inc_deg: float,
+    raan_spacing_deg: float,
+    phase_offset_deg: float,
+    pattern: str,
+    epoch_iso: str,
+    timesteps: list[str],
+    progress_cb: Callable | None = None,
+) -> dict[str, list[dict]] | None:
+    """
+    Call POST /jobs/coverage-positions on the constellation engine.
+
+    Propagates a Walker constellation for each ISO timestamp in *timesteps*.
+    Returns {iso_timestamp: [{id, lat, lon, alt_km, vel_x, vel_y, vel_z}]}
+    or None on error.
+    """
+    if not USE_ENGINE_HTTP:
+        return None
+    try:
+        payload = {
+            "planes":            int(planes),
+            "sats_per_plane":    int(sats_per_plane),
+            "alt_km":            float(alt_km),
+            "inc_deg":           float(inc_deg),
+            "raan_spacing_deg":  float(raan_spacing_deg),
+            "phase_offset_deg":  float(phase_offset_deg),
+            "pattern":           pattern,
+            "epoch_iso":         epoch_iso,
+            "timesteps":         timesteps,
+        }
+        result = _post_async(
+            CONSTELLATION_ENGINE_URL, "/jobs/coverage-positions", payload,
+            progress_cb=_make_progress_adapter(progress_cb),
+        )
+        return result.get("positions", {})
+    except Exception as exc:
+        logger.warning("constellation_coverage_positions HTTP call failed (%s)", exc)
         return None
 
 

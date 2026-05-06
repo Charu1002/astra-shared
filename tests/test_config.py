@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from config_radio import (
+from astra_shared.defaults import (
     CLUTTER_FALLBACK_DB,
     CLUTTER_LOSS_DB,
     WORLDCOVER_S3_BASE,

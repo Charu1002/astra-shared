@@ -147,7 +147,17 @@ class TestPollSessionTracking:
             "azimuth": 180.0,
             "distance_km": 600.0,
         }]
-        with patch.object(sp, 'propagate_satellite_positions', return_value=mock_sat):
+        def _fake_coverage(satellites, rf_params, **kwargs):
+            return [{"lat": 35.0, "lon": 139.0, "rx": -90.0, "sat_id": "TEST-SAT",
+                     "sat_lat": 35.5, "sat_lon": 139.5, "sat_alt": 550.0,
+                     "distance_km": 600.0, "elevation_deg": 45.0, "azimuth_deg": 180.0,
+                     "off_axis_deg": 2.0, "fspl": 169.0, "pattern_db": -2.0, "clutter": 0.0,
+                     "doppler_hz": 0.0, "atm_total_db": 0.0, "atm_rain_db": 0.0,
+                     "atm_gas_db": 0.0, "atm_cloud_db": 0.0, "atm_scint_db": 0.0,
+                     "additional_losses_db": 0.0, "polarization_loss_db": 0.0}], {}
+
+        with patch.object(sp, 'propagate_satellite_positions', return_value=mock_sat), \
+             patch.object(sp, '_radio_coverage_http', side_effect=_fake_coverage):
             response = client.get('/poll')
 
         data = json.loads(response.data)

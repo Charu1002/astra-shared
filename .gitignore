@@ -15,3 +15,7 @@ settings_private.py
 settings_template.py
 Cesium/
 config.json
+manage/manage_config.json
+manage/deploy.lock
+manage/last_good.json
+manage/manage_audit.log

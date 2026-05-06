@@ -60,13 +60,8 @@ from server_common import (
     _slim_grid,
     _write_all_footprints_csv,
     _write_footprint_csv,
-    compute_elevation,
-    distance_3d,
     fast_json_response,
-    haversine_km,
-    latlon_to_ecef_coverage,
     sanitize_project_name,
-    select_best_satellite,
 )
 
 from authlib.integrations.flask_client import OAuth
@@ -96,7 +91,7 @@ _SHARED = REPO_ROOT.parent / "astra-shared"
 if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
 
-from config_radio import CLUTTER_CLASS_LABELS, CLUTTER_FALLBACK_DB, CLUTTER_LOSS_DB
+from astra_shared.defaults import CLUTTER_CLASS_LABELS, CLUTTER_FALLBACK_DB, CLUTTER_LOSS_DB
 from config_ui import (
     DEFAULT_COVERAGE_DURATION_H,
     DEFAULT_COVERAGE_STEP_S,
@@ -115,36 +110,25 @@ from config_ui import (
     WORLDCOVER_DIR,
 )
 from cli_config import normalize_config, validate_config
-from coverage_grid import build_coverage_constellation as _build_cov_constellation
 from csv_writers import write_coverage_grid_csv
 from engine_client import (
     radio_point_analysis_bulk as _radio_point_analysis_bulk,
     radio_antenna_pattern as _radio_antenna_pattern,
 )
-from orbit_propagation import (
-    HAS_SGP4,
-)
-from orbit_propagation import (
-    build_geo_constellation as _build_geo_constellation,
-)
-from orbit_propagation import (
-    build_live_constellation as _build_live_constellation,
-)
-from orbit_propagation import (
-    build_synthetic_constellation as _build_synthetic_constellation,
-)
-from orbit_propagation import (
+from astra_shared.geo_math import (
+    compute_elevation,
     ecef_to_geodetic as _ecef_to_geodetic,
-)
-from orbit_propagation import (
-    format_tle as _format_tle,
-)
-from orbit_propagation import (
+    latlon_to_ecef,
     teme_to_ecef as _teme_to_ecef,
-)
-from orbit_propagation import (
     teme_vel_to_ecef as _teme_vel_to_ecef,
 )
+from engine_client import constellation_build as _constellation_build_http
+from engine_client import constellation_geo_build as _constellation_geo_build_http
+from engine_client import constellation_geo_positions as _constellation_geo_positions_http
+from engine_client import constellation_fetch_tles as _constellation_fetch_tles_http
+from engine_client import constellation_live_build as _constellation_live_build_http
+from engine_client import constellation_live_positions as _constellation_live_positions_http
+from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import radio_rf_log as _radio_rf_log_http
 
 # Settings module (optional - falls back to environment variables for CI)
@@ -160,7 +144,7 @@ except ImportError:
         return os.environ.get("N2YO_TOKEN", "")
 
 
-from worldcover import (
+from astra_shared.worldcover import (
     clear_active_bbox,
     clear_clutter_cache,
     clear_tile_cache,
@@ -170,46 +154,10 @@ from worldcover import (
     set_active_bbox,
 )
 
-# N2YO API for live satellite tracking
-try:
-    import n2yo_api
-    from n2yo_api import RateLimitError
 
-    HAS_N2YO = True
-except ImportError:
-    HAS_N2YO = False
-
-    # Define dummy RateLimitError so code doesn't fail when N2YO is not available
-    class RateLimitError(Exception):
-        """Placeholder for N2YO RateLimitError when module not available."""
-
-        def __init__(self, message: str = ""):
-            self.message = message
-
-    print("Warning: n2yo_api module not found. Live satellite tracking disabled.")
-
-# CelesTrak API for live satellite TLEs
-try:
-    import celestrak_api
-
-    HAS_CELESTRAK = True
-except ImportError:
-    HAS_CELESTRAK = False
-    print("Warning: celestrak_api module not found.")
-
-# N2YO API key for coverage mode
-N2YO_KEY = get_n2yo_token() if HAS_N2YO else None
-
-# Vectorized RF calculations (optional - for faster coverage computation)
-try:
-    from rf_vectorized import build_coverage_grid_multi_sat, build_coverage_grid_vectorized
-
-    HAS_VECTORIZED = True
-except ImportError:
-    HAS_VECTORIZED = False
-    print("Note: rf_vectorized module not found. Using scalar implementation.")
 
 from engine_client import (
+    radio_coverage as _radio_coverage_http,
     radio_footprint as _radio_footprint_http,
     radio_multibeam_cinr as _radio_multibeam_cinr_http,
     USE_ENGINE_HTTP,
@@ -437,6 +385,7 @@ CESIUM_LOCAL = REPO_ROOT / "Cesium/Build/Cesium"
 # Global constellation state for coverage mode
 CONSTELLATION_EPOCH: _dt.datetime | None = None
 CONSTELLATION_SATS: list[dict] = []
+CONSTELLATION_PARAMS: dict | None = None  # Walker params for synthetic mode (CONST engine)
 SIM_START_TIME: _dt.datetime | None = None
 COVERAGE_AOI: dict | None = None
 PRECOMPUTED_TIMESTEPS: list[dict] = []  # Pre-computed timesteps for synthetic playback
@@ -630,13 +579,11 @@ PROGRESS = ProgressState(
 # =============================================================================
 # Parameter Parsing Helpers (imported from param_parsing.py)
 # =============================================================================
-from param_parsing import _get_float, _get_int, _get_str, _parse_eirp, parse_rf_params
+from astra_shared.param_parsing import _get_float, _get_int, _get_str, _parse_eirp, parse_rf_params
 
 # =============================================================================
 # TLE Generation and Orbit Propagation - MOVED TO orbit_propagation.py
 # =============================================================================
-# Functions imported from orbit_propagation.py:
-# - _checksum, _format_tle, _teme_to_ecef, _teme_vel_to_ecef, _ecef_to_geodetic
 # - _build_synthetic_constellation, _build_live_constellation
 
 
@@ -662,30 +609,25 @@ def build_coverage_constellation(
     constellation_pattern: str = "delta",
     epoch: _dt.datetime | None = None,
 ) -> list[dict]:
-    """
-    Build constellation with Satrec objects for coverage mode.
-    Thin wrapper: delegates to coverage_grid and sets Flask globals.
+    """Store Walker constellation params for coverage mode — positions fetched from CONST engine per timestep."""
+    global CONSTELLATION_EPOCH, CONSTELLATION_SATS, CONSTELLATION_PARAMS
 
-    Args:
-        constellation_pattern: "delta" (RAAN across 360°) or "star" (RAAN across 180°)
-        epoch: Optional epoch for TLE generation. If None, uses current time.
-    """
-    global CONSTELLATION_EPOCH, CONSTELLATION_SATS
-
-    satellites, resolved_epoch = _build_cov_constellation(
-        planes,
-        sats_per_plane,
-        alt_km,
-        inc_deg,
-        raan_spacing_deg,
-        phase_offset_deg,
-        progress=lambda msg: PROGRESS.add_message(msg),
-        epoch=epoch,
-        constellation_pattern=constellation_pattern,
-    )
+    resolved_epoch = epoch or _dt.datetime.now(_dt.timezone.utc)
     CONSTELLATION_EPOCH = resolved_epoch
-    CONSTELLATION_SATS = satellites
-    return satellites
+    CONSTELLATION_PARAMS = {
+        "planes": planes,
+        "sats_per_plane": sats_per_plane,
+        "alt_km": alt_km,
+        "inc_deg": inc_deg,
+        "raan_spacing_deg": raan_spacing_deg,
+        "phase_offset_deg": phase_offset_deg,
+        "pattern": constellation_pattern,
+        "epoch_iso": resolved_epoch.isoformat(),
+    }
+    CONSTELLATION_SATS = []  # No Satrec objects — CONST engine handles propagation
+    n = planes * sats_per_plane
+    PROGRESS.add_message(f"Walker constellation: {planes} planes × {sats_per_plane} sats = {n} total")
+    return []
 
 
 def build_live_coverage_constellation(
@@ -722,57 +664,14 @@ def build_live_coverage_constellation(
     # Use preloaded TLEs if provided (from saved project)
     if preloaded_tles:
         PROGRESS.add_message(f"Using {len(preloaded_tles)} saved TLEs from project file...")
-        tles = preloaded_tles[:max_sats]  # Respect max_sats limit
-        # Clear SAVED_PROJECT_TLES after use to prevent stale data
+        tles = preloaded_tles[:max_sats]
         SAVED_PROJECT_TLES = None
     else:
         using_fresh_tles = True
-        # Select TLE provider (no automatic fallback - show clear error messages)
-        if tle_source == "celestrak":
-            if not HAS_CELESTRAK:
-                PROGRESS.add_message(
-                    "ERROR: CelesTrak module not installed. Please use N2YO or install celestrak_api.py."
-                )
-                return []
-            provider = celestrak_api
-            provider_name = "CelesTrak"
-        elif tle_source == "n2yo":
-            if not HAS_N2YO:
-                PROGRESS.add_message("ERROR: N2YO module not installed. Please use CelesTrak or install n2yo_api.py.")
-                return []
-            # Check for API key
-            if not N2YO_KEY:
-                PROGRESS.add_message("ERROR: N2YO requires an API key. Configure in Settings or use CelesTrak instead.")
-                return []
-            provider = n2yo_api
-            provider_name = "N2YO"
-        else:
-            PROGRESS.add_message(f"ERROR: Unknown TLE source: {tle_source}. Use 'celestrak' or 'n2yo'.")
-            return []
-
-        # Fetch TLEs
-        PROGRESS.add_message(f"Fetching TLEs from {provider_name} (category {category_id}, max {max_sats})...")
-        try:
-            tles = provider.get_constellation_tles(category_id, limit=max_sats, progress_callback=PROGRESS.add_message)
-        except RateLimitError as e:
-            PROGRESS.add_message(f"ERROR: {provider_name} rate limited. {e.message}. Wait a few minutes and try again.")
-            return []
-        except ConnectionError as e:
-            PROGRESS.add_message(f"ERROR: Cannot connect to {provider_name}. Check your internet connection. ({e})")
-            return []
-        except TimeoutError as e:
-            PROGRESS.add_message(f"ERROR: {provider_name} request timed out. Try again later. ({e})")
-            return []
-        except Exception as e:
-            error_msg = str(e)
-            if "rate" in error_msg.lower() or "limit" in error_msg.lower():
-                PROGRESS.add_message(f"ERROR: {provider_name} rate limited. Wait a few minutes and try again.")
-            elif "timeout" in error_msg.lower():
-                PROGRESS.add_message(f"ERROR: {provider_name} request timed out. Try again later.")
-            elif "connection" in error_msg.lower() or "network" in error_msg.lower():
-                PROGRESS.add_message(f"ERROR: Cannot connect to {provider_name}. Check your internet connection.")
-            else:
-                PROGRESS.add_message(f"ERROR: {provider_name} API failed: {e}")
+        PROGRESS.add_message(f"Fetching TLEs from constellation engine (category {category_id}, max {max_sats})...")
+        tles = _constellation_fetch_tles_http(category_id, max_sats, tle_source)
+        if tles is None:
+            PROGRESS.add_message("ERROR: Constellation engine unavailable (USE_ENGINE_HTTP=1 required)")
             return []
 
     if not tles:
@@ -846,10 +745,7 @@ def build_geo_coverage_constellation(
     Returns:
         List of satellite dicts with Satrec objects
     """
-    global CONSTELLATION_EPOCH, CONSTELLATION_SATS
-
-    if not HAS_SGP4:
-        return []
+    global CONSTELLATION_EPOCH, CONSTELLATION_SATS, CONSTELLATION_PARAMS
 
     if not satellites:
         PROGRESS.add_message("No GEO satellites defined")
@@ -859,63 +755,19 @@ def build_geo_coverage_constellation(
         epoch = _dt.datetime.now(_dt.timezone.utc)
     CONSTELLATION_EPOCH = epoch
 
-    # GEO mean motion (sidereal day)
-    geo_mean_motion = 1.0027379093  # rev/day
-
-    # Calculate GMST at epoch (in degrees) for GEO longitude positioning
-    jd_epoch, fr_epoch = jday(
-        epoch.year, epoch.month, epoch.day, epoch.hour, epoch.minute, epoch.second + epoch.microsecond * 1e-6
-    )
-    gmst_rad = gstime(jd_epoch + fr_epoch)
-    gmst_deg = math.degrees(gmst_rad)
-
-    constellation_sats = []
-    for idx, sat_def in enumerate(satellites):
-        lon_deg = float(sat_def.get("lon", 0.0))
-        inc_deg = float(sat_def.get("inc", 0.0))
-        sat_name = sat_def.get("name", f"GEO-{idx + 1}")
-
-        # Clamp inclination to valid IGSO range (0-15 degrees)
-        inc_deg = max(0.0, min(15.0, inc_deg))
-
-        # For GEO satellites: RAAN = desired_longitude + GMST
-        # This places the satellite at the correct subsatellite longitude
-        raan_deg = (lon_deg + gmst_deg) % 360.0
-        mean_anom_deg = 0.0
-        satnum = 90000 + idx
-
-        line1, line2 = _format_tle(
-            satnum=satnum,
-            epoch=epoch,
-            inc_deg=inc_deg,
-            raan_deg=raan_deg,
-            mean_anom_deg=mean_anom_deg,
-            mean_motion_rev_per_day=geo_mean_motion,
-        )
-
-        try:
-            satrec = Satrec.twoline2rv(line1, line2, WGS72)
-        except Exception as e:
-            PROGRESS.add_message(f"Warning: Failed to create GEO satellite {sat_name}: {e}")
-            continue
-
-        constellation_sats.append(
-            {
-                "id": sat_name,
-                "satnum": satnum,
-                "satrec": satrec,
-                "base_raan_deg": raan_deg,
-                "lon_slot": lon_deg,
-                "inclination": inc_deg,
-            }
-        )
-
-    CONSTELLATION_SATS = constellation_sats
-    PROGRESS.add_message(f"Built {len(constellation_sats)} GEO satellites for coverage")
-    return constellation_sats
+    # Store params — positions fetched per-poll from constellation engine
+    CONSTELLATION_PARAMS = {
+        "mode": "geo",
+        "satellites": satellites,
+        "epoch_iso": epoch.isoformat(),
+    }
+    CONSTELLATION_SATS = []
+    n = len(satellites)
+    PROGRESS.add_message(f"GEO constellation: {n} satellite(s), positions via CONST engine")
+    return []
 
 
-def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict] | None = None) -> list[dict]:
+def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict] | None = None) -> list[dict]:  # noqa: C901
     """Propagate all constellation satellites to given simulation time.
 
     Args:
@@ -923,11 +775,37 @@ def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict]
         satellites: List of satellite dicts with 'satrec' objects.
             If None, falls back to global CONSTELLATION_SATS.
     """
+    # Synthetic/GEO mode: delegate to constellation engine
+    if satellites is None and CONSTELLATION_PARAMS is not None:
+        if sim_time.tzinfo is None:
+            sim_time = sim_time.replace(tzinfo=_dt.timezone.utc)
+        ts_iso = sim_time.isoformat()
+        p = CONSTELLATION_PARAMS
+        if p.get("mode") == "geo":
+            result = _constellation_geo_positions_http(
+                satellites=p["satellites"], epoch_iso=p["epoch_iso"], timesteps=[ts_iso],
+            )
+        elif p.get("mode") == "live":
+            result = _constellation_live_positions_http(
+                category_id=p["category_id"], max_sats=p["max_sats"],
+                tle_source=p.get("tle_source", "celestrak"), timesteps=[ts_iso],
+            )
+        else:
+            result = _constellation_positions_http(
+                planes=p["planes"], sats_per_plane=p["sats_per_plane"],
+                alt_km=p["alt_km"], inc_deg=p["inc_deg"],
+                raan_spacing_deg=p["raan_spacing_deg"], phase_offset_deg=p["phase_offset_deg"],
+                pattern=p["pattern"], epoch_iso=p["epoch_iso"],
+                timesteps=[ts_iso],
+            )
+        if result is not None:
+            return result.get(ts_iso, [])
+        # Fall through to local propagation if engine unavailable
+
     sats = satellites if satellites is not None else CONSTELLATION_SATS
     if not sats:
         return []
 
-    # Ensure sim_time is UTC-aware for consistent propagation
     if sim_time.tzinfo is None:
         sim_time = sim_time.replace(tzinfo=_dt.timezone.utc)
 
@@ -942,9 +820,10 @@ def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict]
 
     results = []
     for sat_info in sats:
-        satrec = sat_info["satrec"]
+        satrec = sat_info.get("satrec")
+        if not satrec:
+            continue
         e, r_teme, v_teme = satrec.sgp4(jd, fr)
-
         if e != 0:
             continue
 
@@ -952,23 +831,19 @@ def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict]
         vxe, vye, vze = _teme_vel_to_ecef(v_teme[0], v_teme[1], v_teme[2], jd + fr)
         lat, lon, alt_m = _ecef_to_geodetic(xe * 1000, ye * 1000, ze * 1000)
 
-        results.append(
-            {
-                "name": sat_info["id"],
-                "id": sat_info["satnum"],
-                "lat": lat,
-                "lon": lon,
-                "alt_km": alt_m / 1000.0,
-                # ECEF position in meters (for Doppler calculation)
-                "ecef_x": xe * 1000.0,
-                "ecef_y": ye * 1000.0,
-                "ecef_z": ze * 1000.0,
-                # ECEF velocity in m/s (for Doppler calculation)
-                "vel_x": vxe * 1000.0,
-                "vel_y": vye * 1000.0,
-                "vel_z": vze * 1000.0,
-            }
-        )
+        results.append({
+            "name": sat_info["id"],
+            "id": sat_info.get("satnum", sat_info["id"]),
+            "lat": lat,
+            "lon": lon,
+            "alt_km": alt_m / 1000.0,
+            "ecef_x": xe * 1000.0,
+            "ecef_y": ye * 1000.0,
+            "ecef_z": ze * 1000.0,
+            "vel_x": vxe * 1000.0,
+            "vel_y": vye * 1000.0,
+            "vel_z": vze * 1000.0,
+        })
 
     return results
 
@@ -1036,62 +911,55 @@ def build_coverage_grid(
     if not satellites:
         return [], {}
 
-    if not HAS_VECTORIZED:
-        raise RuntimeError("rf_vectorized module required for coverage grid computation")
-
-    # Only report progress if not in silent mode (temporal mode uses outer loop progress)
-    if silent:
-        progress_cb = None
-    else:
-        sat_label = "single-sat" if len(satellites) == 1 else f"{len(satellites)} satellites"
-
-        def progress_cb(pct):
-            PROGRESS.add_message(f"Building coverage grid ({sat_label})... {pct}%")
-
-    if clutter_enable:
-        _cv = clutter_values
-        _cf = clutter_fallback
-
-        def clutter_func(lat, lon):
-            return clutter_loss_db(lat, lon, 0, loss_table=_cv, fallback_db=_cf)
-    else:
-        clutter_func = None
-
     if not silent:
-        if clutter_func is not None:
+        sat_label = "single-sat" if len(satellites) == 1 else f"{len(satellites)} satellites"
+        PROGRESS.add_message(f"Building coverage grid ({sat_label})...")
+        if clutter_enable:
             PROGRESS.add_message("Computing clutter losses (WorldCover)...")
         if atmospheric_mode == "enable":
             PROGRESS.add_message("Atmospheric losses enabled (ITU-R P.618)...")
 
-    return build_coverage_grid_multi_sat(
+    rf_params = {
+        "eirp_dbw":            eirp_dbw,
+        "rx_gain_dbi":         rx_gain_dbi,
+        "beamwidth_deg":       beamwidth_deg,
+        "freq_hz":             frequency_hz,
+        "antenna_model":       antenna_model,
+        "max_gain_dbi":        max_gain_dbi,
+        "ln_db":               ln_db,
+        "ellipticity_ratio":   ellipticity_ratio,
+        "aperture_radius_m":   aperture_radius_m,
+        "num_elements_x":      num_elements_x,
+        "num_elements_y":      num_elements_y,
+        "spacing_wl":          spacing_wl,
+        "element_exponent":    element_exponent,
+        "additional_losses_db": additional_losses_db,
+        "polarization_loss_db": polarization_loss_db,
+    }
+
+    def _progress_cb(pct):
+        if not silent:
+            PROGRESS.add_message(f"Building coverage grid... {pct}%")
+
+    result = _radio_coverage_http(
         satellites=satellites,
+        rf_params=rf_params,
         center_lat=center_lat,
         center_lon=center_lon,
         span_km=radius_km if radius_km else 500,
         step_km=step_km,
         bbox=bbox,
-        eirp_dbw=eirp_dbw,
-        rx_gain_dbi=rx_gain_dbi,
-        beamwidth_deg=beamwidth_deg,
-        freq_hz=frequency_hz,
         min_el_deg=min_el_deg,
-        antenna_model=antenna_model,
-        aperture_radius_m=aperture_radius_m,
-        clutter_func=clutter_func,
-        progress_callback=progress_cb,
-        max_gain_dbi=max_gain_dbi,
-        ln_db=ln_db,
-        ellipticity_ratio=ellipticity_ratio,
         atmospheric_mode=atmospheric_mode,
         availability_percent=availability_percent,
         aperture_radius_wl=aperture_radius_wl,
-        num_elements_x=num_elements_x,
-        num_elements_y=num_elements_y,
-        spacing_wl=spacing_wl,
-        element_exponent=element_exponent,
-        additional_losses_db=additional_losses_db,
-        polarization_loss_db=polarization_loss_db,
+        progress_cb=_progress_cb,
     )
+    if result is None:
+        raise RuntimeError(
+            "Coverage grid requires the radio engine (USE_ENGINE_HTTP=1 with engine running)"
+        )
+    return result
 
 
 def build_na_grid(
@@ -1323,15 +1191,6 @@ def compute_temporal_coverage_grid(
         )
 
     _progress(f"Time-series mode: {total_steps} timesteps, est. {estimated_rows:,} CSV rows")
-
-    # Clear atmospheric cache for new simulation (allows cache reuse within this simulation)
-    if atmospheric_mode == "enable":
-        try:
-            from rf_vectorized import clear_atmospheric_cache
-
-            clear_atmospheric_cache()
-        except ImportError:
-            pass
 
     if clutter_enable:
         _progress("Clutter losses enabled (WorldCover terrain data)")
@@ -1902,7 +1761,7 @@ def view():
         period = 0.0  # No orbital period for fixed satellite
 
         # Convert geodetic to ECEF coordinates (in meters for RF log compatibility)
-        sat_x_km, sat_y_km, sat_z_km = latlon_to_ecef_coverage(fixed_sat_lat, fixed_sat_lon, fixed_sat_alt_km)
+        sat_x_km, sat_y_km, sat_z_km = latlon_to_ecef(fixed_sat_lat, fixed_sat_lon, fixed_sat_alt_km)
         sat_x_m = sat_x_km * 1000.0
         sat_y_m = sat_y_km * 1000.0
         sat_z_m = sat_z_km * 1000.0
@@ -1963,14 +1822,18 @@ def view():
 
             # Use live constellation builder for GEO TLEs
             try:
-                period, start_iso, sat_data, plane_meta, ring_series = _build_live_constellation(
-                    category_id=geo_category_id,
-                    max_sats=max_geo_sats,
-                    duration_h=duration_h,
-                    step_s=step_s,
-                    start_dt=_dt.datetime.now(_dt.timezone.utc),
-                    progress_callback=lambda msg: PROGRESS.add_message(msg) if prepare_mode else None,
+                _live_result = _constellation_live_build_http(
+                    category_id=geo_category_id, max_sats=max_geo_sats,
+                    duration_h=duration_h, step_s=step_s,
+                    epoch_iso=_dt.datetime.now(_dt.timezone.utc).isoformat(),
                     tle_source="celestrak",
+                )
+                if _live_result is None:
+                    raise RuntimeError("Constellation engine unavailable (USE_ENGINE_HTTP=1 required)")
+                period, start_iso, sat_data, plane_meta, ring_series = (
+                    _live_result["period_s"], _live_result["start_iso"],
+                    _live_result["sat_payload"], _live_result["plane_meta"],
+                    _live_result["ring_series"],
                 )
                 inc_deg = 0.0
                 num_planes = 1
@@ -2008,11 +1871,16 @@ def view():
             except ValueError:
                 start_dt = _dt.datetime.now(_dt.timezone.utc)
 
-            period, start_iso, sat_data, plane_meta, ring_series = _build_geo_constellation(
-                satellites=geo_satellites,
-                duration_h=duration_h,
-                step_s=step_s,
-                start_dt=start_dt,
+            _geo_result = _constellation_geo_build_http(
+                satellites=geo_satellites, duration_h=duration_h,
+                step_s=step_s, epoch_iso=start_dt.isoformat(),
+            )
+            if _geo_result is None:
+                raise RuntimeError("Constellation engine unavailable (USE_ENGINE_HTTP=1 required)")
+            period, start_iso, sat_data, plane_meta, ring_series = (
+                _geo_result["period_s"], _geo_result["start_iso"],
+                _geo_result["sat_payload"], _geo_result["plane_meta"],
+                _geo_result["ring_series"],
             )
             inc_deg = 0.0
             num_planes = 1
@@ -2039,17 +1907,19 @@ def view():
         except ValueError:
             start_dt = _dt.datetime.now(_dt.timezone.utc)
 
-        period, start_iso, sat_data, plane_meta, ring_series = _build_synthetic_constellation(
-            planes=num_planes,
-            sats_per_plane=sats_per_plane,
-            alt_km=alt_km,
-            inc_deg=inc_deg,
-            raan_spacing_deg=raan_spacing,
-            phase_spacing_deg=phase_offset,
-            duration_h=duration_h,
-            step_s=step_s,
-            start_dt=start_dt,
-            constellation_pattern=constellation_pattern,
+        _result = _constellation_build_http(
+            planes=num_planes, sats_per_plane=sats_per_plane, alt_km=alt_km, inc_deg=inc_deg,
+            raan_spacing_deg=raan_spacing, phase_spacing_deg=phase_offset,
+            duration_h=duration_h, step_s=step_s, epoch_iso=start_dt.isoformat(),
+            pattern=constellation_pattern,
+        )
+        if _result is None:
+            PROGRESS.error = "Constellation engine unavailable (USE_ENGINE_HTTP=1 required)"
+            PROGRESS.complete = True
+            return jsonify({"ready": False, "error": "Constellation engine unavailable"})
+        period, start_iso, sat_data, plane_meta, ring_series = (
+            _result["period_s"], _result["start_iso"], _result["sat_payload"],
+            _result["plane_meta"], _result["ring_series"],
         )
 
     if not sat_data:
@@ -2623,14 +2493,6 @@ def globe():
                 "polarization_loss_db": polarization_loss_db,
             }
             PROGRESS.add_message(f"Live session started (duration: {duration_h}h)")
-            # Clear atmospheric cache for new live session
-            if atmospheric_mode == "enable":
-                try:
-                    from rf_vectorized import clear_atmospheric_cache
-
-                    clear_atmospheric_cache()
-                except ImportError:
-                    pass
         else:
             LIVE_SESSION_ACTIVE = False
 
@@ -2638,7 +2500,7 @@ def globe():
         # This computes a single-timestep CINR grid and skips the normal temporal flow.
         if const_mode == "geo" and locals().get("multibeam_enabled") and locals().get("multibeam_beams"):
             from csv_writers import write_multibeam_cinr_csv
-            from multibeam_cinr import compute_multibeam_cinr_grid as _compute_cinr
+            from multibeam_cinr_client import compute_multibeam_cinr_grid as _compute_cinr
 
             # Get satellite position: propagate GEO constellation to get first sat
             all_sats = propagate_satellite_positions(CONSTELLATION_EPOCH or _dt.datetime.now(_dt.timezone.utc))
@@ -4754,14 +4616,12 @@ def footprint():
                 USING_SAVED_EPOCH = True
             constellation_name = f"Saved TLEs ({len(tles)} sats)"
         else:
-            # Fetch from API
+            # Fetch TLEs via CONST engine
             USING_SAVED_EPOCH = False
-            if tle_source == "celestrak" and HAS_CELESTRAK:
-                tles = celestrak_api.get_constellation_tles(category_id, max_sats, progress_cb)
-            elif HAS_N2YO:
-                tles = n2yo_api.get_constellation_tles(category_id, max_sats, progress_cb)
-            else:
-                return "No TLE source available", 500
+            PROGRESS.add_message("[Footprint] Fetching TLEs from constellation engine...")
+            tles = _constellation_fetch_tles_http(category_id, max_sats, tle_source)
+            if tles is None:
+                return "Constellation engine unavailable (USE_ENGINE_HTTP=1 required)", 503
 
             CONSTELLATION_EPOCH = _dt.datetime.now(_dt.timezone.utc)
             constellation_name = f"Live ({len(tles)} sats)"
@@ -4988,7 +4848,7 @@ def footprint():
 
                     # 3. Compute CINR overlay
                     PROGRESS.add_message("[Footprint] Computing CINR overlay...")
-                    from multibeam_cinr import compute_multibeam_cinr_grid as _compute_cinr_fp
+                    from multibeam_cinr_client import compute_multibeam_cinr_grid as _compute_cinr_fp
 
                     _http_cinr_fp = _radio_multibeam_cinr_http(
                         sat_lat=sat_lat_mb,
@@ -5154,17 +5014,17 @@ def footprint():
 
             # Build constellation
             PROGRESS.add_message("[Footprint] Building synthetic constellation...")
-            period, start_iso, sat_data, plane_meta, ring_series = _build_synthetic_constellation(
-                planes=num_planes,
-                sats_per_plane=sats_per_plane,
-                alt_km=alt_km,
-                inc_deg=inc_deg,
-                raan_spacing_deg=raan_spacing,
-                phase_spacing_deg=phase_offset,
-                duration_h=duration_h,
-                step_s=step_s,
-                start_dt=CONSTELLATION_EPOCH,
-                constellation_pattern=pattern,
+            _result = _constellation_build_http(
+                planes=num_planes, sats_per_plane=sats_per_plane, alt_km=alt_km, inc_deg=inc_deg,
+                raan_spacing_deg=raan_spacing, phase_spacing_deg=phase_offset,
+                duration_h=duration_h, step_s=step_s, epoch_iso=CONSTELLATION_EPOCH.isoformat(),
+                pattern=pattern,
+            )
+            if _result is None:
+                return jsonify({"error": "Constellation engine unavailable (USE_ENGINE_HTTP=1 required)"}), 503
+            period, start_iso, sat_data, plane_meta, ring_series = (
+                _result["period_s"], _result["start_iso"], _result["sat_payload"],
+                _result["plane_meta"], _result["ring_series"],
             )
 
             constellation_name = f"{num_planes}p x {sats_per_plane}s @ {alt_km}km"

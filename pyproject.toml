@@ -23,4 +23,4 @@ ignore = [
 "satellite_planner.py" = ["F401"]  # Unused imports are for availability checks
 
 [tool.ruff.lint.isort]
-known-first-party = ["config", "templates", "orbit_propagation", "rf_vectorized", "coverage_grid", "worldcover", "link_budget", "n2yo_api", "celestrak_api", "settings"]
+known-first-party = ["config", "templates", "orbit_propagation", "coverage_grid", "worldcover", "link_budget", "n2yo_api", "celestrak_api", "settings"]

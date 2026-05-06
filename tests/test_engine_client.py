@@ -253,14 +253,9 @@ class TestRadioCoverage:
         monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
 
         job_id = "cov-job-1"
-        points = [{"lat": 10.0, "lon": 20.0, "snr_db": 8.0}]
-        result_data = {
-            "points": points,
-            "bounds_lat_min": -10.0,
-            "bounds_lat_max": 30.0,
-            "bounds_lon_min": 0.0,
-            "bounds_lon_max": 40.0,
-        }
+        points = [{"lat": 10.0, "lon": 20.0, "rx": -80.0, "sat_id": "GEO"}]
+        expected_bounds = {"west": 0.0, "south": -10.0, "east": 40.0, "north": 30.0}
+        result_data = {"points": points, "bounds": expected_bounds}
         post_resp, status_resp, result_resp = _async_sequence(job_id, result_data)
 
         with patch("requests.post", return_value=post_resp), \
@@ -275,7 +270,7 @@ class TestRadioCoverage:
         assert result is not None
         pts, bounds = result
         assert pts == points
-        assert bounds["bounds_lat_min"] == -10.0
+        assert bounds["south"] == -10.0
 
 
 # ---------------------------------------------------------------------------

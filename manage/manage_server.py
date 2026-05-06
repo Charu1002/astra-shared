@@ -714,6 +714,13 @@ def manage_logout():
         params["id_token_hint"] = id_token
     return redirect(f"{ISSUER}/protocol/openid-connect/logout?{urlencode(params)}")
 
+# ── Root redirect ──────────────────────────────────────────────────────────────
+
+@APP.route("/")
+def root_redirect():
+    return redirect(url_for("manage_index"))
+
+
 # ── Dashboard ──────────────────────────────────────────────────────────────────
 
 @APP.route("/manage")
