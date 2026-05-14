@@ -973,9 +973,22 @@ function saveProject(name, overwrite = false) {
             isSaving = false;
             if (saveBtn) saveBtn.disabled = false;
 
+             // Build detail lines from existing project metadata returned by backend
+            const ex = data.existing || {};
+            const detailLines = [];
+            if (ex.analysis_mode)      detailLines.push(`Analysis mode: ${ex.analysis_mode}`);
+            if (ex.constellation_mode) detailLines.push(`Constellation: ${ex.constellation_mode}`);
+            if (ex.antenna_model)      detailLines.push(`Antenna model: ${ex.antenna_model}`);
+            if (ex.country)            detailLines.push(`Country: ${ex.country}`);
+            if (ex.modified_at)        detailLines.push(`Last saved: ${ex.modified_at.split('T')[0]}`);
+            
+            const detail = detailLines.length
+                ? '\n\nExisting project:\n' + detailLines.map(l => '  \u2022 ' + l).join('\n')
+                : '';
+
             const confirmed = await showConfirm(
                 'Overwrite Project',
-                `"${name}" exists. Overwrite?`,
+                `"${name}" already exists.${detail}\n\nOverwrite it?`,
                 'Overwrite', 'Cancel'
             );
             if (confirmed) {
@@ -983,7 +996,7 @@ function saveProject(name, overwrite = false) {
             }
             return;
         }
-
+		
         if (status === 409 && data.error === 'Save already in progress') {
             // Another save is running
             showProjectMessage('Save already in progress', true);
