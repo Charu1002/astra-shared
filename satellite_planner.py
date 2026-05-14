@@ -513,10 +513,10 @@ def resolve_output_dir(project_name: str | None = None) -> Path | None:
     except RuntimeError:
         return None
 
-    target_name = ACTIVE_PROJECT_NAME if ACTIVE_PROJECT_NAME else CURRENT_PROJECT_FOLDER
-    return ensure_project_folder(target_name, user_id=user_id)
+    #target_name = ACTIVE_PROJECT_NAME if ACTIVE_PROJECT_NAME else CURRENT_PROJECT_FOLDER
+    #return ensure_project_folder(target_name, user_id=user_id)
     # Always write to the "current" folder for the user, even when a specific project is active, to ensure a consistent location for simulation outputs.
-    #return ensure_project_folder(CURRENT_PROJECT_FOLDER, user_id=user_id)
+    return ensure_project_folder(CURRENT_PROJECT_FOLDER, user_id=user_id)
 
 
 @APP.route("/user_files/<project_name>/<path:filename>")
@@ -1563,6 +1563,8 @@ def view():
     point_clutter_enable = rf["clutter_enable"]
     additional_losses_db = rf["additional_losses_db"]
     polarization_loss_db = rf["polarization_loss_db"]
+    atmospheric_mode = rf.get("atmospheric_mode", "disable")
+    availability_percent = rf.get("availability_percent", 99.0)
 
     # Ground point parameters
     point_lat = _get_float(params, "lat", 12.9716)
@@ -1944,7 +1946,13 @@ def view():
             def point_clutter_func(lat: float, lon: float) -> float:
                 return clutter_loss_db(lat, lon, 0, loss_table=_pcv, fallback_db=_pcf)
 
-        point_rf = {**rf, "min_el_deg": min_el_deg, "clutter_enable": point_clutter_enable}
+        point_rf = {
+            **rf,
+            "min_el_deg": min_el_deg,
+            "clutter_enable": point_clutter_enable,
+            "atmospheric_mode": atmospheric_mode,
+            "availability_percent": availability_percent,
+        }
         _http_result = _radio_rf_log_http(sat_data, point_lat, point_lon, point_rf)
         if "error" in _http_result:
             with rf_log_csv.open("w", encoding="utf-8") as _f:
@@ -2020,6 +2028,8 @@ def view():
         "stepS": step_s,
         "maxDurationS": duration_h * 3600,
         "cesiumToken": cesium_token,
+        "atmosphericMode": atmospheric_mode,
+        "availabilityPercent": availability_percent,
     }
 
     return render_template(
@@ -3443,16 +3453,23 @@ def rf_log():
         out_dir = None
 
     candidates = []
+    # Highest priority: Current output folder
     if out_dir is not None:
         candidates.append(out_dir)
-    # Also allow Active project explicit folder as candidate
+
+    # Then active project folder
     if ACTIVE_PROJECT_NAME:
         try:
-            candidates.insert(0, get_project_dir(ACTIVE_PROJECT_NAME, user_id=get_user_id()))
-        except RuntimeError:
-            pass  # No authenticated user; skip user-scoped path
+            active_dir = get_project_dir(ACTIVE_PROJECT_NAME, user_id=get_user_id())
 
-    # Finally fall back to BASE_DIR
+            # Avoid duplicate if same as out_dir
+            if out_dir is None or Path(active_dir) != Path(out_dir):
+                candidates.append(active_dir)
+
+        except RuntimeError:
+            pass
+
+    # Finally BASE_DIR fallback
     candidates.append(BASE_DIR)
 
     filename = "point_analysis.csv"
@@ -3481,7 +3498,10 @@ def access_report():
         candidates.append(out_dir)
     if ACTIVE_PROJECT_NAME:
         try:
-            candidates.insert(0, get_project_dir(ACTIVE_PROJECT_NAME, user_id=get_user_id()))
+            active_dir = get_project_dir(ACTIVE_PROJECT_NAME, user_id=get_user_id())
+
+            if out_dir is None or Path(active_dir) != Path(out_dir):
+                candidates.append(active_dir)
         except RuntimeError:
             pass
     candidates.append(BASE_DIR)
@@ -3524,9 +3544,13 @@ def coverage_log():
         candidates.append(out_dir)
     if ACTIVE_PROJECT_NAME:
         try:
-            candidates.insert(0, get_project_dir(ACTIVE_PROJECT_NAME, user_id=get_user_id()))
+            active_dir = get_project_dir(ACTIVE_PROJECT_NAME, user_id=get_user_id())
+
+            if out_dir is None or Path(active_dir) != Path(out_dir):
+                candidates.append(active_dir)
         except RuntimeError:
-            pass  # No authenticated user; skip user-scoped path
+            pass
+
     candidates.append(BASE_DIR)
 
     filename = "coverage_grid.csv"
@@ -3553,9 +3577,12 @@ def multibeam_log():
         candidates.append(out_dir)
     if ACTIVE_PROJECT_NAME:
         try:
-            candidates.insert(0, get_project_dir(ACTIVE_PROJECT_NAME, user_id=get_user_id()))
+            active_dir = get_project_dir(ACTIVE_PROJECT_NAME, user_id=get_user_id())
+
+            if out_dir is None or Path(active_dir) != Path(out_dir):
+                candidates.append(active_dir)
         except RuntimeError:
-            pass  # No authenticated user; skip user-scoped path
+            pass
     candidates.append(BASE_DIR)
 
     filename = "multibeam_cinr.csv"
@@ -3757,6 +3784,13 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
         else:
             project_dir = PROJECTS_DIR / safe_name
         config_path = project_dir / "config.json"
+        
+        overwrite = data.get("overwrite", False)
+
+        if overwrite and project_dir.exists():
+            update_progress("Overwriting existing project: removing old files...")
+            shutil.rmtree(project_dir) 
+            
         update_progress("Creating project folder...")
         project_dir.mkdir(parents=True, exist_ok=True)
 
@@ -4023,8 +4057,35 @@ def save_project():
     # Check for duplicates if not explicitly overwriting
     overwrite = data.get("overwrite", False)
     if project_dir.exists() and config_path.exists() and not overwrite:
+        
+    # Read existing project config to surface key details in the overwrite dialog
+        existing_details = {}
+        try:
+            with open(config_path, encoding="utf-8") as _f:
+                _existing = json.load(_f)
+            _analysis_mode = _existing.get("analysis", {}).get("mode", "—")
+            _country = ""
+            if _analysis_mode == "coverage":
+                _country = (
+                _existing.get("country")
+                or _existing.get("analysis", {}).get("coverage", {}).get("country_preset", "")
+                )
+            existing_details = {
+                "analysis_mode": _analysis_mode,
+                "constellation_mode": _existing.get("constellation", {}).get("mode", "—"),
+                "modified_at": _existing.get("modified_at", ""),
+                "antenna_model": _existing.get("rf", {}).get("antenna_model", ""),
+                "country": _country,
+            }
+        except (OSError, json.JSONDecodeError):
+            pass  # If unreadable, dialog will show without details
         return jsonify(
-            {"error": "duplicate", "message": f"Project '{project_name}' already exists", "filename": safe_name}
+            {
+                "error": "duplicate",
+                "message": f"Project '{project_name}' already exists",
+                "filename": safe_name,
+                "existing": existing_details,
+            }
         ), 409
 
     # Check if a save is already in progress

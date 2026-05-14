@@ -840,6 +840,8 @@ def radio_rf_log(
             "ground_lat_deg":  float(ground_lat_deg),
             "ground_lon_deg":  float(ground_lon_deg),
             "rf_params":       rf_params,
+            "atmospheric_mode":     rf_params.get("atmospheric_mode", "disable"),
+            "availability_percent": float(rf_params.get("availability_percent", 99.0)),
         }
         return _post_async(
             RADIO_ENGINE_URL,
