@@ -34,14 +34,24 @@ import threading
 import time
 import webbrowser
 import secrets
+import zipfile
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote as url_quote
 
 import orjson
 import numpy as np
 from flask import (
-    Flask, Response, jsonify, redirect, render_template,
-    request, send_from_directory, session, url_for
+    Flask,
+    Response,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_file,
+    send_from_directory,
+    session,
+    url_for,
 )
 from flask_compress import Compress
 
@@ -155,7 +165,6 @@ from astra_shared.worldcover import (
 )
 
 
-
 from engine_client import (
     radio_coverage as _radio_coverage_http,
     radio_footprint as _radio_footprint_http,
@@ -209,6 +218,7 @@ else:
     EXTERNAL_SCHEME = PUBLIC_SCHEME
 
 from werkzeug.middleware.proxy_fix import ProxyFix
+
 APP.wsgi_app = ProxyFix(APP.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 APP.config.update(
@@ -221,7 +231,7 @@ APP.config.update(
 
 
 # ========== Keycloak Config ==========
-#KEYCLOAK_BASE = f"{PUBLIC_HOST}/auth"
+# KEYCLOAK_BASE = f"{PUBLIC_HOST}/auth"
 REALM = "Tetcos"
 CLIENT_ID = "heatmap-web"
 CLIENT_SECRET = os.environ.get("KC_CLIENT_SECRET")
@@ -279,6 +289,7 @@ def _inject_dev_user_for_localhost():
         session["user"] = dict(DEV_BYPASS_USER)
     return None
 
+
 def _is_safe_next(url):
     if not url:
         return False
@@ -298,7 +309,9 @@ def login_required(fn):
         if "user" not in session:
             return redirect(url_for("login", next=request.url))
         return fn(*args, **kwargs)
+
     return wrapper
+
 
 @APP.get("/health")
 def health():
@@ -374,6 +387,7 @@ def logout():
     # prompt="login", so the user is forced to re-enter credentials.
     session.clear()
     return redirect(url_for("login"))
+
 
 CESIUM_TOKEN = get_cesium_token()
 CESIUM_LOCAL = REPO_ROOT / "Cesium/Build/Cesium"
@@ -513,8 +527,8 @@ def resolve_output_dir(project_name: str | None = None) -> Path | None:
     except RuntimeError:
         return None
 
-    #target_name = ACTIVE_PROJECT_NAME if ACTIVE_PROJECT_NAME else CURRENT_PROJECT_FOLDER
-    #return ensure_project_folder(target_name, user_id=user_id)
+    # target_name = ACTIVE_PROJECT_NAME if ACTIVE_PROJECT_NAME else CURRENT_PROJECT_FOLDER
+    # return ensure_project_folder(target_name, user_id=user_id)
     # Always write to the "current" folder for the user, even when a specific project is active, to ensure a consistent location for simulation outputs.
     return ensure_project_folder(CURRENT_PROJECT_FOLDER, user_id=user_id)
 
@@ -530,7 +544,9 @@ def user_files(project_name: str, filename: str):
 
     folder = get_project_dir(project_name, user_id)
     requested = (folder / filename).resolve()
-    if not str(requested).startswith(str(folder.resolve())):
+    try:
+        requested.relative_to(folder.resolve())
+    except ValueError:
         return "Forbidden", 403
     if not requested.exists():
         return "Not found", 404
@@ -538,6 +554,64 @@ def user_files(project_name: str, filename: str):
     # Use as_attachment=True so JSON and other files download instead of
     # opening inline in a new tab.
     return send_from_directory(str(folder), filename, as_attachment=True)
+
+
+@APP.route("/user_files/<project_name>/download_zip", methods=["POST"])
+@login_required
+def user_files_zip(project_name: str):
+    """Download selected top-level project files as a zip archive."""
+    try:
+        user_id = get_user_id()
+    except RuntimeError:
+        return jsonify({"error": "Unauthenticated"}), 401
+
+    data = request.get_json(silent=True) or {}
+    filenames = data.get("filenames")
+    if not isinstance(filenames, list):
+        return jsonify({"error": "filenames must be a list"}), 400
+
+    folder = get_project_dir(project_name, user_id)
+    folder_resolved = folder.resolve()
+    selected_files: list[tuple[Path, str]] = []
+    seen: set[str] = set()
+
+    for raw_name in filenames:
+        if not isinstance(raw_name, str):
+            continue
+        filename = raw_name.strip()
+        if not filename or filename in seen:
+            continue
+        seen.add(filename)
+
+        if filename in PROJECT_DOWNLOAD_BLACKLIST:
+            continue
+        if Path(filename).name != filename:
+            continue
+
+        requested = (folder / filename).resolve()
+        try:
+            requested.relative_to(folder_resolved)
+        except ValueError:
+            continue
+        if requested.is_file():
+            selected_files.append((requested, filename))
+
+    if not selected_files:
+        return jsonify({"error": "No downloadable files selected"}), 400
+
+    zip_buffer = BytesIO()
+    with zipfile.ZipFile(zip_buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for file_path, archive_name in selected_files:
+            archive.write(file_path, arcname=archive_name)
+
+    zip_buffer.seek(0)
+    zip_name = f"{sanitize_project_name(project_name) or 'project'}_files.zip"
+    return send_file(
+        zip_buffer,
+        mimetype="application/zip",
+        as_attachment=True,
+        download_name=zip_name,
+    )
 
 
 # Country boundaries directory
@@ -550,7 +624,7 @@ BOUNDARIES_DIR.mkdir(parents=True, exist_ok=True)
 COUNTRY_PRESETS = {
     "japan": {"lat": 36.2, "lon": 138.2, "step_km": 25},
     "india": {"lat": 20.5937, "lon": 78.9629, "step_km": 25},
-    "usa":{"lat": 39.8283, "lon": -98.5795, "step_km": 50},
+    "usa": {"lat": 39.8283, "lon": -98.5795, "step_km": 50},
 }
 
 COUNTRY_DISPLAY_NAMES = {
@@ -783,19 +857,27 @@ def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict]
         p = CONSTELLATION_PARAMS
         if p.get("mode") == "geo":
             result = _constellation_geo_positions_http(
-                satellites=p["satellites"], epoch_iso=p["epoch_iso"], timesteps=[ts_iso],
+                satellites=p["satellites"],
+                epoch_iso=p["epoch_iso"],
+                timesteps=[ts_iso],
             )
         elif p.get("mode") == "live":
             result = _constellation_live_positions_http(
-                category_id=p["category_id"], max_sats=p["max_sats"],
-                tle_source=p.get("tle_source", "celestrak"), timesteps=[ts_iso],
+                category_id=p["category_id"],
+                max_sats=p["max_sats"],
+                tle_source=p.get("tle_source", "celestrak"),
+                timesteps=[ts_iso],
             )
         else:
             result = _constellation_positions_http(
-                planes=p["planes"], sats_per_plane=p["sats_per_plane"],
-                alt_km=p["alt_km"], inc_deg=p["inc_deg"],
-                raan_spacing_deg=p["raan_spacing_deg"], phase_offset_deg=p["phase_offset_deg"],
-                pattern=p["pattern"], epoch_iso=p["epoch_iso"],
+                planes=p["planes"],
+                sats_per_plane=p["sats_per_plane"],
+                alt_km=p["alt_km"],
+                inc_deg=p["inc_deg"],
+                raan_spacing_deg=p["raan_spacing_deg"],
+                phase_offset_deg=p["phase_offset_deg"],
+                pattern=p["pattern"],
+                epoch_iso=p["epoch_iso"],
                 timesteps=[ts_iso],
             )
         if result is not None:
@@ -831,19 +913,21 @@ def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict]
         vxe, vye, vze = _teme_vel_to_ecef(v_teme[0], v_teme[1], v_teme[2], jd + fr)
         lat, lon, alt_m = _ecef_to_geodetic(xe * 1000, ye * 1000, ze * 1000)
 
-        results.append({
-            "name": sat_info["id"],
-            "id": sat_info.get("satnum", sat_info["id"]),
-            "lat": lat,
-            "lon": lon,
-            "alt_km": alt_m / 1000.0,
-            "ecef_x": xe * 1000.0,
-            "ecef_y": ye * 1000.0,
-            "ecef_z": ze * 1000.0,
-            "vel_x": vxe * 1000.0,
-            "vel_y": vye * 1000.0,
-            "vel_z": vze * 1000.0,
-        })
+        results.append(
+            {
+                "name": sat_info["id"],
+                "id": sat_info.get("satnum", sat_info["id"]),
+                "lat": lat,
+                "lon": lon,
+                "alt_km": alt_m / 1000.0,
+                "ecef_x": xe * 1000.0,
+                "ecef_y": ye * 1000.0,
+                "ecef_z": ze * 1000.0,
+                "vel_x": vxe * 1000.0,
+                "vel_y": vye * 1000.0,
+                "vel_z": vze * 1000.0,
+            }
+        )
 
     return results
 
@@ -920,19 +1004,19 @@ def build_coverage_grid(
             PROGRESS.add_message("Atmospheric losses enabled (ITU-R P.618)...")
 
     rf_params = {
-        "eirp_dbw":            eirp_dbw,
-        "rx_gain_dbi":         rx_gain_dbi,
-        "beamwidth_deg":       beamwidth_deg,
-        "freq_hz":             frequency_hz,
-        "antenna_model":       antenna_model,
-        "max_gain_dbi":        max_gain_dbi,
-        "ln_db":               ln_db,
-        "ellipticity_ratio":   ellipticity_ratio,
-        "aperture_radius_m":   aperture_radius_m,
-        "num_elements_x":      num_elements_x,
-        "num_elements_y":      num_elements_y,
-        "spacing_wl":          spacing_wl,
-        "element_exponent":    element_exponent,
+        "eirp_dbw": eirp_dbw,
+        "rx_gain_dbi": rx_gain_dbi,
+        "beamwidth_deg": beamwidth_deg,
+        "freq_hz": frequency_hz,
+        "antenna_model": antenna_model,
+        "max_gain_dbi": max_gain_dbi,
+        "ln_db": ln_db,
+        "ellipticity_ratio": ellipticity_ratio,
+        "aperture_radius_m": aperture_radius_m,
+        "num_elements_x": num_elements_x,
+        "num_elements_y": num_elements_y,
+        "spacing_wl": spacing_wl,
+        "element_exponent": element_exponent,
         "additional_losses_db": additional_losses_db,
         "polarization_loss_db": polarization_loss_db,
     }
@@ -956,9 +1040,7 @@ def build_coverage_grid(
         progress_cb=_progress_cb,
     )
     if result is None:
-        raise RuntimeError(
-            "Coverage grid requires the radio engine (USE_ENGINE_HTTP=1 with engine running)"
-        )
+        raise RuntimeError("Coverage grid requires the radio engine (USE_ENGINE_HTTP=1 with engine running)")
     return result
 
 
@@ -1081,6 +1163,7 @@ def write_point_analysis_live_csv(
         return  # silently skip — error already logged by engine_client
 
     import csv as _csv
+
     mode = "a" if append else "w"
     include_header = not append or not out_path.exists()
     with out_path.open(mode, newline="", encoding="utf-8") as f:
@@ -1089,6 +1172,7 @@ def write_point_analysis_live_csv(
             writer.writerow(["timestamp"] + _result["columns"])
         for row in _result["rows"]:
             writer.writerow([time_iso] + row)
+
 
 def compute_temporal_coverage_grid(
     start_time: _dt.datetime,
@@ -1409,28 +1493,30 @@ def _render_antenna_pattern(params: dict) -> str:
     aperture_m = aperture_wl * wavelength_m
 
     # Fetch pattern data from radio engine
-    _ap_result = _radio_antenna_pattern({
-        "antenna_model":    model,
-        "beamwidth_deg":    beamwidth,
-        "aperture_radius_m": aperture_m,
-        "frequency_ghz":    freq_ghz,
-        "max_gain_dbi":     max_gain_dbi,
-        "ln_db":            ln_db,
-        "ellipticity_ratio": ellipticity_ratio,
-        "phi_deg":          phi_deg,
-        "num_elements_x":   num_elements_x,
-        "num_elements_y":   num_elements_y,
-        "spacing_wl":       spacing_wl,
-        "element_exponent": element_exponent,
-    })
+    _ap_result = _radio_antenna_pattern(
+        {
+            "antenna_model": model,
+            "beamwidth_deg": beamwidth,
+            "aperture_radius_m": aperture_m,
+            "frequency_ghz": freq_ghz,
+            "max_gain_dbi": max_gain_dbi,
+            "ln_db": ln_db,
+            "ellipticity_ratio": ellipticity_ratio,
+            "phi_deg": phi_deg,
+            "num_elements_x": num_elements_x,
+            "num_elements_y": num_elements_y,
+            "spacing_wl": spacing_wl,
+            "element_exponent": element_exponent,
+        }
+    )
     if "error" in _ap_result:
         return f"""<html><body style="background:#0a0f1a;color:#e8f0ff;padding:40px;font-family:Arial;">
             <h3 style='color:#ff6b6b;'>Radio engine unavailable</h3>
-            <p>{_ap_result['error']}</p>
-            <p>{_ap_result.get('detail', '')}</p>
+            <p>{_ap_result["error"]}</p>
+            <p>{_ap_result.get("detail", "")}</p>
         </body></html>"""
     angles = _ap_result["angles"]
-    gains  = _ap_result["gains"]
+    gains = _ap_result["gains"]
 
     # Determine display name
     if model == "itu_s672":
@@ -1514,11 +1600,14 @@ def _render_antenna_pattern(params: dict) -> str:
 @login_required
 def index():
     """Main form page."""
-    return render_template("form.html", config={
-        "CLUTTER_LOSS_DB": CLUTTER_LOSS_DB,
-        "CLUTTER_CLASS_LABELS": CLUTTER_CLASS_LABELS,
-        "CLUTTER_FALLBACK_DB": CLUTTER_FALLBACK_DB,
-    })
+    return render_template(
+        "form.html",
+        config={
+            "CLUTTER_LOSS_DB": CLUTTER_LOSS_DB,
+            "CLUTTER_CLASS_LABELS": CLUTTER_CLASS_LABELS,
+            "CLUTTER_FALLBACK_DB": CLUTTER_FALLBACK_DB,
+        },
+    )
 
 
 @APP.route("/view")
@@ -1700,7 +1789,9 @@ def view():
             live_clutter_db = 0.0
             if point_clutter_enable:
                 live_clutter_db = clutter_loss_db(
-                    point_lat, point_lon, 0,
+                    point_lat,
+                    point_lon,
+                    0,
                     loss_table=rf.get("clutter_values"),
                     fallback_db=rf.get("clutter_fallback"),
                 )
@@ -1825,16 +1916,20 @@ def view():
             # Use live constellation builder for GEO TLEs
             try:
                 _live_result = _constellation_live_build_http(
-                    category_id=geo_category_id, max_sats=max_geo_sats,
-                    duration_h=duration_h, step_s=step_s,
+                    category_id=geo_category_id,
+                    max_sats=max_geo_sats,
+                    duration_h=duration_h,
+                    step_s=step_s,
                     epoch_iso=_dt.datetime.now(_dt.timezone.utc).isoformat(),
                     tle_source="celestrak",
                 )
                 if _live_result is None:
                     raise RuntimeError("Constellation engine unavailable (USE_ENGINE_HTTP=1 required)")
                 period, start_iso, sat_data, plane_meta, ring_series = (
-                    _live_result["period_s"], _live_result["start_iso"],
-                    _live_result["sat_payload"], _live_result["plane_meta"],
+                    _live_result["period_s"],
+                    _live_result["start_iso"],
+                    _live_result["sat_payload"],
+                    _live_result["plane_meta"],
                     _live_result["ring_series"],
                 )
                 inc_deg = 0.0
@@ -1874,14 +1969,18 @@ def view():
                 start_dt = _dt.datetime.now(_dt.timezone.utc)
 
             _geo_result = _constellation_geo_build_http(
-                satellites=geo_satellites, duration_h=duration_h,
-                step_s=step_s, epoch_iso=start_dt.isoformat(),
+                satellites=geo_satellites,
+                duration_h=duration_h,
+                step_s=step_s,
+                epoch_iso=start_dt.isoformat(),
             )
             if _geo_result is None:
                 raise RuntimeError("Constellation engine unavailable (USE_ENGINE_HTTP=1 required)")
             period, start_iso, sat_data, plane_meta, ring_series = (
-                _geo_result["period_s"], _geo_result["start_iso"],
-                _geo_result["sat_payload"], _geo_result["plane_meta"],
+                _geo_result["period_s"],
+                _geo_result["start_iso"],
+                _geo_result["sat_payload"],
+                _geo_result["plane_meta"],
                 _geo_result["ring_series"],
             )
             inc_deg = 0.0
@@ -1910,9 +2009,15 @@ def view():
             start_dt = _dt.datetime.now(_dt.timezone.utc)
 
         _result = _constellation_build_http(
-            planes=num_planes, sats_per_plane=sats_per_plane, alt_km=alt_km, inc_deg=inc_deg,
-            raan_spacing_deg=raan_spacing, phase_spacing_deg=phase_offset,
-            duration_h=duration_h, step_s=step_s, epoch_iso=start_dt.isoformat(),
+            planes=num_planes,
+            sats_per_plane=sats_per_plane,
+            alt_km=alt_km,
+            inc_deg=inc_deg,
+            raan_spacing_deg=raan_spacing,
+            phase_spacing_deg=phase_offset,
+            duration_h=duration_h,
+            step_s=step_s,
+            epoch_iso=start_dt.isoformat(),
             pattern=constellation_pattern,
         )
         if _result is None:
@@ -1920,8 +2025,11 @@ def view():
             PROGRESS.complete = True
             return jsonify({"ready": False, "error": "Constellation engine unavailable"})
         period, start_iso, sat_data, plane_meta, ring_series = (
-            _result["period_s"], _result["start_iso"], _result["sat_payload"],
-            _result["plane_meta"], _result["ring_series"],
+            _result["period_s"],
+            _result["start_iso"],
+            _result["sat_payload"],
+            _result["plane_meta"],
+            _result["ring_series"],
         )
 
     if not sat_data:
@@ -1961,6 +2069,7 @@ def view():
                     _f.write(_http_result["detail"] + "\n")
         else:
             import csv as _csv
+
             with rf_log_csv.open("w", newline="", encoding="utf-8") as _f:
                 _w = _csv.writer(_f)
                 _w.writerow(_http_result["columns"])
@@ -3070,7 +3179,9 @@ def poll():
         timestep = {"time_iso": sim_time_iso, "grid": grid}
         try:
             out_dir = resolve_output_dir()
-            write_coverage_grid_csv([timestep], BASE_DIR / "coverage_grid.csv", append=True, include_doppler=True, output_dir=out_dir)
+            write_coverage_grid_csv(
+                [timestep], BASE_DIR / "coverage_grid.csv", append=True, include_doppler=True, output_dir=out_dir
+            )
         except (OSError, PermissionError) as e:
             # File locked (e.g., opened in Excel) - stop session
             LIVE_SESSION_ACTIVE = False
@@ -3715,7 +3826,6 @@ def list_projects():
     return jsonify({"projects": projects})
 
 
-
 @APP.route("/store_last_run_config", methods=["POST"])
 def store_last_run_config():
     """Persist the latest run configuration for later comparison."""
@@ -3784,13 +3894,13 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
         else:
             project_dir = PROJECTS_DIR / safe_name
         config_path = project_dir / "config.json"
-        
+
         overwrite = data.get("overwrite", False)
 
         if overwrite and project_dir.exists():
             update_progress("Overwriting existing project: removing old files...")
-            shutil.rmtree(project_dir) 
-            
+            shutil.rmtree(project_dir)
+
         update_progress("Creating project folder...")
         project_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3870,7 +3980,6 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
         # If a file isn't present in Current, fall back to BASE_DIR.
         # Clear any existing files in the saved project folder so overwrites
         # replace previous outputs instead of leaving stale files behind.
-        
 
         csv_files_copied = []
         for csv_name in [
@@ -3934,6 +4043,7 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
             if const_mode in ("synthetic", "live"):
                 try:
                     from access_report import compute_and_write_csvs
+
                     update_progress("Generating access report CSVs...")
                     compute_and_write_csvs(project_dir / "point_analysis.csv", project_dir)
                 except Exception as e:
@@ -4057,8 +4167,7 @@ def save_project():
     # Check for duplicates if not explicitly overwriting
     overwrite = data.get("overwrite", False)
     if project_dir.exists() and config_path.exists() and not overwrite:
-        
-    # Read existing project config to surface key details in the overwrite dialog
+        # Read existing project config to surface key details in the overwrite dialog
         existing_details = {}
         try:
             with open(config_path, encoding="utf-8") as _f:
@@ -4066,9 +4175,8 @@ def save_project():
             _analysis_mode = _existing.get("analysis", {}).get("mode", "—")
             _country = ""
             if _analysis_mode == "coverage":
-                _country = (
-                _existing.get("country")
-                or _existing.get("analysis", {}).get("coverage", {}).get("country_preset", "")
+                _country = _existing.get("country") or _existing.get("analysis", {}).get("coverage", {}).get(
+                    "country_preset", ""
                 )
             existing_details = {
                 "analysis_mode": _analysis_mode,
@@ -4737,7 +4845,10 @@ def footprint():
         PROGRESS.add_message("[Footprint] Computing initial footprints...")
         timestamp_iso = now.isoformat()
         _fp_result = _radio_footprint_http(
-            satellites, rf_params, rx_power_threshold_dbm, timestamp_iso,
+            satellites,
+            rf_params,
+            rx_power_threshold_dbm,
+            timestamp_iso,
             progress_cb=progress_cb,
         )
         if "error" in _fp_result:
@@ -4877,8 +4988,12 @@ def footprint():
                 PROGRESS.add_message(f"[Footprint] Computing multibeam footprints ({len(multibeam_beams)} beams)...")
                 _mb_sat = [{"lat": sat_lat_mb, "lon": sat_lon_mb, "alt_km": sat_alt_mb}]
                 _mb_result = _radio_footprint_http(
-                    _mb_sat, rf_params, rx_power_threshold_dbm, timestamp_iso,
-                    beams=multibeam_beams, progress_cb=progress_cb,
+                    _mb_sat,
+                    rf_params,
+                    rx_power_threshold_dbm,
+                    timestamp_iso,
+                    beams=multibeam_beams,
+                    progress_cb=progress_cb,
                 )
                 if "error" in _mb_result:
                     return jsonify({"error": _mb_result["error"], "detail": _mb_result.get("detail", "")}), 503
@@ -5076,16 +5191,25 @@ def footprint():
             # Build constellation
             PROGRESS.add_message("[Footprint] Building synthetic constellation...")
             _result = _constellation_build_http(
-                planes=num_planes, sats_per_plane=sats_per_plane, alt_km=alt_km, inc_deg=inc_deg,
-                raan_spacing_deg=raan_spacing, phase_spacing_deg=phase_offset,
-                duration_h=duration_h, step_s=step_s, epoch_iso=CONSTELLATION_EPOCH.isoformat(),
+                planes=num_planes,
+                sats_per_plane=sats_per_plane,
+                alt_km=alt_km,
+                inc_deg=inc_deg,
+                raan_spacing_deg=raan_spacing,
+                phase_spacing_deg=phase_offset,
+                duration_h=duration_h,
+                step_s=step_s,
+                epoch_iso=CONSTELLATION_EPOCH.isoformat(),
                 pattern=pattern,
             )
             if _result is None:
                 return jsonify({"error": "Constellation engine unavailable (USE_ENGINE_HTTP=1 required)"}), 503
             period, start_iso, sat_data, plane_meta, ring_series = (
-                _result["period_s"], _result["start_iso"], _result["sat_payload"],
-                _result["plane_meta"], _result["ring_series"],
+                _result["period_s"],
+                _result["start_iso"],
+                _result["sat_payload"],
+                _result["plane_meta"],
+                _result["ring_series"],
             )
 
             constellation_name = f"{num_planes}p x {sats_per_plane}s @ {alt_km}km"
@@ -5182,7 +5306,10 @@ def footprint():
                 current_sats = satellites
 
             _fp_result = _radio_footprint_http(
-                current_sats, rf_params, rx_power_threshold_dbm, timestamp_iso,
+                current_sats,
+                rf_params,
+                rx_power_threshold_dbm,
+                timestamp_iso,
                 progress_cb=progress_cb,
             )
             if "error" in _fp_result:
@@ -5308,7 +5435,10 @@ def footprint_poll():
 
     # Compute footprints
     _fp_result = _radio_footprint_http(
-        satellites, FOOTPRINT_RF_PARAMS, FOOTPRINT_RX_POWER_THRESHOLD, timestamp_iso,
+        satellites,
+        FOOTPRINT_RF_PARAMS,
+        FOOTPRINT_RX_POWER_THRESHOLD,
+        timestamp_iso,
     )
     if "error" in _fp_result:
         return jsonify({"error": _fp_result["error"], "detail": _fp_result.get("detail", "")}), 503

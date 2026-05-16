@@ -152,23 +152,34 @@
                         placeholder="Search projects"
                     >
 
-                    <select id="pmSortSelect" class="pm-sort-select">
-                        <option value="">Sort by size</option>
-                        <option value="asc">Small to Large</option>
-                        <option value="desc">Large to Small</option>
-                    </select>
                 </div>
 
                 <div class="pm-table-wrapper">
                     <table class="pm-table" id="pmProjectTable">
                         <thead>
                             <tr>
-                                <th>SI No</th>
-                                <th>Project Name</th>
+                                <th>
+                                    <button type="button" class="pm-sort-header" data-sort-key="serial">
+                                        SI No <span class="pm-sort-indicator" aria-hidden="true"></span>
+                                    </button>
+                                </th>
+                                <th>
+                                    <button type="button" class="pm-sort-header" data-sort-key="name">
+                                        Project Name <span class="pm-sort-indicator" aria-hidden="true"></span>
+                                    </button>
+                                </th>
                                 <th>Constellation Type</th>
                                 <th>Analysis Mode</th>
-                                <th>Size</th>
-                                <th>Modified At</th>
+                                <th>
+                                    <button type="button" class="pm-sort-header" data-sort-key="size">
+                                        Size <span class="pm-sort-indicator" aria-hidden="true"></span>
+                                    </button>
+                                </th>
+                                <th>
+                                    <button type="button" class="pm-sort-header" data-sort-key="modified">
+                                        Modified At <span class="pm-sort-indicator" aria-hidden="true"></span>
+                                    </button>
+                                </th>
                                 <th>Downloads</th>
 								<th>Load</th>
                                 <th>Delete</th>
