@@ -629,14 +629,50 @@ function beforeUnloadHandler(e) {
     return e.returnValue;
 }
 
-function showProjectMessage(message, isError = false) {
+function showProjectMessage(message, isError = false, persistent = false) {
     const msgEl = document.getElementById('projectMessage');
     msgEl.textContent = message;
+
+    // Show message with proper class
     msgEl.className = 'project-message show ' + (isError ? 'error' : 'success');
-    setTimeout(() => {
+
+    // Remove persistent class first
+    msgEl.classList.remove('persistent');
+
+    // Clear old timer
+    if (msgEl._hideTimer) {
+        clearTimeout(msgEl._hideTimer);
+    }
+
+    // Keep only truly persistent messages
+    if (persistent) {
+        msgEl.classList.add('persistent');
+        return;
+    }
+
+    // Hide message after 8 seconds
+    msgEl._hideTimer = setTimeout(() => {
         msgEl.className = 'project-message';
-    }, 3000);
+        msgEl.textContent = '';
+        msgEl._hideTimer = null;
+    }, 5000);
 }
+
+
+// Hide message when typing again
+document.getElementById('projectNameInput').addEventListener('input', () => {
+    const msgEl = document.getElementById('projectMessage');
+
+    if (!msgEl) return;
+
+    msgEl.className = 'project-message';
+    msgEl.textContent = '';
+
+    if (msgEl._hideTimer) {
+        clearTimeout(msgEl._hideTimer);
+        msgEl._hideTimer = null;
+    }
+});
 
 function updateProjectDisplay() {
     const nameEl = document.getElementById('projectDisplayName');
@@ -973,7 +1009,7 @@ function saveProject(name, overwrite = false) {
             isSaving = false;
             if (saveBtn) saveBtn.disabled = false;
 
-             // Build detail lines from existing project metadata returned by backend
+            // Build detail lines from existing project metadata returned by backend
             const ex = data.existing || {};
             const detailLines = [];
             if (ex.analysis_mode)      detailLines.push(`Analysis mode: ${ex.analysis_mode}`);
@@ -1056,14 +1092,63 @@ document.getElementById('saveProjectBtn').addEventListener('click', (e) => {
 });
 
 // Save confirm button
-document.getElementById('saveConfirmBtn').addEventListener('click', () => {
+document.getElementById('saveConfirmBtn').addEventListener('click', async (e) => {
+    e.stopPropagation();
     console.log('[ProjectManager] Save button clicked');
     const name = document.getElementById('projectNameInput').value.trim();
     console.log('[ProjectManager] Project name:', name);
+
+    // ── Project name validation ──────────────────────────────────────
     if (!name) {
-        showProjectMessage('Enter a name', true);
+        showProjectMessage('Project name is required.', true);
+        const input = document.getElementById('projectNameInput');
+        input.classList.add('input-error');
+        input.focus();
         return;
     }
+    if (name.length < 2) {
+        showProjectMessage('Name must be at least 2 characters.', true);
+        const input = document.getElementById('projectNameInput');
+        input.classList.add('input-error');
+        input.focus();
+        return;
+    }
+    if (name.length > 80) {
+        showProjectMessage('Name must be 80 characters or fewer.', true);
+        const input = document.getElementById('projectNameInput');
+        input.classList.add('input-error');
+        input.focus();
+        return;
+    }
+    // Disallow characters that are invalid in folder/file names across
+    // Windows, macOS and Linux:  \ / : * ? " < > |  plus leading/trailing dots
+    const INVALID_CHARS = /[\\/:*?"<>|]/;
+    if (INVALID_CHARS.test(name)) {
+        showProjectMessage('Name contains invalid characters: \\ / : * ? " < > |', true);
+        const input = document.getElementById('projectNameInput');
+        input.classList.add('input-error');
+        input.focus();
+        return;
+    }
+    // Disallow names that are reserved on Windows (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+    const RESERVED = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+    if (RESERVED.test(name)) {
+        showProjectMessage(`"${name}" is a reserved system name. Choose a different name.`, true);
+        const input = document.getElementById('projectNameInput');
+        input.classList.add('input-error');
+        input.focus();
+        return;
+    }
+    // Disallow names that are only dots or spaces
+    if (/^[\s.]+$/.test(name)) {
+        showProjectMessage('Name cannot consist only of spaces or dots.', true);
+        const input = document.getElementById('projectNameInput');
+        input.classList.add('input-error');
+        input.focus();
+        return;
+    }
+    // ────────────────────────────────────────────────────────────────
+
     saveProject(name);
 });
 
@@ -1146,7 +1231,17 @@ setEpochInputToCurrent();
 // Project Manager Tab (Project Storage Manager)
 (() => {
     let pmProjects = [];
+    let pmSortState = { key: "modified", direction: "desc" };
     const PROJECT_MANAGER_LIMIT_MB = 5 * 1024;
+
+    function escapeHtml(value) {
+        return String(value ?? "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+    }
 
     function formatSizeFromMb(sizeMb) {
         if (!sizeMb || sizeMb <= 0) {
@@ -1229,93 +1324,112 @@ setEpochInputToCurrent();
     }
 
     function importConfigFile(file, overwrite) {
-        if (!file) return;
+    if (!file) return;
 
-        if (typeof showSaveOverlay === "function") {
-            showSaveOverlay("Importing config...");
+    // Helper: show import-specific inline error below the Import button
+    function showImportError(msg) {
+        let el = document.getElementById('pmImportError');
+        if (!el) {
+            el = document.createElement('div');
+            el.id = 'pmImportError';
+            el.style.cssText = [
+                'margin-top:6px',
+                'padding:8px 12px',
+                'border-radius:6px',
+                'font-size:13px',
+                'line-height:1.4',
+                'background:var(--error-bg, #2d1a1a)',
+                'color:var(--error-color, #ff6b6b)',
+                'border:1px solid var(--error-border, #7a2a2a)',
+                'display:none',
+            ].join(';');
+            const btn = document.querySelector('.pm-import-btn');
+            if (btn && btn.parentNode) btn.parentNode.insertBefore(el, btn.nextSibling);
         }
+        el.textContent = msg;
+        el.style.display = 'block';
+        // Auto-hide after 8 seconds
+        clearTimeout(el._hideTimer);
+        el._hideTimer = setTimeout(() => { el.style.display = 'none'; }, 8000);
+    }
 
-        const formData = new FormData();
-        formData.append("config_file", file);
+    function clearImportError() {
+        const el = document.getElementById('pmImportError');
+        if (el) el.style.display = 'none';
+    }
 
-        const qs = overwrite ? "?overwrite=1" : "";
+    clearImportError();
 
-        fetch("/import_project" + qs, {
-            method: "POST",
-            body: formData,
+    const formData = new FormData();
+    formData.append("config_file", file);
+
+    const qs = overwrite ? "?overwrite=1" : "";
+
+    fetch("/import_project" + qs, {
+        method: "POST",
+        body: formData,
+    })
+        .then((resp) =>
+            resp
+                .json()
+                .catch(() => ({}))
+                .then((data) => ({ status: resp.status, data })),
+        )
+        .then(async ({ status, data }) => {
+            if (status === 413) {
+                showImportError("Config file too large (max 200 KB).");
+                return;
+            }
+
+            if (status === 409 && data && data.error === "duplicate") {
+                if (typeof showConfirm === "function") {
+                    const projName = data.name || file.name;
+                    const confirmed = await showConfirm(
+                        "Import Config",
+                        `A project named "${projName}" already exists. Overwrite with imported config?`,
+                        "Overwrite",
+                        "Cancel",
+                        true,
+                    );
+                    if (confirmed) {
+                        importConfigFile(file, true);
+                    }
+                }
+                return;
+            }
+
+            if (status === 400) {
+                const base = data && data.error ? data.error : "Invalid config";
+                const details = data && Array.isArray(data.messages) && data.messages.length > 0
+                    ? `: ${data.messages[0]}`
+                    : "";
+                showImportError(base + details);
+                return;
+            }
+
+            if (!data || !data.success) {
+                const msg = (data && data.error) || "Import failed";
+                showImportError(msg);
+                return;
+            }
+
+            clearImportError();
+
+            if (typeof refreshProjectList === "function") {
+                refreshProjectList();
+            }
+            if (typeof window.refreshProjectManagerPanel === "function") {
+                window.refreshProjectManagerPanel();
+            }
+
+            if (typeof showProjectMessage === "function") {
+                showProjectMessage("Project imported. Run simulation to generate results.");
+            }
         })
-            .then((resp) =>
-                resp
-                    .json()
-                    .catch(() => ({}))
-                    .then((data) => ({ status: resp.status, data })),
-            )
-            .then(async ({ status, data }) => {
-                if (status === 413) {
-                    if (typeof showProjectMessage === "function") {
-                        showProjectMessage("Config file too large (max 200 KB)", true);
-                    }
-                    return;
-                }
-
-                if (status === 409 && data && data.error === "duplicate") {
-                    if (typeof showConfirm === "function") {
-                        const projName = data.name || file.name;
-                        const confirmed = await showConfirm(
-                            "Import Config",
-                            `A project named "${projName}" already exists. Overwrite with imported config?`,
-                            "Overwrite",
-                            "Cancel",
-                            true,
-                        );
-                        if (confirmed) {
-                            importConfigFile(file, true);
-                        }
-                    }
-                    return;
-                }
-
-                if (status === 400) {
-                    const base = data && data.error ? data.error : "Invalid config";
-                    const details = data && Array.isArray(data.messages) && data.messages.length > 0
-                        ? `: ${data.messages[0]}`
-                        : "";
-                    if (typeof showProjectMessage === "function") {
-                        showProjectMessage(base + details, true);
-                    }
-                    return;
-                }
-
-                if (!data || !data.success) {
-                    if (typeof showProjectMessage === "function") {
-                        const msg = (data && data.error) || "Import failed";
-                        showProjectMessage(msg, true);
-                    }
-                    return;
-                }
-
-                if (typeof refreshProjectList === "function") {
-                    refreshProjectList();
-                }
-                if (typeof window.refreshProjectManagerPanel === "function") {
-                    window.refreshProjectManagerPanel();
-                }
-
-                if (typeof showProjectMessage === "function") {
-                    showProjectMessage("Project imported. Run simulation to generate results.");
-                }
-            })
-            .catch((err) => {
-                console.error("[ProjectManagerPanel] Import failed:", err);
-                if (typeof showProjectMessage === "function") {
-                    showProjectMessage("Import failed: " + err.message, true);
-                }
-            })
-            .finally(() => {
-                if (typeof hideSaveOverlay === "function") {
-                    hideSaveOverlay();
-                }
-            });
+        .catch((err) => {
+            console.error("[ProjectManagerPanel] Import failed:", err);
+            showImportError("Import failed: " + err.message);
+        });
     }
 
     function getRows() {
@@ -1371,6 +1485,8 @@ setEpochInputToCurrent();
         if (!tbody) return;
 
         tbody.innerHTML = "";
+        sortProjects();
+        updateSortHeaders();
 
         if (!pmProjects || pmProjects.length === 0) {
             const emptyRow = document.createElement("tr");
@@ -1402,22 +1518,38 @@ setEpochInputToCurrent();
 
             const downloadsHtml = downloadable.length
                 ? downloadable
-                    .map((item) => {
+                    .map((item, fileIndex) => {
                         const fname = item && typeof item.filename === "string" ? item.filename : "";
                         if (!fname) return "";
-                        const safeLabel = fname;
-                        return `<div class="pm-dropdown-item" data-download-filename="${encodeURIComponent(fname)}">${safeLabel}</div>`;
+                        const encodedName = encodeURIComponent(fname);
+                        const safeLabel = escapeHtml(fname);
+                        const checkboxId = `pm-file-${index}-${fileIndex}`;
+                        return `
+                            <div class="pm-download-row" data-download-filename="${encodedName}">
+                                <input type="checkbox" id="${checkboxId}" class="pm-download-check" value="${encodedName}">
+                                <button type="button" class="pm-dropdown-item pm-download-file" data-download-filename="${encodedName}">${safeLabel}</button>
+                            </div>
+                        `;
                     })
-                    .join("")
+                    .join("") + `
+                        <div class="pm-dropdown-footer">
+                            <button type="button" class="pm-btn pm-download-zip-btn" disabled>Download ZIP</button>
+                        </div>
+                    `
                 : "<div class=\"pm-dropdown-item\" data-download-disabled=\"1\">No files</div>";
+            const displayName = escapeHtml(project.name || project.filename || "(unnamed)");
+            const constellationMode = escapeHtml(project.constellation_mode || "-");
+            const analysisMode = escapeHtml(project.analysis_mode || "-");
+            const projectFilename = escapeHtml(project.filename || "");
+            const serialNumber = Number.isInteger(project._pmOriginalIndex) ? project._pmOriginalIndex + 1 : index + 1;
 
             tr.innerHTML = `
-                <td>${index + 1}</td>
-                <td>${project.name || project.filename || "(unnamed)"}</td>
-                <td>${project.constellation_mode || "-"}</td>
-                <td>${project.analysis_mode || "-"}</td>
+                <td>${serialNumber}</td>
+                <td>${displayName}</td>
+                <td>${constellationMode}</td>
+                <td>${analysisMode}</td>
                 <td data-size="${sizeMb}">${sizeLabel}</td>
-                <td>${modifiedLabel}</td>
+                <td>${escapeHtml(modifiedLabel)}</td>
                 <td>
                     <div class="pm-table-actions">
                         <div class="pm-dropdown">
@@ -1429,7 +1561,7 @@ setEpochInputToCurrent();
                     </div>
                 </td>
                 <td>
-                    <a href="#" class="pm-load-link" title="Open" data-filename="${project.filename || ""}">Open</a>
+                    <a href="#" class="pm-load-link" title="Open" data-filename="${projectFilename}">Open</a>
                 </td>
                 <td>
                     <button type="button" class="project-delete-btn" title="Delete project">
@@ -1459,7 +1591,10 @@ setEpochInputToCurrent();
                 if (!data || !Array.isArray(data.projects)) {
                     pmProjects = [];
                 } else {
-                    pmProjects = data.projects;
+                    pmProjects = data.projects.map((project, index) => ({
+                        ...project,
+                        _pmOriginalIndex: index,
+                    }));
                 }
                 renderProjects();
             })
@@ -1628,27 +1763,68 @@ setEpochInputToCurrent();
     }
 
     function wireSort() {
-        const select = document.getElementById("pmSortSelect");
-        if (!select) return;
-
-        select.addEventListener("change", () => {
-            const order = select.value;
-            if (!order) return;
-
-            const tbody = document.querySelector("#pmProjectTable tbody");
-            if (!tbody) return;
-
-            const rows = getRows();
-            rows.sort((a, b) => {
-                const aCell = a.querySelector("[data-size]");
-                const bCell = b.querySelector("[data-size]");
-                const aVal = aCell ? Number(aCell.getAttribute("data-size") || "0") : 0;
-                const bVal = bCell ? Number(bCell.getAttribute("data-size") || "0") : 0;
-                return order === "asc" ? aVal - bVal : bVal - aVal;
+        const headers = document.querySelectorAll(".pm-sort-header[data-sort-key]");
+        headers.forEach((btn) => {
+            if (btn.dataset.pmSortBound === "1") return;
+            btn.dataset.pmSortBound = "1";
+            btn.addEventListener("click", () => {
+                const key = btn.getAttribute("data-sort-key");
+                if (!key) return;
+                const nextDirection = pmSortState.key === key && pmSortState.direction === "asc"
+                    ? "desc"
+                    : "asc";
+                pmSortState = { key, direction: nextDirection };
+                renderProjects();
             });
+        });
+    }
 
-            for (const row of rows) {
-                tbody.appendChild(row);
+    function sortProjects() {
+        if (!Array.isArray(pmProjects) || !pmSortState.key) return;
+
+        const direction = pmSortState.direction === "desc" ? -1 : 1;
+        const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+        pmProjects.sort((a, b) => {
+            let result = 0;
+
+            if (pmSortState.key === "serial") {
+                const aVal = Number.isInteger(a._pmOriginalIndex) ? a._pmOriginalIndex : 0;
+                const bVal = Number.isInteger(b._pmOriginalIndex) ? b._pmOriginalIndex : 0;
+                result = aVal - bVal;
+            } else if (pmSortState.key === "name") {
+                const aVal = a.name || a.filename || "";
+                const bVal = b.name || b.filename || "";
+                result = collator.compare(aVal, bVal);
+            } else if (pmSortState.key === "size") {
+                const aVal = typeof a.size_mb === "number" ? a.size_mb : Number(a.size_mb || 0);
+                const bVal = typeof b.size_mb === "number" ? b.size_mb : Number(b.size_mb || 0);
+                result = aVal - bVal;
+            } else if (pmSortState.key === "modified") {
+                const aVal = Date.parse(a.modified_at || "") || 0;
+                const bVal = Date.parse(b.modified_at || "") || 0;
+                result = aVal - bVal;
+            }
+
+            if (result === 0) {
+                const aIndex = Number.isInteger(a._pmOriginalIndex) ? a._pmOriginalIndex : 0;
+                const bIndex = Number.isInteger(b._pmOriginalIndex) ? b._pmOriginalIndex : 0;
+                result = aIndex - bIndex;
+            }
+
+            return result * direction;
+        });
+    }
+
+    function updateSortHeaders() {
+        document.querySelectorAll(".pm-sort-header[data-sort-key]").forEach((btn) => {
+            const key = btn.getAttribute("data-sort-key");
+            const isActive = key === pmSortState.key;
+            btn.classList.toggle("active", isActive);
+            btn.setAttribute("aria-sort", isActive ? (pmSortState.direction === "asc" ? "ascending" : "descending") : "none");
+            const indicator = btn.querySelector(".pm-sort-indicator");
+            if (indicator) {
+                indicator.textContent = isActive ? (pmSortState.direction === "asc" ? "^" : "v") : "";
             }
         });
     }
@@ -1727,7 +1903,38 @@ setEpochInputToCurrent();
             });
         }
 
-        document.querySelectorAll(".pm-dropdown-item[data-download-filename]").forEach((item) => {
+        document.querySelectorAll(".pm-dropdown-menu").forEach((menu) => {
+            if (menu.dataset.pmMenuBound === "1") return;
+            menu.dataset.pmMenuBound = "1";
+            menu.addEventListener("click", (event) => {
+                event.stopPropagation();
+            });
+        });
+
+        document.querySelectorAll(".pm-download-check").forEach((check) => {
+            if (check.dataset.pmCheckBound === "1") return;
+            check.dataset.pmCheckBound = "1";
+            check.addEventListener("change", () => {
+                updateZipButtonState(check.closest(".pm-dropdown-menu"));
+            });
+        });
+
+        document.querySelectorAll(".pm-download-zip-btn").forEach((btn) => {
+            if (btn.dataset.pmZipBound === "1") return;
+            btn.dataset.pmZipBound = "1";
+            btn.addEventListener("click", () => {
+                const row = btn.closest("tr");
+                const menu = btn.closest(".pm-dropdown-menu");
+                if (!row || !menu) return;
+                const projectName = row.dataset.projectFilename;
+                const selectedFiles = getSelectedDownloadFiles(menu);
+                if (!projectName || selectedFiles.length === 0) return;
+
+                downloadSelectedAsZip(projectName, selectedFiles, btn);
+            });
+        });
+
+        document.querySelectorAll(".pm-download-file[data-download-filename]").forEach((item) => {
             if (item.dataset.pmBound === "1") return;
             item.dataset.pmBound = "1";
 
@@ -1743,6 +1950,58 @@ setEpochInputToCurrent();
                 window.open(url, "_blank");
             });
         });
+    }
+
+    function getSelectedDownloadFiles(menu) {
+        if (!menu) return [];
+        return Array.from(menu.querySelectorAll(".pm-download-check:checked"))
+            .map((check) => decodeURIComponent(check.value || ""))
+            .filter(Boolean);
+    }
+
+    function updateZipButtonState(menu) {
+        if (!menu) return;
+        const btn = menu.querySelector(".pm-download-zip-btn");
+        if (!btn) return;
+        const selectedCount = getSelectedDownloadFiles(menu).length;
+        btn.disabled = selectedCount === 0;
+        btn.textContent = selectedCount > 1 ? `Download ${selectedCount} as ZIP` : "Download ZIP";
+    }
+
+    function downloadSelectedAsZip(projectName, filenames, button) {
+        const previousText = button.textContent;
+        button.disabled = true;
+        button.textContent = "Preparing...";
+
+        fetch(`/user_files/${encodeURIComponent(projectName)}/download_zip`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ filenames }),
+        })
+            .then((resp) => {
+                if (!resp.ok) {
+                    throw new Error("Zip download failed");
+                }
+                return resp.blob();
+            })
+            .then((blob) => {
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement("a");
+                link.href = url;
+                link.download = `${projectName || "project"}_files.zip`;
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+                URL.revokeObjectURL(url);
+            })
+            .catch((err) => {
+                console.error("[ProjectManagerPanel] Zip download failed:", err);
+                window.alert("Unable to download selected files as ZIP.");
+            })
+            .finally(() => {
+                button.textContent = previousText;
+                updateZipButtonState(button.closest(".pm-dropdown-menu"));
+            });
     }
 
     if (document.readyState === "loading") {
@@ -2101,6 +2360,10 @@ function loadFootprintReplay(projectName) {
         alert('Failed to load footprint replay: ' + err.message);
     });
 }
+const input = document.getElementById('projectNameInput');
 
+input.addEventListener('input', () => {
+    input.classList.remove('input-error');
+});
 // Expose footprint replay functions
 window.loadFootprintReplay = loadFootprintReplay;
