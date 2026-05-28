@@ -100,6 +100,7 @@ def write_coverage_grid_csv(
                 sat_lon = pt.get("sat_lon", 0.0)
                 sat_alt = pt.get("sat_alt", 0.0)
 
+                rx_dbm = pt.get("rx", pt.get("rx_dbm", 0))
                 row = [
                     time_iso,
                     sat_id,
@@ -122,7 +123,7 @@ def write_coverage_grid_csv(
                     f"{pt.get('atm_scint_db', 0):.2f}",
                     f"{pt.get('additional_losses_db', 0):.2f}",
                     f"{pt.get('polarization_loss_db', 0):.2f}",
-                    f"{pt.get('rx', 0):.2f}",
+                    f"{rx_dbm:.2f}",
                 ]
                 if include_doppler:
                     row.append(f"{pt.get('doppler_hz', 0):.2f}")
@@ -263,6 +264,7 @@ def write_multibeam_cinr_csv(
         sat_alt = sat_info.get("alt_km", 0.0)
 
         for pt in grid:
+            rx_dbm = pt.get("rx", pt.get("rx_dbm", 0))
             writer.writerow(
                 [
                     timestamp_iso,
@@ -284,7 +286,7 @@ def write_multibeam_cinr_csv(
                     f"{pt.get('i_dbm', 0):.2f}",
                     f"{pt.get('n_dbm', 0):.2f}",
                     f"{pt.get('cinr_db', 0):.2f}",
-                    f"{pt.get('rx', 0):.2f}",
+                    f"{rx_dbm:.2f}",
                 ]
             )
 
