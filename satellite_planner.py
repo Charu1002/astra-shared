@@ -4057,7 +4057,12 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                 except Exception as e:
                     print(f"Warning: Failed to generate access report CSVs: {e}")
 
-        # Compute total project size (in MB) based on all files in the folder
+        # Finalize config first, then recompute size so config.json itself is included.
+        update_progress("Writing configuration...")
+        _atomic_write_config("READY")
+
+        # Compute total project size (in MB) based on all files in the folder,
+        # including the final config.json written just above.
         try:
             total_bytes = 0
             for path in project_dir.rglob("*"):
@@ -4071,8 +4076,7 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
             print(f"Warning: Failed to compute project size for {project_dir}: {e}")
             data["size_mb"] = 0.0
 
-        # Finalize config with computed size and mark project as READY
-        update_progress("Writing configuration...")
+        # Persist the updated size value back into config.json for /list_projects.
         _atomic_write_config("READY")
 
         # Set active project name
