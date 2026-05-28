@@ -1622,12 +1622,13 @@ def view():
 
     # Parse parameters
     const_mode = params.get("const_mode", "synthetic")
+    geo_source = params.get("geo_source", "manual")
     params.get("analysis_mode", "point")
     prepare_mode = params.get("prepare") == "1"
     ready_mode = params.get("ready") == "1"
 
-    # For live satellite mode, redirect to loading page unless in prepare/ready mode
-    if const_mode == "live" and not prepare_mode and not ready_mode:
+    # Use the loading/progress flow for live mode and GEO manual entry.
+    if (const_mode == "live" or (const_mode == "geo" and geo_source == "manual")) and not prepare_mode and not ready_mode:
         query_params = {k: v for k, v in params.items() if k not in ["prepare", "ready"]}
         query_string = "&".join(f"{k}={v}" for k, v in query_params.items())
         return redirect(f"/view_loading?{query_string}")
@@ -1674,6 +1675,7 @@ def view():
 
     # Check if we can use cached data (skip computation in ready mode)
     use_cached_data = ready_mode and PROGRESS.prepared_view_data is not None
+    sat_data = None
 
     # Build constellation based on mode
     if const_mode == "live":
@@ -1955,6 +1957,12 @@ def view():
 
             if prepare_mode:
                 PROGRESS.add_message(f"Mode: GEO manual ({len(geo_satellites)} satellites)")
+                PROGRESS.complete = True
+                if not geo_satellites:
+                    PROGRESS.error = 'No satellites defined. Click "+ Add Satellite" to add one.'
+                    PROGRESS.complete = True
+                    PROGRESS.add_message(PROGRESS.error)
+                    return jsonify({"ready": False, "error": PROGRESS.error})
 
         # Build constellation for manual/preset sources
         if geo_satellites:

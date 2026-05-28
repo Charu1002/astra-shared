@@ -154,25 +154,49 @@ body {
 }
 
 /* Project Management - Top Right Widget */
-.project-widget {
+.top-right-controls {
     position: fixed;
     top: 12px;
     right: 20px;
+    left: auto;
     z-index: 1000;
+    display: inline-flex;
+    align-items: flex-start;
+    justify-content: flex-end;
+    flex-wrap: nowrap;
+    gap: 10px;
+    width: max-content;
+    max-width: calc(100vw - 40px);
+}
+.project-widget {
+    position: relative;
     display: flex;
     flex-direction: column;
     align-items: flex-end;
+    flex: 0 0 auto;
+    gap: 6px;
     font-family: 'Segoe UI', sans-serif;
 }
 .project-status-row {
     display: flex;
     align-items: center;
     gap: 8px;
+    min-height: 48px;
+    padding: 8px 12px;
     background: var(--color-bg-elevated, #070f1f);
-    padding: 6px 10px;
-    border-radius: 6px;
+    border-radius: 14px;
     border: 1px solid var(--color-border-subtle, #101827);
     backdrop-filter: blur(8px);
+    box-shadow: 0 8px 20px rgba(0,0,0,0.18);
+}
+.form-theme-switcher {
+    position: relative;
+    flex: 0 0 auto;
+    align-self: flex-start;
+}
+
+.form-theme-switcher .theme-switcher-trigger {
+    height: 48px;
 }
 .project-label {
     font-size: 10px;
@@ -230,7 +254,7 @@ body {
     position: absolute;
     top: 100%;
     right: 0;
-    margin-top: 4px;
+    margin-top: 8px;
     background: rgba(10, 15, 26, 0.95);
     border: 1px solid rgba(255,255,255,0.1);
     border-radius: 6px;
@@ -454,7 +478,7 @@ body {
     position: relative;
     top: 100%;
     right: 0;
-    margin-top: 4px;
+    margin-top: 8px;
     background: var(--color-bg-elevated, #070f1f);
     border: 1px solid var(--color-border-subtle, #101827);
     border-radius: 6px;
@@ -666,6 +690,7 @@ body {
 
 /* Number input spinners - hide for cleaner dark theme */
 .field input[type="number"] {
+    appearance: textfield;
     -moz-appearance: textfield;
 }
 .field input[type="number"]::-webkit-inner-spin-button,
@@ -1205,37 +1230,41 @@ a:hover {
 }
 #clutter-values-section details {
     display: inline-block;
-    background: rgba(255,255,255,0.02);
-    border: 1px solid rgba(255,255,255,0.08);
+    background: var(--clutter-panel-bg, color-mix(in srgb, var(--color-bg-elevated, #070f1f) 92%, var(--color-bg, #050816) 8%));
+    border: 1px solid var(--clutter-panel-border, var(--color-border-subtle, #101827));
     border-radius: 6px;
+    box-shadow: var(--clutter-panel-shadow, 0 8px 18px rgba(15, 23, 42, 0.08));
 }
 #clutter-values-section summary {
     padding: 8px 12px;
     cursor: pointer;
     font-size: 12px;
     font-weight: 600;
-    color: #8a94a8;
+    color: var(--clutter-summary-text, var(--color-text-muted, #8b9ab4));
     display: flex;
     align-items: center;
     gap: 8px;
     user-select: none;
+    transition: color 0.15s ease, background-color 0.15s ease;
 }
 #clutter-values-section summary:hover {
-    color: #c0c8d8;
+    color: var(--clutter-summary-hover-text, var(--color-text, #e5f0ff));
+    background: var(--clutter-summary-hover-bg, transparent);
 }
 .clutter-reset-btn {
     margin-left: 24px;
-    background: rgba(255,255,255,0.06);
-    border: 1px solid rgba(255,255,255,0.1);
-    color: #8a94a8;
+    background: var(--clutter-reset-bg, var(--color-accent-soft, rgba(38, 198, 218, 0.14)));
+    border: 1px solid var(--clutter-reset-border, color-mix(in srgb, var(--color-accent, #26c6da) 28%, var(--color-border-subtle, #101827)));
+    color: var(--clutter-reset-text, var(--color-text-muted, #8b9ab4));
     font-size: 10px;
     padding: 2px 8px;
     border-radius: 3px;
     cursor: pointer;
+    transition: all 0.15s ease;
 }
 .clutter-reset-btn:hover {
-    background: rgba(255,255,255,0.12);
-    color: #c0c8d8;
+    background: var(--clutter-reset-hover-bg, color-mix(in srgb, var(--color-accent-soft, rgba(38, 198, 218, 0.14)) 70%, var(--color-bg-elevated, #070f1f) 30%));
+    color: var(--clutter-reset-hover-text, var(--color-text, #e5f0ff));
 }
 .clutter-table {
     width: auto;
@@ -1247,40 +1276,46 @@ a:hover {
 .clutter-table th {
     text-align: left;
     padding: 6px 12px;
-    color: #5a6478;
+    color: var(--clutter-header-text, var(--color-text-muted, #8b9ab4));
     font-weight: 600;
     font-size: 10px;
     text-transform: uppercase;
     letter-spacing: 0.5px;
-    border-bottom: 1px solid rgba(255,255,255,0.06);
+    border-bottom: 1px solid var(--clutter-panel-border, var(--color-border-subtle, #101827));
 }
 .clutter-table td {
     padding: 4px 12px;
-    border-bottom: 1px solid rgba(255,255,255,0.03);
+    border-bottom: 1px solid var(--clutter-row-border, color-mix(in srgb, var(--color-border-subtle, #101827) 70%, transparent));
 }
 .clutter-table td:first-child {
-    color: #b0b8c8;
+    color: var(--clutter-label-text, var(--color-text, #e5f0ff));
 }
 .clutter-table tfoot td {
-    border-top: 1px solid rgba(255,255,255,0.08);
+    border-top: 1px solid var(--clutter-panel-border, var(--color-border-subtle, #101827));
     font-weight: 600;
-    color: #8a94a8;
+    color: var(--clutter-footer-text, var(--color-text-muted, #8b9ab4));
 }
 .clutter-table input[type="number"] {
     width: 70px;
-    background: rgba(255,255,255,0.06);
-    border: 1px solid rgba(255,255,255,0.1);
-    color: #e8f0ff;
+    background: var(--clutter-input-bg, color-mix(in srgb, var(--color-bg, #050816) 30%, var(--color-bg-elevated, #070f1f) 70%));
+    border: 1px solid var(--clutter-input-border, var(--color-border-subtle, #101827));
+    color: var(--clutter-input-text, var(--color-text, #e5f0ff));
     padding: 3px 6px;
     border-radius: 3px;
     font-size: 12px;
     text-align: right;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+}
+.clutter-table input[type="number"]:hover {
+    border-color: var(--clutter-input-hover-border, var(--color-border-strong, #1f2937));
 }
 .clutter-table input[type="number"]:focus {
-    border-color: #26c6da;
+    border-color: var(--color-accent, #26c6da);
+    box-shadow: 0 0 0 3px var(--color-accent-soft, rgba(38, 198, 218, 0.14));
     outline: none;
 }
 .clutter-table input[type="number"] {
+    appearance: textfield;
     -moz-appearance: textfield;
 }
 .clutter-table input[type="number"]::-webkit-inner-spin-button,

@@ -602,6 +602,9 @@ function handleSaveSuccess(result, projectName) {
     updateProjectDisplay();
     showProjectMessage('Saved');
     refreshProjectList();
+    if (typeof window.refreshProjectManagerPanel === 'function') {
+        window.refreshProjectManagerPanel();
+    }
     document.getElementById('saveInputWrapper').classList.remove('show');
 
     // Clean up
