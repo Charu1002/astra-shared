@@ -13,7 +13,6 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,7 +21,6 @@ from flask import Response
 
 from csv_writers import write_all_footprints_csv as _write_all_footprints_csv_impl
 from csv_writers import write_footprint_csv as _write_footprint_csv_impl
-
 
 # -- repo root (same as BASE_DIR in both servers) --
 REPO_ROOT = Path(__file__).resolve().parent
@@ -55,7 +53,7 @@ def sanitize_project_name(name: str) -> str:
 # Fields the browser needs for rendering + click info panel
 _BROWSER_GRID_FIELDS = {
     # Rendering (HeatmapGenerator)
-    "lat", "lon", "rx", "rssi",
+    "lat", "lon", "rx", "rssi", "rx_dbm",
     # Click info panel (standard)
     "sat_id", "elevation_deg", "distance_km", "pattern_db",
     "clutter", "atm_total_db", "additional_losses_db", "polarization_loss_db",
