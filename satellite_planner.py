@@ -615,7 +615,7 @@ def user_files_zip(project_name: str):
 
 
 # Country boundaries directory
-BOUNDARIES_DIR = REPO_ROOT / "data/boundaries"
+BOUNDARIES_DIR = REPO_ROOT.parent / "astra-data" / "data" / "boundaries"
 BOUNDARIES_DIR.mkdir(parents=True, exist_ok=True)
 
 # Country presets for coverage analysis
