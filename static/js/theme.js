@@ -40,9 +40,88 @@
         var value = btn.getAttribute('data-theme');
         var isActive = value === theme;
         btn.classList.toggle('active', isActive);
-        btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+        if (btn.hasAttribute('aria-pressed')) {
+          btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+        }
+        if (btn.hasAttribute('aria-checked')) {
+          btn.setAttribute('aria-checked', isActive ? 'true' : 'false');
+        }
       });
     }
+
+    updateThemeSwitcherDisplay(theme);
+  }
+
+  function updateThemeSwitcherDisplay(theme) {
+    var trigger = document.getElementById('themeSwitcherButton');
+    var label = document.getElementById('themeSwitcherLabel');
+    var icon = document.getElementById('themeSwitcherIcon');
+    var activeButton = document.querySelector('.theme-switcher-option[data-theme="' + theme + '"]');
+
+    if (!trigger || !label || !icon || !activeButton) {
+      return;
+    }
+
+    var optionLabel = activeButton.querySelector('.theme-option-label');
+    var optionIcon = activeButton.querySelector('.theme-icon');
+    var labelText = optionLabel ? optionLabel.textContent.trim() : theme;
+
+    label.textContent = labelText;
+    trigger.setAttribute('data-theme', theme);
+    trigger.setAttribute('aria-label', 'Theme: ' + labelText);
+
+    if (optionIcon) {
+      icon.innerHTML = optionIcon.innerHTML;
+    }
+  }
+
+  function setThemeMenuOpen(isOpen) {
+    var trigger = document.getElementById('themeSwitcherButton');
+    var menu = document.getElementById('themeSwitcherMenu');
+
+    if (!trigger || !menu) {
+      return;
+    }
+
+    trigger.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    menu.hidden = !isOpen;
+    menu.classList.toggle('open', isOpen);
+  }
+
+  function closeThemeMenu(focusTrigger) {
+    var trigger = document.getElementById('themeSwitcherButton');
+    setThemeMenuOpen(false);
+
+    if (focusTrigger && trigger) {
+      trigger.focus();
+    }
+  }
+
+  function focusThemeOption(delta) {
+    var menu = document.getElementById('themeSwitcherMenu');
+    if (!menu || menu.hidden) {
+      return;
+    }
+
+    var options = Array.prototype.slice.call(menu.querySelectorAll('.theme-switcher-option'));
+    if (!options.length) {
+      return;
+    }
+
+    var currentIndex = options.indexOf(document.activeElement);
+    var nextIndex = currentIndex + delta;
+
+    if (currentIndex === -1) {
+      nextIndex = delta > 0 ? 0 : options.length - 1;
+    }
+
+    if (nextIndex < 0) {
+      nextIndex = options.length - 1;
+    } else if (nextIndex >= options.length) {
+      nextIndex = 0;
+    }
+
+    options[nextIndex].focus();
   }
 
   function getInitialTheme() {
@@ -138,7 +217,52 @@
         btn.addEventListener('click', function () {
           var value = btn.getAttribute('data-theme');
           setThemePreference(value);
+          closeThemeMenu(true);
         });
+      });
+    }
+
+    var switcher = document.querySelector('.theme-switcher');
+    var trigger = document.getElementById('themeSwitcherButton');
+    var menu = document.getElementById('themeSwitcherMenu');
+
+    if (switcher && trigger && menu) {
+      trigger.addEventListener('click', function () {
+        var isOpen = trigger.getAttribute('aria-expanded') === 'true';
+        setThemeMenuOpen(!isOpen);
+
+        if (!isOpen) {
+          var activeButton = menu.querySelector('.theme-switcher-option.active') || menu.querySelector('.theme-switcher-option');
+          if (activeButton) {
+            activeButton.focus();
+          }
+        }
+      });
+
+      menu.addEventListener('keydown', function (event) {
+        if (event.key === 'ArrowDown') {
+          event.preventDefault();
+          focusThemeOption(1);
+        } else if (event.key === 'ArrowUp') {
+          event.preventDefault();
+          focusThemeOption(-1);
+        } else if (event.key === 'Escape') {
+          event.preventDefault();
+          closeThemeMenu(true);
+        }
+      });
+
+      document.addEventListener('click', function (event) {
+        if (!switcher.contains(event.target)) {
+          setThemeMenuOpen(false);
+        }
+      });
+
+      document.addEventListener('keydown', function (event) {
+        if (event.key === 'Escape' && trigger.getAttribute('aria-expanded') === 'true') {
+          event.preventDefault();
+          closeThemeMenu(true);
+        }
       });
     }
 
