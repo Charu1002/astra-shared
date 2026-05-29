@@ -954,6 +954,27 @@ def api_pull():
         release_lock()
 
 
+@APP.route("/manage/api/lock-status", methods=["GET"])
+@admin_required
+def api_lock_status():
+    if LOCK_FILE.exists():
+        age_s = int(time.time() - LOCK_FILE.stat().st_mtime)
+        return jsonify({"locked": True, "age_seconds": age_s})
+    return jsonify({"locked": False})
+
+
+@APP.route("/manage/api/clear-lock", methods=["POST"])
+@admin_required
+def api_clear_lock():
+    if not LOCK_FILE.exists():
+        return jsonify({"cleared": False, "message": "No lock file present"})
+    age_s = int(time.time() - LOCK_FILE.stat().st_mtime)
+    LOCK_FILE.unlink(missing_ok=True)
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
+    log.warning("deploy.lock manually cleared by %s from %s (was %ds old)", session["user"].get("username", "?"), ip, age_s)
+    return jsonify({"cleared": True, "message": f"Lock cleared (was {age_s}s old)"})
+
+
 @APP.route("/manage/api/rollback", methods=["POST"])
 @admin_required
 def api_rollback():
