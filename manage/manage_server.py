@@ -63,7 +63,7 @@ def _load_config() -> dict:
             "Required keys: git_branch, service_name, repo_path, health_url\n"
         )
     try:
-        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        cfg = json.loads(config_path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as exc:
         sys.exit(f"\nERROR: manage_config.json is malformed: {exc}\n")
 
