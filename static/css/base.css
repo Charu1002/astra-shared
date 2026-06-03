@@ -244,7 +244,7 @@ body > #cesiumContainer {
 
 .theme-switcher-selected-label {
 	font-size: 0.98rem;
-	font-weight: 600;
+	font-weight: 400;
 	letter-spacing: 0.01em;
 	white-space: nowrap;
 }

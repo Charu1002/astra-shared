@@ -3957,13 +3957,15 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
         else:
             data["has_replay"] = False
 
-        # Save footprint replay if available
+        # Save footprint replay only for footprint analysis mode.
+        analysis_mode = data.get("analysis", {}).get("mode", "point")
+        footprint_replay_path = project_dir / "footprint_replay.json"
+
         # Snapshot with list() for thread safety; fall back to PRECOMPUTED_*
         footprints_src = list(LIVE_FOOTPRINT_TIMESTEPS or PRECOMPUTED_FOOTPRINTS)
-        if footprints_src:
+        if analysis_mode == "footprint" and footprints_src:
             num_fp_timesteps = len(footprints_src)
             update_progress(f"Writing footprint replay data ({num_fp_timesteps} timesteps)...")
-            footprint_replay_path = project_dir / "footprint_replay.json"
             footprint_replay_data = {
                 "version": "1.0",
                 "timesteps": footprints_src,
@@ -3982,6 +3984,11 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                 print(f"Warning: Failed to save footprint replay file: {e}")
                 data["has_footprint_replay"] = False
         else:
+            if footprint_replay_path.exists():
+                try:
+                    footprint_replay_path.unlink()
+                except OSError as e:
+                    print(f"Warning: Failed to remove stale footprint replay file: {e}")
             data["has_footprint_replay"] = False
 
         # Copy CSVs from the user's Current folder into the saved project folder.
@@ -4126,8 +4133,16 @@ def save_run_config():
     data["auto_saved"] = True
     data["saved_at"] = _dt.datetime.now(_dt.timezone.utc).isoformat()
 
-    config_path = BASE_DIR / "config.json"
+    # Write config.json inside Project/UserID/Current folder
     try:
+        try:
+            user_id = get_user_id()
+            current_dir = get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id)
+        except Exception:
+            # Fallback to global Current if user not authenticated
+            current_dir = PROJECTS_DIR / CURRENT_PROJECT_FOLDER
+        config_path = current_dir / "config.json"
+        current_dir.mkdir(parents=True, exist_ok=True)
         with open(config_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
         return jsonify({"success": True})
