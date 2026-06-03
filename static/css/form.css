@@ -196,7 +196,7 @@ body {
 }
 
 .form-theme-switcher .theme-switcher-trigger {
-    height: 48px;
+    height: 58px;
 }
 .project-label {
     font-size: 10px;
@@ -232,8 +232,11 @@ body {
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-direction: column;
+    gap: 2px;
     transition: background 0.15s ease;
     position: relative;
+    min-width: 48px;
 }
 .project-icon-btn:hover {
     background: rgba(255,255,255,0.1);
@@ -244,8 +247,17 @@ body {
     fill: #7a8599;
     transition: fill 0.15s ease;
 }
+.project-icon-label {
+    font-size: 10px;
+    line-height: 1;
+    color: var(--color-text, #e5f0ff);
+    font-weight: 400;
+}
 .project-icon-btn:hover svg {
     fill: #26c6da;
+}
+.project-icon-btn:hover .project-icon-label {
+    color: var(--color-text, #e5f0ff);
 }
 .project-icon-btn.save-btn:hover svg {
     fill: #4caf50;
