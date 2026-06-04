@@ -14,6 +14,7 @@ modules but different parameter-parsing paths.  These tests:
 All tests use synthetic constellations with a fixed epoch, clutter and
 atmospheric loss disabled, and small grids for speed.
 """
+
 import json
 import sys
 import time
@@ -196,9 +197,7 @@ def fill_footprint_form(page: Page, base_url: str) -> None:
     _fill_rf_tab(page)
 
 
-def submit_and_wait_for_csv(
-    page: Page, csv_path: Path, min_rows: int = 1, is_point: bool = False
-) -> Page:
+def submit_and_wait_for_csv(page: Page, csv_path: Path, min_rows: int = 1, is_point: bool = False) -> Page:
     """Click Run Simulation, wait for popup, wait for viewer, wait for CSV.
 
     For coverage/footprint modes the popup goes through a loading page that
@@ -243,9 +242,7 @@ def submit_and_wait_for_csv(
             waited += poll_interval
 
         if waited >= max_wait:
-            raise AssertionError(
-                f"Timeout waiting for viewer ready. Final URL: {result_page.url}"
-            )
+            raise AssertionError(f"Timeout waiting for viewer ready. Final URL: {result_page.url}")
 
     # Wait for CSV to be fully written
     assert wait_for_csv_data(csv_path, min_rows=min_rows, timeout=180), (
@@ -308,9 +305,7 @@ class TestCLIvsGUI:
         assert cli_csv.exists(), f"CLI did not produce CSV at {cli_csv}"
 
         # 4. Compare
-        match, msg = compare_csvs(
-            cli_csv, gui_csv, COVERAGE_TOLERANCES, COVERAGE_STRING_COLUMNS
-        )
+        match, msg = compare_csvs(cli_csv, gui_csv, COVERAGE_TOLERANCES, COVERAGE_STRING_COLUMNS)
         assert match, f"Coverage CLI vs GUI mismatch: {msg}"
         print(f"Coverage PASSED: {msg}")
 
@@ -327,9 +322,7 @@ class TestCLIvsGUI:
 
         # 1. Run GUI (synthetic point computes synchronously, no ready=1)
         fill_point_form(page, base_url)
-        result_page = submit_and_wait_for_csv(
-            page, gui_csv, min_rows=1, is_point=True
-        )
+        result_page = submit_and_wait_for_csv(page, gui_csv, min_rows=1, is_point=True)
         result_page.close()
 
         # 2. Get config from LastRunConfig.json

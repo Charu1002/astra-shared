@@ -169,6 +169,22 @@ def validate_config(config: dict) -> list[str]:
 
     # Custom clutter loss values validation
     rf = config.get("rf", {})
+    system_noise_temp_k = rf.get("system_noise_temp_k")
+    if system_noise_temp_k is not None:
+        if not isinstance(system_noise_temp_k, (int, float)):
+            errors.append(
+                f"rf.system_noise_temp_k must be a number between 10 and 10000 K (got {type(system_noise_temp_k).__name__})"
+            )
+        elif not math.isfinite(system_noise_temp_k) or system_noise_temp_k < 10 or system_noise_temp_k > 10000:
+            errors.append(f"rf.system_noise_temp_k must be between 10 and 10000 K (got {system_noise_temp_k!r})")
+
+    bandwidth_hz = rf.get("bandwidth_hz")
+    if bandwidth_hz is not None:
+        if not isinstance(bandwidth_hz, (int, float)):
+            errors.append(f"rf.bandwidth_hz must be blank/null or a number > 0 Hz (got {type(bandwidth_hz).__name__})")
+        elif not math.isfinite(bandwidth_hz) or bandwidth_hz <= 0:
+            errors.append(f"rf.bandwidth_hz must be blank/null or > 0 Hz (got {bandwidth_hz!r})")
+
     clutter_vals = rf.get("clutter_values")
     if clutter_vals is not None:
         if not isinstance(clutter_vals, dict):

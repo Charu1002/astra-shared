@@ -4,6 +4,7 @@ E2E tests for antenna pattern visualization.
 
 Tests the /antenna_pattern popup and antenna model switching.
 """
+
 import pytest
 from playwright.sync_api import Page, expect
 
@@ -20,7 +21,9 @@ class TestAntennaPatternVisualization:
         page.click("button[data-tab='rf']")
 
         # Look for antenna pattern link/button
-        pattern_link = page.locator("a:has-text('View Pattern'), button:has-text('View Pattern'), a:has-text('pattern'), #viewPatternBtn")
+        pattern_link = page.locator(
+            "a:has-text('View Pattern'), button:has-text('View Pattern'), a:has-text('pattern'), #viewPatternBtn"
+        )
         expect(pattern_link.first).to_be_visible(timeout=5000)
 
     def test_antenna_pattern_endpoint_returns_html(self, page: Page, base_url: str):

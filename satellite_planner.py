@@ -21,26 +21,30 @@ Port: 8000
 
 from __future__ import annotations
 
+import concurrent.futures as _cf
 import csv
 import datetime as _dt
 import json
 import logging
 import math
 import os
+import secrets
 import shutil
 import subprocess
 import sys
 import threading
 import time
 import webbrowser
-import secrets
 import zipfile
+from functools import wraps
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote as url_quote
+from urllib.parse import urlparse
 
-import orjson
 import numpy as np
+import orjson
+from authlib.integrations.flask_client import OAuth
 from flask import (
     Flask,
     Response,
@@ -55,12 +59,11 @@ from flask import (
 )
 from flask_compress import Compress
 
-
 from server_common import (
-    CoverageDisplayInfo,
-    CONSTELLATION_NAMES,
-    ProgressState,
     _BROWSER_GRID_FIELDS,
+    CONSTELLATION_NAMES,
+    CoverageDisplayInfo,
+    ProgressState,
     _extract_config_snapshot,
     _extract_display_info_from_cache,
     _get_constellation_name,
@@ -73,11 +76,6 @@ from server_common import (
     fast_json_response,
     sanitize_project_name,
 )
-
-from authlib.integrations.flask_client import OAuth
-from functools import wraps
-from urllib.parse import urlparse
-
 
 # SGP4 for orbit propagation
 try:
@@ -102,6 +100,21 @@ if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
 
 from astra_shared.defaults import CLUTTER_CLASS_LABELS, CLUTTER_FALLBACK_DB, CLUTTER_LOSS_DB
+from astra_shared.geo_math import (
+    compute_elevation,
+    latlon_to_ecef,
+)
+from astra_shared.geo_math import (
+    ecef_to_geodetic as _ecef_to_geodetic,
+)
+from astra_shared.geo_math import (
+    teme_to_ecef as _teme_to_ecef,
+)
+from astra_shared.geo_math import (
+    teme_vel_to_ecef as _teme_vel_to_ecef,
+)
+
+from cli_config import normalize_config, validate_config
 from config_ui import (
     DEFAULT_COVERAGE_DURATION_H,
     DEFAULT_COVERAGE_STEP_S,
@@ -111,39 +124,33 @@ from config_ui import (
     GEO_PRESETS,
     IMPORT_CONFIG_MAX_BYTES,
     INDIA_STATES,
-    PROJECT_DOWNLOAD_BLACKLIST,
-    USA_STATES,
     MAX_GRID_POINTS,
     MAX_TIMESTEPS,
     MAX_TOTAL_ROWS,
     PORT,
+    PROJECT_DOWNLOAD_BLACKLIST,
+    USA_STATES,
     WORLDCOVER_DIR,
 )
-from cli_config import normalize_config, validate_config
 from csv_writers import write_coverage_grid_csv
-from engine_client import (
-    radio_point_analysis_bulk as _radio_point_analysis_bulk,
-    radio_antenna_pattern as _radio_antenna_pattern,
-)
-from astra_shared.geo_math import (
-    compute_elevation,
-    ecef_to_geodetic as _ecef_to_geodetic,
-    latlon_to_ecef,
-    teme_to_ecef as _teme_to_ecef,
-    teme_vel_to_ecef as _teme_vel_to_ecef,
-)
 from engine_client import constellation_build as _constellation_build_http
+from engine_client import constellation_coverage_positions as _constellation_positions_http
+from engine_client import constellation_fetch_tles as _constellation_fetch_tles_http
 from engine_client import constellation_geo_build as _constellation_geo_build_http
 from engine_client import constellation_geo_positions as _constellation_geo_positions_http
-from engine_client import constellation_fetch_tles as _constellation_fetch_tles_http
 from engine_client import constellation_live_build as _constellation_live_build_http
 from engine_client import constellation_live_positions as _constellation_live_positions_http
-from engine_client import constellation_coverage_positions as _constellation_positions_http
+from engine_client import (
+    radio_antenna_pattern as _radio_antenna_pattern,
+)
+from engine_client import (
+    radio_point_analysis_bulk as _radio_point_analysis_bulk,
+)
 from engine_client import radio_rf_log as _radio_rf_log_http
 
 # Settings module (optional - falls back to environment variables for CI)
 try:
-    from settings import get_cesium_token, get_n2yo_token
+    from settings import get_cesium_token, get_live_source_selection_enabled, get_n2yo_token
 except ImportError:
     import os
 
@@ -151,8 +158,19 @@ except ImportError:
         return os.environ.get("CESIUM_TOKEN", "")
 
     def get_n2yo_token() -> str:
-        return os.environ.get("N2YO_TOKEN", "")
+        return os.environ.get("N2YO_API_KEY", "")
 
+    def get_live_source_selection_enabled() -> bool:
+        return os.environ.get("LIVE_SOURCE_SELECTION_V2", "1").lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
+
+
+CESIUM_TOKEN = get_cesium_token()
+N2YO_KEY = get_n2yo_token()
 
 from astra_shared.worldcover import (
     clear_active_bbox,
@@ -164,12 +182,19 @@ from astra_shared.worldcover import (
     set_active_bbox,
 )
 
-
+from engine_client import (
+    CONSTELLATION_ENGINE_URL,
+    USE_ENGINE_HTTP,
+    is_constellation_available,
+)
 from engine_client import (
     radio_coverage as _radio_coverage_http,
+)
+from engine_client import (
     radio_footprint as _radio_footprint_http,
+)
+from engine_client import (
     radio_multibeam_cinr as _radio_multibeam_cinr_http,
-    USE_ENGINE_HTTP,
 )
 
 # =============================================================================
@@ -351,7 +376,6 @@ def callback():
     token = oauth.keycloak.authorize_access_token()
 
     # Fetch user info from Keycloak (simplest; avoids parse_id_token nonce issues)
-    userinfo_url = f"{ISSUER}/protocol/openid-connect/userinfo"
     userinfo = oauth.keycloak.get(f"{ISSUER}/protocol/openid-connect/userinfo").json()
 
     # Derive a display username with fallback for null/empty values
@@ -726,7 +750,7 @@ def build_live_coverage_constellation(
     Returns:
         List of satellite dicts with Satrec objects
     """
-    global CONSTELLATION_EPOCH, CONSTELLATION_SATS, SAVED_PROJECT_TLES, SESSION_TLES
+    global CONSTELLATION_EPOCH, CONSTELLATION_SATS, CONSTELLATION_PARAMS, SAVED_PROJECT_TLES, SESSION_TLES
 
     if not HAS_SGP4:
         PROGRESS.add_message("SGP4 module not available")
@@ -745,7 +769,15 @@ def build_live_coverage_constellation(
         PROGRESS.add_message(f"Fetching TLEs from constellation engine (category {category_id}, max {max_sats})...")
         tles = _constellation_fetch_tles_http(category_id, max_sats, tle_source)
         if tles is None:
-            PROGRESS.add_message("ERROR: Constellation engine unavailable (USE_ENGINE_HTTP=1 required)")
+            if not is_constellation_available():
+                PROGRESS.add_message(
+                    f"ERROR: Constellation engine not reachable at {CONSTELLATION_ENGINE_URL}. Ensure it is running."
+                )
+            else:
+                PROGRESS.add_message(
+                    f"ERROR: TLE fetch failed for category {category_id} via {tle_source}. "
+                    "CelesTrak/provider may be temporarily unavailable"
+                )
             return []
 
     if not tles:
@@ -757,6 +789,7 @@ def build_live_coverage_constellation(
         SESSION_TLES = {
             "captured_at": _dt.datetime.now(_dt.timezone.utc).isoformat().replace("+00:00", "Z"),
             "source": tle_source,
+            "category_id": category_id,
             "satellites": tles[:max_sats],  # Store only the TLEs we're using
         }
         PROGRESS.add_message(f"Stored {len(SESSION_TLES['satellites'])} TLEs for project reproducibility")
@@ -797,6 +830,7 @@ def build_live_coverage_constellation(
         )
 
     CONSTELLATION_SATS = satellites
+    CONSTELLATION_PARAMS = None
     PROGRESS.add_message(f"Built {len(satellites)} satellite objects for coverage")
     return satellites
 
@@ -835,10 +869,33 @@ def build_geo_coverage_constellation(
         "satellites": satellites,
         "epoch_iso": epoch.isoformat(),
     }
-    CONSTELLATION_SATS = []
+
+    static_sats = []
+    for i, sat_def in enumerate(satellites):
+        try:
+            sat_lon = float(sat_def.get("lon", 0.0))
+            sat_inc = float(sat_def.get("inc", 0.0))
+        except (TypeError, ValueError):
+            continue
+        sat_name = sat_def.get("name", f"GEO-{i + 1}")
+        static_sats.append(
+            {
+                "id": sat_name,
+                "name": sat_name,
+                "lat": 0.0,
+                "lon": sat_lon,
+                "alt_km": GEO_ALTITUDE_KM,
+                "vel_x": 0.0,
+                "vel_y": 0.0,
+                "vel_z": 0.0,
+                "inc_deg": sat_inc,
+            }
+        )
+
+    CONSTELLATION_SATS = static_sats
     n = len(satellites)
-    PROGRESS.add_message(f"GEO constellation: {n} satellite(s), positions via CONST engine")
-    return []
+    PROGRESS.add_message(f"GEO constellation: {n} satellite(s), positions via CONST engine (static fallback ready)")
+    return static_sats
 
 
 def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict] | None = None) -> list[dict]:  # noqa: C901
@@ -882,6 +939,8 @@ def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict]
             )
         if result is not None:
             return result.get(ts_iso, [])
+        if p.get("mode") == "geo" and CONSTELLATION_SATS:
+            return list(CONSTELLATION_SATS)
         # Fall through to local propagation if engine unavailable
 
     sats = satellites if satellites is not None else CONSTELLATION_SATS
@@ -932,6 +991,58 @@ def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict]
     return results
 
 
+def _propagate_satellite_positions_batch(
+    sim_times: list[_dt.datetime],
+    satellites: list[dict] | None = None,
+    progress_cb: callable | None = None,
+) -> list[list[dict]]:
+    """Propagate all requested timesteps, using engine batch endpoints when available."""
+    if not sim_times:
+        return []
+
+    if satellites is None and CONSTELLATION_PARAMS is not None:
+        normalized_times = [t.replace(tzinfo=_dt.timezone.utc) if t.tzinfo is None else t for t in sim_times]
+        ts_isos = [t.isoformat() for t in normalized_times]
+        p = CONSTELLATION_PARAMS
+
+        if p.get("mode") == "geo":
+            result = _constellation_geo_positions_http(
+                satellites=p["satellites"],
+                epoch_iso=p["epoch_iso"],
+                timesteps=ts_isos,
+                progress_cb=progress_cb,
+            )
+            if result is not None:
+                return [result.get(ts_iso, []) for ts_iso in ts_isos]
+            if CONSTELLATION_SATS:
+                return [list(CONSTELLATION_SATS) for _ in ts_isos]
+        elif p.get("mode") == "live":
+            result = _constellation_live_positions_http(
+                category_id=p["category_id"],
+                max_sats=p["max_sats"],
+                tle_source=p.get("tle_source", "celestrak"),
+                timesteps=ts_isos,
+                progress_cb=progress_cb,
+            )
+        else:
+            result = _constellation_positions_http(
+                planes=p["planes"],
+                sats_per_plane=p["sats_per_plane"],
+                alt_km=p["alt_km"],
+                inc_deg=p["inc_deg"],
+                raan_spacing_deg=p["raan_spacing_deg"],
+                phase_offset_deg=p["phase_offset_deg"],
+                pattern=p["pattern"],
+                epoch_iso=p["epoch_iso"],
+                timesteps=ts_isos,
+                progress_cb=progress_cb,
+            )
+        if result is not None:
+            return [result.get(ts_iso, []) for ts_iso in ts_isos]
+
+    return [propagate_satellite_positions(t, satellites=satellites) for t in sim_times]
+
+
 def build_coverage_grid(
     center_lat: float,
     center_lon: float,
@@ -962,6 +1073,8 @@ def build_coverage_grid(
     element_exponent: float = 1.3,
     additional_losses_db: float = 0.0,
     polarization_loss_db: float = 0.0,
+    system_noise_temp_k: float = 290.0,
+    bandwidth_hz: float | None = None,
 ) -> tuple[list[dict], dict]:
     """Build coverage grid with per-point satellite selection.
 
@@ -1019,6 +1132,8 @@ def build_coverage_grid(
         "element_exponent": element_exponent,
         "additional_losses_db": additional_losses_db,
         "polarization_loss_db": polarization_loss_db,
+        "system_noise_temp_k": system_noise_temp_k,
+        "bandwidth_hz": bandwidth_hz,
     }
 
     def _progress_cb(pct):
@@ -1142,7 +1257,7 @@ def write_point_analysis_live_csv(
     out_path: Path,
     rf_params: dict,
     append: bool = True,
-) -> None:
+) -> dict | None:
     """
     Write point analysis data to CSV for live mode polling.
 
@@ -1172,6 +1287,101 @@ def write_point_analysis_live_csv(
             writer.writerow(["timestamp"] + _result["columns"])
         for row in _result["rows"]:
             writer.writerow([time_iso] + row)
+    return _result
+
+
+def _to_float_or_none(value) -> float | None:
+    try:
+        if value in (None, ""):
+            return None
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _validate_cn_rf_inputs(params: dict) -> list[str]:
+    """Validate optional C/N RF inputs without silently clamping bad user values."""
+    errors = []
+
+    raw_noise = params.get("system_noise_temp_k")
+    if raw_noise not in (None, ""):
+        noise = _to_float_or_none(raw_noise)
+        if noise is None or noise < 10.0 or noise > 10000.0:
+            errors.append("System noise temperature must be between 10 and 10000 K.")
+
+    raw_bandwidth = params.get("bandwidth_hz")
+    if raw_bandwidth not in (None, "", "null"):
+        bandwidth = _to_float_or_none(raw_bandwidth)
+        if bandwidth is None or bandwidth <= 0.0:
+            errors.append("Bandwidth may be blank, or must be greater than 0 Hz.")
+
+    return errors
+
+
+def _reject_invalid_cn_rf_inputs(params: dict):
+    errors = _validate_cn_rf_inputs(params)
+    if not errors:
+        return None
+    return (
+        jsonify(
+            {
+                "error": "Invalid RF parameters",
+                "detail": " ".join(errors),
+                "errors": errors,
+            }
+        ),
+        400,
+    )
+
+
+def _attach_footprint_cn_metrics(footprints: list[dict], rf_params: dict) -> None:
+    """Attach C/N metrics to footprint rows from the nadir received power."""
+    system_noise_temp_k = _to_float_or_none(rf_params.get("system_noise_temp_k"))
+    rx_gain_dbi = _to_float_or_none(rf_params.get("rx_gain_dbi"))
+    bandwidth_hz = _to_float_or_none(rf_params.get("bandwidth_hz"))
+    if system_noise_temp_k is None or system_noise_temp_k <= 0:
+        return
+
+    g_over_t = None
+    if rx_gain_dbi is not None:
+        g_over_t = rx_gain_dbi - 10.0 * math.log10(system_noise_temp_k)
+
+    for fp in footprints:
+        rx_power_dbm = _to_float_or_none(fp.get("nadir_rx_power_dbm"))
+        if rx_power_dbm is None:
+            continue
+        carrier_dbw = rx_power_dbm - 30.0
+        cn0_db_hz = carrier_dbw + 228.6 - 10.0 * math.log10(system_noise_temp_k)
+        fp["cn0_db_hz"] = cn0_db_hz
+        fp["cn_db"] = cn0_db_hz - 10.0 * math.log10(bandwidth_hz) if bandwidth_hz and bandwidth_hz > 0 else None
+        fp["g_over_t_db_per_k"] = g_over_t
+
+
+def summarize_point_cn_metrics(columns: list[str] | None, rows: list[list] | None) -> dict:
+    """Summarize point-analysis C/N columns for the viewer overlay."""
+    if not columns or not rows:
+        return {}
+    metrics = {}
+    for key in ("cn0_db_hz", "cn_db", "g_over_t_db_per_k"):
+        if key not in columns:
+            metrics[key] = None
+            continue
+        idx = columns.index(key)
+        values = []
+        for row in rows:
+            if idx < len(row):
+                value = _to_float_or_none(row[idx])
+                if value is not None:
+                    values.append(value)
+        metrics[key] = (
+            {"min": min(values), "mean": sum(values) / len(values), "max": max(values), "count": len(values)}
+            if values
+            else None
+        )
+    return metrics
 
 
 def compute_temporal_coverage_grid(
@@ -1205,6 +1415,8 @@ def compute_temporal_coverage_grid(
     element_exponent: float = 1.3,
     additional_losses_db: float = 0.0,
     polarization_loss_db: float = 0.0,
+    system_noise_temp_k: float = 290.0,
+    bandwidth_hz: float | None = None,
     satellites: list[dict] | None = None,
     progress_cb: callable | None = None,
 ) -> list[dict]:
@@ -1281,35 +1493,44 @@ def compute_temporal_coverage_grid(
     if atmospheric_mode == "enable":
         _progress("Atmospheric attenuation enabled (ITU-R P.618)")
 
-    # 3. Time loop
-    timesteps = []
-    for i in range(total_steps):
-        # Compute simulation time
-        sim_time = start_time + _dt.timedelta(seconds=step_s * i)
-        time_iso = sim_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+    # 3. Propagate all satellite snapshots up front. Engine-backed synthetic/GEO/live
+    # modes can do this in one request instead of one request per timestep.
+    sim_times = [start_time + _dt.timedelta(seconds=step_s * i) for i in range(total_steps)]
+    _progress(f"Propagating satellite positions for {total_steps} timestep(s)...")
+    sat_snapshots = _propagate_satellite_positions_batch(
+        sim_times,
+        satellites=satellites,
+        progress_cb=lambda msg: _progress(f"Propagating satellite positions: {msg}"),
+    )
 
-        # Propagate satellites to this time
-        all_sats = propagate_satellite_positions(sim_time, satellites=satellites)
+    # 4. Compute RF coverage for each timestep in parallel. Each timestep is
+    # independent and the radio engine already runs the heavy RF work out of process.
+    try:
+        default_workers = min(16, max(8, (os.cpu_count() or 8)))
+        configured_workers = int(os.environ.get("RADIO_ENGINE_WORKERS", str(default_workers)))
+    except ValueError:
+        configured_workers = min(16, max(8, (os.cpu_count() or 8)))
+    max_workers = max(1, min(total_steps, configured_workers))
+    completed = 0
+    completed_lock = threading.Lock()
+    _progress(f"Computing {total_steps} coverage timestep(s) with up to {max_workers} parallel worker(s)...")
+
+    def _compute_one_timestep(i: int) -> tuple[int, dict]:
+        sim_time = sim_times[i]
+        time_iso = sim_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+        all_sats = sat_snapshots[i] if i < len(sat_snapshots) else []
 
         if not all_sats:
             # No satellites available - write N/A grid to preserve time series
-            _progress(f"No satellites available at t={i} ({time_iso}), writing N/A values")
             grid, bounds = build_na_grid(
                 center_lat, center_lon, step_km, radius_km=radius_km if not bbox else None, bbox=bbox
             )
-            timesteps.append(
-                {
-                    "time_iso": time_iso,
-                    "grid": grid,
-                    "bounds": bounds,
-                    "satellites": [],  # No satellites available
-                }
-            )
-            continue
-
-        # Report progress at start of timestep (cleaner than per-grid progress)
-        pct = int(100 * i / total_steps)
-        _progress(f"Computing timestep {i + 1}/{total_steps}... {pct}%")
+            return i, {
+                "time_iso": time_iso,
+                "grid": grid,
+                "bounds": bounds,
+                "satellites": [],
+            }
 
         # Build coverage grid for this timestep
         # Pass all satellites - each grid point will select best satellite independently
@@ -1343,6 +1564,8 @@ def compute_temporal_coverage_grid(
             element_exponent=element_exponent,
             additional_losses_db=additional_losses_db,
             polarization_loss_db=polarization_loss_db,
+            system_noise_temp_k=system_noise_temp_k,
+            bandwidth_hz=bandwidth_hz,
         )
 
         # Check if any grid point has a visible satellite
@@ -1351,18 +1574,27 @@ def compute_temporal_coverage_grid(
             _progress(f"No satellite visible at t={i} ({time_iso}), all points N/A")
 
         # Store timestep (satellite info is per-grid-point in the grid data)
-        timesteps.append(
-            {
-                "time_iso": time_iso,
-                "grid": grid,
-                "bounds": bounds,
-                "satellites": all_sats,  # All satellite positions for visualization
-            }
-        )
+        return i, {
+            "time_iso": time_iso,
+            "grid": grid,
+            "bounds": bounds,
+            "satellites": all_sats,
+        }
+
+    timesteps: list[dict | None] = [None] * total_steps
+    with _cf.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        future_to_index = {pool.submit(_compute_one_timestep, i): i for i in range(total_steps)}
+        for future in _cf.as_completed(future_to_index):
+            i, timestep = future.result()
+            timesteps[i] = timestep
+            with completed_lock:
+                completed += 1
+                pct = int(100 * completed / total_steps)
+            _progress(f"Computing timestep {completed}/{total_steps}... {pct}%")
 
     # Report completion
     _progress(f"Computing timestep {total_steps}/{total_steps}... 100%")
-    return timesteps
+    return [ts for ts in timesteps if ts is not None]
 
 
 # =============================================================================
@@ -1602,12 +1834,26 @@ def index():
     """Main form page."""
     return render_template(
         "form.html",
+        live_source_selection_v2_enabled=get_live_source_selection_enabled(),
         config={
             "CLUTTER_LOSS_DB": CLUTTER_LOSS_DB,
             "CLUTTER_CLASS_LABELS": CLUTTER_CLASS_LABELS,
             "CLUTTER_FALLBACK_DB": CLUTTER_FALLBACK_DB,
         },
     )
+
+
+@APP.get("/api/live-categories")
+@login_required
+def proxy_live_categories():
+    """Same-origin proxy for the constellation engine category registry."""
+    from engine_client import fetch_live_categories
+
+    try:
+        return jsonify(fetch_live_categories())
+    except Exception as exc:
+        APP.logger.error("Failed to fetch live categories from engine: %s", exc)
+        return jsonify({"error": "categories_unavailable"}), 502
 
 
 @APP.route("/view")
@@ -1639,6 +1885,9 @@ def view():
         PROGRESS.add_message("Starting point analysis...")
 
     # RF parameters (common to both modes)
+    invalid_rf_response = _reject_invalid_cn_rf_inputs(params)
+    if invalid_rf_response is not None:
+        return invalid_rf_response
     rf = parse_rf_params(params)
     eirp_dbw = rf["eirp_dbw"]
     rx_gain_dbi = rf["rx_gain_dbi"]
@@ -1653,6 +1902,8 @@ def view():
     point_clutter_enable = rf["clutter_enable"]
     additional_losses_db = rf["additional_losses_db"]
     polarization_loss_db = rf["polarization_loss_db"]
+    system_noise_temp_k = rf["system_noise_temp_k"]
+    bandwidth_hz = rf["bandwidth_hz"]
     atmospheric_mode = rf.get("atmospheric_mode", "disable")
     availability_percent = rf.get("availability_percent", 99.0)
 
@@ -1709,6 +1960,22 @@ def view():
             # (reuses coverage constellation infrastructure)
             # Check if using saved TLEs from project
             use_saved_tles = params.get("use_saved_tles") == "1" and SAVED_PROJECT_TLES
+            if use_saved_tles:
+                saved_category_id = SAVED_PROJECT_TLES.get("category_id")
+                saved_tle_source = SAVED_PROJECT_TLES.get("tle_source")
+                if (
+                    saved_category_id is None
+                    or int(saved_category_id) != int(category_id)
+                    or (saved_tle_source and saved_tle_source != tle_source)
+                ):
+                    APP.logger.info(
+                        "Ignoring saved TLEs for category/source %s/%s; selected %s/%s",
+                        saved_category_id,
+                        saved_tle_source,
+                        category_id,
+                        tle_source,
+                    )
+                    use_saved_tles = False
 
             # Parse saved epoch for reproducibility
             saved_epoch = None
@@ -1813,6 +2080,8 @@ def view():
                 "clutter_db": live_clutter_db,
                 "additional_losses_db": additional_losses_db,
                 "polarization_loss_db": polarization_loss_db,
+                "system_noise_temp_k": system_noise_temp_k,
+                "bandwidth_hz": bandwidth_hz,
                 "antenna_model": antenna_model,
                 "aperture_radius_m": aperture_radius_m,
                 "max_gain_dbi": max_gain_dbi,
@@ -1827,7 +2096,7 @@ def view():
             # Write initial CSV with header (new file)
             out_dir = resolve_output_dir()
             out_path = (out_dir / "point_analysis.csv") if out_dir is not None else (BASE_DIR / "point_analysis.csv")
-            write_point_analysis_live_csv(
+            initial_point_result = write_point_analysis_live_csv(
                 satellites=initial_positions,
                 ground_lat=point_lat,
                 ground_lon=point_lon,
@@ -2070,12 +2339,14 @@ def view():
             "availability_percent": availability_percent,
         }
         _http_result = _radio_rf_log_http(sat_data, point_lat, point_lon, point_rf)
+        point_cn_metrics = {}
         if "error" in _http_result:
             with rf_log_csv.open("w", encoding="utf-8") as _f:
                 _f.write(_http_result["error"] + "\n")
                 if _http_result.get("detail"):
                     _f.write(_http_result["detail"] + "\n")
         else:
+            point_cn_metrics = summarize_point_cn_metrics(_http_result.get("columns"), _http_result.get("rows"))
             import csv as _csv
 
             with rf_log_csv.open("w", newline="", encoding="utf-8") as _f:
@@ -2118,6 +2389,12 @@ def view():
     else:
         const_info_html = f'<span class="stat">{num_planes} planes</span><span class="stat">{sats_per_plane} sats/plane</span><span class="stat">{alt_km:.0f} km</span><span class="stat">{inc_deg:.1f}&deg; inc</span>'
 
+    cn_metrics_for_config = locals().get("point_cn_metrics", {})
+    if not cn_metrics_for_config and locals().get("initial_point_result"):
+        cn_metrics_for_config = summarize_point_cn_metrics(
+            initial_point_result.get("columns"), initial_point_result.get("rows")
+        )
+
     # Build config for JavaScript
     js_config = {
         "satellites": sat_data,
@@ -2132,6 +2409,8 @@ def view():
         "freqHz": freq_hz,
         "txDbw": 0,  # Treat EIRP as effective gain from 0 dBW source
         "txGainDbi": eirp_dbw,
+        "additionalLossesDb": additional_losses_db,
+        "polarizationLossDb": polarization_loss_db,
         "antennaModel": antenna_model,
         "apertureRadiusM": aperture_radius_m,
         # ITU-R S.672 parameters
@@ -2147,6 +2426,9 @@ def view():
         "cesiumToken": cesium_token,
         "atmosphericMode": atmospheric_mode,
         "availabilityPercent": availability_percent,
+        "systemNoiseTempK": system_noise_temp_k,
+        "bandwidthHz": bandwidth_hz,
+        "cnMetrics": cn_metrics_for_config,
     }
 
     return render_template(
@@ -2323,6 +2605,11 @@ def globe():
             duration_h = _get_float(params, "live_recording_duration_h", 0.5, min_val=0.1, max_val=2.0)
             step_s = 60  # Not used in live mode (no pre-computation)
             time_multiplier = 1.0  # Not used in live mode (real-time)
+        elif const_mode == "geo":
+            time_multiplier = _get_float(params, "time_mult", 18.0, min_val=1.0, max_val=100.0)
+            refresh_sec = _get_int(params, "refresh_sec", 5, min_val=1, max_val=60)
+            duration_h = _get_float(params, "duration_h", DEFAULT_COVERAGE_DURATION_H, min_val=0.1, max_val=48.0)
+            step_s = _get_int(params, "step_s", DEFAULT_COVERAGE_STEP_S, min_val=10, max_val=3600)
         else:
             # Synthetic mode: UI refresh, pre-computation duration and step, time multiplier
             time_multiplier = _get_float(params, "time_mult", 18.0, min_val=1.0, max_val=100.0)
@@ -2364,6 +2651,9 @@ def globe():
             clear_active_bbox()
 
         # RF parameters
+        invalid_rf_response = _reject_invalid_cn_rf_inputs(params)
+        if invalid_rf_response is not None:
+            return invalid_rf_response
         rf = parse_rf_params(params)
         eirp_dbw = rf["eirp_dbw"]
         rx_gain_dbi = rf["rx_gain_dbi"]
@@ -2384,6 +2674,8 @@ def globe():
         clutter_enable = rf["clutter_enable"]
         additional_losses_db = rf["additional_losses_db"]
         polarization_loss_db = rf["polarization_loss_db"]
+        system_noise_temp_k = rf["system_noise_temp_k"]
+        bandwidth_hz = rf["bandwidth_hz"]
         # Disable atmospheric calculations for live mode (too slow for real-time polling)
         if const_mode == "live":
             atmospheric_mode = "disable"
@@ -2430,6 +2722,22 @@ def globe():
 
             # Check if using saved TLEs from project
             use_saved_tles = params.get("use_saved_tles") == "1" and SAVED_PROJECT_TLES
+            if use_saved_tles:
+                saved_category_id = SAVED_PROJECT_TLES.get("category_id")
+                saved_tle_source = SAVED_PROJECT_TLES.get("tle_source")
+                if (
+                    saved_category_id is None
+                    or int(saved_category_id) != int(category_id)
+                    or (saved_tle_source and saved_tle_source != tle_source)
+                ):
+                    APP.logger.info(
+                        "Ignoring saved TLEs for category/source %s/%s; selected %s/%s",
+                        saved_category_id,
+                        saved_tle_source,
+                        category_id,
+                        tle_source,
+                    )
+                    use_saved_tles = False
 
             # Parse saved epoch for reproducibility
             saved_epoch = None
@@ -2444,9 +2752,16 @@ def globe():
                         pass  # Use current time if parsing fails
 
             # Build satellite constellation from TLEs
-            build_live_coverage_constellation(
+            live_sats = build_live_coverage_constellation(
                 category_id, max_sats, tle_source, preloaded_tles=preloaded_tles, saved_epoch=saved_epoch
             )
+            if not live_sats and not CONSTELLATION_SATS:
+                PROGRESS.error = (
+                    f"No satellites loaded for {constellation_name} (category {category_id}). "
+                    "TLE fetch may have failed; check constellation engine logs."
+                )
+                PROGRESS.complete = True
+                return jsonify({"ready": False, "error": PROGRESS.error})
         elif const_mode == "geo":
             # GEO/IGSO constellation mode for coverage
             geo_source = _get_str(params, "geo_source", "manual")
@@ -2468,7 +2783,14 @@ def globe():
                 max_geo_sats = _get_int(params, "max_geo_sats", 50, min_val=1, max_val=200)
                 PROGRESS.add_message(f"Fetching live GEO TLEs (category {geo_category_id})...")
                 # Use live constellation builder for coverage
-                build_live_coverage_constellation(geo_category_id, max_geo_sats, "celestrak")
+                geo_live_sats = build_live_coverage_constellation(geo_category_id, max_geo_sats, "celestrak")
+                if not geo_live_sats and not CONSTELLATION_SATS:
+                    PROGRESS.error = (
+                        f"No GEO live satellites loaded for category {geo_category_id}. "
+                        "TLE fetch may have failed; check constellation engine logs."
+                    )
+                    PROGRESS.complete = True
+                    return jsonify({"ready": False, "error": PROGRESS.error})
                 constellation_name = "GEO Live"
 
             else:
@@ -2480,8 +2802,8 @@ def globe():
                     geo_satellites = []
                 PROGRESS.add_message(f"Mode: GEO manual ({len(geo_satellites)} satellites)")
 
-            # Build GEO constellation for manual/preset sources (coverage uses global COVERAGE_SATELLITES)
-            if geo_satellites and geo_source != "live":
+            # Build GEO constellation for manual/preset sources
+            if geo_source != "live":
                 epoch_raw = _get_str(params, "epoch", "")
                 try:
                     start_dt = (
@@ -2492,7 +2814,12 @@ def globe():
                 except ValueError:
                     start_dt = _dt.datetime.now(_dt.timezone.utc)
 
-                # Build GEO satellites for coverage (stores in global COVERAGE_SATELLITES)
+                if not geo_satellites:
+                    PROGRESS.error = "No GEO satellites defined. Add at least one satellite."
+                    PROGRESS.complete = True
+                    return jsonify({"ready": False, "error": PROGRESS.error})
+
+                # Populates CONSTELLATION_PARAMS (mode="geo") and CONSTELLATION_EPOCH
                 build_geo_coverage_constellation(geo_satellites, start_dt)
 
             num_planes = 1
@@ -2594,6 +2921,8 @@ def globe():
             # Additional losses
             "additional_losses_db": additional_losses_db,
             "polarization_loss_db": polarization_loss_db,
+            "system_noise_temp_k": system_noise_temp_k,
+            "bandwidth_hz": bandwidth_hz,
         }
         SIM_START_TIME = _dt.datetime.now(_dt.timezone.utc)
 
@@ -2618,6 +2947,8 @@ def globe():
                 "beamwidth_deg": beamwidth_deg,
                 "additional_losses_db": additional_losses_db,
                 "polarization_loss_db": polarization_loss_db,
+                "system_noise_temp_k": system_noise_temp_k,
+                "bandwidth_hz": bandwidth_hz,
             }
             PROGRESS.add_message(f"Live session started (duration: {duration_h}h)")
         else:
@@ -2660,9 +2991,11 @@ def globe():
                 sat_lon=sat["lon"],
                 sat_alt_km=sat["alt_km"],
                 beams=multibeam_beams,
-                rf_params={},
+                rf_params=rf,
                 freq_reuse_factor=freq_reuse_factor,
                 bandwidth_mhz=multibeam_bandwidth_mhz,
+                system_noise_temp_k=system_noise_temp_k,
+                bandwidth_hz=bandwidth_hz,
                 center_lat=center_lat,
                 center_lon=center_lon,
                 span_km=span_km if not coverage_bbox else None,
@@ -2695,6 +3028,8 @@ def globe():
                     beams=multibeam_beams,
                     freq_reuse_factor=freq_reuse_factor,
                     bandwidth_mhz=multibeam_bandwidth_mhz,
+                    system_noise_temp_k=system_noise_temp_k,
+                    bandwidth_hz=bandwidth_hz,
                     center_lat=center_lat,
                     center_lon=center_lon,
                     span_km=span_km if not coverage_bbox else None,
@@ -2824,6 +3159,8 @@ def globe():
                 element_exponent=element_exponent,
                 additional_losses_db=additional_losses_db,
                 polarization_loss_db=polarization_loss_db,
+                system_noise_temp_k=system_noise_temp_k,
+                bandwidth_hz=bandwidth_hz,
             )
 
             PROGRESS.add_message(f"Grid complete: {len(grid)} points calculated")
@@ -2900,6 +3237,8 @@ def globe():
                     element_exponent=element_exponent,
                     additional_losses_db=additional_losses_db,
                     polarization_loss_db=polarization_loss_db,
+                    system_noise_temp_k=system_noise_temp_k,
+                    bandwidth_hz=bandwidth_hz,
                 )
 
             PROGRESS.add_message(f"Grid complete: {len(grid)} points calculated")
@@ -3102,6 +3441,10 @@ def poll():
         # Additional losses
         additional_losses_db = float(COVERAGE_AOI.get("additional_losses_db", 2.0))
         polarization_loss_db = float(COVERAGE_AOI.get("polarization_loss_db", 0.0))
+        system_noise_temp_k = float(COVERAGE_AOI.get("system_noise_temp_k", 290.0))
+        bandwidth_hz = COVERAGE_AOI.get("bandwidth_hz")
+        if bandwidth_hz is not None:
+            bandwidth_hz = float(bandwidth_hz)
     except Exception as e:
         print(f"[Poll] Error parsing AOI: {e}")
         return jsonify({"points": [], "grid": [], "bounds": {}})
@@ -3177,6 +3520,8 @@ def poll():
         element_exponent=element_exponent,
         additional_losses_db=additional_losses_db,
         polarization_loss_db=polarization_loss_db,
+        system_noise_temp_k=system_noise_temp_k,
+        bandwidth_hz=bandwidth_hz,
     )
 
     # Append to CSV if live session is active (now includes doppler since we use TLE propagation)
@@ -3390,6 +3735,7 @@ def view_poll():
     # Use wall clock time for session duration (not sim_time)
     elapsed_seconds = 0.0
     write_error = None
+    cn_metrics = {}
 
     if POINT_ANALYSIS_SESSION_START:
         elapsed_seconds = (wall_clock_now - POINT_ANALYSIS_SESSION_START).total_seconds()
@@ -3402,7 +3748,7 @@ def view_poll():
         try:
             out_dir = resolve_output_dir()
             out_path = (out_dir / "point_analysis.csv") if out_dir is not None else (BASE_DIR / "point_analysis.csv")
-            write_point_analysis_live_csv(
+            point_result = write_point_analysis_live_csv(
                 satellites=positions,
                 ground_lat=POINT_ANALYSIS_GROUND[0],
                 ground_lon=POINT_ANALYSIS_GROUND[1],
@@ -3410,6 +3756,8 @@ def view_poll():
                 out_path=out_path,
                 rf_params=POINT_ANALYSIS_RF_PARAMS,
             )
+            if point_result:
+                cn_metrics = summarize_point_cn_metrics(point_result.get("columns"), point_result.get("rows"))
         except (OSError, PermissionError) as e:
             # File locked (e.g., opened in Excel) - stop session
             POINT_ANALYSIS_SESSION_ACTIVE = False
@@ -3424,6 +3772,7 @@ def view_poll():
             "elapsed_seconds": elapsed_seconds,
             "duration_seconds": POINT_ANALYSIS_SESSION_DURATION,
             "error": write_error,
+            "cn_metrics": cn_metrics,
         }
     )
 
@@ -3483,6 +3832,8 @@ def store_project_tles():
 
         # Extract captured_at timestamp for reproducibility
         captured_at = data.get("captured_at")
+        category_id = data.get("category_id")
+        tle_source = data.get("tle_source")
 
         # Validate TLE structure
         valid_tles = []
@@ -3497,9 +3848,11 @@ def store_project_tles():
         SAVED_PROJECT_TLES = {
             "satellites": valid_tles,
             "captured_at": captured_at,
+            "category_id": category_id,
+            "tle_source": tle_source,
         }
         print(
-            f"[StoreProjectTLEs] Stored {len(valid_tles)} TLEs for project reproducibility (captured_at: {captured_at})"
+            f"[StoreProjectTLEs] Stored {len(valid_tles)} TLEs for category {category_id} (captured_at: {captured_at})"
         )
 
         return jsonify(
@@ -3507,6 +3860,8 @@ def store_project_tles():
                 "success": True,
                 "count": len(valid_tles),
                 "captured_at": captured_at,
+                "category_id": category_id,
+                "tle_source": tle_source,
             }
         )
 
@@ -3529,6 +3884,8 @@ def get_session_tles():
             "success": True,
             "captured_at": SESSION_TLES.get("captured_at"),
             "source": SESSION_TLES.get("source"),
+            "tle_source": SESSION_TLES.get("source"),
+            "category_id": SESSION_TLES.get("category_id"),
             "count": len(SESSION_TLES.get("satellites", [])),
             "satellites": SESSION_TLES.get("satellites", []),
         }
@@ -4772,6 +5129,9 @@ def footprint():
     PROGRESS.add_message("[Footprint] Initializing...")
 
     # RF parameters
+    invalid_rf_response = _reject_invalid_cn_rf_inputs(params)
+    if invalid_rf_response is not None:
+        return invalid_rf_response
     rf = parse_rf_params(params)
     rf_params = {
         "eirp_dbw": rf["eirp_dbw"],
@@ -4789,12 +5149,15 @@ def footprint():
         "element_exponent": rf["element_exponent"],
         "additional_losses_db": rf["additional_losses_db"],
         "polarization_loss_db": rf["polarization_loss_db"],
+        "system_noise_temp_k": rf["system_noise_temp_k"],
+        "bandwidth_hz": rf["bandwidth_hz"],
     }
 
     # Footprint specific
     rx_power_threshold_dbm = _get_float(params, "rx_power_threshold_dbm", -110.0)
     FOOTPRINT_RX_POWER_THRESHOLD = rx_power_threshold_dbm
     FOOTPRINT_RF_PARAMS = rf_params
+    footprint_include_cn_columns = const_mode == "geo" and _get_str(params, "multibeam_enabled", "0") == "1"
 
     def progress_cb(msg, pct=None):
         """Progress callback that updates both console and browser."""
@@ -4812,6 +5175,22 @@ def footprint():
 
         # Check for saved TLEs
         use_saved_tles = params.get("use_saved_tles") == "1" and SAVED_PROJECT_TLES
+        if use_saved_tles:
+            saved_category_id = SAVED_PROJECT_TLES.get("category_id")
+            saved_tle_source = SAVED_PROJECT_TLES.get("tle_source")
+            if (
+                saved_category_id is None
+                or int(saved_category_id) != int(category_id)
+                or (saved_tle_source and saved_tle_source != tle_source)
+            ):
+                APP.logger.info(
+                    "Ignoring saved TLEs for category/source %s/%s; selected %s/%s",
+                    saved_category_id,
+                    saved_tle_source,
+                    category_id,
+                    tle_source,
+                )
+                use_saved_tles = False
         if use_saved_tles and SAVED_PROJECT_TLES:
             tles = SAVED_PROJECT_TLES.get("satellites", [])[:max_sats]
             captured_at = SAVED_PROJECT_TLES.get("captured_at")
@@ -4825,7 +5204,17 @@ def footprint():
             PROGRESS.add_message("[Footprint] Fetching TLEs from constellation engine...")
             tles = _constellation_fetch_tles_http(category_id, max_sats, tle_source)
             if tles is None:
-                return "Constellation engine unavailable (USE_ENGINE_HTTP=1 required)", 503
+                if not is_constellation_available():
+                    PROGRESS.error = (
+                        f"Constellation engine not reachable at {CONSTELLATION_ENGINE_URL}. Ensure it is running."
+                    )
+                else:
+                    PROGRESS.error = (
+                        f"TLE fetch failed for category {category_id} via {tle_source}. "
+                        "CelesTrak/provider may be temporarily unavailable"
+                    )
+                PROGRESS.complete = True
+                return redirect("/footprint?ready=1")
 
             CONSTELLATION_EPOCH = _dt.datetime.now(_dt.timezone.utc)
             constellation_name = f"Live ({len(tles)} sats)"
@@ -4834,6 +5223,7 @@ def footprint():
             SESSION_TLES = {
                 "captured_at": CONSTELLATION_EPOCH.isoformat(),
                 "source": tle_source,
+                "category_id": category_id,
                 "satellites": tles,
             }
 
@@ -4875,6 +5265,13 @@ def footprint():
                 )
 
         CONSTELLATION_SATS = satellites
+        if not satellites:
+            PROGRESS.error = (
+                f"No satellites could be propagated for live footprint category {category_id}. "
+                "The TLE set may be empty/invalid or outside the requested epoch."
+            )
+            PROGRESS.complete = True
+            return redirect("/footprint?ready=1")
 
         # Compute initial footprints
         PROGRESS.add_message("[Footprint] Computing initial footprints...")
@@ -4889,6 +5286,8 @@ def footprint():
         if "error" in _fp_result:
             return jsonify({"error": _fp_result["error"], "detail": _fp_result.get("detail", "")}), 503
         footprints = _fp_result["footprints"]
+        if footprint_include_cn_columns:
+            _attach_footprint_cn_metrics(footprints, rf_params)
 
         # Store for initial display
         PRECOMPUTED_FOOTPRINTS = [
@@ -4903,7 +5302,13 @@ def footprint():
         ]
 
         # Write initial CSV
-        _write_footprint_csv(footprints, timestamp_iso, mode="w", output_dir=resolve_output_dir())
+        _write_footprint_csv(
+            footprints,
+            timestamp_iso,
+            mode="w",
+            output_dir=resolve_output_dir(),
+            include_cn_columns=footprint_include_cn_columns,
+        )
 
         CACHED_RF_PARAMS = {
             **rf_params,
@@ -4911,6 +5316,7 @@ def footprint():
             "constellation_name": constellation_name,
             "refresh_sec": int(params.get("polling_interval_s", 5)),
             "duration_h": recording_duration_h,
+            "footprint_include_cn_columns": footprint_include_cn_columns,
         }
 
     else:
@@ -4960,15 +5366,18 @@ def footprint():
                 max_geo_sats = _get_int(params, "max_geo_sats", 50, min_val=1, max_val=200)
                 PROGRESS.add_message(f"[Footprint] Fetching live GEO TLEs (category {geo_category_id})...")
                 try:
-                    period, start_iso, sat_data, plane_meta, ring_series = _build_live_constellation(
+                    _live_result = _constellation_live_build_http(
                         category_id=geo_category_id,
                         max_sats=max_geo_sats,
                         duration_h=duration_h,
                         step_s=step_s,
-                        start_dt=_dt.datetime.now(_dt.timezone.utc),
-                        progress_callback=lambda msg: PROGRESS.add_message(msg),
+                        epoch_iso=_dt.datetime.now(_dt.timezone.utc).isoformat(),
                         tle_source="celestrak",
+                        progress_cb=lambda msg: PROGRESS.add_message(msg),
                     )
+                    if _live_result is None:
+                        raise RuntimeError("Constellation engine unavailable (USE_ENGINE_HTTP=1 required)")
+                    sat_data = _live_result.get("sat_payload") or _live_result.get("sat_data") or []
                     geo_sats = []  # Skip manual satellite building below
                     constellation_name = f"GEO Live ({len(sat_data)} sats)"
                     CONSTELLATION_EPOCH = _dt.datetime.now(_dt.timezone.utc)
@@ -5066,9 +5475,11 @@ def footprint():
                         sat_lon=sat_lon_mb,
                         sat_alt_km=sat_alt_mb,
                         beams=multibeam_beams,
-                        rf_params={},
+                        rf_params=rf_params,
                         freq_reuse_factor=freq_reuse_factor,
                         bandwidth_mhz=multibeam_bandwidth_mhz,
+                        system_noise_temp_k=rf_params.get("system_noise_temp_k", 290.0),
+                        bandwidth_hz=rf_params.get("bandwidth_hz"),
                         bbox=bbox,
                         step_km=25.0,
                         eirp_dbw=rf_params.get("eirp_dbw", 70.0),
@@ -5099,6 +5510,8 @@ def footprint():
                             multibeam_beams,
                             freq_reuse_factor=freq_reuse_factor,
                             bandwidth_mhz=multibeam_bandwidth_mhz,
+                            system_noise_temp_k=rf_params.get("system_noise_temp_k", 290.0),
+                            bandwidth_hz=rf_params.get("bandwidth_hz"),
                             bbox=bbox,
                             step_km=25.0,
                             eirp_dbw=rf_params.get("eirp_dbw", 70.0),
@@ -5239,13 +5652,7 @@ def footprint():
             )
             if _result is None:
                 return jsonify({"error": "Constellation engine unavailable (USE_ENGINE_HTTP=1 required)"}), 503
-            period, start_iso, sat_data, plane_meta, ring_series = (
-                _result["period_s"],
-                _result["start_iso"],
-                _result["sat_payload"],
-                _result["plane_meta"],
-                _result["ring_series"],
-            )
+            sat_data = _result.get("sat_payload") or _result.get("sat_data") or []
 
             constellation_name = f"{num_planes}p x {sats_per_plane}s @ {alt_km}km"
 
@@ -5312,14 +5719,24 @@ def footprint():
         num_timesteps = int(duration_h * 3600 / step_s)
         num_sats = len(satellites)
         PROGRESS.add_message(f"[Footprint] Pre-computing {num_timesteps} timesteps for {num_sats} satellites...")
+        if num_sats == 0:
+            PROGRESS.error = f"No satellites available for {constellation_name}; cannot compute satellite footprints."
+            PROGRESS.complete = True
+            return redirect("/footprint?ready=1")
 
-        for ts_idx in range(num_timesteps):
+        try:
+            default_workers = min(16, max(4, (os.cpu_count() or 4)))
+            configured_workers = int(os.environ.get("FOOTPRINT_ENGINE_WORKERS", str(default_workers)))
+        except ValueError:
+            configured_workers = min(16, max(4, (os.cpu_count() or 4)))
+        max_workers = max(1, min(num_timesteps, configured_workers))
+        completed = 0
+        completed_lock = threading.Lock()
+        PROGRESS.add_message("[Footprint] Computing footprints with parallel worker(s)...")
+
+        def _compute_footprint_timestep(ts_idx: int) -> tuple[int, dict]:
             sim_time = CONSTELLATION_EPOCH + _dt.timedelta(seconds=ts_idx * step_s)
             timestamp_iso = sim_time.isoformat()
-
-            # Log progress every timestep (or every few for large counts)
-            if num_timesteps <= 20 or (ts_idx + 1) % max(1, num_timesteps // 10) == 0 or ts_idx == 0:
-                PROGRESS.add_message(f"[Footprint] Computing timestep {ts_idx + 1}/{num_timesteps}...")
 
             # Get satellite positions from pre-computed data (synthetic, GEO live)
             if const_data.get("timesteps") and ts_idx < len(const_data["timesteps"]):
@@ -5348,20 +5765,47 @@ def footprint():
                 progress_cb=progress_cb,
             )
             if "error" in _fp_result:
-                return jsonify({"error": _fp_result["error"], "detail": _fp_result.get("detail", "")}), 503
+                raise RuntimeError(f"{_fp_result['error']}: {_fp_result.get('detail', '')}")
             footprints = _fp_result["footprints"]
+            if footprint_include_cn_columns:
+                _attach_footprint_cn_metrics(footprints, rf_params)
 
-            PRECOMPUTED_FOOTPRINTS.append(
-                {
-                    "timestamp": timestamp_iso,
-                    "footprints": footprints,
-                    "satellites": current_sats,
-                }
-            )
+            return ts_idx, {
+                "timestamp": timestamp_iso,
+                "footprints": footprints,
+                "satellites": current_sats,
+            }
+
+        timestep_results: list[dict | None] = [None] * num_timesteps
+        try:
+            with _cf.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                future_to_index = {pool.submit(_compute_footprint_timestep, i): i for i in range(num_timesteps)}
+                for future in _cf.as_completed(future_to_index):
+                    ts_idx, timestep = future.result()
+                    timestep_results[ts_idx] = timestep
+                    with completed_lock:
+                        completed += 1
+                        pct = int(100 * completed / num_timesteps)
+                    if (
+                        num_timesteps <= 20
+                        or completed % max(1, num_timesteps // 10) == 0
+                        or completed == num_timesteps
+                    ):
+                        PROGRESS.add_message(f"[Footprint] Computing timestep {completed}/{num_timesteps}... {pct}%")
+        except Exception as e:
+            PROGRESS.error = f"Failed to compute footprints: {e}"
+            PROGRESS.complete = True
+            return redirect("/footprint?ready=1")
+
+        PRECOMPUTED_FOOTPRINTS = [ts for ts in timestep_results if ts is not None]
 
         # Write CSV
         PROGRESS.add_message("[Footprint] Writing satellite_footprint.csv...")
-        _write_all_footprints_csv(PRECOMPUTED_FOOTPRINTS, output_dir=resolve_output_dir())
+        _write_all_footprints_csv(
+            PRECOMPUTED_FOOTPRINTS,
+            output_dir=resolve_output_dir(),
+            include_cn_columns=footprint_include_cn_columns,
+        )
 
         CACHED_RF_PARAMS = {
             **rf_params,
@@ -5370,6 +5814,7 @@ def footprint():
             "refresh_sec": 5,
             "duration_h": duration_h,
             "step_s": step_s,
+            "footprint_include_cn_columns": footprint_include_cn_columns,
         }
 
     num_sats = len(CONSTELLATION_SATS) if CONSTELLATION_SATS else 0
@@ -5478,9 +5923,18 @@ def footprint_poll():
     if "error" in _fp_result:
         return jsonify({"error": _fp_result["error"], "detail": _fp_result.get("detail", "")}), 503
     footprints = _fp_result["footprints"]
+    include_cn_columns = bool(CACHED_RF_PARAMS.get("footprint_include_cn_columns")) if CACHED_RF_PARAMS else False
+    if include_cn_columns:
+        _attach_footprint_cn_metrics(footprints, FOOTPRINT_RF_PARAMS)
 
     # Write to CSV
-    _write_footprint_csv(footprints, timestamp_iso, mode="a", output_dir=resolve_output_dir())
+    _write_footprint_csv(
+        footprints,
+        timestamp_iso,
+        mode="a",
+        output_dir=resolve_output_dir(),
+        include_cn_columns=include_cn_columns,
+    )
 
     # Accumulate timestep for replay
     LIVE_FOOTPRINT_TIMESTEPS.append(

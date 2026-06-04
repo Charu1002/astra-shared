@@ -625,6 +625,193 @@ body {
     background: var(--color-bg-elevated, #070f1f);
     box-shadow: 0 0 0 3px var(--color-accent-soft, rgba(38, 198, 218, 0.14));
 }
+.native-live-category-select {
+    display: none;
+}
+
+/* ==========================================================
+   Live Constellation Picker - Orbit Fleet Monitor Style
+   ========================================================== */
+
+.live-category-picker {
+    position: relative;
+    width: 100%;
+    max-width: 260px;
+}
+
+.live-category-picker-button {
+    width: 100%;
+    min-height: 48px;
+    padding: 10px 12px;
+
+    background: #ffffff;
+    color: #111827;
+
+    border: 2px solid #60a5fa;
+    border-radius: 8px;
+
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+
+    gap: 10px;
+    cursor: pointer;
+    text-align: left;
+
+    transition: all 0.2s ease;
+}
+
+.live-category-picker.open .live-category-picker-button,
+.live-category-picker-button:focus {
+    outline: none;
+    border-color: #2563eb;
+    box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.12);
+}
+
+.live-category-picker-label {
+    display: block;
+    font-size: 15px;
+    font-weight: 500;
+    line-height: 18px;
+    color: #111827;
+}
+
+.live-category-picker-meta {
+    display: block;
+    margin-top: 2px;
+
+    font-size: 10px;
+    font-weight: 700;
+
+    color: #2563eb;
+
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+}
+
+.live-category-picker-chevron {
+    color: #6b7280;
+    font-size: 18px;
+    font-weight: bold;
+}
+
+/* Dropdown Menu */
+
+.live-category-picker-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+
+    width: 100%;
+    max-height: 320px;
+
+    overflow-y: auto;
+
+    background: #ffffff;
+
+    border: 1px solid #d6dce5;
+    border-radius: 10px;
+
+    box-shadow:
+        0 12px 32px rgba(0, 0, 0, 0.12),
+        0 2px 8px rgba(0, 0, 0, 0.08);
+
+    z-index: 999;
+    display: none;
+}
+
+.live-category-picker.open .live-category-picker-menu {
+    display: block;
+}
+
+/* Scrollbar */
+
+.live-category-picker-menu::-webkit-scrollbar {
+    width: 8px;
+}
+
+.live-category-picker-menu::-webkit-scrollbar-track {
+    background: #f1f5f9;
+}
+
+.live-category-picker-menu::-webkit-scrollbar-thumb {
+    background: #3b82f6;
+    border-radius: 999px;
+}
+
+.live-category-picker-menu::-webkit-scrollbar-thumb:hover {
+    background: #2563eb;
+}
+
+/* Category Headers */
+
+.live-category-picker-group {
+    padding: 10px 14px 6px;
+
+    font-size: 11px;
+    font-weight: 700;
+
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+
+    color: #2563eb;
+    background: #ffffff;
+}
+
+/* Options */
+
+.live-category-picker-option {
+    width: 100%;
+
+    padding: 10px 14px;
+
+    border: none;
+    border-radius: 6px;
+
+    background: transparent;
+
+    color: #111827;
+    font-size: 14px;
+
+    text-align: left;
+    cursor: pointer;
+
+    transition: all 0.15s ease;
+}
+
+.live-category-picker-option:hover {
+    background: #eef4ff;
+    color: #111827;
+}
+
+.live-category-picker-option.active {
+    background: #dbeafe;
+    color: #1d4ed8;
+    font-weight: 600;
+}
+
+/* Better spacing between category groups */
+
+.live-category-picker-group:not(:first-child) {
+    margin-top: 8px;
+}
+
+/* Animation */
+
+.live-category-picker-menu {
+    animation: pickerFade 0.15s ease;
+}
+
+@keyframes pickerFade {
+    from {
+        opacity: 0;
+        transform: translateY(-4px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
 .field input[type="checkbox"] {
     width: 18px;
     height: 18px;

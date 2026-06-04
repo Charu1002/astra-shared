@@ -2,6 +2,7 @@
 """
 E2E test fixtures for Playwright browser automation.
 """
+
 import os
 import shutil
 import socket
@@ -154,11 +155,7 @@ def browser(flask_server, request):
     slow_mo = request.config.getoption("--slowmo")
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=not headed,
-            slow_mo=slow_mo,
-            args=["--no-sandbox", "--disable-gpu"]
-        )
+        browser = p.chromium.launch(headless=not headed, slow_mo=slow_mo, args=["--no-sandbox", "--disable-gpu"])
         yield browser
         browser.close()
 
@@ -217,12 +214,7 @@ def pytest_addoption(parser):
     conftest (pytest merges addoption calls from all conftest levels).
     """
     try:
-        parser.addoption(
-            "--live",
-            action="store_true",
-            default=False,
-            help="Enable live API tests (N2YO/CelesTrak)"
-        )
+        parser.addoption("--live", action="store_true", default=False, help="Enable live API tests (N2YO/CelesTrak)")
     except ValueError:
         pass  # Already registered
     try:
@@ -230,7 +222,7 @@ def pytest_addoption(parser):
             "--update-baselines",
             action="store_true",
             default=False,
-            help="Update screenshot baselines instead of comparing"
+            help="Update screenshot baselines instead of comparing",
         )
     except ValueError:
         pass  # Already registered by root conftest

@@ -48,8 +48,9 @@ def main():
         tile_path_in_dir = WORLDCOVER_DIR / dir_name / tile_name
 
         # Check both flat file and directory formats
-        if (tile_path.exists() and tile_path.stat().st_size > 0) or \
-           (tile_path_in_dir.exists() and tile_path_in_dir.stat().st_size > 0):
+        if (tile_path.exists() and tile_path.stat().st_size > 0) or (
+            tile_path_in_dir.exists() and tile_path_in_dir.stat().st_size > 0
+        ):
             print(f"[{i}/{total}] {tile_name} - already exists, skipping")
             success += 1
             skipped += 1
@@ -67,7 +68,7 @@ def main():
                 print(f"  -> Failed: {e}")
                 failed.append(tile_name)
 
-    print(f"\n{'='*50}")
+    print(f"\n{'=' * 50}")
     print("Download complete!")
     print(f"  Success: {success}/{total} tiles")
     print(f"  Skipped (already exist or no data): {skipped}")

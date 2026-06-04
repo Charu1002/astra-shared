@@ -15,6 +15,7 @@ import pytest
 # Satellite Position Fixtures
 # ============================================================
 
+
 @pytest.fixture
 def tokyo_satellite() -> dict:
     """Single satellite positioned over Tokyo at 550 km altitude."""
@@ -39,9 +40,9 @@ def tokyo_satellite_with_velocity() -> dict:
         "lon": 139.6503,
         "alt_km": 550.0,
         "name": "TOKYO-SAT-VEL",
-        "vel_x": 3000.0,   # m/s, moving roughly northeast
-        "vel_y": 6500.0,   # m/s
-        "vel_z": 1500.0,   # m/s
+        "vel_x": 3000.0,  # m/s, moving roughly northeast
+        "vel_y": 6500.0,  # m/s
+        "vel_z": 1500.0,  # m/s
     }
 
 
@@ -99,6 +100,7 @@ def high_elevation_satellite() -> dict:
 # RF Parameter Fixtures
 # ============================================================
 
+
 @pytest.fixture
 def standard_rf_params() -> dict:
     """Standard RF parameters for Ku-band LEO satellite."""
@@ -146,6 +148,7 @@ def high_frequency_rf_params() -> dict:
 # Grid Configuration Fixtures
 # ============================================================
 
+
 @pytest.fixture
 def small_grid_config() -> dict:
     """Small grid for fast testing (100 km span, 10 km step = ~121 points)."""
@@ -184,6 +187,7 @@ def small_bbox() -> tuple[float, float, float, float]:
 # Clutter Function Fixtures
 # ============================================================
 
+
 @pytest.fixture
 def mock_clutter_func():
     """
@@ -211,22 +215,27 @@ def mock_clutter_func():
 @pytest.fixture
 def uniform_clutter_func():
     """Clutter function returning constant value."""
+
     def clutter(lat: float, lon: float) -> float:
         return 2.0
+
     return clutter
 
 
 @pytest.fixture
 def zero_clutter_func():
     """Clutter function returning zero (no clutter)."""
+
     def clutter(lat: float, lon: float) -> float:
         return 0.0
+
     return clutter
 
 
 # ============================================================
 # TLE Fixtures for Live Constellation Tests
 # ============================================================
+
 
 @pytest.fixture
 def sample_starlink_tles() -> list[dict]:
@@ -275,6 +284,7 @@ def sample_starlink_tles() -> list[dict]:
 # Known Value Fixtures for Verification
 # ============================================================
 
+
 @pytest.fixture
 def known_fspl_550km_12ghz() -> float:
     """
@@ -306,6 +316,7 @@ def orbital_period_550km() -> float:
 # Epoch and Time Fixtures
 # ============================================================
 
+
 @pytest.fixture
 def test_epoch() -> datetime.datetime:
     """Standard test epoch (2024-01-01 00:00:00 UTC)."""
@@ -328,10 +339,21 @@ def test_step_s() -> float:
 # Utility Functions
 # ============================================================
 
+
 def assert_grid_point_valid(point: dict, require_satellite: bool = True) -> None:
     """Assert that a grid point has all required fields with valid values."""
-    required_fields = ["grid_lat", "grid_lon", "fspl", "pattern_db", "rx", "clutter",
-                       "distance_km", "off_axis_deg", "elevation_deg", "azimuth_deg"]
+    required_fields = [
+        "grid_lat",
+        "grid_lon",
+        "fspl",
+        "pattern_db",
+        "rx",
+        "clutter",
+        "distance_km",
+        "off_axis_deg",
+        "elevation_deg",
+        "azimuth_deg",
+    ]
 
     for field in required_fields:
         assert field in point, f"Missing required field: {field}"
@@ -347,9 +369,12 @@ def assert_grid_point_valid(point: dict, require_satellite: bool = True) -> None
 
 
 def assert_received_power_formula(
-    point: dict, eirp_dbw: float, rx_gain_dbi: float,
-    additional_losses_db: float = 0.0, polarization_loss_db: float = 0.0,
-    tolerance: float = 0.01
+    point: dict,
+    eirp_dbw: float,
+    rx_gain_dbi: float,
+    additional_losses_db: float = 0.0,
+    polarization_loss_db: float = 0.0,
+    tolerance: float = 0.01,
 ) -> None:
     """
     Assert received power follows the link budget formula.
@@ -357,9 +382,16 @@ def assert_received_power_formula(
     Received Power[dBm] = EIRP[dBW] + Pattern[dB] + Rx_Gain[dBi] - FSPL[dB] - Clutter[dB]
                         - Additional_Losses[dB] - Polarization_Loss[dB] + 30
     """
-    expected_received_power = (eirp_dbw + point["pattern_db"] + rx_gain_dbi
-                     - point["fspl"] - point["clutter"]
-                     - additional_losses_db - polarization_loss_db + 30.0)
+    expected_received_power = (
+        eirp_dbw
+        + point["pattern_db"]
+        + rx_gain_dbi
+        - point["fspl"]
+        - point["clutter"]
+        - additional_losses_db
+        - polarization_loss_db
+        + 30.0
+    )
 
     assert abs(point["rx"] - expected_received_power) < tolerance, (
         f"Received power mismatch: expected {expected_received_power:.2f}, got {point['rx']:.2f}"

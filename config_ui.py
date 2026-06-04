@@ -35,13 +35,13 @@ MAX_TOTAL_ROWS = int(os.environ.get("MAX_TOTAL_ROWS", 1_000_000))
 # Coverage Form Defaults
 # =============================================================================
 
-DEFAULT_REFRESH = 15                 # Live mode polling interval (seconds)
-DEFAULT_COVERAGE_DURATION_H = 1.0   # Default simulation duration (hours)
-DEFAULT_COVERAGE_STEP_S = 60        # Default simulation timestep (seconds)
+DEFAULT_REFRESH = 15  # Live mode polling interval (seconds)
+DEFAULT_COVERAGE_DURATION_H = 1.0  # Default simulation duration (hours)
+DEFAULT_COVERAGE_STEP_S = 60  # Default simulation timestep (seconds)
 
 # RF form field defaults — also defined in config_radio.py as engine fallbacks
-DEFAULT_EIRP_DBW = 70.0             # EIRP = TX Power + TX Gain (40 + 30)
-DEFAULT_RX_GAIN_DBI = 0.0           # Isotropic receiver by default
+DEFAULT_EIRP_DBW = 70.0  # EIRP = TX Power + TX Gain (40 + 30)
+DEFAULT_RX_GAIN_DBI = 0.0  # Isotropic receiver by default
 
 # Atmospheric model form defaults
 DEFAULT_ATMOSPHERIC_LOSS_ENABLED = False
@@ -51,9 +51,9 @@ DEFAULT_AVAILABILITY_PERCENT = 99.0
 # Project Import / Export
 # =============================================================================
 
-IMPORT_CONFIG_MAX_BYTES = 200 * 1024   # 200 KB max project config upload
+IMPORT_CONFIG_MAX_BYTES = 200 * 1024  # 200 KB max project config upload
 PROJECT_DOWNLOAD_BLACKLIST: list[str] = [
-    "LastRunConfig.json",              # Last run snapshot (diagnostic only)
+    "LastRunConfig.json",  # Last run snapshot (diagnostic only)
 ]
 
 # =============================================================================
@@ -67,7 +67,7 @@ WORLDCOVER_DIR = Path(os.environ.get("WORLDCOVER_DIR", str(Path(__file__).parent
 # GEO / IGSO Satellite Configuration
 # =============================================================================
 
-GEO_ALTITUDE_KM = 35786.0   # Standard geostationary altitude (km)
+GEO_ALTITUDE_KM = 35786.0  # Standard geostationary altitude (km)
 
 # GEO constellation presets for the UI form dropdown
 GEO_PRESETS: dict[str, dict] = {
@@ -109,6 +109,17 @@ GEO_CELESTRAK_GROUPS: dict[str, str] = {
 CONSTELLATION_NAMES: dict[int, str] = {
     52: "Starlink",
     53: "OneWeb",
+    15: "Iridium",
+    20: "GPS",
+    21: "GLONASS",
+    22: "Galileo",
+    100: "GEO (All Active)",
+    101: "Intelsat",
+    102: "SES",
+    103: "Eutelsat",
+    104: "Telesat",
+    3: "Weather",
+    18: "Amateur",
 }
 
 
@@ -177,9 +188,21 @@ INDIA_STATES: dict[str, dict] = {
     "uttarakhand": {"name": "Uttarakhand", "lat": 30.0668, "lon": 79.0193, "radius_km": 200, "step_km": 8},
     "west_bengal": {"name": "West Bengal", "lat": 22.9868, "lon": 87.8550, "radius_km": 350, "step_km": 15},
     # Union Territories (8)
-    "andaman_and_nicobar_islands": {"name": "Andaman and Nicobar Islands", "lat": 11.7401, "lon": 92.6586, "radius_km": 400, "step_km": 15},
+    "andaman_and_nicobar_islands": {
+        "name": "Andaman and Nicobar Islands",
+        "lat": 11.7401,
+        "lon": 92.6586,
+        "radius_km": 400,
+        "step_km": 15,
+    },
     "chandigarh": {"name": "Chandigarh", "lat": 30.7333, "lon": 76.7794, "radius_km": 30, "step_km": 2},
-    "dadra_nagar_haveli_daman_diu": {"name": "Dadra & Nagar Haveli and Daman & Diu", "lat": 20.1809, "lon": 73.0169, "radius_km": 80, "step_km": 4},
+    "dadra_nagar_haveli_daman_diu": {
+        "name": "Dadra & Nagar Haveli and Daman & Diu",
+        "lat": 20.1809,
+        "lon": 73.0169,
+        "radius_km": 80,
+        "step_km": 4,
+    },
     "delhi": {"name": "Delhi", "lat": 28.7041, "lon": 77.1025, "radius_km": 50, "step_km": 3},
     "jammu_and_kashmir": {"name": "Jammu and Kashmir", "lat": 33.7782, "lon": 76.5762, "radius_km": 300, "step_km": 12},
     "ladakh": {"name": "Ladakh", "lat": 34.1526, "lon": 77.5771, "radius_km": 350, "step_km": 15},

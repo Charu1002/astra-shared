@@ -18,6 +18,7 @@ USAGE:
 
 Baseline: tests/e2e/baselines/bessel_fixed_sat_bangalore.png
 """
+
 import io
 from pathlib import Path
 
@@ -26,7 +27,9 @@ from PIL import Image
 from playwright.sync_api import Page
 
 
-def compare_images(baseline_path: Path, current_bytes: bytes, tolerance: float = 0.01) -> tuple[bool, float, Image.Image | None]:
+def compare_images(
+    baseline_path: Path, current_bytes: bytes, tolerance: float = 0.01
+) -> tuple[bool, float, Image.Image | None]:
     """
     Compare current screenshot against baseline image.
 
@@ -73,9 +76,7 @@ def compare_images(baseline_path: Path, current_bytes: bytes, tolerance: float =
             cr, cg, cb = current_pixels[x, y]
 
             # Check if pixel differs beyond threshold
-            if (abs(br - cr) > color_threshold or
-                abs(bg - cg) > color_threshold or
-                abs(bb - cb) > color_threshold):
+            if abs(br - cr) > color_threshold or abs(bg - cg) > color_threshold or abs(bb - cb) > color_threshold:
                 diff_count += 1
                 # Highlight difference in red
                 diff_pixels[x, y] = (255, 0, 0)
@@ -97,9 +98,7 @@ class TestBesselFixedSatellite:
     # Tolerance for Cesium 3D rendering variations (WebGL/GPU differences)
     DIFF_TOLERANCE = 0.05  # 5% pixel difference allowed
 
-    def test_bessel_pattern_fixed_satellite_bangalore(
-        self, page: Page, base_url: str, baseline_dir: Path, request
-    ):
+    def test_bessel_pattern_fixed_satellite_bangalore(self, page: Page, base_url: str, baseline_dir: Path, request):
         """
         Configure fixed satellite over Bangalore with Bessel pattern and verify
         the heatmap matches the baseline image.
@@ -199,9 +198,7 @@ class TestBesselFixedSatellite:
             )
 
         # Compare images
-        passed, diff_ratio, diff_image = compare_images(
-            baseline_path, screenshot_bytes, self.DIFF_TOLERANCE
-        )
+        passed, diff_ratio, diff_image = compare_images(baseline_path, screenshot_bytes, self.DIFF_TOLERANCE)
 
         if not passed:
             # Save current screenshot and diff for debugging
@@ -213,8 +210,8 @@ class TestBesselFixedSatellite:
                 diff_image.save(str(diff_path))
 
             pytest.fail(
-                f"Screenshot differs from baseline by {diff_ratio*100:.2f}% "
-                f"(tolerance: {self.DIFF_TOLERANCE*100:.1f}%)\n\n"
+                f"Screenshot differs from baseline by {diff_ratio * 100:.2f}% "
+                f"(tolerance: {self.DIFF_TOLERANCE * 100:.1f}%)\n\n"
                 f"Files saved for comparison:\n"
                 f"  Baseline: {baseline_path}\n"
                 f"  Current:  {current_path}\n"
@@ -223,4 +220,4 @@ class TestBesselFixedSatellite:
                 f"  pytest tests/e2e/test_bessel_fixed_satellite.py --update-baselines"
             )
 
-        print(f"\nVisual comparison passed (diff: {diff_ratio*100:.2f}%)")
+        print(f"\nVisual comparison passed (diff: {diff_ratio * 100:.2f}%)")

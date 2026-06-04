@@ -14,6 +14,7 @@ Test Parameters (designed for speed while maintaining coverage):
 - 15 min simulation with 1-min steps = 15 timesteps
 - Expected ~960 rows in CSV
 """
+
 import csv
 import shutil
 import sys
@@ -76,6 +77,7 @@ def restart_server() -> None:
         # External server - can't restart automatically
         pytest.skip("External server detected - cannot restart to clear cache")
 
+
 # Float tolerance for numeric comparisons
 FLOAT_TOLERANCES = {
     "lat": 0.0001,
@@ -112,9 +114,7 @@ def compare_coverage_csvs(csv1: Path, csv2: Path) -> tuple[bool, str]:
         return False, f"Second CSV does not exist: {csv2}"
 
     try:
-        with open(csv1, newline="", encoding="utf-8") as f1, \
-             open(csv2, newline="", encoding="utf-8") as f2:
-
+        with open(csv1, newline="", encoding="utf-8") as f1, open(csv2, newline="", encoding="utf-8") as f2:
             reader1 = csv.DictReader(f1)
             reader2 = csv.DictReader(f2)
 
@@ -145,7 +145,10 @@ def compare_coverage_csvs(csv1: Path, csv2: Path) -> tuple[bool, str]:
                             val1 = float(row1[col]) if row1[col] else 0.0
                             val2 = float(row2[col]) if row2[col] else 0.0
                             if abs(val1 - val2) > tolerance:
-                                return False, f"Row {i}: {col} differs by {abs(val1 - val2):.6f} (tolerance: {tolerance}): {val1} vs {val2}"
+                                return (
+                                    False,
+                                    f"Row {i}: {col} differs by {abs(val1 - val2):.6f} (tolerance: {tolerance}): {val1} vs {val2}",
+                                )
                         except ValueError:
                             # Non-numeric value in float column - treat as string
                             if row1[col] != row2[col]:
@@ -277,8 +280,9 @@ def run_simulation_and_wait(page: Page, csv_path: Path, min_rows: int = 100) -> 
     result_page.wait_for_selector(".cesium-viewer-animationContainer", timeout=60000)
 
     # Wait for CSV to be fully written
-    assert wait_for_csv_data(csv_path, min_rows=min_rows, timeout=180), \
+    assert wait_for_csv_data(csv_path, min_rows=min_rows, timeout=180), (
         f"Timeout waiting for coverage CSV to reach {min_rows} rows"
+    )
 
     return result_page
 
@@ -374,8 +378,7 @@ class TestSyntheticCoverageReproducibility:
         run1_csv.unlink()
 
     def test_matches_baseline(
-        self, page: Page, base_url: str, project_root: Path,
-        baseline_setup, update_baselines, csv_cleanup
+        self, page: Page, base_url: str, project_root: Path, baseline_setup, update_baselines, csv_cleanup
     ):
         """
         Verify CSV output matches stored baseline (regression test).
@@ -408,19 +411,14 @@ class TestSyntheticCoverageReproducibility:
         else:
             # Compare against baseline
             if not baseline_path.exists():
-                pytest.skip(
-                    f"Baseline not found: {baseline_path}. "
-                    "Run with --update-baselines to create it."
-                )
+                pytest.skip(f"Baseline not found: {baseline_path}. Run with --update-baselines to create it.")
 
             match, message = compare_coverage_csvs(baseline_path, csv_path)
             print(f"Baseline comparison: {message}")
             assert match, f"Baseline mismatch: {message}"
             print(f"Baseline PASSED: {message}")
 
-    def test_epoch_affects_output(
-        self, page: Page, base_url: str, project_root: Path, csv_cleanup, browser
-    ):
+    def test_epoch_affects_output(self, page: Page, base_url: str, project_root: Path, csv_cleanup, browser):
         """
         Verify that changing the epoch produces different satellite positions.
 

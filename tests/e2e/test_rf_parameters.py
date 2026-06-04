@@ -4,6 +4,7 @@ E2E tests for RF parameter variations.
 
 Tests different frequency bands, antenna models, beamwidths, and EIRP values.
 """
+
 import pytest
 from playwright.sync_api import Page, expect
 

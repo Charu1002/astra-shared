@@ -5,7 +5,6 @@ Verifies that:
 - All 5 CSV endpoints return 200 with Content-Disposition: attachment when the file exists
 """
 
-import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -33,6 +32,7 @@ CSV_ENDPOINTS = {
 # Server tests
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture()
 def production_client(tmp_path):
     """Create a Flask test client for the production server with BASE_DIR pointed at tmp_path."""
@@ -49,7 +49,7 @@ def production_client(tmp_path):
     sp.ACTIVE_PROJECT_NAME = None
     sp.APP.config["TESTING"] = True
 
-    with sp.APP.test_client() as client:
+    with patch.object(sp, "resolve_output_dir", return_value=None), sp.APP.test_client() as client:
         yield client, tmp_path
 
     sp.BASE_DIR = original_base
@@ -92,10 +92,43 @@ class TestCSVEndpoints:
         actual = resp.data.decode("utf-8").replace("\r\n", "\n")
         assert actual == content
 
+    def test_coverage_grid_download_includes_cn_headers(self, production_client):
+        client, tmp_path = production_client
+        csv_path = tmp_path / "coverage_grid.csv"
+        csv_path.write_text(
+            "timestamp,received_power_dbm,cn0_db_hz,cn_db,g_over_t_db_per_k\n2026-01-01T00:00:00Z,-90.0,91.2,,-24.6\n",
+            encoding="utf-8",
+        )
+
+        resp = client.get("/coverage_log")
+
+        assert resp.status_code == 200
+        body = resp.data.decode("utf-8")
+        assert "cn0_db_hz" in body
+        assert "cn_db" in body
+        assert "g_over_t_db_per_k" in body
+
+    def test_multibeam_cinr_download_includes_cn_headers(self, production_client):
+        client, tmp_path = production_client
+        csv_path = tmp_path / "multibeam_cinr.csv"
+        csv_path.write_text(
+            "timestamp,cinr_db,cn0_db_hz,cn_db,g_over_t_db_per_k\n2026-01-01T00:00:00Z,14.0,92.5,,-24.6\n",
+            encoding="utf-8",
+        )
+
+        resp = client.get("/multibeam_log")
+
+        assert resp.status_code == 200
+        body = resp.data.decode("utf-8")
+        assert "cn0_db_hz" in body
+        assert "cn_db" in body
+        assert "g_over_t_db_per_k" in body
+
 
 # ---------------------------------------------------------------------------
 # User Manual endpoint tests
 # ---------------------------------------------------------------------------
+
 
 class TestUserManual:
     """Test /docs/user-manual endpoint on satellite_planner.py."""

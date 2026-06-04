@@ -5,7 +5,6 @@ from __future__ import annotations
 import csv
 import io
 import json
-import textwrap
 from pathlib import Path
 
 import pandas as pd
@@ -14,6 +13,8 @@ import pytest
 from access_report import (
     AccessInterval,
     GapInterval,
+    _compute_system_gaps_from_timestamps,
+    _load_config_metadata,
     build_report_context,
     build_timeline_data,
     compute_access_intervals,
@@ -24,11 +25,7 @@ from access_report import (
     format_access_csv,
     format_gap_csv,
     parse_point_analysis_csv,
-    _compute_system_gaps_from_timestamps,
-    _extract_metadata_from_config,
-    _load_config_metadata,
 )
-
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -310,15 +307,9 @@ class TestComputeSummaryStatistics:
 class TestPerSatelliteRevisit:
     def test_revisit_times(self) -> None:
         accesses = [
-            AccessInterval(
-                "S1", "2026-01-01T00:00:00+00:00", "2026-01-01T00:01:00+00:00", 60.0
-            ),
-            AccessInterval(
-                "S1", "2026-01-01T00:05:00+00:00", "2026-01-01T00:06:00+00:00", 60.0
-            ),
-            AccessInterval(
-                "S1", "2026-01-01T00:08:00+00:00", "2026-01-01T00:09:00+00:00", 60.0
-            ),
+            AccessInterval("S1", "2026-01-01T00:00:00+00:00", "2026-01-01T00:01:00+00:00", 60.0),
+            AccessInterval("S1", "2026-01-01T00:05:00+00:00", "2026-01-01T00:06:00+00:00", 60.0),
+            AccessInterval("S1", "2026-01-01T00:08:00+00:00", "2026-01-01T00:09:00+00:00", 60.0),
         ]
         result = compute_per_satellite_revisit(accesses)
         assert "S1" in result
@@ -343,9 +334,7 @@ class TestPerSatelliteRevisit:
 class TestCsvFormatting:
     def test_access_csv_format(self) -> None:
         accesses = [
-            AccessInterval(
-                "SAT-A", "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z", 60.0
-            ),
+            AccessInterval("SAT-A", "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z", 60.0),
         ]
         result = format_access_csv(accesses)
         reader = csv.reader(io.StringIO(result))
@@ -393,7 +382,7 @@ class TestComputeAndWriteCsvs:
 
 class TestMetadataLoading:
     def test_loads_project_config(self, multi_sat_csv: Path, config_json: Path) -> None:
-        config = _load_config_metadata(multi_sat_csv, tmp_path := multi_sat_csv.parent)
+        config = _load_config_metadata(multi_sat_csv, multi_sat_csv.parent)
         assert config.get("constellation", {}).get("mode") == "synthetic"
 
     def test_loads_last_run_config(self, multi_sat_csv: Path, tmp_path: Path) -> None:
@@ -486,3 +475,91 @@ class TestBuildTimelineData:
         tl = build_timeline_data(df)
         assert tl["satellites"] == []
         assert tl["bars"] == []
+
+
+# ---------------------------------------------------------------------------
+# Tests: Phase 4 — Access Report compatibility with widened CN CSV
+# ---------------------------------------------------------------------------
+
+CN_HEADER = (
+    "timestamp,sat_id,rank,sat_lat_deg,sat_lon_deg,sat_alt_km,"
+    "elevation_deg,distance_km,azimuth_deg,off_axis_deg,fspl_db,"
+    "pattern_db,clutter_db,additional_losses_db,polarization_loss_db,"
+    "received_power_dbm,cn0_db_hz,cn_db,g_over_t_db_per_k,doppler_hz"
+)
+
+
+@pytest.fixture
+def widened_cn_csv(tmp_path: Path) -> Path:
+    """point_analysis.csv widened with cn0_db_hz, cn_db, g_over_t_db_per_k columns.
+
+    Mirrors the multi_sat_csv fixture timeline but includes CN columns.
+    One row has a blank cn_db (bandwidth absent) to exercise the sentinel rule.
+    """
+    csv_path = tmp_path / "point_analysis_widened.csv"
+    rows = [
+        CN_HEADER,
+        # T0: SAT-A (cn_db present)
+        "2026-01-01T00:00:00Z,SAT-A,1,10.0,70.0,550.0,30.0,1000.0,180.0,5.0,170.0,-2.0,0.0,2.0,0.0,-100.0,92.5,17.1,-24.6,0.0",
+        # T0: SAT-B (cn_db blank — bandwidth absent)
+        "2026-01-01T00:00:00Z,SAT-B,2,15.0,75.0,550.0,20.0,1200.0,90.0,10.0,172.0,-4.0,0.0,2.0,0.0,-105.0,91.0,,-25.0,100.0",
+        # T1: SAT-A
+        "2026-01-01T00:01:00Z,SAT-A,1,11.0,71.0,550.0,28.0,1050.0,179.0,6.0,170.5,-2.5,0.0,2.0,0.0,-101.0,92.1,16.9,-24.7,50.0",
+        # T2 gap (no row)
+        # T3: SAT-B
+        "2026-01-01T00:03:00Z,SAT-B,1,16.0,76.0,550.0,22.0,1150.0,88.0,9.0,171.5,-3.5,0.0,2.0,0.0,-104.0,90.8,,-25.2,200.0",
+        # T4: SAT-A, SAT-C
+        "2026-01-01T00:04:00Z,SAT-A,1,12.0,72.0,550.0,35.0,950.0,175.0,4.0,169.0,-1.5,0.0,2.0,0.0,-98.0,93.0,17.5,-24.1,75.0",
+        "2026-01-01T00:04:00Z,SAT-C,2,20.0,80.0,550.0,15.0,1400.0,45.0,15.0,175.0,-6.0,0.0,2.0,0.0,-110.0,89.5,14.0,-26.0,-50.0",
+        # T5: SAT-A
+        "2026-01-01T00:05:00Z,SAT-A,1,13.0,73.0,550.0,32.0,980.0,176.0,5.0,169.5,-2.0,0.0,2.0,0.0,-99.0,92.8,17.3,-24.3,60.0",
+    ]
+    csv_path.write_text("\n".join(rows), encoding="utf-8")
+    return csv_path
+
+
+class TestAccessReportWithWidenedCnCsv:
+    """Plan Phase 4 — widened CSV with CN columns must not break access report."""
+
+    def test_parse_widened_csv_succeeds(self, widened_cn_csv: Path) -> None:
+        """parse_point_analysis_csv() must succeed on a CSV with extra CN columns."""
+        df = parse_point_analysis_csv(widened_cn_csv)
+        assert not df.empty
+        assert "sat_id" in df.columns
+        assert "timestamp" in df.columns
+
+    def test_parse_widened_csv_returns_correct_row_count(self, widened_cn_csv: Path) -> None:
+        """All data rows must be loaded (7 rows, same as multi_sat_csv)."""
+        df = parse_point_analysis_csv(widened_cn_csv)
+        assert len(df) == 7
+
+    def test_compute_access_intervals_unchanged_with_cn_columns(
+        self, multi_sat_csv: Path, widened_cn_csv: Path
+    ) -> None:
+        """Access intervals computed from widened CSV must match those from narrow CSV."""
+        narrow_intervals = compute_access_intervals(parse_point_analysis_csv(multi_sat_csv))
+        df_wide = parse_point_analysis_csv(widened_cn_csv)
+        intervals = compute_access_intervals(df_wide)
+        assert intervals == narrow_intervals
+
+        sat_ids = {iv.satellite for iv in intervals}
+        assert "SAT-A" in sat_ids
+        assert "SAT-B" in sat_ids
+        # SAT-A is visible at T0+T1, then gap at T2+T3, then T4+T5 → two intervals
+        sat_a = [iv for iv in intervals if iv.satellite == "SAT-A"]
+        assert len(sat_a) == 2
+
+    def test_build_report_context_succeeds_with_cn_columns(self, widened_cn_csv: Path, tmp_path: Path) -> None:
+        """build_report_context() must complete without exception."""
+        ctx = build_report_context(widened_cn_csv, tmp_path)
+        assert ctx.get("error") is None
+        assert ctx["summary"]["total_accesses"] == 5
+
+    def test_blank_cn_db_row_does_not_raise(self, widened_cn_csv: Path) -> None:
+        """Rows with blank cn_db (bandwidth absent) must not cause any error during parsing."""
+        # Simply ensuring no exception is raised when the widened CSV is loaded.
+        df = parse_point_analysis_csv(widened_cn_csv)
+        assert len(compute_access_intervals(df)) == 5
+        assert df["cn_db"].isna().any()
+        # The blank cn_db cell (SAT-B rows) must not appear in sat_id / timestamp columns
+        assert "SAT-B" in df["sat_id"].values

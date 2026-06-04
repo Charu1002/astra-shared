@@ -5,6 +5,7 @@ E2E tests for progress tracking endpoints and loading transitions.
 Tests that progress endpoints return correct JSON and loading pages
 properly transition to ready state.
 """
+
 import pytest
 from playwright.sync_api import Page, expect
 

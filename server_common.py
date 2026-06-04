@@ -53,13 +53,31 @@ def sanitize_project_name(name: str) -> str:
 # Fields the browser needs for rendering + click info panel
 _BROWSER_GRID_FIELDS = {
     # Rendering (HeatmapGenerator)
-    "lat", "lon", "rx", "rssi", "rx_dbm",
+    "lat",
+    "lon",
+    "rx",
+    "rssi",
+    "rx_dbm",
     # Click info panel (standard)
-    "sat_id", "elevation_deg", "distance_km", "pattern_db",
-    "clutter", "atm_total_db", "additional_losses_db", "polarization_loss_db",
+    "sat_id",
+    "elevation_deg",
+    "distance_km",
+    "pattern_db",
+    "clutter",
+    "atm_total_db",
+    "additional_losses_db",
+    "polarization_loss_db",
     # Click info panel (multibeam CINR)
-    "cinr_db", "c_dbm", "i_dbm", "n_dbm",
-    "serving_beam", "serving_beam_idx", "serving_freq_group",
+    "cinr_db",
+    "c_dbm",
+    "i_dbm",
+    "n_dbm",
+    "cn0_db_hz",
+    "cn_db",
+    "g_over_t_db_per_k",
+    "serving_beam",
+    "serving_beam_idx",
+    "serving_freq_group",
 }
 
 
@@ -131,8 +149,6 @@ class ProgressState:
         }
 
 
-
-
 # =============================================================================
 # Display helpers
 # =============================================================================
@@ -153,7 +169,21 @@ class CoverageDisplayInfo:
     const_mode: str
 
 
-CONSTELLATION_NAMES = {52: "Starlink", 53: "OneWeb"}
+CONSTELLATION_NAMES = {
+    52: "Starlink",
+    53: "OneWeb",
+    15: "Iridium",
+    20: "GPS",
+    21: "GLONASS",
+    22: "Galileo",
+    100: "GEO (All Active)",
+    101: "Intelsat",
+    102: "SES",
+    103: "Eutelsat",
+    104: "Telesat",
+    3: "Weather",
+    18: "Amateur",
+}
 
 
 def _get_constellation_name(category_id: int) -> str:
@@ -237,7 +267,11 @@ def _load_last_run_config(config_path: Path) -> dict | None:
 
 
 def _write_footprint_csv(
-    footprints: list[dict], timestamp_iso: str, mode: str = "w", output_dir: Path | None = None,
+    footprints: list[dict],
+    timestamp_iso: str,
+    mode: str = "w",
+    output_dir: Path | None = None,
+    include_cn_columns: bool = False,
 ) -> None:
     """Write footprint data to CSV file (delegates to csv_writers).
 
@@ -251,14 +285,21 @@ def _write_footprint_csv(
     try:
         kwargs = {"output_dir": output_dir} if output_dir is not None else {}
         _write_footprint_csv_impl(
-            footprints, timestamp_iso, REPO_ROOT / "satellite_footprint.csv", mode, **kwargs
+            footprints,
+            timestamp_iso,
+            REPO_ROOT / "satellite_footprint.csv",
+            mode,
+            include_cn_columns=include_cn_columns,
+            **kwargs,
         )
     except Exception as e:
         print(f"[Footprint] Error writing CSV: {e}")
 
 
 def _write_all_footprints_csv(
-    timesteps: list[dict], output_dir: Path | None = None,
+    timesteps: list[dict],
+    output_dir: Path | None = None,
+    include_cn_columns: bool = False,
 ) -> None:
     """Write all pre-computed footprints to CSV (delegates to csv_writers).
 
@@ -276,7 +317,10 @@ def _write_all_footprints_csv(
         logging.info("[Footprint] Writing all footprints CSV to %s", target)
         kwargs = {"output_dir": output_dir} if output_dir is not None else {}
         _write_all_footprints_csv_impl(
-            timesteps, REPO_ROOT / "satellite_footprint.csv", **kwargs
+            timesteps,
+            REPO_ROOT / "satellite_footprint.csv",
+            include_cn_columns=include_cn_columns,
+            **kwargs,
         )
     except Exception as e:
         print(f"[Footprint] Error writing CSV: {e}")

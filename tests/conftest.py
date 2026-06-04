@@ -22,6 +22,7 @@ sys.path.insert(0, str(TESTS_DIR))
 mock_settings = MagicMock()
 mock_settings.get_cesium_token = MagicMock(return_value="mock_cesium_token")
 mock_settings.get_n2yo_token = MagicMock(return_value="mock_n2yo_token")
+mock_settings.get_live_source_selection_enabled = MagicMock(return_value=False)
 sys.modules["settings"] = mock_settings
 
 

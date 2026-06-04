@@ -130,7 +130,10 @@
 
         <nav class="sidebar-nav">
             <button class="nav-item active" data-tab="analysis">
-                <span class="nav-icon"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 13V5M5 13V1M9 13V8M13 13V4"/></svg></span>Analysis
+                <span class="nav-icon"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor"
+                        stroke-width="1.5">
+                        <path d="M1 13V5M5 13V1M9 13V8M13 13V4" />
+                    </svg></span>Analysis
             </button>
             <button class="nav-item" data-tab="constellation">
                 <span class="nav-icon">&#9678;</span>Constellation
@@ -140,10 +143,19 @@
             </button>
             <div class="sidebar-separator"></div>
             <button class="nav-item" data-tab="project-manager">
-                <span class="nav-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h18M3 7l2-3h14l2 3M5 7v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7"/><path d="M9 11h6"/><path d="M9 15h3"/></svg></span>Project Manager
+                <span class="nav-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                        stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M3 7h18M3 7l2-3h14l2 3M5 7v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7" />
+                        <path d="M9 11h6" />
+                        <path d="M9 15h3" />
+                    </svg></span>Project Manager
             </button>
             <a class="nav-item doc-link" href="/docs/user-manual" target="_blank" rel="noopener">
-                <span class="nav-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></span>Documentation<span class="doc-external">&#8599;</span>
+                <span class="nav-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                        stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+                        <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+                    </svg></span>Documentation<span class="doc-external">&#8599;</span>
             </a>
         </nav>
 
@@ -167,7 +179,8 @@
 
             <div class="project-manager-root">
                 <div class="pm-main-header">
-                    User Name: <span id="pmUserName">{{ session.get('user', {}).get('username', 'Tetcos Local User') }}</span>
+                    User Name: <span id="pmUserName">{{ session.get('user', {}).get('username', 'Tetcos Local User')
+                        }}</span>
                 </div>
 
                 <div class="pm-project-count">
@@ -175,12 +188,7 @@
                 </div>
 
                 <div class="pm-header-row">
-                    <input
-                        type="text"
-                        id="pmSearchInput"
-                        class="pm-search-input"
-                        placeholder="Search projects"
-                    >
+                    <input type="text" id="pmSearchInput" class="pm-search-input" placeholder="Search projects">
 
                 </div>
 
@@ -294,7 +302,7 @@
                 <label class="mode-option">
                     <input type="radio" name="const_mode" value="live">
                     <div class="mode-title">Use Live Satellites (LEO/MEO)</div>
-                    <div class="mode-desc">Track real Starlink/OneWeb via Celestrak or N2YO</div>
+                    <div class="mode-desc">Track live satellite categories via Celestrak or N2YO</div>
                 </label>
                 <label class="mode-option">
                     <input type="radio" name="const_mode" value="fixed">
@@ -320,10 +328,12 @@
                         </select>
                     </div>
                     <div class="field">
-                        <div class="pattern-hint" id="pattern-hint-delta" style="font-size: 10px; color: #5a6478; padding-top: 24px;">
+                        <div class="pattern-hint" id="pattern-hint-delta"
+                            style="font-size: 10px; color: #5a6478; padding-top: 24px;">
                             Planes evenly distributed (global coverage)
                         </div>
-                        <div class="pattern-hint" id="pattern-hint-star" style="display: none; font-size: 10px; color: #5a6478; padding-top: 24px;">
+                        <div class="pattern-hint" id="pattern-hint-star"
+                            style="display: none; font-size: 10px; color: #5a6478; padding-top: 24px;">
                             Planes converge at poles (polar emphasis)
                         </div>
                     </div>
@@ -373,7 +383,8 @@
                         <label>Epoch (UTC)</label>
                         <div class="epoch-input-group">
                             <input type="text" name="epoch" id="epochInput" placeholder="2025-01-13T00:00:00Z">
-                            <button type="button" class="epoch-reset-btn" id="epochResetBtn" title="Reset epoch to current time">Now</button>
+                            <button type="button" class="epoch-reset-btn" id="epochResetBtn"
+                                title="Reset epoch to current time">Now</button>
                         </div>
                         <div class="field-hint">Defaults to the moment you loaded this page.</div>
                     </div>
@@ -386,10 +397,39 @@
                 <div class="form-grid form-grid-2">
                     <div class="field">
                         <label>Constellation</label>
-                        <select name="live_constellation">
-                            <option value="52">Starlink</option>
-                            <option value="53">OneWeb</option>
+                        {% if live_source_selection_v2_enabled %}
+                        <select name="live_constellation" id="live_constellation_select"
+                            class="native-live-category-select" disabled>
+                            <option value="" disabled selected>Loading constellations...</option>
                         </select>
+                        {% else %}
+                        <select name="live_constellation">
+                            <optgroup label="LEO Broadband">
+                                <option value="starlink">Starlink</option>
+                                <option value="oneweb">OneWeb</option>
+                                <option value="iridium-NEXT">Iridium</option>
+                            </optgroup>
+
+                            <optgroup label="GNSS">
+                                <option value="gps-ops">GPS</option>
+                                <option value="glo-ops">GLONASS</option>
+                                <option value="galileo">Galileo</option>
+                            </optgroup>
+
+                            <optgroup label="GEO Comsat">
+                                <option value="geo">GEO (All Active)</option>
+                                <option value="ses">SES</option>
+                                <option value="intelsat">Intelsat</option>
+                                <option value="eutelsat">Eutelsat</option>
+                                <option value="telesat">Telesat</option>
+                            </optgroup>
+
+                            <optgroup label="Other">
+                                <option value="weather">Weather</option>
+                                <option value="amateur">Amateur</option>
+                            </optgroup>
+                        </select>
+                        {% endif %}
                     </div>
                     <div class="field">
                         <label>TLE Data Source</label>
@@ -413,7 +453,7 @@
                     <div class="field">
                         <label>Polling Interval (sec)</label>
                         <input type="number" name="polling_interval_s" value="5" min="5" max="60" step="5"
-                               title="How often to fetch satellite positions from API">
+                            title="How often to fetch satellite positions from API">
                     </div>
                 </div>
 
@@ -454,7 +494,8 @@
             <div id="fixed-fields" class="conditional-fields">
                 <div class="section-header">Fixed Satellite Position</div>
                 <div style="font-size: 10px; color: #5a6478; margin-bottom: 12px;">
-                    Single stationary satellite at specified coordinates. Useful for testing antenna patterns with known geometry.
+                    Single stationary satellite at specified coordinates. Useful for testing antenna patterns with known
+                    geometry.
                 </div>
                 <div class="form-grid form-grid-3">
                     <div class="field">
@@ -497,7 +538,8 @@
                 <div id="geo-manual-fields" class="geo-sub-fields active">
                     <div class="section-header">GEO Satellites</div>
                     <div style="font-size: 10px; color: #5a6478; margin-bottom: 12px;">
-                        Define satellites by longitude slot. Inclination 0° = true GEO (stationary), >0° = IGSO (figure-8 motion).
+                        Define satellites by longitude slot. Inclination 0° = true GEO (stationary), >0° = IGSO
+                        (figure-8 motion).
                     </div>
                     <div class="geo-satellite-list" id="geo-satellite-list">
                         <!-- Satellite entries will be added dynamically -->
@@ -572,7 +614,8 @@
                         </div>
                         <div class="field" style="margin-top:8px;">
                             <label>CINR Floor (dB)</label>
-                            <input type="number" name="cinr_floor_db" id="cinr_floor_db" value="-5" min="-60" max="0" step="1">
+                            <input type="number" name="cinr_floor_db" id="cinr_floor_db" value="-5" min="-60" max="0"
+                                step="1">
                         </div>
                         <div class="section-header" style="margin-top:12px;">Beam Definitions</div>
                         <div style="font-size:10px;color:#5a6478;margin-bottom:8px;">
@@ -644,17 +687,26 @@
                 </div>
                 <div class="field">
                     <label>EIRP (dBW)</label>
-                    <input type="number" name="eirp_dbw" id="eirp_dbw" value="70" step="0.1" readonly class="readonly-input">
+                    <input type="number" name="eirp_dbw" id="eirp_dbw" value="70" step="0.1" readonly
+                        class="readonly-input">
                     <div class="field-hint">TX Power + TX Antenna Gain</div>
                 </div>
             </div>
 
             <!-- Section 3: Receiver -->
             <div class="section-header">Receiver</div>
-            <div class="form-grid form-grid-1">
+            <div class="form-grid form-grid-3">
                 <div class="field">
                     <label>RX Gain (dBi)</label>
                     <input type="number" name="rx_gain_dbi" value="0" step="0.1">
+                </div>
+                <div class="field cn-receiver-field">
+                    <label>System Noise Temp (K)</label>
+                    <input type="number" name="system_noise_temp_k" value="290" min="10" max="10000" step="0.1">
+                </div>
+                <div class="field cn-receiver-field">
+                    <label>Bandwidth (Hz)</label>
+                    <input type="number" name="bandwidth_hz" min="0.000001" step="any" placeholder="Optional">
                 </div>
             </div>
 
@@ -717,7 +769,9 @@
                 </div>
                 <div class="field">
                     <label>&nbsp;</label>
-                    <button type="button" onclick="openPatternViewer()" style="padding: 10px 16px; background: linear-gradient(135deg, #26c6da, #00acc1); color: #fff; border: none; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 500;">View Pattern</button>
+                    <button type="button" onclick="openPatternViewer()"
+                        style="padding: 10px 16px; background: linear-gradient(135deg, #26c6da, #00acc1); color: #fff; border: none; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 500;">View
+                        Pattern</button>
                 </div>
             </div>
 
@@ -748,16 +802,22 @@
                 <details id="clutter-values-details">
                     <summary>
                         Clutter Loss Values (dB)
-                        <button type="button" id="clutter-reset-btn" class="clutter-reset-btn" onclick="event.preventDefault(); event.stopPropagation(); resetClutterDefaults();">Reset</button>
+                        <button type="button" id="clutter-reset-btn" class="clutter-reset-btn"
+                            onclick="event.preventDefault(); event.stopPropagation(); resetClutterDefaults();">Reset</button>
                     </summary>
                     <table class="clutter-table" id="clutter-table">
-                        <thead><tr><th>Land Cover Class</th><th>Loss (dB)</th></tr></thead>
+                        <thead>
+                            <tr>
+                                <th>Land Cover Class</th>
+                                <th>Loss (dB)</th>
+                            </tr>
+                        </thead>
                         <tbody id="clutter-table-body"></tbody>
                         <tfoot>
                             <tr>
                                 <td>Fallback (unknown class)</td>
-                                <td><input type="number" id="clutter_fallback" name="clutter_fallback"
-                                           value="3.0" min="0" max="30" step="0.1"></td>
+                                <td><input type="number" id="clutter_fallback" name="clutter_fallback" value="3.0"
+                                        min="0" max="30" step="0.1"></td>
                             </tr>
                         </tfoot>
                     </table>
@@ -768,14 +828,16 @@
                 const CLUTTER_LABELS = {{ config.CLUTTER_CLASS_LABELS | tojson }};
                 const CLUTTER_FALLBACK_DEFAULT = {{ config.CLUTTER_FALLBACK_DB }};
             </script>
-            <div id="atmospheric-disabled-notice" style="display: none; font-size: 11px; color: #f0a030; background: rgba(240, 160, 48, 0.1); padding: 8px 12px; border-radius: 4px; margin: 8px 0; border-left: 3px solid #f0a030;">
-                Atmospheric loss not available in Live mode (calculations too slow for real-time updates). Use Synthetic mode for atmospheric modeling.
+            <div id="atmospheric-disabled-notice"
+                style="display: none; font-size: 11px; color: #f0a030; background: rgba(240, 160, 48, 0.1); padding: 8px 12px; border-radius: 4px; margin: 8px 0; border-left: 3px solid #f0a030;">
+                Atmospheric loss not available in Live mode (calculations too slow for real-time updates). Use Synthetic
+                mode for atmospheric modeling.
             </div>
             <div class="form-grid form-grid-3" style="margin-top: 12px;">
                 <div class="field" id="availability-field" style="display: none;">
                     <label>Link Availability (%)</label>
-                    <input type="number" name="availability_percent" id="availability_percent"
-                           value="99.0" min="90" max="99.999" step="0.1">
+                    <input type="number" name="availability_percent" id="availability_percent" value="99.0" min="90"
+                        max="99.999" step="0.1">
                     <div class="field-hint">Time percentage link margin is met</div>
                 </div>
                 <div class="field">
@@ -843,8 +905,8 @@
                     <div class="form-grid form-grid-1">
                         <div class="field">
                             <label>Max Recording Duration (hours)</label>
-                            <input type="number" name="point_recording_duration_h" value="0.5" min="0.1" max="2" step="0.1"
-                                   title="Recording stops automatically after this duration">
+                            <input type="number" name="point_recording_duration_h" value="0.5" min="0.1" max="2"
+                                step="0.1" title="Recording stops automatically after this duration">
                         </div>
                     </div>
                 </div>
@@ -914,12 +976,12 @@
                         <div class="field">
                             <label>Duration (hours)</label>
                             <input type="number" name="coverage_duration_h" value="0.25" min="0.1" max="24" step="0.1"
-                                   title="Time span to pre-compute">
+                                title="Time span to pre-compute">
                         </div>
                         <div class="field">
                             <label>Time Step (sec)</label>
                             <input type="number" name="coverage_step_s" value="30" min="10" max="600" step="10"
-                                   title="Temporal granularity for pre-computation">
+                                title="Temporal granularity for pre-computation">
                         </div>
                     </div>
                 </div>
@@ -933,8 +995,8 @@
                     <div class="form-grid form-grid-1">
                         <div class="field">
                             <label>Max Recording Duration (hours)</label>
-                            <input type="number" name="live_recording_duration_h" value="0.5" min="0.1" max="2" step="0.1"
-                                   title="Recording stops automatically after this duration">
+                            <input type="number" name="live_recording_duration_h" value="0.5" min="0.1" max="2"
+                                step="0.1" title="Recording stops automatically after this duration">
                         </div>
                     </div>
                 </div>
@@ -947,7 +1009,7 @@
                     <div class="field">
                         <label>Rx Power Threshold (dBm)</label>
                         <input type="number" name="rx_power_threshold_dbm" value="-110" min="-140" max="-60" step="1"
-                               title="Received power level defining footprint boundary">
+                            title="Received power level defining footprint boundary">
                         <div class="field-hint">Received power level defining footprint boundary</div>
                     </div>
                 </div>
@@ -969,12 +1031,12 @@
                         <div class="field">
                             <label>Duration (hours)</label>
                             <input type="number" name="footprint_duration_h" value="0.25" min="0.1" max="24" step="0.1"
-                                   title="Time span to pre-compute">
+                                title="Time span to pre-compute">
                         </div>
                         <div class="field">
                             <label>Time Step (sec)</label>
                             <input type="number" name="footprint_step_s" value="30" min="10" max="600" step="10"
-                                   title="Temporal granularity for pre-computation">
+                                title="Temporal granularity for pre-computation">
                         </div>
                     </div>
                 </div>
@@ -988,8 +1050,8 @@
                     <div class="form-grid form-grid-1">
                         <div class="field">
                             <label>Max Recording Duration (hours)</label>
-                            <input type="number" name="footprint_recording_duration_h" value="0.5" min="0.1" max="2" step="0.1"
-                                   title="Recording stops automatically after this duration">
+                            <input type="number" name="footprint_recording_duration_h" value="0.5" min="0.1" max="2"
+                                step="0.1" title="Recording stops automatically after this duration">
                         </div>
                     </div>
                 </div>
@@ -1000,6 +1062,9 @@
 {% endblock %}
 
 {% block scripts %}
+<script>
+    window.LIVE_SOURCE_SELECTION_V2_ENABLED = {{ live_source_selection_v2_enabled | tojson }};
+</script>
 <script src="{{ url_for('static', filename='js/form-manager.js') }}" defer></script>
 <script src="{{ url_for('static', filename='js/project-manager.js') }}" defer></script>
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>

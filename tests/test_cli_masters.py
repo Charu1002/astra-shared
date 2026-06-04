@@ -57,10 +57,23 @@ BASELINE_DIR = Path(__file__).parent / "baselines" / "cli"
 # ---------------------------------------------------------------------------
 
 _POINT_COLUMNS = [
-    "timestamp", "sat_id", "rank", "sat_lat_deg", "sat_lon_deg", "sat_alt_km",
-    "elevation_deg", "distance_km", "azimuth_deg", "off_axis_deg",
-    "fspl_db", "pattern_db", "clutter_db", "additional_losses_db",
-    "polarization_loss_db", "received_power_dbm", "doppler_hz",
+    "timestamp",
+    "sat_id",
+    "rank",
+    "sat_lat_deg",
+    "sat_lon_deg",
+    "sat_alt_km",
+    "elevation_deg",
+    "distance_km",
+    "azimuth_deg",
+    "off_axis_deg",
+    "fspl_db",
+    "pattern_db",
+    "clutter_db",
+    "additional_losses_db",
+    "polarization_loss_db",
+    "received_power_dbm",
+    "doppler_hz",
 ]
 
 _FAKE_FSPL = 169.0
@@ -70,19 +83,37 @@ _FAKE_PATTERN = -2.0
 def _mock_constellation_geo_positions_http(satellites, epoch_iso, timesteps, **kwargs):
     """Stub for cli_engine._constellation_geo_positions_http."""
     sat = satellites[0] if satellites else {"lon": 83.0, "inc": 0.0, "name": "GEO-1"}
-    positions = [{
-        "id": sat.get("name", "GEO-1"), "name": sat.get("name", "GEO-1"),
-        "lat": 0.0, "lon": float(sat.get("lon", 83.0)),
-        "alt_km": 35786.0, "vel_x": 0.0, "vel_y": 0.0, "vel_z": 0.0,
-    }]
-    return {ts: positions for ts in timesteps}
+    positions = [
+        {
+            "id": sat.get("name", "GEO-1"),
+            "name": sat.get("name", "GEO-1"),
+            "lat": 0.0,
+            "lon": float(sat.get("lon", 83.0)),
+            "alt_km": 35786.0,
+            "vel_x": 0.0,
+            "vel_y": 0.0,
+            "vel_z": 0.0,
+        }
+    ]
+    return dict.fromkeys(timesteps, positions)
 
 
-def _mock_constellation_build_http(planes, sats_per_plane, alt_km, inc_deg,
-                                    raan_spacing_deg, phase_spacing_deg, duration_h,
-                                    step_s, epoch_iso, pattern="delta", **kwargs):
+def _mock_constellation_build_http(
+    planes,
+    sats_per_plane,
+    alt_km,
+    inc_deg,
+    raan_spacing_deg,
+    phase_spacing_deg,
+    duration_h,
+    step_s,
+    epoch_iso,
+    pattern="delta",
+    **kwargs,
+):
     """Stub for cli_engine/satellite_planner._constellation_build_http."""
     import math as _math
+
     mu = 3.986004418e14
     a_km = 6378.137 + alt_km
     period_s = 2 * _math.pi * _math.sqrt((a_km * 1000) ** 3 / mu)
@@ -90,28 +121,48 @@ def _mock_constellation_build_http(planes, sats_per_plane, alt_km, inc_deg,
     return {
         "period_s": period_s,
         "start_iso": epoch_iso,
-        "sat_payload": [{"id": sat_id, "base_raan_deg": 0.0, "positions": [
-            epoch_iso, 0.0, 0.0, a_km * 1000, 0.0, 7500.0, 0.0,
-        ]}],
+        "sat_payload": [
+            {
+                "id": sat_id,
+                "base_raan_deg": 0.0,
+                "positions": [
+                    epoch_iso,
+                    0.0,
+                    0.0,
+                    a_km * 1000,
+                    0.0,
+                    7500.0,
+                    0.0,
+                ],
+            }
+        ],
         "plane_meta": [{"base_raan_deg": 0.0}],
         "ring_series": [],
     }
 
 
-def _mock_constellation_positions_http(planes, sats_per_plane, alt_km, inc_deg,
-                                        raan_spacing_deg, phase_offset_deg, pattern,
-                                        epoch_iso, timesteps, **kwargs):
+def _mock_constellation_positions_http(
+    planes, sats_per_plane, alt_km, inc_deg, raan_spacing_deg, phase_offset_deg, pattern, epoch_iso, timesteps, **kwargs
+):
     """Stub for cli_engine._constellation_positions_http."""
-    positions = [{
-        "id": "PL-1-SAT-1", "name": "PL-1-SAT-1",
-        "lat": 35.0, "lon": 77.0, "alt_km": alt_km,
-        "vel_x": 7500.0, "vel_y": 0.0, "vel_z": 0.0,
-    }]
-    return {ts: positions for ts in timesteps}
+    positions = [
+        {
+            "id": "PL-1-SAT-1",
+            "name": "PL-1-SAT-1",
+            "lat": 35.0,
+            "lon": 77.0,
+            "alt_km": alt_km,
+            "vel_x": 7500.0,
+            "vel_y": 0.0,
+            "vel_z": 0.0,
+        }
+    ]
+    return dict.fromkeys(timesteps, positions)
 
 
-def _physics_mock_coverage_http(satellites, rf_params, center_lat=0.0, center_lon=0.0,
-                                 span_km=500.0, step_km=50.0, **kwargs):
+def _physics_mock_coverage_http(
+    satellites, rf_params, center_lat=0.0, center_lon=0.0, span_km=500.0, step_km=50.0, **kwargs
+):
     """Physics-correct mock for cli_engine._radio_coverage_http.
 
     FSPL and rx vary with freq_hz and satellite altitude so tests that compare
@@ -131,24 +182,40 @@ def _physics_mock_coverage_http(satellites, rf_params, center_lat=0.0, center_lo
     rx = eirp + rx_gain + pattern - fspl - add_loss - pol_loss + 30.0
 
     # Deterministic 1-point grid at center
-    points = [{
-        "lat": center_lat, "lon": center_lon,
-        "sat_id": sat.get("id", sat.get("name", "SAT")),
-        "sat_lat": float(sat.get("lat", 0.0)),
-        "sat_lon": float(sat.get("lon", 0.0)),
-        "sat_alt": alt_km,
-        "distance_km": alt_km,
-        "elevation_deg": 90.0, "azimuth_deg": 0.0,
-        "off_axis_deg": 0.0, "fspl": fspl,
-        "pattern_db": pattern, "clutter": 0.0,
-        "rx": rx, "doppler_hz": 0.0,
-        "atm_total_db": 0.0, "atm_rain_db": 0.0, "atm_gas_db": 0.0,
-        "atm_cloud_db": 0.0, "atm_scint_db": 0.0,
-        "additional_losses_db": add_loss, "polarization_loss_db": pol_loss,
-    }]
-    bounds = {"west": center_lon - 1.0, "south": center_lat - 1.0,
-              "east": center_lon + 1.0, "north": center_lat + 1.0,
-              "latSteps": 1, "lonSteps": 1}
+    points = [
+        {
+            "lat": center_lat,
+            "lon": center_lon,
+            "sat_id": sat.get("id", sat.get("name", "SAT")),
+            "sat_lat": float(sat.get("lat", 0.0)),
+            "sat_lon": float(sat.get("lon", 0.0)),
+            "sat_alt": alt_km,
+            "distance_km": alt_km,
+            "elevation_deg": 90.0,
+            "azimuth_deg": 0.0,
+            "off_axis_deg": 0.0,
+            "fspl": fspl,
+            "pattern_db": pattern,
+            "clutter": 0.0,
+            "rx": rx,
+            "doppler_hz": 0.0,
+            "atm_total_db": 0.0,
+            "atm_rain_db": 0.0,
+            "atm_gas_db": 0.0,
+            "atm_cloud_db": 0.0,
+            "atm_scint_db": 0.0,
+            "additional_losses_db": add_loss,
+            "polarization_loss_db": pol_loss,
+        }
+    ]
+    bounds = {
+        "west": center_lon - 1.0,
+        "south": center_lat - 1.0,
+        "east": center_lon + 1.0,
+        "north": center_lat + 1.0,
+        "latSteps": 1,
+        "lonSteps": 1,
+    }
     return points, bounds
 
 
@@ -195,9 +262,22 @@ def _fake_rf_log_response(sat_payload, ground_lat, ground_lon, rf_params):
     rows = [
         [
             sat.get("positions", ["2025-01-15T12:00:00"])[0],
-            sat.get("id", str(i)), 1,
-            10.0, 80.0, 550.0, 45.0, 778.0, 180.0, 3.0,
-            _FAKE_FSPL, _FAKE_PATTERN, 0.0, add_loss, pol_loss, rx, 1000.0,
+            sat.get("id", str(i)),
+            1,
+            10.0,
+            80.0,
+            550.0,
+            45.0,
+            778.0,
+            180.0,
+            3.0,
+            _FAKE_FSPL,
+            _FAKE_PATTERN,
+            0.0,
+            add_loss,
+            pol_loss,
+            rx,
+            1000.0,
         ]
         for i, sat in enumerate(sat_payload)
     ]
@@ -283,14 +363,12 @@ class TestCoverageBaselines:
 
     @pytest.mark.parametrize("scenario", COVERAGE_SCENARIOS)
     def test_coverage_baseline(self, scenario, tmp_path, update_baselines):
-        with patch("cli_engine._constellation_build_http",
-                   side_effect=_mock_constellation_build_http), \
-             patch("cli_engine._constellation_positions_http",
-                   side_effect=_mock_constellation_positions_http), \
-             patch("cli_engine._constellation_geo_positions_http",
-                   side_effect=_mock_constellation_geo_positions_http), \
-             patch("cli_engine._radio_coverage_http",
-                   side_effect=_physics_mock_coverage_http):
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
+            patch("cli_engine._radio_coverage_http", side_effect=_physics_mock_coverage_http),
+        ):
             result_csv = _run_scenario(scenario, tmp_path, update_baselines)
 
         baseline = BASELINE_DIR / f"{scenario}.csv"
@@ -323,9 +401,10 @@ class TestPointBaselines:
 
     @pytest.mark.parametrize("scenario", POINT_SCENARIOS)
     def test_point_baseline(self, scenario, tmp_path, update_baselines):
-        with patch("cli_engine._constellation_build_http",
-                   side_effect=_mock_constellation_build_http), \
-             patch("cli_engine._radio_rf_log_http", side_effect=_fake_rf_log_response):
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=_fake_rf_log_response),
+        ):
             result_csv = _run_scenario(scenario, tmp_path, update_baselines)
 
         baseline = BASELINE_DIR / f"{scenario}.csv"
@@ -357,13 +436,12 @@ class TestFootprintBaselines:
 
     @pytest.mark.parametrize("scenario", FOOTPRINT_SCENARIOS)
     def test_footprint_baseline(self, scenario, tmp_path, update_baselines):
-        with patch("cli_engine._constellation_build_http",
-                   side_effect=_mock_constellation_build_http), \
-             patch("cli_engine._constellation_positions_http",
-                   side_effect=_mock_constellation_positions_http), \
-             patch("cli_engine._constellation_geo_positions_http",
-                   side_effect=_mock_constellation_geo_positions_http), \
-             patch("cli_engine._radio_footprint_http", side_effect=_fake_footprint_response):
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
+            patch("cli_engine._radio_footprint_http", side_effect=_fake_footprint_response),
+        ):
             result_csv = _run_scenario(scenario, tmp_path, update_baselines)
 
         baseline = BASELINE_DIR / f"{scenario}.csv"
@@ -396,14 +474,12 @@ class TestPhysicsRelationships:
 
     def test_frequency_increases_fspl(self, tmp_path):
         """28 GHz should have ~7.35 dB higher FSPL than 12 GHz (same geometry)."""
-        with patch("cli_engine._constellation_build_http",
-                   side_effect=_mock_constellation_build_http), \
-             patch("cli_engine._constellation_positions_http",
-                   side_effect=_mock_constellation_positions_http), \
-             patch("cli_engine._constellation_geo_positions_http",
-                   side_effect=_mock_constellation_geo_positions_http), \
-             patch("cli_engine._radio_coverage_http",
-                   side_effect=_physics_mock_coverage_http):
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
+            patch("cli_engine._radio_coverage_http", side_effect=_physics_mock_coverage_http),
+        ):
             csv_12 = _run_fresh("cov_japan_gaussian_12ghz", tmp_path)
             csv_28 = _run_fresh("cov_japan_gaussian_28ghz", tmp_path)
 
@@ -455,14 +531,12 @@ class TestPhysicsRelationships:
 
     def test_geo_vs_leo_fspl(self, tmp_path):
         """GEO average FSPL should exceed LEO average FSPL by at least 30 dB."""
-        with patch("cli_engine._constellation_build_http",
-                   side_effect=_mock_constellation_build_http), \
-             patch("cli_engine._constellation_positions_http",
-                   side_effect=_mock_constellation_positions_http), \
-             patch("cli_engine._constellation_geo_positions_http",
-                   side_effect=_mock_constellation_geo_positions_http), \
-             patch("cli_engine._radio_coverage_http",
-                   side_effect=_physics_mock_coverage_http):
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
+            patch("cli_engine._radio_coverage_http", side_effect=_physics_mock_coverage_http),
+        ):
             csv_leo = _run_fresh("cov_india_bessel_12ghz", tmp_path)
             csv_geo = _run_fresh("cov_india_geo_insat", tmp_path)
 

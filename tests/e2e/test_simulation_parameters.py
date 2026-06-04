@@ -17,9 +17,7 @@ class TestDurationVariations:
 
     def test_short_duration(self, page: Page, base_url: str):
         """Test very short duration (3 minutes)."""
-        result_page = run_synthetic_point_analysis(
-            page, base_url, duration_h="0.05", step_s="30"
-        )
+        result_page = run_synthetic_point_analysis(page, base_url, duration_h="0.05", step_s="30")
         result_page.wait_for_load_state("networkidle", timeout=60000)
 
         content = result_page.content()
@@ -27,9 +25,7 @@ class TestDurationVariations:
 
     def test_medium_duration(self, page: Page, base_url: str):
         """Test medium duration (30 minutes)."""
-        result_page = run_synthetic_point_analysis(
-            page, base_url, duration_h="0.5", step_s="60"
-        )
+        result_page = run_synthetic_point_analysis(page, base_url, duration_h="0.5", step_s="60")
         result_page.wait_for_load_state("networkidle", timeout=90000)
 
         content = result_page.content()
@@ -42,9 +38,7 @@ class TestStepSizeVariations:
 
     def test_small_step_size(self, page: Page, base_url: str):
         """Test small step size (10 seconds) - more timesteps."""
-        result_page = run_synthetic_point_analysis(
-            page, base_url, duration_h="0.05", step_s="10"
-        )
+        result_page = run_synthetic_point_analysis(page, base_url, duration_h="0.05", step_s="10")
         result_page.wait_for_load_state("networkidle", timeout=60000)
 
         content = result_page.content()
@@ -52,9 +46,7 @@ class TestStepSizeVariations:
 
     def test_large_step_size(self, page: Page, base_url: str):
         """Test large step size (300 seconds) - fewer timesteps."""
-        result_page = run_synthetic_point_analysis(
-            page, base_url, duration_h="0.1", step_s="300"
-        )
+        result_page = run_synthetic_point_analysis(page, base_url, duration_h="0.1", step_s="300")
         result_page.wait_for_load_state("networkidle", timeout=60000)
 
         content = result_page.content()
@@ -67,9 +59,7 @@ class TestConstellationSizeVariations:
 
     def test_minimal_constellation(self, page: Page, base_url: str):
         """Test minimal constellation (1 plane, 1 sat)."""
-        result_page = run_synthetic_point_analysis(
-            page, base_url, num_planes="1", sats_per_plane="1"
-        )
+        result_page = run_synthetic_point_analysis(page, base_url, num_planes="1", sats_per_plane="1")
         result_page.wait_for_load_state("networkidle", timeout=60000)
 
         content = result_page.content()
@@ -77,9 +67,7 @@ class TestConstellationSizeVariations:
 
     def test_medium_constellation(self, page: Page, base_url: str):
         """Test medium constellation (4 planes, 6 sats)."""
-        result_page = run_synthetic_point_analysis(
-            page, base_url, num_planes="4", sats_per_plane="6"
-        )
+        result_page = run_synthetic_point_analysis(page, base_url, num_planes="4", sats_per_plane="6")
         result_page.wait_for_load_state("networkidle", timeout=90000)
 
         content = result_page.content()
@@ -123,9 +111,7 @@ class TestCoverageGridParameters:
 
     def test_coarse_grid_step(self, page: Page, base_url: str):
         """Test coarse grid step (200 km) - fewer grid points."""
-        result_page = run_synthetic_coverage(
-            page, base_url, grid_granularity_km="200", coverage_duration_h="0.1"
-        )
+        result_page = run_synthetic_coverage(page, base_url, grid_granularity_km="200", coverage_duration_h="0.1")
         result_page.wait_for_load_state("networkidle", timeout=120000)
 
         content = result_page.content()
@@ -156,9 +142,7 @@ class TestPlaybackParameters:
     def test_cesium_animation_widget_in_coverage_viewer(self, page: Page, base_url: str):
         """Verify Cesium animation widget exists in coverage viewer for playback control."""
         result_page = run_synthetic_coverage(
-            page, base_url,
-            num_planes="1", sats_per_plane="2",
-            coverage_duration_h="0.05", coverage_step_s="120"
+            page, base_url, num_planes="1", sats_per_plane="2", coverage_duration_h="0.05", coverage_step_s="120"
         )
         result_page.wait_for_load_state("networkidle", timeout=120000)
 
@@ -170,9 +154,7 @@ class TestPlaybackParameters:
     def test_cesium_timeline_widget_exists(self, page: Page, base_url: str):
         """Test Cesium timeline widget exists for time scrubbing."""
         result_page = run_synthetic_coverage(
-            page, base_url,
-            num_planes="1", sats_per_plane="2",
-            coverage_duration_h="0.05", coverage_step_s="120"
+            page, base_url, num_planes="1", sats_per_plane="2", coverage_duration_h="0.05", coverage_step_s="120"
         )
         result_page.wait_for_load_state("networkidle", timeout=120000)
 
@@ -191,9 +173,7 @@ class TestAltitudeVariations:
 
     def test_leo_altitude(self, page: Page, base_url: str):
         """Test LEO altitude (550 km - Starlink-like)."""
-        result_page = run_synthetic_point_analysis(
-            page, base_url, altitude_km="550"
-        )
+        result_page = run_synthetic_point_analysis(page, base_url, altitude_km="550")
         result_page.wait_for_load_state("networkidle", timeout=60000)
 
         content = result_page.content()

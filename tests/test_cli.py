@@ -21,68 +21,120 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from cli_config import load_config, validate_config
 
+
 # Expected CSV column lists (source of truth: csv_writers.py and orbit_propagation.py)
-def _mock_coverage_http(satellites, rf_params, center_lat=0.0, center_lon=0.0,
-                         span_km=500.0, step_km=50.0, **kwargs):
+def _mock_coverage_http(satellites, rf_params, center_lat=0.0, center_lon=0.0, span_km=500.0, step_km=50.0, **kwargs):
     """Simple stub for cli_engine._radio_coverage_http."""
     sat = satellites[0] if satellites else {}
-    points = [{
-        "lat": center_lat, "lon": center_lon,
-        "sat_id": sat.get("id", sat.get("name", "SAT")),
-        "sat_lat": float(sat.get("lat", 0.0)),
-        "sat_lon": float(sat.get("lon", 0.0)),
-        "sat_alt": float(sat.get("alt_km", 550.0)),
-        "distance_km": max(float(sat.get("alt_km", 550.0)), 550.0),
-        "elevation_deg": 70.0, "azimuth_deg": 180.0, "off_axis_deg": 2.0,
-        "fspl": 169.0, "pattern_db": -2.0, "clutter": 0.0,
-        "rx": -95.0, "doppler_hz": 1000.0,
-        "atm_total_db": 0.0, "atm_rain_db": 0.0, "atm_gas_db": 0.0,
-        "atm_cloud_db": 0.0, "atm_scint_db": 0.0,
-        "additional_losses_db": float(rf_params.get("additional_losses_db", 0.0)),
-        "polarization_loss_db": float(rf_params.get("polarization_loss_db", 0.0)),
-    }]
-    bounds = {"west": center_lon - 1.0, "south": center_lat - 1.0,
-              "east": center_lon + 1.0, "north": center_lat + 1.0,
-              "latSteps": 1, "lonSteps": 1}
+    points = [
+        {
+            "lat": center_lat,
+            "lon": center_lon,
+            "sat_id": sat.get("id", sat.get("name", "SAT")),
+            "sat_lat": float(sat.get("lat", 0.0)),
+            "sat_lon": float(sat.get("lon", 0.0)),
+            "sat_alt": float(sat.get("alt_km", 550.0)),
+            "distance_km": max(float(sat.get("alt_km", 550.0)), 550.0),
+            "elevation_deg": 70.0,
+            "azimuth_deg": 180.0,
+            "off_axis_deg": 2.0,
+            "fspl": 169.0,
+            "pattern_db": -2.0,
+            "clutter": 0.0,
+            "rx": -95.0,
+            "doppler_hz": 1000.0,
+            "atm_total_db": 0.0,
+            "atm_rain_db": 0.0,
+            "atm_gas_db": 0.0,
+            "atm_cloud_db": 0.0,
+            "atm_scint_db": 0.0,
+            "additional_losses_db": float(rf_params.get("additional_losses_db", 0.0)),
+            "polarization_loss_db": float(rf_params.get("polarization_loss_db", 0.0)),
+        }
+    ]
+    bounds = {
+        "west": center_lon - 1.0,
+        "south": center_lat - 1.0,
+        "east": center_lon + 1.0,
+        "north": center_lat + 1.0,
+        "latSteps": 1,
+        "lonSteps": 1,
+    }
     return points, bounds
 
 
 def _mock_constellation_geo_positions_http(satellites, epoch_iso, timesteps, **kwargs):
     """Stub for cli_engine._constellation_geo_positions_http."""
     sat = satellites[0] if satellites else {"lon": 83.0, "name": "GEO-1"}
-    positions = [{
-        "id": sat.get("name", "GEO-1"), "name": sat.get("name", "GEO-1"),
-        "lat": 0.0, "lon": float(sat.get("lon", 83.0)),
-        "alt_km": 35786.0, "vel_x": 0.0, "vel_y": 0.0, "vel_z": 0.0,
-    }]
-    return {ts: positions for ts in timesteps}
+    positions = [
+        {
+            "id": sat.get("name", "GEO-1"),
+            "name": sat.get("name", "GEO-1"),
+            "lat": 0.0,
+            "lon": float(sat.get("lon", 83.0)),
+            "alt_km": 35786.0,
+            "vel_x": 0.0,
+            "vel_y": 0.0,
+            "vel_z": 0.0,
+        }
+    ]
+    return dict.fromkeys(timesteps, positions)
 
 
-def _mock_constellation_build_http(planes, sats_per_plane, alt_km, inc_deg,
-                                    raan_spacing_deg, phase_spacing_deg, duration_h,
-                                    step_s, epoch_iso, pattern="delta", **kwargs):
+def _mock_constellation_build_http(
+    planes,
+    sats_per_plane,
+    alt_km,
+    inc_deg,
+    raan_spacing_deg,
+    phase_spacing_deg,
+    duration_h,
+    step_s,
+    epoch_iso,
+    pattern="delta",
+    **kwargs,
+):
     """Stub for cli_engine._constellation_build_http."""
     return {
         "period_s": 5760.0,
         "start_iso": epoch_iso,
-        "sat_payload": [{"id": "PL-1-SAT-1", "base_raan_deg": 0.0, "positions": [
-            epoch_iso, 0.0, 0.0, 6928000.0, 0.0, 7500.0, 0.0,
-        ]}],
+        "sat_payload": [
+            {
+                "id": "PL-1-SAT-1",
+                "base_raan_deg": 0.0,
+                "positions": [
+                    epoch_iso,
+                    0.0,
+                    0.0,
+                    6928000.0,
+                    0.0,
+                    7500.0,
+                    0.0,
+                ],
+            }
+        ],
         "plane_meta": [{"base_raan_deg": 0.0}],
         "ring_series": [],
     }
 
 
-def _mock_constellation_positions_http(planes, sats_per_plane, alt_km, inc_deg,
-                                        raan_spacing_deg, phase_offset_deg, pattern,
-                                        epoch_iso, timesteps, **kwargs):
+def _mock_constellation_positions_http(
+    planes, sats_per_plane, alt_km, inc_deg, raan_spacing_deg, phase_offset_deg, pattern, epoch_iso, timesteps, **kwargs
+):
     """Stub for cli_engine._constellation_positions_http — returns one fake sat per timestep."""
-    positions = [{
-        "id": "PL-1-SAT-1", "name": "PL-1-SAT-1",
-        "lat": 35.0, "lon": 120.0, "alt_km": alt_km,
-        "vel_x": 7500.0, "vel_y": 0.0, "vel_z": 0.0,
-    }]
-    return {ts: positions for ts in timesteps}
+    positions = [
+        {
+            "id": "PL-1-SAT-1",
+            "name": "PL-1-SAT-1",
+            "lat": 35.0,
+            "lon": 120.0,
+            "alt_km": alt_km,
+            "vel_x": 7500.0,
+            "vel_y": 0.0,
+            "vel_z": 0.0,
+        }
+    ]
+    return dict.fromkeys(timesteps, positions)
 
 
 def _mock_multibeam_cinr_http(sat_lat, sat_lon, sat_alt_km, beams, rf_params, **kwargs):
@@ -101,6 +153,7 @@ def _mock_multibeam_cinr_http(sat_lat, sat_lon, sat_alt_km, beams, rf_params, **
     n_dbm = -130.0
 
     from collections import Counter
+
     fg_count = Counter(b.get("freq_group", 1) for b in beams)
 
     points = []
@@ -113,17 +166,26 @@ def _mock_multibeam_cinr_http(sat_lat, sat_lon, sat_alt_km, beams, rf_params, **
             cinr_db = c_dbm - 10 * math.log10(i_lin + n_lin)
         else:
             cinr_db = c_dbm - n_dbm
-        points.append({
-            "lat": float(beam.get("target_lat", 0.0)),
-            "lon": float(beam.get("target_lon", 0.0)),
-            "serving_beam": beam.get("label", ""),
-            "serving_freq_group": fg,
-            "distance_km": sat_alt_km,
-            "elevation_deg": 45.0, "azimuth_deg": 180.0, "off_axis_deg": 1.0,
-            "fspl": fspl, "pattern_db": -2.0, "clutter": 0.0,
-            "c_dbm": c_dbm, "i_dbm": i_dbm, "n_dbm": n_dbm, "cinr_db": cinr_db,
-            "rx": c_dbm,
-        })
+        points.append(
+            {
+                "lat": float(beam.get("target_lat", 0.0)),
+                "lon": float(beam.get("target_lon", 0.0)),
+                "serving_beam": beam.get("label", ""),
+                "serving_freq_group": fg,
+                "distance_km": sat_alt_km,
+                "elevation_deg": 45.0,
+                "azimuth_deg": 180.0,
+                "off_axis_deg": 1.0,
+                "fspl": fspl,
+                "pattern_db": -2.0,
+                "clutter": 0.0,
+                "c_dbm": c_dbm,
+                "i_dbm": i_dbm,
+                "n_dbm": n_dbm,
+                "cinr_db": cinr_db,
+                "rx": c_dbm,
+            }
+        )
     bounds = {"west": 60.0, "south": 10.0, "east": 100.0, "north": 40.0}
     return points, bounds
 
@@ -151,6 +213,9 @@ COVERAGE_COLUMNS = [
     "additional_losses_db",
     "polarization_loss_db",
     "received_power_dbm",
+    "cn0_db_hz",
+    "cn_db",
+    "g_over_t_db_per_k",
     "doppler_hz",
 ]
 
@@ -171,6 +236,9 @@ POINT_COLUMNS = [
     "additional_losses_db",
     "polarization_loss_db",
     "received_power_dbm",
+    "cn0_db_hz",
+    "cn_db",
+    "g_over_t_db_per_k",
     "doppler_hz",
 ]
 
@@ -304,6 +372,29 @@ class TestCliConfig:
         with pytest.raises(ValueError, match="missing '='"):
             load_config(str(cfg_path), overrides=["no_equals_sign"])
 
+    def test_validate_config_rejects_invalid_cn_rf_params(self):
+        cfg = _make_config("coverage")
+
+        cfg["rf"]["system_noise_temp_k"] = 5
+        errors = validate_config(cfg)
+        assert any("system_noise_temp_k" in e for e in errors)
+
+        cfg = _make_config("coverage")
+        cfg["rf"]["system_noise_temp_k"] = 10001
+        errors = validate_config(cfg)
+        assert any("system_noise_temp_k" in e for e in errors)
+
+        cfg = _make_config("coverage")
+        cfg["rf"]["bandwidth_hz"] = -1
+        errors = validate_config(cfg)
+        assert any("bandwidth_hz" in e for e in errors)
+
+    def test_validate_config_allows_blank_bandwidth(self):
+        cfg = _make_config("coverage")
+        cfg["rf"]["system_noise_temp_k"] = 290
+        cfg["rf"]["bandwidth_hz"] = None
+        assert validate_config(cfg) == []
+
 
 # ---------------------------------------------------------------------------
 # Class 2: CLI runner error handling
@@ -363,29 +454,42 @@ class TestCliBatchRun:
 
         from cli_engine import run_batch
 
-        def _mock_coverage(satellites, rf_params, center_lat, center_lon,
-                           span_km, step_km, **kwargs):
-            points = [{
-                "lat": center_lat, "lon": center_lon,
-                "sat_id": satellites[0].get("id", "SAT0") if satellites else "SAT0",
-                "sat_lat": satellites[0].get("lat", 0.0) if satellites else 0.0,
-                "sat_lon": satellites[0].get("lon", 0.0) if satellites else 0.0,
-                "sat_alt": satellites[0].get("alt_km", 550.0) if satellites else 550.0,
-                "distance_km": 600.0, "elevation_deg": 70.0, "azimuth_deg": 180.0,
-                "off_axis_deg": 2.0, "fspl": 169.0, "pattern_db": -2.0, "clutter": 0.0,
-                "rx": -95.0, "doppler_hz": 1000.0,
-                "atm_total_db": 0.0, "atm_rain_db": 0.0, "atm_gas_db": 0.0,
-                "atm_cloud_db": 0.0, "atm_scint_db": 0.0,
-                "additional_losses_db": 0.0, "polarization_loss_db": 0.0,
-            }]
-            bounds = {"west": -10.0, "south": -10.0, "east": 10.0, "north": 10.0,
-                      "latSteps": 1, "lonSteps": 1}
+        def _mock_coverage(satellites, rf_params, center_lat, center_lon, span_km, step_km, **kwargs):
+            points = [
+                {
+                    "lat": center_lat,
+                    "lon": center_lon,
+                    "sat_id": satellites[0].get("id", "SAT0") if satellites else "SAT0",
+                    "sat_lat": satellites[0].get("lat", 0.0) if satellites else 0.0,
+                    "sat_lon": satellites[0].get("lon", 0.0) if satellites else 0.0,
+                    "sat_alt": satellites[0].get("alt_km", 550.0) if satellites else 550.0,
+                    "distance_km": 600.0,
+                    "elevation_deg": 70.0,
+                    "azimuth_deg": 180.0,
+                    "off_axis_deg": 2.0,
+                    "fspl": 169.0,
+                    "pattern_db": -2.0,
+                    "clutter": 0.0,
+                    "rx": -95.0,
+                    "doppler_hz": 1000.0,
+                    "atm_total_db": 0.0,
+                    "atm_rain_db": 0.0,
+                    "atm_gas_db": 0.0,
+                    "atm_cloud_db": 0.0,
+                    "atm_scint_db": 0.0,
+                    "additional_losses_db": 0.0,
+                    "polarization_loss_db": 0.0,
+                }
+            ]
+            bounds = {"west": -10.0, "south": -10.0, "east": 10.0, "north": 10.0, "latSteps": 1, "lonSteps": 1}
             return points, bounds
 
         config = _make_config("coverage")
-        with patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http), \
-             patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http), \
-             patch("cli_engine._radio_coverage_http", side_effect=_mock_coverage):
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._radio_coverage_http", side_effect=_mock_coverage),
+        ):
             result_path = run_batch(config, tmp_path)
 
         assert result_path.exists()
@@ -433,17 +537,33 @@ class TestCliBatchRun:
         def _mock_rf_log(sat_payload, ground_lat, ground_lon, rf_params):
             rows = [
                 [
-                    "2025-01-15T12:00:00", sat.get("id", str(i)), 1,
-                    10.0, 80.0, 550.0, 45.0, 778.0, 180.0, 3.0,
-                    169.0, -2.0, 0.0, 0.0, 0.0, -111.0, 1000.0,
+                    "2025-01-15T12:00:00",
+                    sat.get("id", str(i)),
+                    1,
+                    10.0,
+                    80.0,
+                    550.0,
+                    45.0,
+                    778.0,
+                    180.0,
+                    3.0,
+                    169.0,
+                    -2.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    -111.0,
+                    1000.0,
                 ]
                 for i, sat in enumerate(sat_payload)
             ]
             return {"columns": list(POINT_COLUMNS), "rows": rows}
 
         config = _make_config("point")
-        with patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http), \
-             patch("cli_engine._radio_rf_log_http", side_effect=_mock_rf_log):
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=_mock_rf_log),
+        ):
             result_path = run_batch(config, tmp_path)
 
         assert result_path.exists()
@@ -491,6 +611,9 @@ MULTIBEAM_CINR_COLUMNS = [
     "n_dbm",
     "cinr_db",
     "received_power_dbm",
+    "cn0_db_hz",
+    "cn_db",
+    "g_over_t_db_per_k",
 ]
 
 
@@ -626,10 +749,10 @@ class TestCliMultibeamBatchRun:
         from cli_engine import run_batch
 
         config = _make_multibeam_config()
-        with patch("cli_engine._constellation_geo_positions_http",
-                   side_effect=_mock_constellation_geo_positions_http), \
-             patch("multibeam_cinr_client._radio_multibeam_cinr_http",
-                   side_effect=_mock_multibeam_cinr_http):
+        with (
+            patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
+            patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
+        ):
             result_path = run_batch(config, tmp_path)
 
         assert result_path.exists()
@@ -651,10 +774,10 @@ class TestCliMultibeamBatchRun:
         from cli_engine import run_batch
 
         config = _make_multibeam_config()
-        with patch("cli_engine._constellation_geo_positions_http",
-                   side_effect=_mock_constellation_geo_positions_http), \
-             patch("multibeam_cinr_client._radio_multibeam_cinr_http",
-                   side_effect=_mock_multibeam_cinr_http):
+        with (
+            patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
+            patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
+        ):
             result_path = run_batch(config, tmp_path)
 
         with result_path.open("r", encoding="utf-8") as f:
@@ -695,10 +818,10 @@ class TestCliMultibeamBatchRun:
         from cli_engine import run_batch
 
         config = _make_multibeam_config()
-        with patch("cli_engine._constellation_geo_positions_http",
-                   side_effect=_mock_constellation_geo_positions_http), \
-             patch("multibeam_cinr_client._radio_multibeam_cinr_http",
-                   side_effect=_mock_multibeam_cinr_http):
+        with (
+            patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
+            patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
+        ):
             result_path = run_batch(config, tmp_path)
 
         with result_path.open("r", encoding="utf-8") as f:
@@ -896,9 +1019,11 @@ class TestCliGuiConfigCompat:
 
         out_dir = tmp_path / "output"
         runner = CliRunner()
-        with patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http), \
-             patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http), \
-             patch("cli_engine._radio_coverage_http", side_effect=_mock_coverage_http):
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._radio_coverage_http", side_effect=_mock_coverage_http),
+        ):
             result = runner.invoke(satplan, ["run", str(config_path), "-o", str(out_dir)])
 
         assert result.exit_code == 0, f"CLI failed: {result.output}"
@@ -928,10 +1053,10 @@ class TestCliGuiConfigCompat:
 
         out_dir = tmp_path / "output"
         runner = CliRunner()
-        with patch("cli_engine._constellation_geo_positions_http",
-                   side_effect=_mock_constellation_geo_positions_http), \
-             patch("multibeam_cinr_client._radio_multibeam_cinr_http",
-                   side_effect=_mock_multibeam_cinr_http):
+        with (
+            patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
+            patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
+        ):
             result = runner.invoke(satplan, ["run", str(config_path), "-o", str(out_dir)])
 
         assert result.exit_code == 0, f"CLI failed: {result.output}"

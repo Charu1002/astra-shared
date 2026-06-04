@@ -4,6 +4,7 @@ E2E tests for error handling and edge cases.
 
 Tests invalid parameters, edge cases, and browser console error detection.
 """
+
 import pytest
 from playwright.sync_api import Page
 
@@ -150,9 +151,7 @@ class TestCoverageEdgeCases:
 class TestConsoleErrors:
     """Test for browser console errors during workflows."""
 
-    def test_no_console_errors_point_analysis(
-        self, page: Page, base_url: str, console_errors
-    ):
+    def test_no_console_errors_point_analysis(self, page: Page, base_url: str, console_errors):
         """Run point analysis and verify no JavaScript console errors."""
         result_page = run_synthetic_point_analysis(page, base_url)
         result_page.wait_for_load_state("networkidle", timeout=60000)
@@ -170,13 +169,9 @@ class TestConsoleErrors:
         ]
 
         # No critical errors should be present
-        assert (
-            len(critical_errors) == 0
-        ), f"Console errors found: {critical_errors}"
+        assert len(critical_errors) == 0, f"Console errors found: {critical_errors}"
 
-    def test_no_console_errors_coverage(
-        self, page: Page, base_url: str, console_errors
-    ):
+    def test_no_console_errors_coverage(self, page: Page, base_url: str, console_errors):
         """Run coverage prediction and verify no JavaScript console errors."""
         result_page = run_synthetic_coverage(page, base_url)
         result_page.wait_for_load_state("networkidle", timeout=120000)
@@ -184,16 +179,10 @@ class TestConsoleErrors:
         page.wait_for_timeout(2000)
 
         critical_errors = [
-            e
-            for e in console_errors
-            if "favicon" not in e.lower()
-            and "404" not in e
-            and "cesium" not in e.lower()
+            e for e in console_errors if "favicon" not in e.lower() and "404" not in e and "cesium" not in e.lower()
         ]
 
-        assert (
-            len(critical_errors) == 0
-        ), f"Console errors found: {critical_errors}"
+        assert len(critical_errors) == 0, f"Console errors found: {critical_errors}"
 
 
 @pytest.mark.e2e

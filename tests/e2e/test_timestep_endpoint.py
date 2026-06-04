@@ -4,6 +4,7 @@ E2E tests for the /timestep/<index> endpoint.
 
 Tests pre-computed timestep fetching for synthetic coverage playback.
 """
+
 import pytest
 from playwright.sync_api import Page
 
@@ -34,9 +35,7 @@ class TestTimestepEndpoint:
             500,
         ], f"Expected error status, got {response.status}"
 
-    def test_timestep_0_returns_data_after_computation(
-        self, page: Page, base_url: str
-    ):
+    def test_timestep_0_returns_data_after_computation(self, page: Page, base_url: str):
         """Run coverage, then fetch /timestep/0 and verify data."""
         # Run coverage to populate PRECOMPUTED_TIMESTEPS
         result_page = run_synthetic_coverage(

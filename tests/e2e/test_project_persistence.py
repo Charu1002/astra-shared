@@ -5,6 +5,7 @@ E2E tests for project save/load persistence.
 Tests that projects are actually saved to disk and can be loaded back
 with all form values preserved.
 """
+
 import json
 from pathlib import Path
 
@@ -28,9 +29,7 @@ def wait_for_save_complete(page: Page, timeout: int = 30000):
 class TestProjectPersistence:
     """Test actual project save/load functionality."""
 
-    def test_save_project_creates_file(
-        self, page: Page, base_url: str, project_root: Path, project_cleanup
-    ):
+    def test_save_project_creates_file(self, page: Page, base_url: str, project_root: Path, project_cleanup):
         """Save a project and verify JSON file is created on disk."""
         page.goto(base_url)
 
@@ -68,9 +67,7 @@ class TestProjectPersistence:
         assert data["constellation"]["synthetic"]["sats_per_plane"] == 11
         assert data["constellation"]["synthetic"]["altitude_km"] == 1200
 
-    def test_load_project_restores_values(
-        self, page: Page, base_url: str, project_root: Path, project_cleanup
-    ):
+    def test_load_project_restores_values(self, page: Page, base_url: str, project_root: Path, project_cleanup):
         """Save a project, reload page, load project, verify values restored."""
         # First save a project
         page.goto(base_url)
@@ -113,9 +110,7 @@ class TestProjectPersistence:
         expect(page.locator("input[name='altitude_km']")).to_have_value("800")
         expect(page.locator("input[name='inclination_deg']")).to_have_value("53")
 
-    def test_duplicate_project_shows_overwrite(
-        self, page: Page, base_url: str, project_cleanup
-    ):
+    def test_duplicate_project_shows_overwrite(self, page: Page, base_url: str, project_cleanup):
         """Try to save with same name, verify overwrite prompt appears."""
         page.goto(base_url)
 
@@ -138,9 +133,7 @@ class TestProjectPersistence:
         # Either shows "already exists" message or overwrite option
         expect(message).to_be_visible()
 
-    def test_project_list_shows_saved_projects(
-        self, page: Page, base_url: str, project_cleanup
-    ):
+    def test_project_list_shows_saved_projects(self, page: Page, base_url: str, project_cleanup):
         """Save 2 projects, verify both appear in load dropdown."""
         page.goto(base_url)
 
@@ -171,9 +164,7 @@ class TestProjectPersistence:
         expect(dropdown.locator(".project-dropdown-item[data-name='test_list_alpha']")).to_be_visible()
         expect(dropdown.locator(".project-dropdown-item[data-name='test_list_beta']")).to_be_visible()
 
-    def test_save_coverage_project(
-        self, page: Page, base_url: str, project_root: Path, project_cleanup
-    ):
+    def test_save_coverage_project(self, page: Page, base_url: str, project_root: Path, project_cleanup):
         """Save coverage mode project, load it, verify coverage fields preserved."""
         page.goto(base_url)
 
@@ -207,9 +198,7 @@ class TestProjectPersistence:
         assert data["analysis"]["coverage"]["country_preset"] == "japan"
         assert data["analysis"]["coverage"]["granularity_km"] == 75
 
-    def test_save_live_mode_project(
-        self, page: Page, base_url: str, project_root: Path, project_cleanup
-    ):
+    def test_save_live_mode_project(self, page: Page, base_url: str, project_root: Path, project_cleanup):
         """Save live mode project, verify live constellation settings preserved."""
         page.goto(base_url)
 
