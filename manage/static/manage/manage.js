@@ -197,11 +197,25 @@ async function pullLatest() {
   try {
     const { ok, status, data } = await apiFetch('/manage/api/pull', { method: 'POST', body: '{}' });
     if (status === 409) {
-      renderBannerOnly('error', '✗ Another deploy is already in progress. Try again shortly.');
+      // Another deploy is running (possibly a previous request that timed out in the browser
+      // but is still executing on the server). Poll until the lock clears, then refresh.
+      renderPending('Deploy already in progress — waiting for it to finish…');
+      await _waitForLockRelease();
+      await Promise.all([refreshStatus(), refreshLog(), refreshLastGood()]);
+      renderBannerOnly('warning', 'A deploy was already running. Page refreshed — check status above.');
       return;
     }
     if (!ok && !data.steps) {
-      renderBannerOnly('error', `✗ Server error: ${data.error || 'Unknown error'}`);
+      // Non-JSON response (e.g. nginx 504 gateway timeout): the deploy is still running
+      // on the server. Wait for the lock to clear, then refresh status.
+      if (status === 504 || status === 502 || status === 0) {
+        renderPending('Server is still deploying (gateway timeout) — waiting…');
+        await _waitForLockRelease();
+        await Promise.all([refreshStatus(), refreshLog(), refreshLastGood()]);
+        renderBannerOnly('warning', 'Deploy timed out in browser but may have completed on the server. Check status above.');
+      } else {
+        renderBannerOnly('error', `✗ Server error: ${data.error || 'Unknown error'}`);
+      }
       return;
     }
     renderResult(data);
@@ -210,6 +224,17 @@ async function pullLatest() {
     renderBannerOnly('error', `✗ Request failed: ${err.message}`);
   } finally {
     setDeploying(false);
+  }
+}
+
+async function _waitForLockRelease(maxWaitMs = 300000, pollMs = 5000) {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, pollMs));
+    try {
+      const { ok, data } = await apiFetch('/manage/api/lock-status');
+      if (ok && !data.locked) return;
+    } catch (_) { /* ignore, keep polling */ }
   }
 }
 

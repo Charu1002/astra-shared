@@ -5,7 +5,11 @@ manage_server.py — NetSim Astra Management Server
 Standalone Flask app (port 8500) for deploying and rolling back the main
 application via git + NSSM service control.
 
-Must be placed OUTSIDE the application repository.
+Multi-repo support: manage_config.json can include an "extra_repos" list so
+that a single Pull Latest or Rollback action operates on all three repos
+(astra-ui-app, astra-radio-engine, astra-constellation-engine) together.
+
+Must be placed OUTSIDE the application repositories.
 Config: manage_config.json (beside this file)
 Secrets: MANAGE_SECRET, MANAGE_KC_CLIENT_ID, MANAGE_KC_CLIENT_SECRET env vars
 """
@@ -66,7 +70,7 @@ def _load_config() -> dict:
             "Required keys: git_branch, service_name, repo_path, health_url\n"
         )
     try:
-        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        cfg = json.loads(config_path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as exc:
         sys.exit(f"\nERROR: manage_config.json is malformed: {exc}\n")
 
@@ -81,21 +85,36 @@ def _load_config() -> dict:
     if not (repo / ".git").exists():
         sys.exit(f"\nERROR: repo_path does not contain a .git directory: {repo}\n")
 
-    # Guard: manager must NOT live inside the repo it manages.
-    # Skip in dev bypass mode — manage_server.py may be inside the repo for local dev.
-    if os.environ.get("MANAGE_DEV_BYPASS", "").strip() != "1":
-        try:
-            BASE_DIR.relative_to(repo)
-            sys.exit(
-                f"\nERROR: Manager is running from inside the repository.\n"
-                f"  manage_server.py is at: {BASE_DIR}\n"
-                f"  repo_path is:           {repo}\n"
-                f"Move manage_server.py to a directory outside the repo (e.g. C:\\manage\\).\n"
-            )
-        except ValueError:
-            pass  # Good — BASE_DIR is not inside the repo
+    # Validate extra_repos entries if present
+    for i, er in enumerate(cfg.get("extra_repos", [])):
+        if "repo_path" not in er:
+            sys.exit(f"\nERROR: extra_repos[{i}] is missing 'repo_path'\n")
+        er_path = Path(er["repo_path"])
+        if not er_path.is_absolute():
+            sys.exit(f"\nERROR: extra_repos[{i}].repo_path must be absolute, got: {er_path}\n")
+        if not (er_path / ".git").exists():
+            sys.exit(f"\nERROR: extra_repos[{i}].repo_path has no .git directory: {er_path}\n")
 
-    log.info("Config loaded: branch=%s service=%s repo=%s", cfg["git_branch"], cfg["service_name"], cfg["repo_path"])
+    # Guard: manager must NOT live inside any repo it manages.
+    if os.environ.get("MANAGE_DEV_BYPASS", "").strip() != "1":
+        all_repo_paths = [repo] + [Path(er["repo_path"]) for er in cfg.get("extra_repos", [])]
+        for rp in all_repo_paths:
+            try:
+                BASE_DIR.relative_to(rp)
+                sys.exit(
+                    f"\nERROR: Manager is running from inside the repository.\n"
+                    f"  manage_server.py is at: {BASE_DIR}\n"
+                    f"  repo_path is:           {rp}\n"
+                    f"Move manage_server.py to a directory outside the repo (e.g. C:\\manage\\).\n"
+                )
+            except ValueError:
+                pass
+
+    log.info(
+        "Config loaded: branch=%s service=%s repo=%s extra_repos=%d",
+        cfg["git_branch"], cfg["service_name"], cfg["repo_path"],
+        len(cfg.get("extra_repos", [])),
+    )
     return cfg
 
 
@@ -177,7 +196,7 @@ if not DEV_BYPASS:
         client_kwargs={"scope": "openid profile email"},
     )
 
-# ── JWT payload decoder (for realm_access.roles from access token) ─────────────
+# ── JWT payload decoder ────────────────────────────────────────────────────────
 
 
 def _jwt_payload(token_str: str) -> dict:
@@ -217,9 +236,9 @@ def _enforce_csrf() -> None:
 # ── Dev bypass ─────────────────────────────────────────────────────────────────
 
 _DEV_USER: dict = {
-    "sub": "dev-local-user",
+    "sub":      "dev-local-user",
     "username": "dev-admin",
-    "roles": ["deploy-admin"],
+    "roles":    ["deploy-admin"],
 }
 
 
@@ -274,12 +293,12 @@ def release_lock() -> None:
 
 # ── Git helpers ────────────────────────────────────────────────────────────────
 
-
-def _git(args: list[str], timeout: int = 60) -> tuple[bool, str]:
-    """Run a git command in REPO_PATH. Returns (success, combined output)."""
+def _git(args: list[str], repo_path: Path | None = None, timeout: int = 60) -> tuple[bool, str]:
+    """Run a git command in repo_path (defaults to primary REPO_PATH)."""
+    rp = repo_path or REPO_PATH
     try:
         result = subprocess.run(
-            [GIT_EXE, "-C", str(REPO_PATH)] + args,
+            [GIT_EXE, "-C", str(rp)] + args,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -293,13 +312,13 @@ def _git(args: list[str], timeout: int = 60) -> tuple[bool, str]:
         return False, f"git executable not found: {GIT_EXE!r}"
 
 
-def git_current_head() -> str:
-    ok, out = _git(["rev-parse", "HEAD"])
+def git_current_head(repo_path: Path | None = None) -> str:
+    ok, out = _git(["rev-parse", "HEAD"], repo_path)
     return out.strip() if ok else ""
 
 
 def git_validate_commit(hash_: str) -> bool:
-    """Return True only if hash_ is a reachable commit object."""
+    """Return True only if hash_ is a reachable commit object in the primary repo."""
     if not hash_ or not all(c in "0123456789abcdefABCDEF" for c in hash_):
         return False
     ok, out = _git(["cat-file", "-t", hash_])
@@ -331,7 +350,7 @@ _FETCH_TTL_S: int = 300  # Only fetch from remote once every 5 minutes
 
 
 def git_status() -> dict:
-    """Fetch remote refs (at most once per 5 min) then return current repo state."""
+    """Fetch remote refs (at most once per 5 min) then return current primary repo state."""
     global _last_fetch_ts
     if time.time() - _last_fetch_ts > _FETCH_TTL_S:
         _git(["fetch", "origin"])
@@ -345,13 +364,13 @@ def git_status() -> dict:
     ok_d, dirty = _git(["status", "--porcelain"])
     ok_b, behind = _git(["rev-list", f"HEAD..origin/{GIT_BRANCH}", "--count"])
     return {
-        "branch": branch.strip() or GIT_BRANCH,
-        "commit_hash": head.strip(),
-        "short_hash": short.strip(),
-        "commit_msg": msg.strip(),
-        "author": author.strip(),
-        "date": date.strip(),
-        "is_dirty": bool(dirty.strip()) if ok_d else False,
+        "branch":         branch.strip() or GIT_BRANCH,
+        "commit_hash":    head.strip(),
+        "short_hash":     short.strip(),
+        "commit_msg":     msg.strip(),
+        "author":         author.strip(),
+        "date":           date.strip(),
+        "is_dirty":       bool(dirty.strip()) if ok_d else False,
         "commits_behind": int(behind.strip()) if ok_b and behind.strip().isdigit() else 0,
     }
 
@@ -396,32 +415,47 @@ def _nssm(cmd: str, name: str) -> tuple[bool, str]:
         return False, f"nssm {cmd} timed out"
 
 
-def stop_service_verified() -> tuple[bool, str]:
-    if not SERVICE_NAME:
-        return True, "No service configured (skipped)"
-    ok, out = _nssm("stop", SERVICE_NAME)
-    if not ok and "STOPPED" not in out:
-        log.warning("nssm stop returned: %s", out)
+def stop_all_services() -> tuple[bool, str]:
+    """Stop all services. Primary (UI) first so user traffic stops, then engines.
+    Waits until all reach STOPPED or times out."""
+    if not _ALL_SERVICES:
+        return True, "No services configured (skipped)"
+
+    for svc in _ALL_SERVICES:
+        ok, out = _nssm("stop", svc)
+        if not ok and "STOPPED" not in out:
+            log.warning("nssm stop %s returned: %s", svc, out)
+
     deadline = time.time() + STOP_TIMEOUT_S
     while time.time() < deadline:
-        if _sc_state(SERVICE_NAME) == "STOPPED":
-            return True, "Service stopped"
+        states = {svc: _sc_state(svc) for svc in _ALL_SERVICES}
+        if all(s == "STOPPED" for s in states.values()):
+            return True, f"All services stopped"
         time.sleep(2)
-    return False, f"Service did not reach STOPPED within {STOP_TIMEOUT_S}s"
+
+    not_stopped = [s for s, state in states.items() if state != "STOPPED"]
+    return False, f"Services did not stop within {STOP_TIMEOUT_S}s: {not_stopped}"
 
 
-def start_service_verified() -> tuple[bool, str]:
-    if not SERVICE_NAME:
-        return True, "No service configured (skipped)"
-    ok, out = _nssm("start", SERVICE_NAME)
-    if not ok:
-        log.warning("nssm start returned: %s", out)
+def start_all_services() -> tuple[bool, str]:
+    """Start services. Engine services first, primary (UI) last.
+    Waits until the primary service reaches RUNNING."""
+    if not _ALL_SERVICES:
+        return True, "No services configured (skipped)"
+
+    for svc in reversed(_ALL_SERVICES):
+        ok, out = _nssm("start", svc)
+        if not ok:
+            log.warning("nssm start %s returned: %s", svc, out)
+        if svc != SERVICE_NAME:
+            time.sleep(3)  # Brief pause so engines are ready before UI starts
+
     deadline = time.time() + START_TIMEOUT_S
     while time.time() < deadline:
         if _sc_state(SERVICE_NAME) == "RUNNING":
-            return True, "Service running"
+            return True, "Primary service running"
         time.sleep(2)
-    return False, f"Service did not reach RUNNING within {START_TIMEOUT_S}s"
+    return False, f"Primary service did not reach RUNNING within {START_TIMEOUT_S}s"
 
 
 # ── Health check ───────────────────────────────────────────────────────────────
@@ -436,7 +470,7 @@ def health_check() -> dict:
 
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
-            return None  # Block redirect — treat 3xx as a valid response
+            return None
 
     opener = urllib.request.build_opener(_NoRedirect)
     try:
@@ -446,7 +480,6 @@ def health_check() -> dict:
             return {"healthy": healthy, "http_status": resp.status, "elapsed_ms": elapsed}
     except urllib.error.HTTPError as exc:
         elapsed = int((time.time() - start) * 1000)
-        # 3xx with no-redirect handler raises HTTPError — still means app is up
         healthy = 200 <= exc.code < 400
         return {"healthy": healthy, "http_status": exc.code, "elapsed_ms": elapsed}
     except Exception as exc:
@@ -466,13 +499,32 @@ def read_last_good() -> dict:
         return {"commit_hash": None}
 
 
-def write_last_good(commit_hash: str, short_hash: str, msg: str, user: str) -> None:
+def write_last_good(
+    commit_hash: str,
+    short_hash: str,
+    msg: str,
+    user: str,
+    extra_commits: dict[str, str] | None = None,
+) -> None:
+    """Write last_good.json with per-repo commit tracking.
+
+    extra_commits maps str(repo_path) -> commit_hash for engine repos.
+    Top-level commit_hash / short_hash are the primary (UI) repo for backward compat.
+    """
+    repos: dict[str, dict] = {
+        str(REPO_PATH): {"commit_hash": commit_hash, "short_hash": short_hash}
+    }
+    if extra_commits:
+        for rp, ch in extra_commits.items():
+            repos[rp] = {"commit_hash": ch}
+
     data = {
         "commit_hash": commit_hash,
-        "short_hash": short_hash,
-        "commit_msg": msg,
-        "ts": datetime.now(timezone.utc).isoformat(),
-        "user": user,
+        "short_hash":  short_hash,
+        "commit_msg":  msg,
+        "ts":          datetime.now(timezone.utc).isoformat(),
+        "user":        user,
+        "repos":       repos,
     }
     LAST_GOOD_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
@@ -517,20 +569,33 @@ def write_audit_log(
 
 # ── Auto-rollback ──────────────────────────────────────────────────────────────
 
-
-def auto_rollback(target_hash: str) -> tuple[bool, str, dict]:
+def auto_rollback(
+    target_hash: str,
+    extra_from_commits: dict[str, str] | None = None,
+) -> tuple[bool, str, dict]:
     """
-    git checkout <target_hash>, start service, run health check.
-    Returns (success, message, health_result_dict).
+    Rollback all repos and restart all services.
+
+    Primary repo: git checkout <target_hash>
+    Extra repos:  git checkout <extra_from_commits[repo_path]> (their pre-deploy commit)
     """
     ok_git, git_out = _git(["checkout", target_hash])
     if not ok_git:
-        return False, f"git checkout failed: {git_out}", {}
+        return False, f"git checkout failed on primary: {git_out}", {}
 
-    ok_start, msg_start = start_service_verified()
+    for repo_info in EXTRA_REPOS:
+        rp = repo_info["path"]
+        extra_hash = (extra_from_commits or {}).get(str(rp), "")
+        if extra_hash:
+            ok_e, out_e = _git(["checkout", extra_hash], rp)
+            if not ok_e:
+                log.warning("git checkout %s on %s failed: %s", extra_hash[:8], rp.name, out_e)
+
+    ok_start, msg_start = start_all_services()
     if not ok_start:
-        return False, f"Service failed to start after rollback: {msg_start}", {}
+        return False, f"Services failed to start after rollback: {msg_start}", {}
 
+    time.sleep(8)
     h = health_check()
     if h["healthy"]:
         return True, f"Rolled back to {target_hash[:8]} — health OK", h
@@ -550,26 +615,27 @@ def deploy_sequence(
     Full atomic deploy sequence with automatic rollback on health failure.
 
     Flow:
-      1. Record from_commit
-      2. Stop service
-      3. git pull  OR  git checkout <hash>
-      4. Start service
-      5. Health check
-         PASS → write last_good.json, return success
-         FAIL → auto_rollback(from_commit)
+      1. Record from_commit for ALL repos
+      2. Stop ALL services (primary UI first, engines after)
+      3a. pull:     git pull origin <branch> on all repos (engines first, UI last)
+      3b. rollback: git checkout <hash> on primary; git checkout <last_good> on each engine
+      4. Start ALL services (engines first, UI last)
+      5. Health check on primary
+         PASS → write last_good.json for all repos, return success
+         FAIL → auto_rollback to from_commits
                   PASS → return warning
-                  FAIL → auto_rollback(last_good_hash)
+                  FAIL → auto_rollback to last_good commits
                             PASS → return warning
                             FAIL → return critical
 
     Lock must be acquired by the caller. This function does NOT release the lock —
     the caller's try/finally handles that.
     """
-    start_ts = time.time()
-    steps: list[dict] = []
-    git_lines: list[str] = []
-    username = user.get("username", "unknown")
-    user_sub = user.get("sub", "")
+    start_ts  = time.time()
+    steps:     list[dict] = []
+    git_lines: list[str]  = []
+    username  = user.get("username", "unknown")
+    user_sub  = user.get("sub", "")
 
     def add_step(name: str, ok: bool, msg: str = "") -> None:
         steps.append({"name": name, "success": ok, "message": msg})
@@ -591,48 +657,89 @@ def deploy_sequence(
             output_tail="\n".join(git_lines[-20:]),
         )
 
-    # ── Step 1: record from_commit ─────────────────────────────────────────────
+    # ── Step 1: record from_commit for all repos ───────────────────────────────
     from_commit = git_current_head()
-    to_commit = from_commit
+    to_commit   = from_commit
+    extra_from_commits: dict[str, str] = {
+        str(r["path"]): git_current_head(r["path"])
+        for r in EXTRA_REPOS
+    }
 
-    # ── Step 2: stop service ───────────────────────────────────────────────────
-    ok, msg = stop_service_verified()
-    add_step("Stop service", ok, msg)
+    # ── Step 2: stop all services ──────────────────────────────────────────────
+    ok, msg = stop_all_services()
+    add_step("Stop services", ok, msg)
     if not ok:
         _audit("error", "failed", "not_checked", 0)
         return {"status": "error", "steps": steps, "from_commit": from_commit, "to_commit": to_commit}
 
-    # ── Step 3: git operation ──────────────────────────────────────────────────
+    # ── Step 3: git operation on all repos ────────────────────────────────────
     global _last_fetch_ts
+    all_git_ok    = True
+    combined_out: list[str] = []
+
     if action == "pull":
         _last_fetch_ts = 0.0  # Force fresh fetch on next status call
-        ok, git_out = _git(["pull", "origin", GIT_BRANCH])
-        add_step("Git pull", ok, git_out[-400:])
+
+        # Pull engine repos first, primary (UI) last
+        for rp in _ALL_REPO_PATHS:
+            repo_branch = GIT_BRANCH
+            for r in EXTRA_REPOS:
+                if r["path"] == rp:
+                    repo_branch = r["branch"]
+                    break
+            ok_r, out_r = _git(["pull", "origin", repo_branch], rp)
+            combined_out.append(f"[{rp.name}] {out_r[-300:]}")
+            if not ok_r:
+                all_git_ok = False
+                log.warning("git pull failed on %s: %s", rp.name, out_r[-200:])
+
+        add_step("Git pull (all repos)", all_git_ok, " | ".join(combined_out)[-500:])
+
     else:
-        ok, git_out = _git(["checkout", target_hash])
-        add_step(f"Git checkout {(target_hash or '')[:8]}", ok, git_out[-400:])
+        # Rollback: primary repo to target_hash, engine repos to their last_good commits
+        last_good = read_last_good()
+        lg_repos  = last_good.get("repos", {})
 
-    git_lines = git_out.splitlines()
+        ok_p, out_p = _git(["checkout", target_hash])
+        combined_out.append(f"[{REPO_PATH.name}] {out_p[-300:]}")
+        if not ok_p:
+            all_git_ok = False
 
-    if not ok:
-        ok_r, msg_r = start_service_verified()
-        add_step("Restore service", ok_r, msg_r)
+        for r in EXTRA_REPOS:
+            rp_str  = str(r["path"])
+            lg_hash = lg_repos.get(rp_str, {}).get("commit_hash", "")
+            if lg_hash:
+                ok_r, out_r = _git(["checkout", lg_hash], r["path"])
+                combined_out.append(f"[{r['path'].name}] checkout {lg_hash[:8]}: {out_r[-200:]}")
+                if not ok_r:
+                    log.warning("git checkout %s on %s failed: %s", lg_hash[:8], r["path"].name, out_r)
+            else:
+                combined_out.append(f"[{r['path'].name}] no last_good — left at HEAD")
+
+        label = f"Git checkout {(target_hash or '')[:8]} (ui) + last_good (engines)"
+        add_step(label, all_git_ok, " | ".join(combined_out)[-500:])
+
+    git_lines = "\n".join(combined_out).splitlines()
+
+    if not all_git_ok:
+        ok_r, msg_r = start_all_services()
+        add_step("Restore services", ok_r, msg_r)
         _audit("error", "restored" if ok_r else "failed", "not_checked", 0)
         return {"status": "error", "steps": steps, "from_commit": from_commit, "to_commit": to_commit}
 
     to_commit = git_current_head()
 
-    # ── Step 4: start service ──────────────────────────────────────────────────
-    ok, msg = start_service_verified()
-    add_step("Start service", ok, msg)
+    # ── Step 4: start all services ────────────────────────────────────────────
+    ok, msg = start_all_services()
+    add_step("Start services", ok, msg)
     if not ok:
         _audit("error", "failed", "not_checked", 0)
         return {"status": "error", "steps": steps, "from_commit": from_commit, "to_commit": to_commit}
 
-    # Wait for Flask to bind to its port after the Windows service reports RUNNING
+    # Wait for Flask to bind after Windows service reports RUNNING
     time.sleep(8)
 
-    # ── Step 5: health check ───────────────────────────────────────────────────
+    # ── Step 5: health check ──────────────────────────────────────────────────
     h = health_check()
     add_step(
         "Health check",
@@ -641,61 +748,70 @@ def deploy_sequence(
     )
 
     if h["healthy"]:
-        # Grab commit message for last_good
         entries = git_log(1)
-        short = entries[0]["short_hash"] if entries else to_commit[:8]
-        cmsg = entries[0]["subject"] if entries else ""
-        write_last_good(to_commit, short, cmsg, username)
+        short   = entries[0]["short_hash"] if entries else to_commit[:8]
+        cmsg    = entries[0]["subject"]    if entries else ""
+        extra_to_commits = {
+            str(r["path"]): git_current_head(r["path"])
+            for r in EXTRA_REPOS
+        }
+        write_last_good(to_commit, short, cmsg, username, extra_to_commits)
         _audit("success", "running", "healthy", h.get("http_status", 0))
         return {"status": "success", "steps": steps, "from_commit": from_commit, "to_commit": to_commit}
 
-    # ── Auto-rollback: try from_commit first ───────────────────────────────────
+    # ── Auto-rollback: try from_commit first ──────────────────────────────────
     add_step("Auto-rollback triggered", False, "Health failed — attempting rollback")
 
-    ok_rb, msg_rb, h_rb = auto_rollback(from_commit)
+    ok_rb, msg_rb, h_rb = auto_rollback(from_commit, extra_from_commits)
     add_step(f"Rollback to from_commit {from_commit[:8]}", ok_rb, msg_rb)
 
     if ok_rb:
         _audit("warning_auto_rolled_back", "running", "healthy", h_rb.get("http_status", 0))
         return {
-            "status": "warning",
-            "steps": steps,
-            "from_commit": from_commit,
-            "to_commit": to_commit,
+            "status":         "warning",
+            "steps":          steps,
+            "from_commit":    from_commit,
+            "to_commit":      to_commit,
             "rolled_back_to": from_commit,
-            "message": f"Deploy failed health check. Auto-rolled back to {from_commit[:8]}.",
+            "message":        f"Deploy failed health check. Auto-rolled back to {from_commit[:8]}.",
         }
 
-    # ── Auto-rollback: try last_good as fallback ───────────────────────────────
-    last_good = read_last_good()
+    # ── Auto-rollback: try last_good as fallback ──────────────────────────────
+    last_good      = read_last_good()
     last_good_hash = last_good.get("commit_hash")
+    lg_repos       = last_good.get("repos", {})
+    lg_extra: dict[str, str] = {
+        rp_str: info.get("commit_hash", "")
+        for rp_str, info in lg_repos.items()
+        if rp_str != str(REPO_PATH)
+    }
 
     if last_good_hash and last_good_hash != from_commit:
-        ok_lg, msg_lg, h_lg = auto_rollback(last_good_hash)
+        ok_lg, msg_lg, h_lg = auto_rollback(last_good_hash, lg_extra)
         add_step(f"Rollback to last_good {last_good_hash[:8]}", ok_lg, msg_lg)
         if ok_lg:
             _audit("warning_auto_rolled_back", "running", "healthy", h_lg.get("http_status", 0))
             return {
-                "status": "warning",
-                "steps": steps,
-                "from_commit": from_commit,
-                "to_commit": to_commit,
+                "status":         "warning",
+                "steps":          steps,
+                "from_commit":    from_commit,
+                "to_commit":      to_commit,
                 "rolled_back_to": last_good_hash,
-                "message": (
+                "message":        (
                     f"Deploy failed health check. from_commit rollback also failed. "
                     f"Rolled back to last_good {last_good_hash[:8]}."
                 ),
             }
 
-    # ── Both rollbacks failed ──────────────────────────────────────────────────
+    # ── Both rollbacks failed ─────────────────────────────────────────────────
     _audit("critical", "unknown", "failed", 0)
     return {
-        "status": "critical",
-        "steps": steps,
-        "from_commit": from_commit,
-        "to_commit": to_commit,
+        "status":         "critical",
+        "steps":          steps,
+        "from_commit":    from_commit,
+        "to_commit":      to_commit,
         "last_good_hash": last_good_hash,
-        "message": (
+        "message":        (
             "CRITICAL: Deploy failed and all auto-rollback attempts failed. "
             f"Last known good commit: {last_good_hash or 'none'}. "
             "Manual intervention required."
@@ -770,6 +886,7 @@ def manage_index():
         "manage/dashboard.html",
         branch=GIT_BRANCH,
         service=SERVICE_NAME,
+        extra_repos=EXTRA_REPOS,
         csrf_token=_csrf_token(),
     )
 
@@ -801,6 +918,46 @@ def api_health():
     return jsonify(health_check())
 
 
+@APP.route("/manage/api/repos_status")
+@admin_required
+def api_repos_status():
+    """Return branch / commit / service state for all managed repos."""
+    results = []
+
+    _, head   = _git(["rev-parse", "--short", "HEAD"])
+    _, branch = _git(["rev-parse", "--abbrev-ref", "HEAD"])
+    _, msg    = _git(["log", "-1", "--format=%s"])
+    results.append({
+        "label":         "ui",
+        "repo_path":     str(REPO_PATH),
+        "service_name":  SERVICE_NAME,
+        "short_hash":    head.strip(),
+        "branch":        branch.strip(),
+        "commit_msg":    msg.strip(),
+        "service_state": _sc_state(SERVICE_NAME),
+        "primary":       True,
+    })
+
+    for r in EXTRA_REPOS:
+        rp  = r["path"]
+        svc = r["service_name"]
+        _, h  = _git(["rev-parse", "--short", "HEAD"], rp)
+        _, br = _git(["rev-parse", "--abbrev-ref", "HEAD"], rp)
+        _, m  = _git(["log", "-1", "--format=%s"], rp)
+        results.append({
+            "label":         rp.name,
+            "repo_path":     str(rp),
+            "service_name":  svc,
+            "short_hash":    h.strip(),
+            "branch":        br.strip(),
+            "commit_msg":    m.strip(),
+            "service_state": _sc_state(svc) if svc else "N/A",
+            "primary":       False,
+        })
+
+    return jsonify(results)
+
+
 @APP.route("/manage/api/pull", methods=["POST"])
 @admin_required
 def api_pull():
@@ -815,6 +972,27 @@ def api_pull():
         return jsonify({"error": "Unexpected server error", "status": "error"}), 500
     finally:
         release_lock()
+
+
+@APP.route("/manage/api/lock-status", methods=["GET"])
+@admin_required
+def api_lock_status():
+    if LOCK_FILE.exists():
+        age_s = int(time.time() - LOCK_FILE.stat().st_mtime)
+        return jsonify({"locked": True, "age_seconds": age_s})
+    return jsonify({"locked": False})
+
+
+@APP.route("/manage/api/clear-lock", methods=["POST"])
+@admin_required
+def api_clear_lock():
+    if not LOCK_FILE.exists():
+        return jsonify({"cleared": False, "message": "No lock file present"})
+    age_s = int(time.time() - LOCK_FILE.stat().st_mtime)
+    LOCK_FILE.unlink(missing_ok=True)
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
+    log.warning("deploy.lock manually cleared by %s from %s (was %ds old)", session["user"].get("username", "?"), ip, age_s)
+    return jsonify({"cleared": True, "message": f"Lock cleared (was {age_s}s old)"})
 
 
 @APP.route("/manage/api/rollback", methods=["POST"])

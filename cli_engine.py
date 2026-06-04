@@ -930,14 +930,7 @@ def run_multibeam_cinr(
     )
 
     # Build rf_kwargs excluding keys not accepted by compute_multibeam_cinr_grid
-    _exclude_keys = {
-        "clutter_enable",
-        "clutter_values",
-        "clutter_fallback",
-        "atmospheric_mode",
-        "availability_percent",
-        "aperture_radius_wl",
-    }
+    _exclude_keys = {"clutter_enable", "clutter_values", "clutter_fallback", "atmospheric_mode", "availability_percent", "aperture_radius_wl", "bandwidth_hz"}
     rf_kwargs = {k: v for k, v in rf_params.items() if k not in _exclude_keys}
 
     grid, bounds = compute_multibeam_cinr_grid(
