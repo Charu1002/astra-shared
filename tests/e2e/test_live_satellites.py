@@ -5,6 +5,7 @@ E2E tests for live satellite mode UI.
 Note: Tests marked with @pytest.mark.live require actual API calls
 and are skipped by default. Run with --live to enable them.
 """
+
 import pytest
 from playwright.sync_api import Page, expect
 

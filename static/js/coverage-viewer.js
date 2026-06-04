@@ -324,7 +324,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         const n = Math.min(grid.length, latSteps * lonSteps);
         for (let i = 0; i < n; i++) {
             const pt = grid[i];
-            const receivedPower = pt.rssi !== undefined ? pt.rssi : (pt.rx !== undefined ? pt.rx : -999);
+            const receivedPower = pt.rssi !== undefined ? pt.rssi : (pt.rx !== undefined ? pt.rx : (pt.rx_dbm !== undefined ? pt.rx_dbm : -999));
             grid2D_receivedPower[i] = receivedPower;
         }
     }
@@ -446,7 +446,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         }
 
         const isSingleSat = constMode === 'fixed' || isMultibeam;
-        const rxPowerVal = nearest.rssi !== undefined ? nearest.rssi : nearest.rx;
+        const rxPowerVal = nearest.rssi !== undefined ? nearest.rssi : (nearest.rx !== undefined ? nearest.rx : nearest.rx_dbm);
         const hasValidRx = rxPowerVal !== null && rxPowerVal !== undefined && !isNaN(rxPowerVal);
 
         // Build info panel HTML
@@ -937,7 +937,9 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 if (pollData.grid && pollData.grid.length > 0) {
                     // Detect stale response (grid unchanged)
                     if (ANIM_DEBUG) {
-                        const gridKey = pollData.grid.length + '_' + (pollData.grid[0] && pollData.grid[0].rx);
+                        const firstGridPoint = pollData.grid[0] || {};
+                        const firstRx = firstGridPoint.rx !== undefined ? firstGridPoint.rx : firstGridPoint.rx_dbm;
+                        const gridKey = pollData.grid.length + '_' + firstRx;
                         if (debugMetrics.lastPollGrid === gridKey) {
                             debugMetrics.stalePolls++;
                             debugLog('POLL', 'Stale response (grid unchanged)');

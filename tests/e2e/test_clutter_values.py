@@ -155,8 +155,7 @@ def ensure_server_healthy():
     """
     if not is_server_running():
         pytest.skip(
-            "Localhost server not running on port 8000. Start it with:\n"
-            "  DEV_AUTH_BYPASS=1 python satellite_planner.py"
+            "Localhost server not running on port 8000. Start it with:\n  DEV_AUTH_BYPASS=1 python satellite_planner.py"
         )
     yield
 
@@ -166,8 +165,7 @@ def ensure_server():
     """Module-scoped check that port 8000 is available."""
     if not is_server_running():
         pytest.skip(
-            "Localhost server not running on port 8000. Start it with:\n"
-            "  DEV_AUTH_BYPASS=1 python satellite_planner.py"
+            "Localhost server not running on port 8000. Start it with:\n  DEV_AUTH_BYPASS=1 python satellite_planner.py"
         )
     yield
 
@@ -197,8 +195,7 @@ class TestClutterDisabled:
 
         assert "clutter_db" in df.columns, "Missing clutter_db column"
         assert (df["clutter_db"] == 0.0).all(), (
-            f"Expected all clutter_db=0.0 when disabled, "
-            f"but found non-zero values: {df['clutter_db'].unique()}"
+            f"Expected all clutter_db=0.0 when disabled, but found non-zero values: {df['clutter_db'].unique()}"
         )
 
 
@@ -217,10 +214,7 @@ class TestClutterEnabled:
         assert "clutter_db" in df.columns, "Missing clutter_db column"
         # Tokyo region has trees, built-up, cropland etc. — expect some clutter.
         # Even if WorldCover tiles aren't cached, fallback (3.0 dB) is non-zero.
-        assert (df["clutter_db"] > 0).any(), (
-            f"Expected some non-zero clutter_db when enabled, "
-            f"but all values are zero"
-        )
+        assert (df["clutter_db"] > 0).any(), "Expected some non-zero clutter_db when enabled, but all values are zero"
 
 
 # =============================================================================
@@ -242,17 +236,26 @@ class TestUniformCustomClutter:
 
         # Build clutter_values dict: every class → 12.5
         all_classes = {
-            "10": UNIFORM_DB, "20": UNIFORM_DB, "30": UNIFORM_DB,
-            "40": UNIFORM_DB, "50": UNIFORM_DB, "60": UNIFORM_DB,
-            "70": UNIFORM_DB, "80": UNIFORM_DB, "90": UNIFORM_DB,
-            "95": UNIFORM_DB, "100": UNIFORM_DB,
+            "10": UNIFORM_DB,
+            "20": UNIFORM_DB,
+            "30": UNIFORM_DB,
+            "40": UNIFORM_DB,
+            "50": UNIFORM_DB,
+            "60": UNIFORM_DB,
+            "70": UNIFORM_DB,
+            "80": UNIFORM_DB,
+            "90": UNIFORM_DB,
+            "95": UNIFORM_DB,
+            "100": UNIFORM_DB,
         }
 
-        df = run_coverage_simulation({
-            "clutter_mode": "enable",
-            "clutter_values": json.dumps(all_classes),
-            "clutter_fallback": str(UNIFORM_DB),
-        })
+        df = run_coverage_simulation(
+            {
+                "clutter_mode": "enable",
+                "clutter_values": json.dumps(all_classes),
+                "clutter_fallback": str(UNIFORM_DB),
+            }
+        )
 
         # Every row should have clutter_db == 12.5
         mismatches = df[~np.isclose(df["clutter_db"], UNIFORM_DB, atol=0.01)]
@@ -269,11 +272,13 @@ class TestUniformCustomClutter:
         Then run with uniform 20 dB clutter, verify mean rx_power drops by ~20 dB.
         """
         # Baseline: no clutter
-        df_no_clutter = run_coverage_simulation({
-            "clutter_mode": "disable",
-            "cov_side": 100,
-            "grid_granularity": 25,
-        })
+        df_no_clutter = run_coverage_simulation(
+            {
+                "clutter_mode": "disable",
+                "cov_side": 100,
+                "grid_granularity": 25,
+            }
+        )
         rx_mean_no_clutter = df_no_clutter["received_power_dbm"].mean()
 
         # Clean CSV between runs
@@ -284,13 +289,15 @@ class TestUniformCustomClutter:
         # With 20 dB uniform clutter
         HIGH_DB = 20.0
         all_classes = {str(k): HIGH_DB for k in [10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100]}
-        df_clutter = run_coverage_simulation({
-            "clutter_mode": "enable",
-            "clutter_values": json.dumps(all_classes),
-            "clutter_fallback": str(HIGH_DB),
-            "cov_side": 100,
-            "grid_granularity": 25,
-        })
+        df_clutter = run_coverage_simulation(
+            {
+                "clutter_mode": "enable",
+                "clutter_values": json.dumps(all_classes),
+                "clutter_fallback": str(HIGH_DB),
+                "cov_side": 100,
+                "grid_granularity": 25,
+            }
+        )
         rx_mean_clutter = df_clutter["received_power_dbm"].mean()
 
         # Received power should drop by approximately 20 dB
@@ -323,15 +330,17 @@ class TestLinkBudgetWithClutter:
         CLUTTER_DB = 7.5
 
         all_classes = {str(k): CLUTTER_DB for k in [10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100]}
-        df = run_coverage_simulation({
-            "clutter_mode": "enable",
-            "clutter_values": json.dumps(all_classes),
-            "clutter_fallback": str(CLUTTER_DB),
-            "eirp": EIRP,
-            "rx_gain": RX_GAIN,
-            "additional_losses_db": 0.0,
-            "polarization_loss_db": 0.0,
-        })
+        df = run_coverage_simulation(
+            {
+                "clutter_mode": "enable",
+                "clutter_values": json.dumps(all_classes),
+                "clutter_fallback": str(CLUTTER_DB),
+                "eirp": EIRP,
+                "rx_gain": RX_GAIN,
+                "additional_losses_db": 0.0,
+                "polarization_loss_db": 0.0,
+            }
+        )
 
         # Verify every row's clutter_db is 7.5
         assert np.allclose(df["clutter_db"], CLUTTER_DB, atol=0.01), (
@@ -360,10 +369,7 @@ class TestLinkBudgetWithClutter:
                     f"pattern={row['pattern_db']:.2f})"
                 )
 
-        assert not errors, (
-            f"Link budget formula errors ({len(errors)} rows):\n"
-            + "\n".join(errors[:10])
-        )
+        assert not errors, f"Link budget formula errors ({len(errors)} rows):\n" + "\n".join(errors[:10])
 
 
 # =============================================================================
@@ -381,10 +387,12 @@ class TestCustomOverride:
         Tokyo region has built-up areas, so some clutter_db values should be 25.0.
         Other classes keep defaults, so we should see a mix.
         """
-        df = run_coverage_simulation({
-            "clutter_mode": "enable",
-            "clutter_values": json.dumps({"50": 25.0}),
-        })
+        df = run_coverage_simulation(
+            {
+                "clutter_mode": "enable",
+                "clutter_values": json.dumps({"50": 25.0}),
+            }
+        )
 
         unique_clutter = sorted(df["clutter_db"].unique())
 
@@ -396,13 +404,8 @@ class TestCustomOverride:
         # so if we see it, it proves the override worked.
         # (If WorldCover tiles aren't available, all points get fallback=3.0 and
         # we can't verify the class-specific override. Still valid — fallback works.)
-        has_custom_or_fallback = (
-            (df["clutter_db"] == 25.0).any()
-            or (df["clutter_db"] > 0).any()
-        )
-        assert has_custom_or_fallback, (
-            f"Expected some non-zero clutter values. Unique: {unique_clutter}"
-        )
+        has_custom_or_fallback = (df["clutter_db"] == 25.0).any() or (df["clutter_db"] > 0).any()
+        assert has_custom_or_fallback, f"Expected some non-zero clutter values. Unique: {unique_clutter}"
 
     def test_custom_fallback_value(self, ensure_server, csv_cleanup):
         """
@@ -418,11 +421,13 @@ class TestCustomOverride:
         FALLBACK_DB = 18.0
         all_classes = {str(k): FALLBACK_DB for k in [10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100]}
 
-        df = run_coverage_simulation({
-            "clutter_mode": "enable",
-            "clutter_values": json.dumps(all_classes),
-            "clutter_fallback": str(FALLBACK_DB),
-        })
+        df = run_coverage_simulation(
+            {
+                "clutter_mode": "enable",
+                "clutter_values": json.dumps(all_classes),
+                "clutter_fallback": str(FALLBACK_DB),
+            }
+        )
 
         # All values should be 18.0
         assert np.allclose(df["clutter_db"], FALLBACK_DB, atol=0.01), (
@@ -445,11 +450,13 @@ class TestClutterValuesIgnoredWhenDisabled:
         All clutter_db should still be 0.0.
         """
         all_classes = {str(k): 25.0 for k in [10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100]}
-        df = run_coverage_simulation({
-            "clutter_mode": "disable",
-            "clutter_values": json.dumps(all_classes),
-            "clutter_fallback": "25.0",
-        })
+        df = run_coverage_simulation(
+            {
+                "clutter_mode": "disable",
+                "clutter_values": json.dumps(all_classes),
+                "clutter_fallback": "25.0",
+            }
+        )
 
         assert (df["clutter_db"] == 0.0).all(), (
             f"Expected all clutter_db=0.0 when disabled (even with custom values), "

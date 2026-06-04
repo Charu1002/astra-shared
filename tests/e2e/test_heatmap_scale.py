@@ -19,6 +19,7 @@ USAGE:
     # Run with visible browser
     pytest tests/e2e/test_heatmap_scale.py -v --headed
 """
+
 from pathlib import Path
 
 import pytest
@@ -33,13 +34,12 @@ PROJECT_ROOT = Path(__file__).parent.parent.parent
 # Fixtures
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture
 def heatmap_page(page: Page) -> Page:
     """Load HeatmapGenerator JS into a blank page for unit testing."""
     page.goto("about:blank")
-    page.add_script_tag(
-        path=str(PROJECT_ROOT / "static" / "js" / "heatmap-generator.js")
-    )
+    page.add_script_tag(path=str(PROJECT_ROOT / "static" / "js" / "heatmap-generator.js"))
     return page
 
 
@@ -73,6 +73,7 @@ def reset_scale(viewer_page: Page) -> None:
 # Part 1: JS-level unit tests for receivedPowerToRgba
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.e2e
 class TestHeatmapColorMapping:
     """Unit tests for HeatmapGenerator.receivedPowerToRgba with custom min/max.
@@ -91,9 +92,7 @@ class TestHeatmapColorMapping:
 
     def test_min_power_maps_to_red(self, heatmap_page: Page) -> None:
         """Value at min power should be pure red (255, 0, 0)."""
-        color = heatmap_page.evaluate(
-            "() => HeatmapGenerator.receivedPowerToRgba(-130, -130, -60)"
-        )
+        color = heatmap_page.evaluate("() => HeatmapGenerator.receivedPowerToRgba(-130, -130, -60)")
         assert color["r"] == 255
         assert color["g"] == 0
         assert color["b"] == 0
@@ -101,9 +100,7 @@ class TestHeatmapColorMapping:
 
     def test_max_power_maps_to_green(self, heatmap_page: Page) -> None:
         """Value at max power should be pure green (0, 255, 0)."""
-        color = heatmap_page.evaluate(
-            "() => HeatmapGenerator.receivedPowerToRgba(-60, -130, -60)"
-        )
+        color = heatmap_page.evaluate("() => HeatmapGenerator.receivedPowerToRgba(-60, -130, -60)")
         assert color["r"] == 0
         assert color["g"] == 255
         assert color["b"] == 0
@@ -112,51 +109,39 @@ class TestHeatmapColorMapping:
     def test_midpoint_maps_to_yellow(self, heatmap_page: Page) -> None:
         """Value at midpoint should be yellow (255, 255, 0)."""
         # -95 is the midpoint of [-130, -60]: (-130 + -60) / 2 = -95
-        color = heatmap_page.evaluate(
-            "() => HeatmapGenerator.receivedPowerToRgba(-95, -130, -60)"
-        )
+        color = heatmap_page.evaluate("() => HeatmapGenerator.receivedPowerToRgba(-95, -130, -60)")
         assert color["r"] == 255
         assert color["g"] == 255
         assert color["b"] == 0
 
     def test_custom_range_min_is_red(self, heatmap_page: Page) -> None:
         """With custom range -100 to -50, value at -100 should be red."""
-        color = heatmap_page.evaluate(
-            "() => HeatmapGenerator.receivedPowerToRgba(-100, -100, -50)"
-        )
+        color = heatmap_page.evaluate("() => HeatmapGenerator.receivedPowerToRgba(-100, -100, -50)")
         assert color["r"] == 255
         assert color["g"] == 0
 
     def test_custom_range_max_is_green(self, heatmap_page: Page) -> None:
         """With custom range -100 to -50, value at -50 should be green."""
-        color = heatmap_page.evaluate(
-            "() => HeatmapGenerator.receivedPowerToRgba(-50, -100, -50)"
-        )
+        color = heatmap_page.evaluate("() => HeatmapGenerator.receivedPowerToRgba(-50, -100, -50)")
         assert color["r"] == 0
         assert color["g"] == 255
 
     def test_custom_range_midpoint_is_yellow(self, heatmap_page: Page) -> None:
         """With custom range -100 to -50, midpoint -75 should be yellow."""
-        color = heatmap_page.evaluate(
-            "() => HeatmapGenerator.receivedPowerToRgba(-75, -100, -50)"
-        )
+        color = heatmap_page.evaluate("() => HeatmapGenerator.receivedPowerToRgba(-75, -100, -50)")
         assert color["r"] == 255
         assert color["g"] == 255
         assert color["b"] == 0
 
     def test_value_below_min_clamps_to_red(self, heatmap_page: Page) -> None:
         """Value well below custom min should clamp to t=0 (red)."""
-        color = heatmap_page.evaluate(
-            "() => HeatmapGenerator.receivedPowerToRgba(-200, -100, -50)"
-        )
+        color = heatmap_page.evaluate("() => HeatmapGenerator.receivedPowerToRgba(-200, -100, -50)")
         assert color["r"] == 255
         assert color["g"] == 0, "Below-min value should clamp to pure red"
 
     def test_value_above_max_clamps_to_green(self, heatmap_page: Page) -> None:
         """Value above custom max should clamp to t=1 (green)."""
-        color = heatmap_page.evaluate(
-            "() => HeatmapGenerator.receivedPowerToRgba(10, -100, -50)"
-        )
+        color = heatmap_page.evaluate("() => HeatmapGenerator.receivedPowerToRgba(10, -100, -50)")
         assert color["r"] == 0
         assert color["g"] == 255, "Above-max value should clamp to pure green"
 
@@ -190,23 +175,17 @@ class TestHeatmapColorMapping:
 
     def test_sentinel_gray_with_custom_range(self, heatmap_page: Page) -> None:
         """Sentinel value -999 should always be gray regardless of scale."""
-        color = heatmap_page.evaluate(
-            "() => HeatmapGenerator.receivedPowerToRgba(-999, -100, -50)"
-        )
+        color = heatmap_page.evaluate("() => HeatmapGenerator.receivedPowerToRgba(-999, -100, -50)")
         assert color == {"r": 128, "g": 128, "b": 128, "a": 128}
 
     def test_null_gray_with_custom_range(self, heatmap_page: Page) -> None:
         """null should be gray regardless of scale."""
-        color = heatmap_page.evaluate(
-            "() => HeatmapGenerator.receivedPowerToRgba(null, -100, -50)"
-        )
+        color = heatmap_page.evaluate("() => HeatmapGenerator.receivedPowerToRgba(null, -100, -50)")
         assert color == {"r": 128, "g": 128, "b": 128, "a": 128}
 
     def test_nan_gray_with_custom_range(self, heatmap_page: Page) -> None:
         """NaN should be gray regardless of scale."""
-        color = heatmap_page.evaluate(
-            "() => HeatmapGenerator.receivedPowerToRgba(NaN, -100, -50)"
-        )
+        color = heatmap_page.evaluate("() => HeatmapGenerator.receivedPowerToRgba(NaN, -100, -50)")
         assert color == {"r": 128, "g": 128, "b": 128, "a": 128}
 
     def test_undefined_min_max_uses_defaults(self, heatmap_page: Page) -> None:
@@ -241,6 +220,7 @@ class TestHeatmapColorMapping:
 # ---------------------------------------------------------------------------
 # Part 2: CINR independence from Rx scale
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.e2e
 class TestCinrIndependence:
@@ -292,6 +272,7 @@ class TestCinrIndependence:
 # ---------------------------------------------------------------------------
 # Part 3: Coverage viewer scale control UI
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.e2e
 class TestScaleControlsPresence:
@@ -421,6 +402,7 @@ class TestScaleApplyAndReset:
 # Part 4: Scale input validation
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.e2e
 class TestScaleValidation:
     """Test that invalid scale inputs are properly rejected."""
@@ -431,9 +413,7 @@ class TestScaleValidation:
         original = coverage_viewer.locator("#legend-range").text_content()
 
         # Clear the input via JS to produce NaN on parseFloat("")
-        coverage_viewer.evaluate(
-            "document.getElementById('scale-min').value = ''"
-        )
+        coverage_viewer.evaluate("document.getElementById('scale-min').value = ''")
         coverage_viewer.click("#scale-apply")
         coverage_viewer.wait_for_timeout(500)
 
@@ -446,9 +426,7 @@ class TestScaleValidation:
         original = coverage_viewer.locator("#legend-range").text_content()
 
         # Clear the input via JS to produce NaN on parseFloat("")
-        coverage_viewer.evaluate(
-            "document.getElementById('scale-max').value = ''"
-        )
+        coverage_viewer.evaluate("document.getElementById('scale-max').value = ''")
         coverage_viewer.click("#scale-apply")
         coverage_viewer.wait_for_timeout(500)
 
@@ -533,9 +511,7 @@ class TestScaleValidation:
         reset_scale(coverage_viewer)
 
         # Invalid attempt (clear input → parseFloat("") = NaN)
-        coverage_viewer.evaluate(
-            "document.getElementById('scale-min').value = ''"
-        )
+        coverage_viewer.evaluate("document.getElementById('scale-min').value = ''")
         coverage_viewer.click("#scale-apply")
         coverage_viewer.wait_for_timeout(300)
 
@@ -552,6 +528,7 @@ class TestScaleValidation:
 # ---------------------------------------------------------------------------
 # Part 5: Cross-mode checks (scale controls absent where not expected)
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.e2e
 class TestScaleControlsAbsentInOtherTemplates:

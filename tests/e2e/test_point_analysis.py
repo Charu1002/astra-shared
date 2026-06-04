@@ -2,6 +2,7 @@
 """
 E2E tests for Point Analysis functionality.
 """
+
 import pytest
 from playwright.sync_api import Page, expect
 

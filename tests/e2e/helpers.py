@@ -4,6 +4,7 @@ Helper functions for E2E tests.
 
 These functions provide common workflows that can be reused across tests.
 """
+
 import csv
 from pathlib import Path
 

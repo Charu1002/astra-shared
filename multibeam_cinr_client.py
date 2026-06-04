@@ -20,6 +20,8 @@ def compute_multibeam_cinr_grid(
     freq_reuse_factor: int = 3,
     bandwidth_mhz: float = 500.0,
     noise_temp_k: float = 290.0,
+    system_noise_temp_k: float | None = None,
+    bandwidth_hz: float | None = None,
     center_lat: float = 0.0,
     center_lon: float = 0.0,
     span_km: float | None = None,
@@ -47,23 +49,27 @@ def compute_multibeam_cinr_grid(
     """Compute CINR grid by delegating to the radio engine over HTTP."""
     if not beams:
         return [], {}
+    if system_noise_temp_k is None:
+        system_noise_temp_k = noise_temp_k
 
     rf_params = {
-        "eirp_dbw":            eirp_dbw,
-        "rx_gain_dbi":         rx_gain_dbi,
-        "beamwidth_deg":       beamwidth_deg,
-        "freq_hz":             freq_hz,
-        "antenna_model":       antenna_model,
-        "max_gain_dbi":        max_gain_dbi,
-        "ln_db":               ln_db,
-        "ellipticity_ratio":   ellipticity_ratio,
-        "aperture_radius_m":   aperture_radius_m,
-        "num_elements_x":      num_elements_x,
-        "num_elements_y":      num_elements_y,
-        "spacing_wl":          spacing_wl,
-        "element_exponent":    element_exponent,
+        "eirp_dbw": eirp_dbw,
+        "rx_gain_dbi": rx_gain_dbi,
+        "beamwidth_deg": beamwidth_deg,
+        "freq_hz": freq_hz,
+        "antenna_model": antenna_model,
+        "max_gain_dbi": max_gain_dbi,
+        "ln_db": ln_db,
+        "ellipticity_ratio": ellipticity_ratio,
+        "aperture_radius_m": aperture_radius_m,
+        "num_elements_x": num_elements_x,
+        "num_elements_y": num_elements_y,
+        "spacing_wl": spacing_wl,
+        "element_exponent": element_exponent,
         "additional_losses_db": additional_losses_db,
         "polarization_loss_db": polarization_loss_db,
+        "system_noise_temp_k": system_noise_temp_k,
+        "bandwidth_hz": bandwidth_hz,
     }
 
     result = _radio_multibeam_cinr_http(
@@ -74,7 +80,9 @@ def compute_multibeam_cinr_grid(
         rf_params=rf_params,
         freq_reuse_factor=freq_reuse_factor,
         bandwidth_mhz=bandwidth_mhz,
-        noise_temp_k=noise_temp_k,
+        noise_temp_k=system_noise_temp_k,
+        system_noise_temp_k=system_noise_temp_k,
+        bandwidth_hz=bandwidth_hz,
         center_lat=center_lat,
         center_lon=center_lon,
         span_km=span_km,
@@ -87,8 +95,6 @@ def compute_multibeam_cinr_grid(
     )
 
     if result is None:
-        raise RuntimeError(
-            "Multibeam CINR requires the radio engine (USE_ENGINE_HTTP=1 with engine running)"
-        )
+        raise RuntimeError("Multibeam CINR requires the radio engine (USE_ENGINE_HTTP=1 with engine running)")
 
     return result

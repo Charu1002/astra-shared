@@ -9,6 +9,7 @@ This tests the core TLE save/load functionality by:
 3. Loading the project and running again with saved TLEs
 4. Comparing the new CSV with the master baseline (satellite IDs must match exactly)
 """
+
 import csv
 import json
 import shutil
@@ -39,9 +40,7 @@ def get_satellite_ids_from_csv(csv_path: Path, id_column: str) -> set[str]:
         return {row[id_column] for row in reader if row.get(id_column)}
 
 
-def compare_satellite_sets(
-    csv1: Path, csv2: Path, id_column: str
-) -> tuple[bool, str]:
+def compare_satellite_sets(csv1: Path, csv2: Path, id_column: str) -> tuple[bool, str]:
     """Compare satellite ID sets between two CSV files."""
     sats1 = get_satellite_ids_from_csv(csv1, id_column)
     sats2 = get_satellite_ids_from_csv(csv2, id_column)
@@ -150,8 +149,7 @@ class TestTLEReproducibilityPointAnalysis:
         result_page.wait_for_timeout(5000)
 
         # Wait for CSV data to be generated
-        assert wait_for_csv_data(csv_path, min_rows=MIN_CSV_ROWS, timeout=90), \
-            "Timeout waiting for point analysis CSV"
+        assert wait_for_csv_data(csv_path, min_rows=MIN_CSV_ROWS, timeout=90), "Timeout waiting for point analysis CSV"
 
         # Let it run for a bit to get more data points
         time.sleep(30)
@@ -236,8 +234,7 @@ class TestTLEReproducibilityPointAnalysis:
         result_page.wait_for_load_state("domcontentloaded", timeout=90000)
 
         # Wait for CSV data
-        assert wait_for_csv_data(csv_path, min_rows=MIN_CSV_ROWS, timeout=90), \
-            "Timeout waiting for second run CSV"
+        assert wait_for_csv_data(csv_path, min_rows=MIN_CSV_ROWS, timeout=90), "Timeout waiting for second run CSV"
 
         # Let it run for a bit
         time.sleep(30)
@@ -327,8 +324,7 @@ class TestTLEReproducibilityCoverage:
         result_page.wait_for_load_state("domcontentloaded", timeout=90000)
 
         # Wait for CSV data (coverage generates many grid points per poll)
-        assert wait_for_csv_data(csv_path, min_rows=10, timeout=120), \
-            "Timeout waiting for coverage CSV"
+        assert wait_for_csv_data(csv_path, min_rows=10, timeout=120), "Timeout waiting for coverage CSV"
 
         # Let it run for a bit to get more data
         time.sleep(30)
@@ -412,8 +408,7 @@ class TestTLEReproducibilityCoverage:
         result_page.wait_for_load_state("domcontentloaded", timeout=90000)
 
         # Wait for CSV data
-        assert wait_for_csv_data(csv_path, min_rows=50, timeout=120), \
-            "Timeout waiting for second run CSV"
+        assert wait_for_csv_data(csv_path, min_rows=50, timeout=120), "Timeout waiting for second run CSV"
 
         # Let it run for a bit
         time.sleep(30)

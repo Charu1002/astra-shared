@@ -10,7 +10,7 @@ Configuration (environment variables):
   USE_ENGINE_HTTP           Set to "1" to route compute through HTTP engines.
                             Default: "0" (use in-process fallback).
   ENGINE_HTTP_TIMEOUT       Per-request timeout in seconds. Default: 30.
-  ENGINE_POLL_INTERVAL      Polling interval for async jobs in seconds. Default: 0.5.
+  ENGINE_POLL_INTERVAL      Polling interval for async jobs in seconds. Default: 0.2.
   ENGINE_POLL_MAX_WAIT      Max total wait for async jobs in seconds. Default: 120.
 
 Usage:
@@ -19,12 +19,13 @@ Usage:
     # When USE_ENGINE_HTTP=1 and engine is reachable, uses HTTP.
     # Otherwise falls back transparently to the in-process function.
 """
+
 from __future__ import annotations
 
+import logging
 import os
 import time
-import logging
-from typing import Any, Callable
+from typing import Callable
 
 import requests
 
@@ -41,8 +42,44 @@ RADIO_ENGINE_URL = (_radio_url_from_env or "http://localhost:8010").rstrip("/")
 CONSTELLATION_ENGINE_URL = (_const_url_from_env or "http://localhost:8020").rstrip("/")
 USE_ENGINE_HTTP: bool = os.environ.get("USE_ENGINE_HTTP", "0") == "1"
 ENGINE_HTTP_TIMEOUT: float = float(os.environ.get("ENGINE_HTTP_TIMEOUT", "30"))
-ENGINE_POLL_INTERVAL: float = float(os.environ.get("ENGINE_POLL_INTERVAL", "0.5"))
+ENGINE_POLL_INTERVAL: float = float(os.environ.get("ENGINE_POLL_INTERVAL", "0.2"))
 ENGINE_POLL_MAX_WAIT: float = float(os.environ.get("ENGINE_POLL_MAX_WAIT", "120"))
+
+LIVE_CATEGORY_GROUPS: list[dict] = [
+    {
+        "label": "LEO Broadband",
+        "options": [
+            {"id": 52, "name": "Starlink", "provider_group": "starlink"},
+            {"id": 53, "name": "OneWeb", "provider_group": "oneweb"},
+            {"id": 15, "name": "Iridium", "provider_group": "iridium-NEXT"},
+        ],
+    },
+    {
+        "label": "GNSS",
+        "options": [
+            {"id": 20, "name": "GPS", "provider_group": "gps-ops"},
+            {"id": 21, "name": "GLONASS", "provider_group": "glo-ops"},
+            {"id": 22, "name": "Galileo", "provider_group": "galileo"},
+        ],
+    },
+    {
+        "label": "GEO Comsat",
+        "options": [
+            {"id": 100, "name": "GEO (All Active)", "provider_group": "geo"},
+            {"id": 101, "name": "Intelsat", "provider_group": "intelsat"},
+            {"id": 102, "name": "SES", "provider_group": "ses"},
+            {"id": 103, "name": "Eutelsat", "provider_group": "eutelsat"},
+            {"id": 104, "name": "Telesat", "provider_group": "telesat"},
+        ],
+    },
+    {
+        "label": "Other",
+        "options": [
+            {"id": 3, "name": "Weather", "provider_group": "weather"},
+            {"id": 18, "name": "Amateur", "provider_group": "amateur"},
+        ],
+    },
+]
 
 if USE_ENGINE_HTTP:
     if not _radio_url_from_env:
@@ -54,6 +91,7 @@ if USE_ENGINE_HTTP:
 # ---------------------------------------------------------------------------
 # Low-level helpers
 # ---------------------------------------------------------------------------
+
 
 def _post_sync(base_url: str, path: str, payload: dict, timeout: float = ENGINE_HTTP_TIMEOUT) -> dict:
     """POST JSON payload, return parsed response dict. Raises on error."""
@@ -119,9 +157,29 @@ def _health_check(base_url: str, timeout: float = 3.0) -> bool:
         return False
 
 
+def fetch_live_categories() -> dict:
+    """
+    Fetch the grouped live category registry from the constellation engine.
+
+    This is used for UI initialization only; live run execution continues to
+    send the selected category ID directly to the existing TLE fetch path.
+    """
+    try:
+        r = requests.get(f"{CONSTELLATION_ENGINE_URL}/api/categories", timeout=ENGINE_HTTP_TIMEOUT)
+        r.raise_for_status()
+        return r.json()
+    except Exception as exc:
+        logger.warning(
+            "constellation category registry unavailable (%s); using built-in UI registry",
+            exc,
+        )
+        return {"groups": LIVE_CATEGORY_GROUPS}
+
+
 # ---------------------------------------------------------------------------
 # Public health checks
 # ---------------------------------------------------------------------------
+
 
 def is_radio_available() -> bool:
     """Return True if the radio engine is reachable."""
@@ -137,33 +195,37 @@ def is_constellation_available() -> bool:
 # RF payload builder (matches what satellite_planner.py assembles)
 # ---------------------------------------------------------------------------
 
+
 def _rf_to_payload(rf_params: dict) -> dict:
     """
     Convert an internal rf_params dict (from parse_rf_params) into a flat
     payload dict that the radio engine endpoints accept.
     """
     return {
-        "eirp_dbw":            rf_params.get("eirp_dbw", 70.0),
-        "rx_gain_dbi":         rf_params.get("rx_gain_dbi", 0.0),
-        "frequency_ghz":       rf_params.get("freq_hz", 12e9) / 1e9,
-        "antenna_model":       rf_params.get("antenna_model", "gaussian"),
-        "beamwidth_deg":       rf_params.get("beamwidth_deg", 4.5),
-        "max_gain_dbi":        rf_params.get("max_gain_dbi", 30.0),
-        "ln_db":               rf_params.get("ln_db", -20.0),
-        "ellipticity_ratio":   rf_params.get("ellipticity_ratio", 1.0),
-        "aperture_radius_m":   rf_params.get("aperture_radius_m"),
-        "num_elements_x":      rf_params.get("num_elements_x", 8),
-        "num_elements_y":      rf_params.get("num_elements_y", 8),
-        "spacing_wl":          rf_params.get("spacing_wl", 0.5),
-        "element_exponent":    rf_params.get("element_exponent", 1.3),
+        "eirp_dbw": rf_params.get("eirp_dbw", 70.0),
+        "rx_gain_dbi": rf_params.get("rx_gain_dbi", 0.0),
+        "frequency_ghz": rf_params.get("freq_hz", 12e9) / 1e9,
+        "antenna_model": rf_params.get("antenna_model", "gaussian"),
+        "beamwidth_deg": rf_params.get("beamwidth_deg", 4.5),
+        "max_gain_dbi": rf_params.get("max_gain_dbi", 30.0),
+        "ln_db": rf_params.get("ln_db", -20.0),
+        "ellipticity_ratio": rf_params.get("ellipticity_ratio", 1.0),
+        "aperture_radius_m": rf_params.get("aperture_radius_m"),
+        "num_elements_x": rf_params.get("num_elements_x", 8),
+        "num_elements_y": rf_params.get("num_elements_y", 8),
+        "spacing_wl": rf_params.get("spacing_wl", 0.5),
+        "element_exponent": rf_params.get("element_exponent", 1.3),
         "additional_losses_db": rf_params.get("additional_losses_db", 0.0),
         "polarization_loss_db": rf_params.get("polarization_loss_db", 0.0),
+        "system_noise_temp_k": rf_params.get("system_noise_temp_k", 290.0),
+        "bandwidth_hz": rf_params.get("bandwidth_hz"),
     }
 
 
 # ---------------------------------------------------------------------------
 # Radio engine — footprint
 # ---------------------------------------------------------------------------
+
 
 def radio_footprint(
     satellites: list[dict],
@@ -198,14 +260,14 @@ def radio_footprint(
         payload = {
             "satellites": [
                 {
-                    "id":     s.get("id", str(i)),
-                    "name":   s.get("name", f"Sat-{i}"),
-                    "lat":    float(s.get("lat", 0.0)),
-                    "lon":    float(s.get("lon", 0.0)),
+                    "id": s.get("id", str(i)),
+                    "name": s.get("name", f"Sat-{i}"),
+                    "lat": float(s.get("lat", 0.0)),
+                    "lon": float(s.get("lon", 0.0)),
                     "alt_km": float(s.get("alt_km", 550.0)),
-                    "vel_x":  float(s.get("vel_x", 0.0)),
-                    "vel_y":  float(s.get("vel_y", 0.0)),
-                    "vel_z":  float(s.get("vel_z", 0.0)),
+                    "vel_x": float(s.get("vel_x", 0.0)),
+                    "vel_y": float(s.get("vel_y", 0.0)),
+                    "vel_z": float(s.get("vel_z", 0.0)),
                 }
                 for i, s in enumerate(satellites)
             ],
@@ -233,6 +295,7 @@ def radio_footprint(
 # Radio engine — multibeam CINR
 # ---------------------------------------------------------------------------
 
+
 def radio_multibeam_cinr(
     sat_lat: float,
     sat_lon: float,
@@ -242,6 +305,8 @@ def radio_multibeam_cinr(
     freq_reuse_factor: int = 3,
     bandwidth_mhz: float = 500.0,
     noise_temp_k: float = 290.0,
+    system_noise_temp_k: float | None = None,
+    bandwidth_hz: float | None = None,
     center_lat: float = 0.0,
     center_lon: float = 0.0,
     span_km: float | None = None,
@@ -271,20 +336,27 @@ def radio_multibeam_cinr(
         rf["frequency_ghz"] = float(kwargs.get("freq_hz", rf["frequency_ghz"] * 1e9)) / 1e9
         rf["antenna_model"] = str(kwargs.get("antenna_model", rf["antenna_model"]))
         rf["beamwidth_deg"] = float(kwargs.get("beamwidth_deg", rf["beamwidth_deg"]))
+        if system_noise_temp_k is None:
+            system_noise_temp_k = kwargs.get("system_noise_temp_k", rf_params.get("system_noise_temp_k", noise_temp_k))
+        if bandwidth_hz is None:
+            bandwidth_hz = kwargs.get("bandwidth_hz", rf.get("bandwidth_hz"))
+        rf["system_noise_temp_k"] = float(system_noise_temp_k)
+        rf["bandwidth_hz"] = float(bandwidth_hz) if bandwidth_hz is not None else None
 
         payload = {
-            "sat_lat":          float(sat_lat),
-            "sat_lon":          float(sat_lon),
-            "sat_alt_km":       float(sat_alt_km),
-            "beams":            beams,
+            "sat_lat": float(sat_lat),
+            "sat_lon": float(sat_lon),
+            "sat_alt_km": float(sat_alt_km),
+            "beams": beams,
             "freq_reuse_factor": int(freq_reuse_factor),
-            "bandwidth_mhz":    float(bandwidth_mhz),
-            "noise_temp_k":     float(noise_temp_k),
-            "center_lat":       float(center_lat),
-            "center_lon":       float(center_lon),
-            "span_km":          float(span_km) if span_km is not None else None,
-            "step_km":          float(step_km),
-            "rf":               rf,
+            "bandwidth_mhz": float(bandwidth_mhz),
+            "system_noise_temp_k": float(system_noise_temp_k),
+            "bandwidth_hz": float(bandwidth_hz) if bandwidth_hz is not None else None,
+            "center_lat": float(center_lat),
+            "center_lon": float(center_lon),
+            "span_km": float(span_km) if span_km is not None else None,
+            "step_km": float(step_km),
+            "rf": rf,
         }
         if bbox is not None:
             payload["bbox"] = list(bbox)
@@ -307,6 +379,7 @@ def radio_multibeam_cinr(
 # Radio engine — point analysis (sync)
 # ---------------------------------------------------------------------------
 
+
 def radio_point_analysis(payload: dict) -> dict | None:
     """
     Call POST /jobs/point-analysis on the radio engine.
@@ -324,6 +397,7 @@ def radio_point_analysis(payload: dict) -> dict | None:
 # ---------------------------------------------------------------------------
 # Radio engine — coverage grid (async)
 # ---------------------------------------------------------------------------
+
 
 def radio_coverage(
     satellites: list[dict],
@@ -348,21 +422,23 @@ def radio_coverage(
         return None
     try:
         payload = {
-            "center_lat":           float(center_lat),
-            "center_lon":           float(center_lon),
-            "span_km":              float(span_km),
-            "step_km":              float(step_km),
-            "satellites":           satellites,
-            "rf":                   _rf_to_payload(rf_params),
-            "min_el_deg":           float(min_el_deg),
-            "atmospheric_mode":     atmospheric_mode,
+            "center_lat": float(center_lat),
+            "center_lon": float(center_lon),
+            "span_km": float(span_km),
+            "step_km": float(step_km),
+            "satellites": satellites,
+            "rf": _rf_to_payload(rf_params),
+            "min_el_deg": float(min_el_deg),
+            "atmospheric_mode": atmospheric_mode,
             "availability_percent": float(availability_percent),
-            "aperture_radius_wl":   float(aperture_radius_wl),
+            "aperture_radius_wl": float(aperture_radius_wl),
         }
         if bbox is not None:
             payload["bbox"] = list(bbox)
         result = _post_async(
-            RADIO_ENGINE_URL, "/jobs/coverage", payload,
+            RADIO_ENGINE_URL,
+            "/jobs/coverage",
+            payload,
             progress_cb=_make_progress_adapter(progress_cb),
         )
         points = result.get("points", [])
@@ -376,6 +452,7 @@ def radio_coverage(
 # ---------------------------------------------------------------------------
 # Constellation engine — pass analysis (sync)
 # ---------------------------------------------------------------------------
+
 
 def constellation_pass_analysis(payload: dict) -> dict | None:
     """
@@ -395,6 +472,7 @@ def constellation_pass_analysis(payload: dict) -> dict | None:
 # Constellation engine — access report (async)
 # ---------------------------------------------------------------------------
 
+
 def constellation_access_report(payload: dict, progress_cb: Callable | None = None) -> dict | None:
     """
     Call POST /jobs/access-report on the constellation engine.
@@ -404,7 +482,9 @@ def constellation_access_report(payload: dict, progress_cb: Callable | None = No
         return None
     try:
         return _post_async(
-            CONSTELLATION_ENGINE_URL, "/jobs/access-report", payload,
+            CONSTELLATION_ENGINE_URL,
+            "/jobs/access-report",
+            payload,
             progress_cb=_make_progress_adapter(progress_cb),
         )
     except Exception as exc:
@@ -416,6 +496,7 @@ def constellation_access_report(payload: dict, progress_cb: Callable | None = No
 # Constellation engine — coverage windows (async)
 # ---------------------------------------------------------------------------
 
+
 def constellation_coverage_windows(payload: dict, progress_cb: Callable | None = None) -> dict | None:
     """
     Call POST /jobs/coverage-windows on the constellation engine.
@@ -425,7 +506,9 @@ def constellation_coverage_windows(payload: dict, progress_cb: Callable | None =
         return None
     try:
         return _post_async(
-            CONSTELLATION_ENGINE_URL, "/jobs/coverage-windows", payload,
+            CONSTELLATION_ENGINE_URL,
+            "/jobs/coverage-windows",
+            payload,
             progress_cb=_make_progress_adapter(progress_cb),
         )
     except Exception as exc:
@@ -436,6 +519,7 @@ def constellation_coverage_windows(payload: dict, progress_cb: Callable | None =
 # ---------------------------------------------------------------------------
 # Constellation engine — live TLE positions (per-timestep, async)
 # ---------------------------------------------------------------------------
+
 
 def constellation_live_positions(
     category_id: int,
@@ -454,12 +538,14 @@ def constellation_live_positions(
     try:
         payload = {
             "category_id": int(category_id),
-            "max_sats":    int(max_sats),
-            "tle_source":  tle_source,
-            "timesteps":   timesteps,
+            "max_sats": int(max_sats),
+            "tle_source": tle_source,
+            "timesteps": timesteps,
         }
         result = _post_async(
-            CONSTELLATION_ENGINE_URL, "/jobs/live-positions", payload,
+            CONSTELLATION_ENGINE_URL,
+            "/jobs/live-positions",
+            payload,
             progress_cb=_make_progress_adapter(progress_cb),
         )
         return result.get("positions", {})
@@ -471,6 +557,7 @@ def constellation_live_positions(
 # ---------------------------------------------------------------------------
 # Constellation engine — raw TLE fetch (sync, for real-time live sessions)
 # ---------------------------------------------------------------------------
+
 
 def constellation_fetch_tles(
     category_id: int,
@@ -488,17 +575,29 @@ def constellation_fetch_tles(
         url = f"{CONSTELLATION_ENGINE_URL}/api/tles"
         params = {"category_id": category_id, "max_sats": max_sats, "tle_source": tle_source}
         import requests as _requests
+
         r = _requests.get(url, params=params, timeout=ENGINE_HTTP_TIMEOUT)
-        r.raise_for_status()
+        if not r.ok:
+            detail = ""
+            try:
+                err = r.json()
+                detail = err.get("detail") or err.get("error") or ""
+            except Exception:
+                detail = r.text[:300]
+            r.raise_for_status()
         return r.json()
     except Exception as exc:
-        logger.warning("constellation_fetch_tles HTTP call failed (%s)", exc)
+        if "detail" in locals() and detail:
+            logger.warning("constellation_fetch_tles HTTP call failed (%s: %s)", exc, detail)
+        else:
+            logger.warning("constellation_fetch_tles HTTP call failed (%s)", exc)
         return None
 
 
 # ---------------------------------------------------------------------------
 # Constellation engine — GEO positions (per-timestep propagation)
 # ---------------------------------------------------------------------------
+
 
 def constellation_geo_positions(
     satellites: list[dict],
@@ -516,11 +615,13 @@ def constellation_geo_positions(
     try:
         payload = {
             "satellites": satellites,
-            "epoch_iso":  epoch_iso,
-            "timesteps":  timesteps,
+            "epoch_iso": epoch_iso,
+            "timesteps": timesteps,
         }
         result = _post_async(
-            CONSTELLATION_ENGINE_URL, "/jobs/geo-positions", payload,
+            CONSTELLATION_ENGINE_URL,
+            "/jobs/geo-positions",
+            payload,
             progress_cb=_make_progress_adapter(progress_cb),
         )
         return result.get("positions", {})
@@ -532,6 +633,7 @@ def constellation_geo_positions(
 # ---------------------------------------------------------------------------
 # Constellation engine — GEO constellation build (longitude slots)
 # ---------------------------------------------------------------------------
+
 
 def constellation_geo_build(
     satellites: list[dict],
@@ -551,11 +653,13 @@ def constellation_geo_build(
         payload = {
             "satellites": satellites,
             "duration_h": float(duration_h),
-            "step_s":     float(step_s),
-            "epoch_iso":  epoch_iso,
+            "step_s": float(step_s),
+            "epoch_iso": epoch_iso,
         }
         return _post_async(
-            CONSTELLATION_ENGINE_URL, "/jobs/geo-constellation", payload,
+            CONSTELLATION_ENGINE_URL,
+            "/jobs/geo-constellation",
+            payload,
             progress_cb=_make_progress_adapter(progress_cb),
         )
     except Exception as exc:
@@ -566,6 +670,7 @@ def constellation_geo_build(
 # ---------------------------------------------------------------------------
 # Constellation engine — live constellation build (TLE fetch + propagation)
 # ---------------------------------------------------------------------------
+
 
 def constellation_live_build(
     category_id: int,
@@ -586,14 +691,16 @@ def constellation_live_build(
     try:
         payload = {
             "category_id": int(category_id),
-            "max_sats":    int(max_sats),
-            "duration_h":  float(duration_h),
-            "step_s":      float(step_s),
-            "epoch_iso":   epoch_iso,
-            "tle_source":  tle_source,
+            "max_sats": int(max_sats),
+            "duration_h": float(duration_h),
+            "step_s": float(step_s),
+            "epoch_iso": epoch_iso,
+            "tle_source": tle_source,
         }
         return _post_async(
-            CONSTELLATION_ENGINE_URL, "/jobs/live-constellation", payload,
+            CONSTELLATION_ENGINE_URL,
+            "/jobs/live-constellation",
+            payload,
             progress_cb=_make_progress_adapter(progress_cb),
         )
     except Exception as exc:
@@ -604,6 +711,7 @@ def constellation_live_build(
 # ---------------------------------------------------------------------------
 # Constellation engine — constellation build (Walker setup, async)
 # ---------------------------------------------------------------------------
+
 
 def constellation_build(
     planes: int,
@@ -627,19 +735,21 @@ def constellation_build(
         return None
     try:
         payload = {
-            "planes":            int(planes),
-            "sats_per_plane":    int(sats_per_plane),
-            "alt_km":            float(alt_km),
-            "inc_deg":           float(inc_deg),
-            "raan_spacing_deg":  float(raan_spacing_deg),
+            "planes": int(planes),
+            "sats_per_plane": int(sats_per_plane),
+            "alt_km": float(alt_km),
+            "inc_deg": float(inc_deg),
+            "raan_spacing_deg": float(raan_spacing_deg),
             "phase_spacing_deg": float(phase_spacing_deg),
-            "duration_h":        float(duration_h),
-            "step_s":            float(step_s),
-            "epoch_iso":         epoch_iso,
-            "pattern":           pattern,
+            "duration_h": float(duration_h),
+            "step_s": float(step_s),
+            "epoch_iso": epoch_iso,
+            "pattern": pattern,
         }
         return _post_async(
-            CONSTELLATION_ENGINE_URL, "/jobs/constellation-build", payload,
+            CONSTELLATION_ENGINE_URL,
+            "/jobs/constellation-build",
+            payload,
             progress_cb=_make_progress_adapter(progress_cb),
         )
     except Exception as exc:
@@ -650,6 +760,7 @@ def constellation_build(
 # ---------------------------------------------------------------------------
 # Constellation engine — coverage positions (Walker propagation, async)
 # ---------------------------------------------------------------------------
+
 
 def constellation_coverage_positions(
     planes: int,
@@ -674,18 +785,20 @@ def constellation_coverage_positions(
         return None
     try:
         payload = {
-            "planes":            int(planes),
-            "sats_per_plane":    int(sats_per_plane),
-            "alt_km":            float(alt_km),
-            "inc_deg":           float(inc_deg),
-            "raan_spacing_deg":  float(raan_spacing_deg),
-            "phase_offset_deg":  float(phase_offset_deg),
-            "pattern":           pattern,
-            "epoch_iso":         epoch_iso,
-            "timesteps":         timesteps,
+            "planes": int(planes),
+            "sats_per_plane": int(sats_per_plane),
+            "alt_km": float(alt_km),
+            "inc_deg": float(inc_deg),
+            "raan_spacing_deg": float(raan_spacing_deg),
+            "phase_offset_deg": float(phase_offset_deg),
+            "pattern": pattern,
+            "epoch_iso": epoch_iso,
+            "timesteps": timesteps,
         }
         result = _post_async(
-            CONSTELLATION_ENGINE_URL, "/jobs/coverage-positions", payload,
+            CONSTELLATION_ENGINE_URL,
+            "/jobs/coverage-positions",
+            payload,
             progress_cb=_make_progress_adapter(progress_cb),
         )
         return result.get("positions", {})
@@ -697,6 +810,7 @@ def constellation_coverage_positions(
 # ---------------------------------------------------------------------------
 # Radio engine — point analysis bulk (live mode polling)
 # ---------------------------------------------------------------------------
+
 
 def radio_point_analysis_bulk(
     satellites: list[dict],
@@ -725,10 +839,10 @@ def radio_point_analysis_bulk(
         }
     try:
         payload = {
-            "satellites":     satellites,
+            "satellites": satellites,
             "ground_lat_deg": float(ground_lat_deg),
             "ground_lon_deg": float(ground_lon_deg),
-            "rf_params":      rf_params,
+            "rf_params": rf_params,
         }
         return _post_sync(RADIO_ENGINE_URL, "/utils/point-analysis-bulk", payload)
     except Exception as exc:
@@ -755,10 +869,10 @@ def radio_atmospheric_attenuation(
         return None
     try:
         payload = {
-            "lat_arr":            list(lat_arr),
-            "lon_arr":            list(lon_arr),
-            "elevation_arr":      list(elevation_arr),
-            "freq_hz":            float(freq_hz),
+            "lat_arr": list(lat_arr),
+            "lon_arr": list(lon_arr),
+            "elevation_arr": list(elevation_arr),
+            "freq_hz": float(freq_hz),
             "availability_percent": float(availability_percent),
             "antenna_diameter_m": float(antenna_diameter_m),
         }
@@ -799,6 +913,7 @@ def radio_antenna_pattern(rf_params: dict) -> dict:
 # Radio engine — RF log (per-pass link budget CSV)
 # ---------------------------------------------------------------------------
 
+
 def radio_rf_log(
     sat_data: list[dict],
     ground_lat_deg: float,
@@ -836,11 +951,11 @@ def radio_rf_log(
         }
     try:
         payload = {
-            "satellites":      sat_data,
-            "ground_lat_deg":  float(ground_lat_deg),
-            "ground_lon_deg":  float(ground_lon_deg),
-            "rf_params":       rf_params,
-            "atmospheric_mode":     rf_params.get("atmospheric_mode", "disable"),
+            "satellites": sat_data,
+            "ground_lat_deg": float(ground_lat_deg),
+            "ground_lon_deg": float(ground_lon_deg),
+            "rf_params": rf_params,
+            "atmospheric_mode": rf_params.get("atmospheric_mode", "disable"),
             "availability_percent": float(rf_params.get("availability_percent", 99.0)),
         }
         return _post_async(
@@ -861,6 +976,7 @@ def radio_rf_log(
 # Internal utility
 # ---------------------------------------------------------------------------
 
+
 def _make_progress_adapter(cb: Callable | None):
     """
     Wrap a satellite_planner.py-style progress callback (takes msg: str)
@@ -868,6 +984,7 @@ def _make_progress_adapter(cb: Callable | None):
     """
     if cb is None:
         return None
+
     def _adapted(pct: int, stage: str | None):
         try:
             if stage:
@@ -876,4 +993,5 @@ def _make_progress_adapter(cb: Callable | None):
                 cb(f"Progress: {pct}%")
         except Exception:
             pass
+
     return _adapted

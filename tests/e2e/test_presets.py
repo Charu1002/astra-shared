@@ -2,6 +2,7 @@
 """
 E2E tests for country/state presets and mode toggles.
 """
+
 import pytest
 from playwright.sync_api import Page, expect
 

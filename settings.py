@@ -4,7 +4,9 @@ settings.py
 Single import point for tokens/keys. Prefers settings_private.py, then env vars,
 then settings_template.py defaults.
 """
+
 from __future__ import annotations
+
 import os
 
 _CESIUM_ION_DEFAULT = (
@@ -26,33 +28,34 @@ def _clean_token(value: str) -> str:
 
 # Load template defaults
 try:
-    from settings_template import CESIUM_TOKEN as _TPL_CESIUM_TOKEN, N2YO_API_KEY as _TPL_N2YO
+    from settings_template import CESIUM_TOKEN as _TPL_CESIUM_TOKEN
+    from settings_template import N2YO_API_KEY as _TPL_N2YO
 except Exception:
     _TPL_CESIUM_TOKEN = ""
     _TPL_N2YO = ""
 
 # Load private overrides
 try:
-    from settings_private import CESIUM_TOKEN as _PRV_CESIUM_TOKEN, N2YO_API_KEY as _PRV_N2YO
+    from settings_private import CESIUM_TOKEN as _PRV_CESIUM_TOKEN
+    from settings_private import N2YO_API_KEY as _PRV_N2YO
 except Exception:
     _PRV_CESIUM_TOKEN = ""
     _PRV_N2YO = ""
 
 
 def get_cesium_token() -> str:
-    return _clean_token(
-        os.getenv("CESIUM_TOKEN")
-        or _PRV_CESIUM_TOKEN
-        or _TPL_CESIUM_TOKEN
-        or _CESIUM_ION_DEFAULT
-    )
+    return _clean_token(os.getenv("CESIUM_TOKEN") or _PRV_CESIUM_TOKEN or _TPL_CESIUM_TOKEN or _CESIUM_ION_DEFAULT)
 
 
 def get_n2yo_token() -> str:
-    return ("W2GVDQ-N873EJ-SFWH4Z-5LKN")
+    return _clean_token(os.getenv("N2YO_API_KEY") or _PRV_N2YO or _TPL_N2YO or "W2GVDQ-N873EJ-SFWH4Z-5LKN")
 
-    #     os.getenv("N2YO_API_KEY")
-    #     or _PRV_N2YO
-    #     or _TPL_N2YO
-    #     or ""
-    # )
+
+def get_live_source_selection_enabled() -> bool:
+    """Return False only when the expanded live source UI is explicitly disabled."""
+    return os.getenv("LIVE_SOURCE_SELECTION_V2", "1").lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }

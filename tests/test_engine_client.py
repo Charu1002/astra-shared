@@ -4,34 +4,32 @@ tests/test_engine_client.py
 Unit tests for engine_client.py.
 Uses unittest.mock to avoid needing real engine services.
 """
+
 from __future__ import annotations
 
-import json
-import time
-import unittest
-from unittest.mock import MagicMock, patch, call
+from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
 
 import engine_client
 from engine_client import (
-    _rf_to_payload,
     _post_async,
+    _rf_to_payload,
+    constellation_access_report,
+    constellation_pass_analysis,
+    is_constellation_available,
+    is_radio_available,
+    radio_coverage,
     radio_footprint,
     radio_multibeam_cinr,
     radio_point_analysis,
-    radio_coverage,
-    constellation_pass_analysis,
-    constellation_access_report,
-    is_radio_available,
-    is_constellation_available,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _mock_response(json_data: dict, status_code: int = 200, ok: bool = True):
     """Build a mock requests.Response."""
@@ -40,9 +38,7 @@ def _mock_response(json_data: dict, status_code: int = 200, ok: bool = True):
     resp.ok = ok
     resp.json.return_value = json_data
     if status_code >= 400:
-        resp.raise_for_status.side_effect = requests.HTTPError(
-            response=resp
-        )
+        resp.raise_for_status.side_effect = requests.HTTPError(response=resp)
     else:
         resp.raise_for_status.return_value = None
     return resp
@@ -64,6 +60,7 @@ def _async_sequence(job_id: str, result_data: dict):
 # ---------------------------------------------------------------------------
 # Tests: USE_ENGINE_HTTP=False (default) → all return None without HTTP
 # ---------------------------------------------------------------------------
+
 
 class TestUseEngineHttpFalse:
     """When USE_ENGINE_HTTP is False, most client functions return None immediately.
@@ -120,23 +117,23 @@ class TestUseEngineHttpFalse:
 # Tests: radio_footprint
 # ---------------------------------------------------------------------------
 
-class TestRadioFootprint:
 
+class TestRadioFootprint:
     def test_radio_footprint_success(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
         monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
 
         job_id = "fp-job-1"
         expected_footprints = [{"sat_id": "1", "contour": [[0, 0], [1, 1]]}]
-        post_resp, status_resp, result_resp = _async_sequence(
-            job_id, {"footprints": expected_footprints}
-        )
+        post_resp, status_resp, result_resp = _async_sequence(job_id, {"footprints": expected_footprints})
         # radio_footprint calls is_radio_available() first, so the health GET must
         # be the first entry in the requests.get side_effect sequence.
         health_resp = _mock_response({"status": "ok"})
 
-        with patch("requests.post", return_value=post_resp), \
-             patch("requests.get", side_effect=[health_resp, status_resp, result_resp]):
+        with (
+            patch("requests.post", return_value=post_resp),
+            patch("requests.get", side_effect=[health_resp, status_resp, result_resp]),
+        ):
             result = radio_footprint(
                 satellites=[{"id": "1", "lat": 10.0, "lon": 20.0, "alt_km": 550.0}],
                 rf_params={"freq_hz": 12e9, "eirp_dbw": 70.0},
@@ -151,8 +148,10 @@ class TestRadioFootprint:
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
         health_resp = _mock_response({"status": "ok"})
 
-        with patch("requests.get", return_value=health_resp), \
-             patch("requests.post", side_effect=requests.ConnectionError("refused")):
+        with (
+            patch("requests.get", return_value=health_resp),
+            patch("requests.post", side_effect=requests.ConnectionError("refused")),
+        ):
             result = radio_footprint([], {}, -100.0, "2024-01-01T00:00:00")
 
         assert isinstance(result, dict)
@@ -163,8 +162,7 @@ class TestRadioFootprint:
         health_resp = _mock_response({"status": "ok"})
         err_resp = _mock_response({}, status_code=500, ok=False)
 
-        with patch("requests.get", return_value=health_resp), \
-             patch("requests.post", return_value=err_resp):
+        with patch("requests.get", return_value=health_resp), patch("requests.post", return_value=err_resp):
             result = radio_footprint([], {}, -100.0, "2024-01-01T00:00:00")
 
         assert isinstance(result, dict)
@@ -175,8 +173,8 @@ class TestRadioFootprint:
 # Tests: radio_multibeam_cinr
 # ---------------------------------------------------------------------------
 
-class TestRadioMultibeamCinr:
 
+class TestRadioMultibeamCinr:
     def test_radio_multibeam_cinr_success(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
         monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
@@ -189,10 +187,14 @@ class TestRadioMultibeamCinr:
             job_id, {"points": expected_points, "bounds": expected_bounds}
         )
 
-        with patch("requests.post", return_value=post_resp), \
-             patch("requests.get", side_effect=[status_resp, result_resp]):
+        with (
+            patch("requests.post", return_value=post_resp),
+            patch("requests.get", side_effect=[status_resp, result_resp]),
+        ):
             result = radio_multibeam_cinr(
-                sat_lat=0.0, sat_lon=0.0, sat_alt_km=35786.0,
+                sat_lat=0.0,
+                sat_lon=0.0,
+                sat_alt_km=35786.0,
                 beams=[{"lat": 10.0, "lon": 20.0}],
                 rf_params={},
                 eirp_dbw=70.0,
@@ -220,8 +222,8 @@ class TestRadioMultibeamCinr:
 # Tests: radio_point_analysis
 # ---------------------------------------------------------------------------
 
-class TestRadioPointAnalysis:
 
+class TestRadioPointAnalysis:
     def test_radio_point_analysis_success(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
 
@@ -246,8 +248,8 @@ class TestRadioPointAnalysis:
 # Tests: radio_coverage
 # ---------------------------------------------------------------------------
 
-class TestRadioCoverage:
 
+class TestRadioCoverage:
     def test_radio_coverage_success(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
         monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
@@ -258,13 +260,17 @@ class TestRadioCoverage:
         result_data = {"points": points, "bounds": expected_bounds}
         post_resp, status_resp, result_resp = _async_sequence(job_id, result_data)
 
-        with patch("requests.post", return_value=post_resp), \
-             patch("requests.get", side_effect=[status_resp, result_resp]):
+        with (
+            patch("requests.post", return_value=post_resp),
+            patch("requests.get", side_effect=[status_resp, result_resp]),
+        ):
             result = radio_coverage(
                 satellites=[{"lat": 0.0, "lon": 0.0, "alt_km": 550.0}],
                 rf_params={"freq_hz": 12e9},
-                center_lat=10.0, center_lon=20.0,
-                span_km=500.0, step_km=50.0,
+                center_lat=10.0,
+                center_lon=20.0,
+                span_km=500.0,
+                step_km=50.0,
             )
 
         assert result is not None
@@ -277,8 +283,8 @@ class TestRadioCoverage:
 # Tests: constellation_pass_analysis
 # ---------------------------------------------------------------------------
 
-class TestConstellationPassAnalysis:
 
+class TestConstellationPassAnalysis:
     def test_constellation_pass_analysis_success(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
 
@@ -295,8 +301,8 @@ class TestConstellationPassAnalysis:
 # Tests: constellation_access_report
 # ---------------------------------------------------------------------------
 
-class TestConstellationAccessReport:
 
+class TestConstellationAccessReport:
     def test_constellation_access_report_success(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
         monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
@@ -305,8 +311,10 @@ class TestConstellationAccessReport:
         expected = {"report": {"total_passes": 42, "coverage_pct": 95.0}}
         post_resp, status_resp, result_resp = _async_sequence(job_id, expected)
 
-        with patch("requests.post", return_value=post_resp), \
-             patch("requests.get", side_effect=[status_resp, result_resp]):
+        with (
+            patch("requests.post", return_value=post_resp),
+            patch("requests.get", side_effect=[status_resp, result_resp]),
+        ):
             result = constellation_access_report({"walker": "53/53/1"})
 
         assert result == expected
@@ -316,8 +324,8 @@ class TestConstellationAccessReport:
 # Tests: health checks
 # ---------------------------------------------------------------------------
 
-class TestHealthChecks:
 
+class TestHealthChecks:
     def test_is_radio_available_true(self):
         ok_resp = _mock_response({"status": "ok"})
         with patch("requests.get", return_value=ok_resp):
@@ -346,8 +354,8 @@ class TestHealthChecks:
 # Tests: _rf_to_payload key mapping
 # ---------------------------------------------------------------------------
 
-class TestRfToPayload:
 
+class TestRfToPayload:
     def test_rf_to_payload_mapping(self):
         rf_params = {
             "eirp_dbw": 75.0,
@@ -365,6 +373,8 @@ class TestRfToPayload:
             "element_exponent": 1.5,
             "additional_losses_db": 1.0,
             "polarization_loss_db": 0.5,
+            "system_noise_temp_k": 333.0,
+            "bandwidth_hz": 123_000_000.0,
         }
         payload = _rf_to_payload(rf_params)
 
@@ -383,6 +393,8 @@ class TestRfToPayload:
         assert payload["element_exponent"] == 1.5
         assert payload["additional_losses_db"] == 1.0
         assert payload["polarization_loss_db"] == 0.5
+        assert payload["system_noise_temp_k"] == 333.0
+        assert payload["bandwidth_hz"] == 123_000_000.0
 
     def test_rf_to_payload_defaults(self):
         """Empty rf_params should produce sensible defaults."""
@@ -390,14 +402,16 @@ class TestRfToPayload:
         assert payload["eirp_dbw"] == 70.0
         assert abs(payload["frequency_ghz"] - 12.0) < 1e-6
         assert payload["antenna_model"] == "gaussian"
+        assert payload["system_noise_temp_k"] == 290.0
+        assert payload["bandwidth_hz"] is None
 
 
 # ---------------------------------------------------------------------------
 # Tests: _post_async timeout
 # ---------------------------------------------------------------------------
 
-class TestPostAsyncTimeout:
 
+class TestPostAsyncTimeout:
     def test_post_async_timeout(self, monkeypatch):
         """When polling never completes, _post_async raises TimeoutError."""
         monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
@@ -407,9 +421,11 @@ class TestPostAsyncTimeout:
         # Always return RUNNING status
         running_resp = _mock_response({"status": "RUNNING", "progress_percent": 10})
 
-        with patch("requests.post", return_value=post_resp), \
-             patch("requests.get", return_value=running_resp), \
-             patch("time.monotonic", side_effect=[0.0, 200.0, 200.0]):
+        with (
+            patch("requests.post", return_value=post_resp),
+            patch("requests.get", return_value=running_resp),
+            patch("time.monotonic", side_effect=[0.0, 200.0, 200.0]),
+        ):
             with pytest.raises(TimeoutError):
                 _post_async(
                     "http://localhost:8010",
@@ -418,3 +434,186 @@ class TestPostAsyncTimeout:
                     max_wait=0.001,
                     poll_interval=0.0,
                 )
+
+
+# ---------------------------------------------------------------------------
+# Tests: _rf_to_payload CN params (system_noise_temp_k, bandwidth_hz)
+# ---------------------------------------------------------------------------
+
+
+class TestRfToPayloadCnParams:
+    """Plan §9: _rf_to_payload includes system_noise_temp_k and bandwidth_hz."""
+
+    def test_cn_params_present_with_explicit_values(self):
+        """Both CN keys must appear in the payload when explicitly supplied."""
+        rf_params = {
+            "system_noise_temp_k": 350.0,
+            "bandwidth_hz": 50e6,
+        }
+        payload = _rf_to_payload(rf_params)
+
+        assert "system_noise_temp_k" in payload, "system_noise_temp_k must be in payload"
+        assert "bandwidth_hz" in payload, "bandwidth_hz must be in payload"
+        assert payload["system_noise_temp_k"] == 350.0
+        assert payload["bandwidth_hz"] == 50e6
+
+    def test_cn_params_default_noise_temp_is_290(self):
+        """When system_noise_temp_k is absent, default must be 290.0 K."""
+        payload = _rf_to_payload({})
+        assert "system_noise_temp_k" in payload
+        assert payload["system_noise_temp_k"] == 290.0
+
+    def test_cn_params_bandwidth_hz_none_when_absent(self):
+        """When bandwidth_hz is absent, payload must contain the key with value None."""
+        payload = _rf_to_payload({})
+        assert "bandwidth_hz" in payload
+        assert payload["bandwidth_hz"] is None
+
+    def test_cn_params_non_default_noise_temp_value_matches(self):
+        """The numeric value must match what was passed in, not always be 290."""
+        rf_params = {"system_noise_temp_k": 420.0}
+        payload = _rf_to_payload(rf_params)
+        assert payload["system_noise_temp_k"] == 420.0, (
+            "Expected 420.0 but got default 290.0 — value not forwarded correctly"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Tests: radio_multibeam_cinr payload key names for CN params
+# ---------------------------------------------------------------------------
+
+
+class TestRadioMultibeamCinrCnPayload:
+    """Plan §9: radio_multibeam_cinr sends system_noise_temp_k (not noise_temp_k) and bandwidth_hz."""
+
+    def test_multibeam_cinr_sends_system_noise_temp_k_not_noise_temp_k(self, monkeypatch):
+        """Payload must use canonical key system_noise_temp_k with the caller's value."""
+        monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+        monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
+
+        captured_payload = {}
+
+        def fake_post(url, json=None, **kw):
+            captured_payload.update(json or {})
+            return _mock_response({"id": "job-cn-1"})
+
+        status_resp = _mock_response({"status": "COMPLETED", "result_ready": True, "progress_percent": 100})
+        result_resp = _mock_response({"points": [], "bounds": {}})
+
+        with (
+            patch("requests.post", side_effect=fake_post),
+            patch("requests.get", side_effect=[status_resp, result_resp]),
+        ):
+            radio_multibeam_cinr(
+                sat_lat=0.0,
+                sat_lon=0.0,
+                sat_alt_km=35786.0,
+                beams=[],
+                rf_params={},
+                system_noise_temp_k=375.0,
+                bandwidth_hz=25e6,
+            )
+
+        assert "system_noise_temp_k" in captured_payload, "Payload must contain system_noise_temp_k"
+        assert "noise_temp_k" not in captured_payload, "Payload must not emit deprecated noise_temp_k"
+        assert captured_payload["system_noise_temp_k"] == 375.0, (
+            f"Expected 375.0, got {captured_payload.get('system_noise_temp_k')}"
+        )
+        assert "bandwidth_hz" in captured_payload
+        assert captured_payload["bandwidth_hz"] == 25e6
+
+    def test_multibeam_cinr_bandwidth_hz_none_when_not_provided(self, monkeypatch):
+        """When no bandwidth_hz is given, payload bandwidth_hz must be None."""
+        monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+        monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
+
+        captured_payload = {}
+
+        def fake_post(url, json=None, **kw):
+            captured_payload.update(json or {})
+            return _mock_response({"id": "job-cn-2"})
+
+        status_resp = _mock_response({"status": "COMPLETED", "result_ready": True, "progress_percent": 100})
+        result_resp = _mock_response({"points": [], "bounds": {}})
+
+        with (
+            patch("requests.post", side_effect=fake_post),
+            patch("requests.get", side_effect=[status_resp, result_resp]),
+        ):
+            radio_multibeam_cinr(
+                sat_lat=0.0,
+                sat_lon=0.0,
+                sat_alt_km=35786.0,
+                beams=[],
+                rf_params={},
+            )
+
+        assert captured_payload.get("bandwidth_hz") is None
+
+    def test_multibeam_cinr_legacy_noise_temp_arg_maps_to_canonical_key(self, monkeypatch):
+        """Older callers may pass noise_temp_k, but emitted payload must stay canonical."""
+        monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+        monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
+
+        captured_payload = {}
+
+        def fake_post(url, json=None, **kw):
+            captured_payload.update(json or {})
+            return _mock_response({"id": "job-legacy-noise-temp"})
+
+        status_resp = _mock_response({"status": "COMPLETED", "result_ready": True, "progress_percent": 100})
+        result_resp = _mock_response({"points": [], "bounds": {}})
+
+        with (
+            patch("requests.post", side_effect=fake_post),
+            patch("requests.get", side_effect=[status_resp, result_resp]),
+        ):
+            radio_multibeam_cinr(
+                sat_lat=0.0,
+                sat_lon=0.0,
+                sat_alt_km=35786.0,
+                beams=[],
+                rf_params={},
+                noise_temp_k=365.0,
+            )
+
+        assert captured_payload["system_noise_temp_k"] == 365.0
+        assert captured_payload["rf"]["system_noise_temp_k"] == 365.0
+        assert "noise_temp_k" not in captured_payload
+
+
+# ---------------------------------------------------------------------------
+# Tests: radio_coverage payload includes CN params
+# ---------------------------------------------------------------------------
+
+
+class TestRadioCoverageCnPayload:
+    """Plan §9: radio_coverage payload includes system_noise_temp_k and bandwidth_hz via _rf_to_payload."""
+
+    def test_coverage_payload_includes_cn_params(self, monkeypatch):
+        """rf dict inside coverage payload must contain system_noise_temp_k and bandwidth_hz."""
+        monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+        monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
+
+        captured_payload = {}
+
+        def fake_post(url, json=None, **kw):
+            captured_payload.update(json or {})
+            return _mock_response({"id": "cov-cn-job"})
+
+        status_resp = _mock_response({"status": "COMPLETED", "result_ready": True, "progress_percent": 100})
+        result_resp = _mock_response({"points": [], "bounds": {}})
+
+        with (
+            patch("requests.post", side_effect=fake_post),
+            patch("requests.get", side_effect=[status_resp, result_resp]),
+        ):
+            radio_coverage(
+                satellites=[{"lat": 0.0, "lon": 0.0, "alt_km": 550.0}],
+                rf_params={"system_noise_temp_k": 310.0, "bandwidth_hz": 10e6},
+            )
+
+        rf_payload = captured_payload.get("rf", {})
+        assert "system_noise_temp_k" in rf_payload, "Coverage rf payload must include system_noise_temp_k"
+        assert rf_payload["system_noise_temp_k"] == 310.0
+        assert rf_payload.get("bandwidth_hz") == 10e6

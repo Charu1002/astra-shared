@@ -19,6 +19,7 @@ Example: For h=550km, theta_min=10 deg:
 USAGE:
     pytest tests/e2e/test_pass_duration_validation.py -v
 """
+
 import csv
 import math
 from collections import defaultdict
@@ -424,7 +425,7 @@ class TestPassDurationValidation:
 
         assert not violations, (
             f"Pass duration violations (theoretical max={t_max_theoretical:.1f}s, "
-            f"tolerance={TOLERANCE*100:.0f}%):\n" + "\n".join(violations)
+            f"tolerance={TOLERANCE * 100:.0f}%):\n" + "\n".join(violations)
         )
 
         # Log pass statistics for debugging
@@ -435,7 +436,7 @@ class TestPassDurationValidation:
             print(f"  Observed passes: {len(durations)}")
             print(f"  Min duration: {min(durations):.1f}s")
             print(f"  Max duration: {max(durations):.1f}s")
-            print(f"  Avg duration: {sum(durations)/len(durations):.1f}s")
+            print(f"  Avg duration: {sum(durations) / len(durations):.1f}s")
 
     def test_pass_duration_with_higher_min_elevation(
         self,
@@ -485,9 +486,7 @@ class TestPassDurationValidation:
             if sat_pass.num_samples < 3:
                 continue
             if sat_pass.duration_seconds > t_max_with_tolerance:
-                violations.append(
-                    f"{sat_pass.sat_id}: {sat_pass.duration_seconds:.1f}s > {t_max_with_tolerance:.1f}s"
-                )
+                violations.append(f"{sat_pass.sat_id}: {sat_pass.duration_seconds:.1f}s > {t_max_with_tolerance:.1f}s")
 
         assert not violations, "Pass duration violations:\n" + "\n".join(violations)
 
@@ -535,9 +534,7 @@ class TestPassCharacteristics:
         complete_passes = [p for p in passes if p.num_samples >= 3]
 
         # With 60 satellites over 6 hours, expect at least 10 passes
-        assert len(complete_passes) >= 10, (
-            f"Expected at least 10 passes, got {len(complete_passes)}"
-        )
+        assert len(complete_passes) >= 10, f"Expected at least 10 passes, got {len(complete_passes)}"
 
     def test_pass_max_elevation_correlation(
         self,
@@ -586,12 +583,8 @@ class TestPassCharacteristics:
         low_el_passes = [p for p in complete_passes if p.max_elevation_deg < median_el]
 
         if high_el_passes and low_el_passes:
-            avg_high_duration = sum(p.duration_seconds for p in high_el_passes) / len(
-                high_el_passes
-            )
-            avg_low_duration = sum(p.duration_seconds for p in low_el_passes) / len(
-                low_el_passes
-            )
+            avg_high_duration = sum(p.duration_seconds for p in high_el_passes) / len(high_el_passes)
+            avg_low_duration = sum(p.duration_seconds for p in low_el_passes) / len(low_el_passes)
 
             # High elevation passes should be longer (or at least not shorter)
             assert avg_high_duration >= avg_low_duration * 0.8, (

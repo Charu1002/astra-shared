@@ -39,6 +39,7 @@ function collectFormData() {
 
     // Build live section with optional saved TLEs
     const liveData = {
+        source: 'category',
         constellation: parseInt(document.querySelector('[name="live_constellation"]')?.value || 52),
         tle_source: document.querySelector('[name="tle_source"]')?.value || 'celestrak',
         max_sats: parseInt(document.querySelector('[name="max_sats"]')?.value || 200),
@@ -52,6 +53,7 @@ function collectFormData() {
     }
 
     return {
+        schema_version: 2,
         constellation: {
             mode: constMode,
             synthetic: {
@@ -92,6 +94,11 @@ function collectFormData() {
             max_gain_dbi: parseFloat(document.querySelector('[name="max_gain_dbi"]')?.value || 30),
             eirp_dbw: parseFloat(document.querySelector('[name="eirp_dbw"]')?.value || 50),
             rx_gain_dbi: parseFloat(document.querySelector('[name="rx_gain_dbi"]')?.value || 0),
+            system_noise_temp_k: parseFloat(document.querySelector('[name="system_noise_temp_k"]')?.value || 290),
+            bandwidth_hz: (() => {
+                const raw = document.querySelector('[name="bandwidth_hz"]')?.value;
+                return raw ? parseFloat(raw) : null;
+            })(),
             frequency_band: document.querySelector('[name="frequency_band"]')?.value || 'ku',
             frequency_ghz: parseFloat(document.querySelector('[name="frequency_ghz"]')?.value || 12),
             antenna_model: document.querySelector('[name="antenna_model"]')?.value || 'gaussian',
@@ -189,7 +196,19 @@ function populateForm(data) {
 
     // Live params
     const live = data.constellation?.live || {};
-    if (live.constellation !== undefined) document.querySelector('[name="live_constellation"]').value = live.constellation;
+    if (live.source === undefined) live.source = 'category';
+    if (live.constellation !== undefined) {
+        const liveSelect = document.querySelector('[name="live_constellation"]');
+        if (liveSelect) {
+            const wanted = String(live.constellation);
+            const hasOption = Boolean(liveSelect.querySelector(`option[value="${CSS.escape(wanted)}"]`));
+            if (hasOption) {
+                liveSelect.value = wanted;
+            } else {
+                liveSelect.dataset.pendingValue = wanted;
+            }
+        }
+    }
     if (live.tle_source !== undefined) document.querySelector('[name="tle_source"]').value = live.tle_source;
     if (live.max_sats !== undefined) document.querySelector('[name="max_sats"]').value = live.max_sats;
     if (live.polling_interval_s !== undefined) document.querySelector('[name="polling_interval_s"]').value = live.polling_interval_s;
@@ -328,6 +347,8 @@ function populateForm(data) {
         document.querySelector('[name="eirp_dbw"]').value = (txPower + maxGain).toFixed(1);
     }
     if (rf.rx_gain_dbi !== undefined) document.querySelector('[name="rx_gain_dbi"]').value = rf.rx_gain_dbi;
+    if (rf.system_noise_temp_k !== undefined) document.querySelector('[name="system_noise_temp_k"]').value = rf.system_noise_temp_k;
+    if (rf.bandwidth_hz !== undefined && rf.bandwidth_hz !== null) document.querySelector('[name="bandwidth_hz"]').value = rf.bandwidth_hz;
     if (rf.frequency_band !== undefined) document.querySelector('[name="frequency_band"]').value = rf.frequency_band;
     if (rf.frequency_ghz !== undefined) document.querySelector('[name="frequency_ghz"]').value = rf.frequency_ghz;
     if (rf.antenna_model !== undefined) {
@@ -2246,9 +2267,12 @@ function updateReplayModeTabs(replayMode) {
 window.storeFetchedTles = function(tles, source) {
     if (!tles || tles.length === 0) return;
 
+    const categoryRaw = document.querySelector('[name="live_constellation"]')?.value;
     window.currentProjectTles = {
         captured_at: new Date().toISOString(),
         source: source,
+        tle_source: source,
+        category_id: categoryRaw ? parseInt(categoryRaw, 10) : null,
         satellites: tles
     };
     console.log(`[ProjectManager] Stored ${tles.length} TLEs for project save`);
@@ -2260,7 +2284,29 @@ window.storeFetchedTles = function(tles, source) {
  */
 window.shouldUseSavedTles = function() {
     const useSavedRadio = document.getElementById('use_saved_tles');
-    return useSavedRadio?.checked && window.currentProjectTles?.satellites?.length > 0;
+    if (!useSavedRadio?.checked || !window.currentProjectTles?.satellites?.length) {
+        return false;
+    }
+
+    const selectedCategory = parseInt(document.querySelector('[name="live_constellation"]')?.value || '', 10);
+    const savedCategory = parseInt(window.currentProjectTles.category_id ?? window.currentProjectTles.constellation ?? '', 10);
+    if (!Number.isFinite(savedCategory)) {
+        console.warn('[ProjectManager] Ignoring saved TLEs without category metadata; fetching fresh TLEs.');
+        return false;
+    }
+    if (Number.isFinite(selectedCategory) && savedCategory !== selectedCategory) {
+        console.warn(`[ProjectManager] Ignoring saved TLEs for category ${savedCategory}; selected category is ${selectedCategory}.`);
+        return false;
+    }
+
+    const selectedSource = document.querySelector('[name="tle_source"]')?.value || 'celestrak';
+    const savedSource = window.currentProjectTles.tle_source || window.currentProjectTles.provider || window.currentProjectTles.source;
+    if (savedSource && savedSource !== selectedSource) {
+        console.warn(`[ProjectManager] Ignoring saved TLEs from ${savedSource}; selected source is ${selectedSource}.`);
+        return false;
+    }
+
+    return true;
 };
 
 /**
@@ -2284,7 +2330,9 @@ window.getSavedTlesWithMetadata = function() {
     if (window.shouldUseSavedTles()) {
         return {
             satellites: window.currentProjectTles.satellites,
-            captured_at: window.currentProjectTles.captured_at
+            captured_at: window.currentProjectTles.captured_at,
+            category_id: window.currentProjectTles.category_id ?? window.currentProjectTles.constellation ?? null,
+            tle_source: window.currentProjectTles.tle_source || window.currentProjectTles.provider || window.currentProjectTles.source || null
         };
     }
     return null;

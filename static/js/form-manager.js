@@ -11,6 +11,194 @@ function getRouteForAnalysisMode(analysisMode) {
     return '/view'; // Default fallback
 }
 
+function getCurrentLiveCategoryId() {
+    const raw = document.querySelector('[name="live_constellation"]')?.value;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : null;
+}
+
+function setRunButtonDisabled(disabled, reason = '') {
+    const button = document.getElementById('runSimBtn');
+    if (!button) return;
+    button.disabled = disabled;
+    if (reason) {
+        button.dataset.disabledReason = reason;
+    } else {
+        delete button.dataset.disabledReason;
+    }
+}
+
+function restoreSavedConstellationSelection() {
+    const select = document.getElementById('live_constellation_select');
+    if (!select) return;
+
+    const savedId = select.dataset.pendingValue;
+    if (!savedId) {
+        if (select.options.length > 0 && !select.value) select.selectedIndex = 0;
+        return;
+    }
+
+    const match = select.querySelector(`option[value="${CSS.escape(String(savedId))}"]`);
+    if (match) {
+        select.value = String(savedId);
+    } else if (select.options.length > 0) {
+        console.warn(`Saved category ID ${savedId} not found in category registry. Defaulting to first option.`);
+        select.selectedIndex = 0;
+    }
+    delete select.dataset.pendingValue;
+    syncLiveCategoryPickerFromSelect(select);
+}
+
+function getLiveCategoryOptionRows(select) {
+    const rows = [];
+    select.querySelectorAll('optgroup').forEach(group => {
+        rows.push({ type: 'group', label: group.label });
+        group.querySelectorAll('option').forEach(option => {
+            rows.push({
+                type: 'option',
+                label: option.textContent,
+                value: option.value,
+                group: group.label,
+            });
+        });
+    });
+    return rows;
+}
+
+function syncLiveCategoryPickerFromSelect(select) {
+    const picker = document.getElementById('live_category_picker');
+    if (!picker || !select) return;
+    const selected = select.selectedOptions[0];
+    const label = picker.querySelector('.live-category-picker-label');
+    const meta = picker.querySelector('.live-category-picker-meta');
+    if (label) label.textContent = selected?.textContent || 'Select constellation';
+    if (meta) meta.textContent = selected?.parentElement?.label || '';
+
+    picker.querySelectorAll('[data-category-value]').forEach(item => {
+        const active = item.dataset.categoryValue === select.value;
+        item.classList.toggle('active', active);
+        item.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+}
+
+function closeLiveCategoryPicker() {
+    const picker = document.getElementById('live_category_picker');
+    if (!picker) return;
+    picker.classList.remove('open');
+    picker.querySelector('.live-category-picker-button')?.setAttribute('aria-expanded', 'false');
+}
+
+function buildLiveCategoryPicker(select) {
+    const field = select.closest('.field');
+    if (!field || document.getElementById('live_category_picker')) return;
+
+    const picker = document.createElement('div');
+    picker.className = 'live-category-picker';
+    picker.id = 'live_category_picker';
+    picker.innerHTML = `
+        <button type="button" class="live-category-picker-button" aria-haspopup="listbox" aria-expanded="false">
+            <span>
+                <span class="live-category-picker-label">Select constellation</span>
+                <span class="live-category-picker-meta"></span>
+            </span>
+            <span class="live-category-picker-chevron">⌄</span>
+        </button>
+        <div class="live-category-picker-menu" role="listbox"></div>
+    `;
+
+    const menu = picker.querySelector('.live-category-picker-menu');
+    getLiveCategoryOptionRows(select).forEach(row => {
+        if (row.type === 'group') {
+            const header = document.createElement('div');
+            header.className = 'live-category-picker-group';
+            header.textContent = row.label;
+            menu.appendChild(header);
+            return;
+        }
+
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'live-category-picker-option';
+        item.dataset.categoryValue = row.value;
+        item.setAttribute('role', 'option');
+        item.textContent = row.label;
+        item.addEventListener('click', () => {
+            select.value = row.value;
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+            syncLiveCategoryPickerFromSelect(select);
+            closeLiveCategoryPicker();
+        });
+        menu.appendChild(item);
+    });
+
+    picker.querySelector('.live-category-picker-button').addEventListener('click', () => {
+        const isOpen = picker.classList.toggle('open');
+        picker.querySelector('.live-category-picker-button').setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    });
+
+    field.appendChild(picker);
+    select.addEventListener('change', () => syncLiveCategoryPickerFromSelect(select));
+    syncLiveCategoryPickerFromSelect(select);
+}
+
+async function loadLiveCategories() {
+    const select = document.getElementById('live_constellation_select');
+    if (!select) return;
+
+    try {
+        const resp = await fetch('/api/live-categories');
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+        const groups = Array.isArray(data.groups) ? data.groups : [];
+        if (groups.length === 0) throw new Error('No category groups returned');
+
+        select.innerHTML = '';
+        for (const group of groups) {
+            const optgroup = document.createElement('optgroup');
+            optgroup.label = group.label;
+
+            for (const option of group.options || []) {
+                const opt = document.createElement('option');
+                opt.value = String(option.id);
+                opt.textContent = option.name;
+                opt.dataset.providerGroup = option.provider_group;
+                optgroup.appendChild(opt);
+            }
+
+            select.appendChild(optgroup);
+        }
+
+        restoreSavedConstellationSelection();
+        select.disabled = false;
+        buildLiveCategoryPicker(select);
+        setRunButtonDisabled(false);
+    } catch (err) {
+        select.innerHTML = '';
+        const errOpt = document.createElement('option');
+        errOpt.value = '';
+        errOpt.disabled = true;
+        errOpt.selected = true;
+        errOpt.textContent = 'Failed to load constellations. Reload the page.';
+        select.appendChild(errOpt);
+        select.disabled = true;
+        setRunButtonDisabled(true, 'categories_load_failed');
+        console.error('Category load failed:', err);
+    }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    if (window.LIVE_SOURCE_SELECTION_V2_ENABLED) {
+        loadLiveCategories();
+    }
+});
+
+document.addEventListener('click', (event) => {
+    const picker = document.getElementById('live_category_picker');
+    if (picker && !picker.contains(event.target)) {
+        closeLiveCategoryPicker();
+    }
+});
+
 // Tab switching (sidebar navigation)
 document.querySelectorAll('.nav-item[data-tab]').forEach(nav => {
     nav.addEventListener('click', () => {
@@ -58,6 +246,68 @@ document.querySelectorAll('input[name="analysis_mode"]').forEach(radio => {
 });
 
 // Update settings visibility based on constellation mode AND analysis mode
+function isMultibeamOverlayEnabled() {
+    const constMode = document.querySelector('input[name="const_mode"]:checked')?.value;
+    const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
+    const geoSource = document.querySelector('input[name="geo_source"]:checked')?.value || 'manual';
+    const multibeamEnabled = document.getElementById('multibeam_enabled')?.checked || false;
+    return constMode === 'geo' && analysisMode === 'footprint' && geoSource === 'manual' && multibeamEnabled;
+}
+
+function isPureFootprintMode() {
+    const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
+    return analysisMode === 'footprint' && !isMultibeamOverlayEnabled();
+}
+
+function validateCnReceiverInputs() {
+    if (isPureFootprintMode()) return true;
+
+    const noiseInput = document.querySelector('[name="system_noise_temp_k"]');
+    const bandwidthInput = document.querySelector('[name="bandwidth_hz"]');
+    const noiseValue = parseFloat(noiseInput?.value || '290');
+    const bandwidthRaw = bandwidthInput?.value?.trim() || '';
+
+    if (noiseInput) noiseInput.setCustomValidity('');
+    if (bandwidthInput) bandwidthInput.setCustomValidity('');
+
+    if (!Number.isFinite(noiseValue) || noiseValue < 10 || noiseValue > 10000) {
+        if (noiseInput) {
+            noiseInput.setCustomValidity('System noise temperature must be between 10 and 10000 K.');
+            noiseInput.reportValidity();
+            noiseInput.focus();
+        } else {
+            alert('System noise temperature must be between 10 and 10000 K.');
+        }
+        return false;
+    }
+
+    if (bandwidthRaw !== '') {
+        const bandwidthValue = parseFloat(bandwidthRaw);
+        if (!Number.isFinite(bandwidthValue) || bandwidthValue <= 0) {
+            if (bandwidthInput) {
+                bandwidthInput.setCustomValidity('Bandwidth may be blank, or must be greater than 0 Hz.');
+                bandwidthInput.reportValidity();
+                bandwidthInput.focus();
+            } else {
+                alert('Bandwidth may be blank, or must be greater than 0 Hz.');
+            }
+            return false;
+        }
+    }
+
+    return true;
+}
+
+function updateCnReceiverVisibility() {
+    const hideCnReceiver = isPureFootprintMode();
+    document.querySelectorAll('.cn-receiver-field').forEach(field => {
+        field.style.display = hideCnReceiver ? 'none' : '';
+        field.querySelectorAll('input, select, textarea').forEach(input => {
+            input.disabled = hideCnReceiver;
+        });
+    });
+}
+
 function updateSettingsVisibility() {
     const constMode = document.querySelector('input[name="const_mode"]:checked')?.value;
     const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
@@ -118,6 +368,8 @@ function updateSettingsVisibility() {
             if (cfg) cfg.style.display = 'none';
         }
     }
+
+    updateCnReceiverVisibility();
 
     // Atmospheric loss settings (not available for Live mode - too slow for real-time polling)
     const atmSelect = document.getElementById('atmospheric_mode');
@@ -477,6 +729,10 @@ if (runBtn) {
         const analysisMode = analysisModeEl.value;
         console.log('[Form Manager] Mode:', constMode, '+', analysisMode);
 
+        if (!validateCnReceiverInputs()) {
+            return;
+        }
+
     // Check for replay mode (only applicable for live coverage projects with recorded sessions)
     const replayModeEl = document.querySelector('input[name="replay_mode"]:checked');
     const replayMode = replayModeEl ? replayModeEl.value : null;
@@ -543,7 +799,7 @@ if (runBtn) {
         return; // Don't continue with normal submission
     }
 
-    await storeLastRunConfigSnapshot();
+    storeLastRunConfigSnapshot();
 
     // Collect all form data
     const params = new URLSearchParams();
@@ -578,6 +834,7 @@ if (runBtn) {
         params.set('geo_source', geoSource);
 
         if (geoSource === 'manual') {
+            syncGeoSatellitesFromDom();
             params.set('geo_satellites_json', document.getElementById('geo_satellites_json')?.value || '[]');
         } else if (geoSource === 'preset') {
             params.set('geo_preset', document.querySelector('[name="geo_preset"]')?.value || 'india_insat');
@@ -601,6 +858,11 @@ if (runBtn) {
     // RF parameters
     params.set('eirp', document.querySelector('[name="eirp_dbw"]').value);
     params.set('rx_gain', document.querySelector('[name="rx_gain_dbi"]').value);
+    if (!isPureFootprintMode()) {
+        params.set('system_noise_temp_k', document.querySelector('[name="system_noise_temp_k"]')?.value || '290');
+        const bandwidthHz = document.querySelector('[name="bandwidth_hz"]')?.value || '';
+        if (bandwidthHz !== '') params.set('bandwidth_hz', bandwidthHz);
+    }
     params.set('frequency_ghz', document.querySelector('[name="frequency_ghz"]').value);
     params.set('antenna_model', document.querySelector('[name="antenna_model"]').value);
     params.set('num_beams', document.querySelector('[name="num_beams"]').value);
@@ -653,11 +915,16 @@ if (runBtn) {
         params.set('grid_granularity', document.querySelector('[name="grid_granularity_km"]').value);
         params.set('min_el_deg', document.querySelector('[name="coverage_min_el"]').value);
         // Temporal/recording parameters depend on constellation mode
-        if (constMode === 'synthetic' || constMode === 'geo') {
+        if (constMode === 'synthetic') {
             params.set('time_mult', document.querySelector('[name="time_multiplier"]').value);
             params.set('refresh_sec', document.querySelector('[name="refresh_sec"]').value);
             params.set('coverage_duration_h', document.querySelector('[name="coverage_duration_h"]').value);
             params.set('coverage_step_s', document.querySelector('[name="coverage_step_s"]').value);
+        } else if (constMode === 'geo') {
+            params.set('time_mult', document.querySelector('[name="time_multiplier"]').value);
+            params.set('refresh_sec', document.querySelector('[name="refresh_sec"]').value);
+            params.set('duration_h', document.querySelector('[name="geo_duration_h"]')?.value || '1');
+            params.set('step_s', document.querySelector('[name="geo_step_s"]')?.value || '300');
         } else {
             // Live mode: recording duration
             params.set('live_recording_duration_h', document.querySelector('[name="live_recording_duration_h"]').value);
@@ -696,7 +963,9 @@ if (runBtn) {
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({
                     tles: savedTlesData.satellites,
-                    captured_at: savedTlesData.captured_at
+                    captured_at: savedTlesData.captured_at,
+                    category_id: savedTlesData.category_id,
+                    tle_source: savedTlesData.tle_source
                 })
             })
             .then(r => r.json())
@@ -730,6 +999,7 @@ if (runBtn) {
  */
 function openViewerWithConfig(route, params) {
     const configData = collectFormData();
+    params.set('run_token', `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
     // Clear user's Current folder of old CSV/JSON files before running
     fetch('/clear_current', {method: 'POST'})
         .then(r => r.json())
@@ -886,6 +1156,21 @@ function renderGeoSatelliteList() {
         </div>`;
     });
     listEl.innerHTML = html;
+}
+
+function syncGeoSatellitesFromDom() {
+    document.querySelectorAll('.geo-sat-entry').forEach((entry) => {
+        const id = parseInt(entry.dataset.id, 10);
+        const sat = geoSatellites.find(s => s.id === id);
+        if (!sat) return;
+        const nameEl = entry.querySelector('.geo-sat-name');
+        const lonEl = entry.querySelector('.geo-sat-lon');
+        const incEl = entry.querySelector('.geo-sat-inc');
+        if (nameEl) sat.name = nameEl.value;
+        if (lonEl) sat.lon = parseFloat(lonEl.value) || 0;
+        if (incEl) sat.inc = parseFloat(incEl.value) || 0;
+    });
+    updateGeoSatellitesJson();
 }
 
 function updateGeoSatellitesJson() {
@@ -1049,6 +1334,7 @@ window.clearBeams = function() {
 document.getElementById('multibeam_enabled')?.addEventListener('change', function() {
     const cfg = document.getElementById('multibeam-config');
     if (cfg) cfg.style.display = this.checked ? '' : 'none';
+    updateCnReceiverVisibility();
 });
 
 // FR change handler - re-render beam list to update freq group dropdowns

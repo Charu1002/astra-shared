@@ -13,6 +13,8 @@ const PointAnalysis = {
     receivedPowerLabelEntity: null,
     sessionActive: true,
     DEBUG_SATELLITES: false,
+    liveCnTotals: null,
+    cnMetricKeys: ['cn0_db_hz', 'cn_db', 'g_over_t_db_per_k'],
 
     /**
      * Initialize the point analysis viewer
@@ -91,6 +93,104 @@ const PointAnalysis = {
 
         // Initialize diagnostics panel (Ctrl+Shift+D)
         CesiumHelpers.initLabelDiagnostics(this.viewer);
+        if (this.config.constMode === 'live') {
+            this.liveCnTotals = this.createCnTotals();
+            this.addCnMetricsToLiveMean(this.config.cnMetrics);
+            this.renderCnMetrics(this.getLiveMeanCnMetrics());
+        } else {
+            this.renderCnMetrics(this.config.cnMetrics);
+        }
+    },
+
+    formatCnMetric(metric, unit) {
+        if (!metric || !metric.count || metric.mean === null || metric.mean === undefined || isNaN(metric.mean)) {
+            return 'N/A';
+        }
+        return `${metric.mean.toFixed(2)} ${unit}`;
+    },
+
+    renderCnMetrics(metrics) {
+        const el = document.getElementById('point-cn-metrics');
+        if (!el || !metrics) return;
+        const hasAnyMetric = this.cnMetricKeys.some(key => metrics[key]);
+        if (!hasAnyMetric) {
+            el.style.display = 'none';
+            return;
+        }
+        el.innerHTML = `
+            <div class="cn-metric" title="Mean C/N0 across visible rows">
+                <div class="cn-label">C/N0</div>
+                <div class="cn-value">${this.formatCnMetric(metrics.cn0_db_hz, 'dB-Hz')}</div>
+            </div>
+            <div class="cn-metric" title="Mean C/N across visible rows">
+                <div class="cn-label">C/N</div>
+                <div class="cn-value">${this.formatCnMetric(metrics.cn_db, 'dB')}</div>
+            </div>
+            <div class="cn-metric" title="Mean G/T across visible rows">
+                <div class="cn-label">G/T</div>
+                <div class="cn-value">${this.formatCnMetric(metrics.g_over_t_db_per_k, 'dB/K')}</div>
+            </div>
+        `;
+        el.style.display = '';
+    },
+
+    createCnTotals() {
+        const totals = {};
+        this.cnMetricKeys.forEach(key => {
+            totals[key] = { sum: 0, count: 0, min: null, max: null };
+        });
+        return totals;
+    },
+
+    addCnMetricsToLiveMean(metrics) {
+        if (!metrics || !this.liveCnTotals) return false;
+        let changed = false;
+        this.cnMetricKeys.forEach(key => {
+            const metric = metrics[key];
+            if (!metric || !metric.count || metric.mean === null || metric.mean === undefined || isNaN(metric.mean)) {
+                return;
+            }
+            const count = Number(metric.count);
+            const mean = Number(metric.mean);
+            if (!isFinite(count) || count <= 0 || !isFinite(mean)) return;
+
+            const total = this.liveCnTotals[key];
+            total.sum += mean * count;
+            total.count += count;
+            const minValue = Number.isFinite(Number(metric.min)) ? Number(metric.min) : mean;
+            const maxValue = Number.isFinite(Number(metric.max)) ? Number(metric.max) : mean;
+            total.min = total.min === null ? minValue : Math.min(total.min, minValue);
+            total.max = total.max === null ? maxValue : Math.max(total.max, maxValue);
+            changed = true;
+        });
+        return changed;
+    },
+
+    getLiveMeanCnMetrics() {
+        if (!this.liveCnTotals) return {};
+        const metrics = {};
+        this.cnMetricKeys.forEach(key => {
+            const total = this.liveCnTotals[key];
+            metrics[key] = total.count
+                ? {
+                    min: total.min,
+                    mean: total.sum / total.count,
+                    max: total.max,
+                    count: total.count,
+                }
+                : null;
+        });
+        return metrics;
+    },
+
+    updateCnMetrics(metrics) {
+        if (this.config.constMode === 'live') {
+            if (this.addCnMetricsToLiveMean(metrics)) {
+                this.renderCnMetrics(this.getLiveMeanCnMetrics());
+            }
+            return;
+        }
+        this.renderCnMetrics(metrics);
     },
 
     /**
@@ -159,6 +259,9 @@ const PointAnalysis = {
             txGainDbi: this.config.txGainDbi,
             txDbw: this.config.txDbw,
             txBwDeg: this.config.txBwDeg,
+            rxGainDbi: this.config.rxGainDbi,
+            additionalLossesDb: this.config.additionalLossesDb,
+            polarizationLossDb: this.config.polarizationLossDb,
         });
     },
 
@@ -485,6 +588,7 @@ const PointAnalysis = {
 
                 // Update recording status
                 this.updateRecordingUI('Recording', data.elapsed_seconds, data.duration_seconds);
+                this.updateCnMetrics(data.cn_metrics || data.cnMetrics);
             })
             .catch(err => {
                 console.error('[Poll] Network error:', err);

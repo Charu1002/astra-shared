@@ -11,8 +11,8 @@ Extracted from satellite_planner.py.
 from __future__ import annotations
 
 import csv
-from pathlib import Path
 import os
+from pathlib import Path
 
 # Single source of truth for footprint CSV column headers.
 FOOTPRINT_CSV_COLUMNS = [
@@ -28,6 +28,32 @@ FOOTPRINT_CSV_COLUMNS = [
     "nadir_rx_power_dbm",
     "rx_power_threshold_dbm",
 ]
+
+FOOTPRINT_CN_COLUMNS = [
+    "cn0_db_hz",
+    "cn_db",
+    "g_over_t_db_per_k",
+]
+
+
+def _footprint_headers(include_cn_columns: bool = False) -> list[str]:
+    headers = list(FOOTPRINT_CSV_COLUMNS)
+    if include_cn_columns:
+        headers.extend(FOOTPRINT_CN_COLUMNS)
+    return headers
+
+
+def _append_footprint_cn_cells(row: list, fp: dict) -> None:
+    cn0_db_hz = fp.get("cn0_db_hz")
+    cn_db = fp.get("cn_db")
+    g_over_t = fp.get("g_over_t_db_per_k")
+    row.extend(
+        [
+            f"{cn0_db_hz:.3f}" if cn0_db_hz is not None else "",
+            f"{cn_db:.3f}" if cn_db is not None else "",
+            f"{g_over_t:.3f}" if g_over_t is not None else "",
+        ]
+    )
 
 
 def write_coverage_grid_csv(
@@ -79,6 +105,9 @@ def write_coverage_grid_csv(
         "additional_losses_db",
         "polarization_loss_db",
         "received_power_dbm",
+        "cn0_db_hz",
+        "cn_db",
+        "g_over_t_db_per_k",
     ]
     if include_doppler:
         headers.append("doppler_hz")
@@ -100,6 +129,10 @@ def write_coverage_grid_csv(
                 sat_lon = pt.get("sat_lon", 0.0)
                 sat_alt = pt.get("sat_alt", 0.0)
 
+                rx_dbm = pt.get("rx", pt.get("rx_dbm", 0))
+                cn0_db_hz = pt.get("cn0_db_hz")
+                cn_db = pt.get("cn_db")
+                g_over_t = pt.get("g_over_t_db_per_k")
                 row = [
                     time_iso,
                     sat_id,
@@ -122,7 +155,10 @@ def write_coverage_grid_csv(
                     f"{pt.get('atm_scint_db', 0):.2f}",
                     f"{pt.get('additional_losses_db', 0):.2f}",
                     f"{pt.get('polarization_loss_db', 0):.2f}",
-                    f"{pt.get('rx', 0):.2f}",
+                    f"{rx_dbm:.2f}",
+                    f"{cn0_db_hz:.3f}" if cn0_db_hz is not None else "",
+                    f"{cn_db:.3f}" if cn_db is not None else "",
+                    f"{g_over_t:.3f}" if g_over_t is not None else "",
                 ]
                 if include_doppler:
                     row.append(f"{pt.get('doppler_hz', 0):.2f}")
@@ -151,6 +187,7 @@ def write_footprint_csv(
     csv_path: Path,
     mode: str = "w",
     output_dir: Path | None = None,
+    include_cn_columns: bool = False,
 ) -> None:
     """
     Write footprint data to CSV file.
@@ -171,35 +208,36 @@ def write_footprint_csv(
     def _write_rows(writer: csv.writer) -> None:
         for fp in footprints:
             if fp.get("has_footprint", False):
-                writer.writerow(
-                    [
-                        timestamp_iso,
-                        fp["sat_id"],
-                        fp["sat_name"],
-                        f"{fp['sat_lat']:.6f}",
-                        f"{fp['sat_lon']:.6f}",
-                        f"{fp['sat_alt_km']:.2f}",
-                        f"{fp['nadir_lat']:.6f}",
-                        f"{fp['nadir_lon']:.6f}",
-                        f"{fp['footprint_area_km2']:.0f}",
-                        f"{fp['nadir_rx_power_dbm']:.2f}",
-                        f"{fp['rx_power_threshold_dbm']:.1f}",
-                    ]
-                )
+                row = [
+                    timestamp_iso,
+                    fp["sat_id"],
+                    fp["sat_name"],
+                    f"{fp['sat_lat']:.6f}",
+                    f"{fp['sat_lon']:.6f}",
+                    f"{fp['sat_alt_km']:.2f}",
+                    f"{fp['nadir_lat']:.6f}",
+                    f"{fp['nadir_lon']:.6f}",
+                    f"{fp['footprint_area_km2']:.0f}",
+                    f"{fp['nadir_rx_power_dbm']:.2f}",
+                    f"{fp['rx_power_threshold_dbm']:.1f}",
+                ]
+                if include_cn_columns:
+                    _append_footprint_cn_cells(row, fp)
+                writer.writerow(row)
 
     if mode == "a":
         include_header = not final_path.exists()
         with final_path.open("a", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             if include_header:
-                writer.writerow(FOOTPRINT_CSV_COLUMNS)
+                writer.writerow(_footprint_headers(include_cn_columns))
             _write_rows(writer)
         return
 
     tmp_path = final_path.parent / (final_path.name + ".tmp")
     with tmp_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(FOOTPRINT_CSV_COLUMNS)
+        writer.writerow(_footprint_headers(include_cn_columns))
         _write_rows(writer)
     os.replace(str(tmp_path), str(final_path))
 
@@ -247,6 +285,9 @@ def write_multibeam_cinr_csv(
         "n_dbm",
         "cinr_db",
         "received_power_dbm",
+        "cn0_db_hz",
+        "cn_db",
+        "g_over_t_db_per_k",
     ]
 
     final_path = Path(out_path)
@@ -263,6 +304,10 @@ def write_multibeam_cinr_csv(
         sat_alt = sat_info.get("alt_km", 0.0)
 
         for pt in grid:
+            rx_dbm = pt.get("rx", pt.get("rx_dbm", 0))
+            cn0_db_hz = pt.get("cn0_db_hz")
+            cn_db = pt.get("cn_db")
+            g_over_t = pt.get("g_over_t_db_per_k")
             writer.writerow(
                 [
                     timestamp_iso,
@@ -284,7 +329,10 @@ def write_multibeam_cinr_csv(
                     f"{pt.get('i_dbm', 0):.2f}",
                     f"{pt.get('n_dbm', 0):.2f}",
                     f"{pt.get('cinr_db', 0):.2f}",
-                    f"{pt.get('rx', 0):.2f}",
+                    f"{rx_dbm:.2f}",
+                    f"{cn0_db_hz:.3f}" if cn0_db_hz is not None else "",
+                    f"{cn_db:.3f}" if cn_db is not None else "",
+                    f"{g_over_t:.3f}" if g_over_t is not None else "",
                 ]
             )
 
@@ -350,7 +398,12 @@ def write_multibeam_footprint_csv(
             )
 
 
-def write_all_footprints_csv(timesteps: list[dict], csv_path: Path, output_dir: Path | None = None) -> None:
+def write_all_footprints_csv(
+    timesteps: list[dict],
+    csv_path: Path,
+    output_dir: Path | None = None,
+    include_cn_columns: bool = False,
+) -> None:
     """
     Write all pre-computed footprints to CSV.
 
@@ -369,26 +422,27 @@ def write_all_footprints_csv(timesteps: list[dict], csv_path: Path, output_dir: 
 
     with tmp_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(FOOTPRINT_CSV_COLUMNS)
+        writer.writerow(_footprint_headers(include_cn_columns))
 
         for ts in timesteps:
             timestamp = ts.get("timestamp", "")
             for fp in ts.get("footprints", []):
                 if fp.get("has_footprint", False):
-                    writer.writerow(
-                        [
-                            timestamp,
-                            fp["sat_id"],
-                            fp["sat_name"],
-                            f"{fp['sat_lat']:.6f}",
-                            f"{fp['sat_lon']:.6f}",
-                            f"{fp['sat_alt_km']:.2f}",
-                            f"{fp['nadir_lat']:.6f}",
-                            f"{fp['nadir_lon']:.6f}",
-                            f"{fp['footprint_area_km2']:.0f}",
-                            f"{fp['nadir_rx_power_dbm']:.2f}",
-                            f"{fp['rx_power_threshold_dbm']:.1f}",
-                        ]
-                    )
+                    row = [
+                        timestamp,
+                        fp["sat_id"],
+                        fp["sat_name"],
+                        f"{fp['sat_lat']:.6f}",
+                        f"{fp['sat_lon']:.6f}",
+                        f"{fp['sat_alt_km']:.2f}",
+                        f"{fp['nadir_lat']:.6f}",
+                        f"{fp['nadir_lon']:.6f}",
+                        f"{fp['footprint_area_km2']:.0f}",
+                        f"{fp['nadir_rx_power_dbm']:.2f}",
+                        f"{fp['rx_power_threshold_dbm']:.1f}",
+                    ]
+                    if include_cn_columns:
+                        _append_footprint_cn_cells(row, fp)
+                    writer.writerow(row)
 
     os.replace(str(tmp_path), str(final_path))

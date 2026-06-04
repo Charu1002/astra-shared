@@ -22,6 +22,7 @@ class ProgressState:
         prepared_payload: Cached payload data for coverage display
         prepared_boundary: Cached boundary data for coverage display
     """
+
     messages: list[str] = field(default_factory=list)
     complete: bool = False
     error: str | None = None

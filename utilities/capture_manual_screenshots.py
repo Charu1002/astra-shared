@@ -27,8 +27,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 def wait_for_server(url: str, timeout: int = 30) -> bool:
     """Wait for server to become available."""
-    import urllib.request
     import urllib.error
+    import urllib.request
 
     start = time.time()
     while time.time() - start < timeout:
@@ -60,7 +60,7 @@ def capture_coverage_heatmap():
             [sys.executable, "satellite_planner.py"],
             cwd=Path(__file__).parent.parent,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
+            stderr=subprocess.DEVNULL,
         )
         server_started_by_us = True
 
@@ -78,8 +78,8 @@ def capture_coverage_heatmap():
             print("Launching browser...")
             browser = p.chromium.launch(headless=True)
             context = browser.new_context(
-                viewport={'width': 1600, 'height': 900},
-                device_scale_factor=1.5  # Higher quality screenshot
+                viewport={"width": 1600, "height": 900},
+                device_scale_factor=1.5,  # Higher quality screenshot
             )
             page = context.new_page()
 
@@ -99,7 +99,7 @@ def capture_coverage_heatmap():
             time.sleep(0.5)
 
             # Wait for fixed satellite fields to become visible
-            page.wait_for_selector('#fixed-fields.active', timeout=5000)
+            page.wait_for_selector("#fixed-fields.active", timeout=5000)
             time.sleep(0.3)
 
             # Set satellite position (over Japan for good visual)
@@ -117,7 +117,7 @@ def capture_coverage_heatmap():
             time.sleep(0.5)
 
             # Wait for coverage fields to appear
-            page.wait_for_selector('#coverage-fields.active', timeout=5000)
+            page.wait_for_selector("#coverage-fields.active", timeout=5000)
             time.sleep(0.3)
 
             # Set a coarser grid for faster computation (field is grid_granularity_km)
@@ -125,7 +125,7 @@ def capture_coverage_heatmap():
 
             # Submit form (button has id="runSimBtn")
             print("Running simulation (this may take 30-60 seconds)...")
-            page.click('#runSimBtn')
+            page.click("#runSimBtn")
 
             # Wait for globe page to load with coverage
             page.wait_for_url("**/globe**", timeout=120000)

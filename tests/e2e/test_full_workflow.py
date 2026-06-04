@@ -9,6 +9,7 @@ This test suite runs:
 4. Coverage prediction (Karnataka)
 5. Coverage prediction (Japan) - repeated to verify stability
 """
+
 import pytest
 from playwright.sync_api import Page, expect
 

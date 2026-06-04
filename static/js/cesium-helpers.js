@@ -58,7 +58,10 @@ const CesiumHelpers = {
             gainDb = Math.max(rfParams.txGainDbi - 30, rfParams.txGainDbi - 12 * Math.pow(offAxis / rfParams.txBwDeg, 2));
         } catch (e) {}
 
-        return rfParams.txDbw + gainDb - fspl;
+        const rxGainDbi = rfParams.rxGainDbi != null ? Number(rfParams.rxGainDbi) : 0;
+        const additionalLossesDb = rfParams.additionalLossesDb != null ? Number(rfParams.additionalLossesDb) : 0;
+        const polarizationLossDb = rfParams.polarizationLossDb != null ? Number(rfParams.polarizationLossDb) : 0;
+        return rfParams.txDbw + gainDb + rxGainDbi - fspl - additionalLossesDb - polarizationLossDb;
     },
 
     /**

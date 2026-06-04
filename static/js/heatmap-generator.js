@@ -238,7 +238,7 @@ const HeatmapGenerator = {
                 // Read value from specified data field, falling back to rx/rssi
                 const receivedPower = dataField && pt[dataField] !== undefined
                     ? pt[dataField]
-                    : (pt.rssi !== undefined ? pt.rssi : pt.rx);
+                    : (pt.rssi !== undefined ? pt.rssi : (pt.rx !== undefined ? pt.rx : pt.rx_dbm));
                 receivedPowerGrid[latIdx * lonSteps + lonIdx] = receivedPower;
             }
         }

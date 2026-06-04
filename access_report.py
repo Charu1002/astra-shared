@@ -147,19 +147,27 @@ def compute_access_intervals(df: pd.DataFrame) -> list[AccessInterval]:
             if idx_t - idx_prev > 1:
                 # Gap detected — close current interval
                 dur = (prev - start).total_seconds()
-                intervals.append(AccessInterval(
-                    satellite=str(sat_id), start=str(start), end=str(prev),
-                    duration_s=dur,
-                ))
+                intervals.append(
+                    AccessInterval(
+                        satellite=str(sat_id),
+                        start=str(start),
+                        end=str(prev),
+                        duration_s=dur,
+                    )
+                )
                 start = t
             prev = t
 
         # Close final interval
         dur = (prev - start).total_seconds()
-        intervals.append(AccessInterval(
-            satellite=str(sat_id), start=str(start), end=str(prev),
-            duration_s=dur,
-        ))
+        intervals.append(
+            AccessInterval(
+                satellite=str(sat_id),
+                start=str(start),
+                end=str(prev),
+                duration_s=dur,
+            )
+        )
 
     intervals.sort(key=lambda a: (a.start, a.satellite))
     return intervals
@@ -200,18 +208,26 @@ def compute_gap_intervals(df: pd.DataFrame) -> list[GapInterval]:
                 # Previous timestamp was last zero — gap ended at prev ts
                 gap_end = prev_t  # noqa: F821 — always set before this branch
                 dur = (gap_end - gap_start).total_seconds()
-                gaps.append(GapInterval(
-                    start=str(gap_start), end=str(gap_end), duration_s=dur,
-                ))
+                gaps.append(
+                    GapInterval(
+                        start=str(gap_start),
+                        end=str(gap_end),
+                        duration_s=dur,
+                    )
+                )
                 gap_start = None
         prev_t = t  # noqa: F841
 
     # Handle trailing gap (gap extends to end of analysis)
     if gap_start is not None:
         dur = (sorted_ts[-1] - gap_start).total_seconds()
-        gaps.append(GapInterval(
-            start=str(gap_start), end=str(sorted_ts[-1]), duration_s=dur,
-        ))
+        gaps.append(
+            GapInterval(
+                start=str(gap_start),
+                end=str(sorted_ts[-1]),
+                duration_s=dur,
+            )
+        )
 
     return gaps
 
@@ -245,9 +261,13 @@ def _compute_system_gaps_from_timestamps(
             # Gap spans from the last present timestamp to the next
             gap_start = sorted_ts[i - 1]
             gap_end = sorted_ts[i]
-            gaps.append(GapInterval(
-                start=str(gap_start), end=str(gap_end), duration_s=delta_s,
-            ))
+            gaps.append(
+                GapInterval(
+                    start=str(gap_start),
+                    end=str(gap_end),
+                    duration_s=delta_s,
+                )
+            )
 
     return gaps, sorted_ts
 
@@ -302,7 +322,7 @@ def compute_summary_statistics(
     coverage_pct = 100.0 * covered_time / T
 
     # Time Average Gap: TAGap = sum(gap_i^2) / T
-    sum_gap_sq = sum(g ** 2 for g in gap_durations)
+    sum_gap_sq = sum(g**2 for g in gap_durations)
     time_avg_gap = sum_gap_sq / T
 
     # Response Time (STK definitions)
@@ -401,8 +421,12 @@ def build_timeline_data(
     """
     if df.empty:
         return {
-            "satellites": [], "bars": [], "sim_count": [],
-            "start_iso": "", "end_iso": "", "duration_s": 0,
+            "satellites": [],
+            "bars": [],
+            "sim_count": [],
+            "start_iso": "",
+            "end_iso": "",
+            "duration_s": 0,
         }
 
     sorted_ts = sorted(df["timestamp"].unique())
@@ -421,20 +445,20 @@ def build_timeline_data(
             sat_order.append(a.satellite)
             seen.add(a.satellite)
 
-    sat_set = set(sat_order)
-
     bars = []
     for a in accesses:
         s = pd.Timestamp(a.start)
         e = pd.Timestamp(a.end)
-        bars.append({
-            "sat": a.satellite,
-            "start_frac": (s - t_start).total_seconds() / total_s,
-            "end_frac": (e - t_start).total_seconds() / total_s,
-            "start_iso": a.start,
-            "end_iso": a.end,
-            "duration_s": a.duration_s,
-        })
+        bars.append(
+            {
+                "sat": a.satellite,
+                "start_frac": (s - t_start).total_seconds() / total_s,
+                "end_frac": (e - t_start).total_seconds() / total_s,
+                "start_iso": a.start,
+                "end_iso": a.end,
+                "duration_s": a.duration_s,
+            }
+        )
 
     # Simultaneous satellite count per timestamp
     vis_counts = df.groupby("timestamp")["sat_id"].nunique()
@@ -442,11 +466,13 @@ def build_timeline_data(
     for t in sorted_ts:
         count = vis_counts.get(t, 0)
         frac = (t - t_start).total_seconds() / total_s
-        sim_count.append({
-            "time_frac": frac,
-            "time_iso": str(t),
-            "count": int(count),
-        })
+        sim_count.append(
+            {
+                "time_frac": frac,
+                "time_iso": str(t),
+                "count": int(count),
+            }
+        )
 
     # Max simultaneous (before injecting zeros)
     max_simultaneous = max((c["count"] for c in sim_count), default=0)
@@ -460,16 +486,20 @@ def build_timeline_data(
             gap_start_frac = (gs - t_start).total_seconds() / total_s
             gap_end_frac = (ge - t_start).total_seconds() / total_s
             # Zero just after gap start and just before gap end
-            sim_count.append({
-                "time_frac": gap_start_frac + eps_frac,
-                "time_iso": str(gs),
-                "count": 0,
-            })
-            sim_count.append({
-                "time_frac": gap_end_frac - eps_frac,
-                "time_iso": str(ge),
-                "count": 0,
-            })
+            sim_count.append(
+                {
+                    "time_frac": gap_start_frac + eps_frac,
+                    "time_iso": str(gs),
+                    "count": 0,
+                }
+            )
+            sim_count.append(
+                {
+                    "time_frac": gap_end_frac - eps_frac,
+                    "time_iso": str(ge),
+                    "count": 0,
+                }
+            )
         sim_count.sort(key=lambda x: x["time_frac"])
 
     return {
@@ -642,8 +672,7 @@ def _extract_metadata_from_config(config: dict, df: pd.DataFrame) -> dict:
     elif const_mode == "live":
         live = const.get("live", {})
         meta["const_description"] = (
-            f"Live constellation (cat {live.get('constellation', '?')}), "
-            f"max {live.get('max_sats', '?')} sats"
+            f"Live constellation (cat {live.get('constellation', '?')}), max {live.get('max_sats', '?')} sats"
         )
         analysis = config.get("analysis", {}).get("point", {})
         meta["duration_h"] = analysis.get("recording_duration_h")
@@ -743,13 +772,9 @@ def build_report_context(csv_path: Path, base_dir: Path) -> dict:
 
     # Convert dataclass lists to dicts for Jinja2/JSON serialization
     accesses_dicts = [
-        {"satellite": a.satellite, "start": a.start, "end": a.end, "duration_s": a.duration_s}
-        for a in accesses
+        {"satellite": a.satellite, "start": a.start, "end": a.end, "duration_s": a.duration_s} for a in accesses
     ]
-    gaps_dicts = [
-        {"start": g.start, "end": g.end, "duration_s": g.duration_s}
-        for g in gaps
-    ]
+    gaps_dicts = [{"start": g.start, "end": g.end, "duration_s": g.duration_s} for g in gaps]
 
     return {
         "metadata": metadata,
