@@ -3919,14 +3919,17 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
         if not config_path.exists():
             data["created_at"] = now
 
+        # Save replay only for live constellation mode.
+        constellation_mode = data.get("constellation", {}).get("mode", "synthetic")
+        replay_path = project_dir / "replay.json"
+
         # Check for recorded session to save as replay.json in project folder
         # Snapshot with list() for thread safety; fall back to PRECOMPUTED_*
         # in case recording was already stopped (LIVE_* cleared).
         timesteps_src = list(LIVE_SESSION_TIMESTEPS or PRECOMPUTED_TIMESTEPS)
-        if timesteps_src:
+        if constellation_mode == "live" and timesteps_src:
             num_timesteps = len(timesteps_src)
             update_progress(f"Writing replay data ({num_timesteps} timesteps)...")
-            replay_path = project_dir / "replay.json"
             replay_data = {
                 "version": "1.0",
                 "timesteps": timesteps_src,
@@ -3955,6 +3958,11 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                 print(f"Warning: Failed to save replay file: {e}")
                 data["has_replay"] = False
         else:
+            if replay_path.exists():
+                try:
+                    replay_path.unlink()
+                except OSError as e:
+                    print(f"Warning: Failed to remove stale replay file: {e}")
             data["has_replay"] = False
 
         # Save footprint replay only for footprint analysis mode.

@@ -4,6 +4,11 @@
 :root {
     --coverage-panel-bg: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 88%, transparent);
     --coverage-panel-bg-strong: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 94%, transparent);
+    --coverage-scale-btn-bg: #26c6da;
+    --coverage-scale-btn-text: #e5f0ff;
+    --coverage-reset-btn-bg: rgba(38, 198, 218, 0.14);
+    --coverage-reset-btn-border: rgba(38, 198, 218, 0.35);
+    --coverage-reset-btn-text: #e5f0ff;
 }
 
 :root[data-theme="light"] {
@@ -216,18 +221,14 @@ html, body {
 }
 
 #stopped-panel button {
-    background: var(--color-accent, #26c6da);
-    color: var(--color-text, #e5f0ff);
+    background: var(--coverage-scale-btn-bg);
+    color: var(--coverage-scale-btn-text);
     border: none;
-    padding: 8px 12px;
-    border-radius: 4px;
+    padding: 4px 8px;
+    border-radius: 3px;
     cursor: pointer;
-    font-size: 12px;
+    font-size: 10px;
     margin-top: 8px;
-}
-
-#stopped-panel button:hover {
-    filter: brightness(0.94);
 }
 
 @keyframes blink {
@@ -302,15 +303,20 @@ html, body {
 }
 #scale-controls button {
     flex: 1;
-    background: var(--color-accent, #26c6da);
-    color: var(--color-text, #e5f0ff);
+    background: var(--coverage-scale-btn-bg);
+    color: var(--coverage-scale-btn-text);
     border: none;
     padding: 4px 8px;
     border-radius: 3px;
     cursor: pointer;
     font-size: 10px;
 }
-#scale-controls button:hover { filter: brightness(0.94); }
+
+#scale-reset {
+    background: var(--coverage-reset-btn-bg);
+    border: 1px solid var(--coverage-reset-btn-border);
+    color: var(--coverage-reset-btn-text);
+}
 
 .coverage-link-row {
     margin-top: 8px;
