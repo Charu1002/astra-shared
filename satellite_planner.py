@@ -99,7 +99,17 @@ _SHARED = REPO_ROOT.parent / "astra-shared"
 if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
 
-from astra_shared.defaults import CLUTTER_CLASS_LABELS, CLUTTER_FALLBACK_DB, CLUTTER_LOSS_DB
+from astra_shared.defaults import (
+    ADDITIONAL_LOSSES_DB_MAX,
+    ADDITIONAL_LOSSES_DB_MIN,
+    CLUTTER_CLASS_LABELS,
+    CLUTTER_FALLBACK_DB,
+    CLUTTER_LOSS_DB,
+    CLUTTER_LOSS_DB_MAX,
+    CLUTTER_LOSS_DB_MIN,
+    POLARIZATION_LOSS_DB_MAX,
+    POLARIZATION_LOSS_DB_MIN,
+)
 from astra_shared.geo_math import (
     compute_elevation,
     latlon_to_ecef,
@@ -555,6 +565,23 @@ def resolve_output_dir(project_name: str | None = None) -> Path | None:
     # return ensure_project_folder(target_name, user_id=user_id)
     # Always write to the "current" folder for the user, even when a specific project is active, to ensure a consistent location for simulation outputs.
     return ensure_project_folder(CURRENT_PROJECT_FOLDER, user_id=user_id)
+
+
+def _remove_stale_last_run_config_from_current() -> None:
+    """Remove LastRunConfig.json from the user's Current folder.
+
+    Simulation outputs use live form params; a stale snapshot in Current can
+    confuse debugging and may be locked by Excel on Windows.
+    """
+    try:
+        out_dir = resolve_output_dir()
+        if out_dir is None:
+            return
+        stale = out_dir / "LastRunConfig.json"
+        if stale.exists():
+            stale.unlink()
+    except OSError as exc:
+        logging.warning("Could not remove stale LastRunConfig.json from Current: %s", exc)
 
 
 @APP.route("/user_files/<project_name>/<path:filename>")
@@ -1312,11 +1339,16 @@ def _validate_cn_rf_inputs(params: dict) -> list[str]:
         if noise is None or noise < 10.0 or noise > 10000.0:
             errors.append("System noise temperature must be between 10 and 10000 K.")
 
-    raw_bandwidth = params.get("bandwidth_hz")
-    if raw_bandwidth not in (None, "", "null"):
-        bandwidth = _to_float_or_none(raw_bandwidth)
-        if bandwidth is None or bandwidth <= 0.0:
-            errors.append("Bandwidth may be blank, or must be greater than 0 Hz.")
+    raw_bandwidth_mhz = params.get("bandwidth_mhz")
+    raw_bandwidth_hz = params.get("bandwidth_hz")
+    if raw_bandwidth_mhz not in (None, "", "null"):
+        bandwidth_mhz = _to_float_or_none(raw_bandwidth_mhz)
+        if bandwidth_mhz is None or bandwidth_mhz <= 0.0:
+            errors.append("Bandwidth must be greater than 0 MHz.")
+    elif raw_bandwidth_hz not in (None, "", "null"):
+        bandwidth_hz = _to_float_or_none(raw_bandwidth_hz)
+        if bandwidth_hz is None or bandwidth_hz <= 0.0:
+            errors.append("Bandwidth must be greater than 0 MHz.")
 
     return errors
 
@@ -1382,6 +1414,51 @@ def summarize_point_cn_metrics(columns: list[str] | None, rows: list[list] | Non
             else None
         )
     return metrics
+
+
+def _build_rx_power_series(columns: list[str] | None, rows: list[list] | None) -> dict[str, list[list]]:
+    """Build per-satellite [timestamp, rx_dbm] series from point-analysis CSV rows."""
+    if not columns or not rows:
+        return {}
+    try:
+        ts_idx = columns.index("timestamp")
+        sat_idx = columns.index("sat_id")
+        rx_idx = columns.index("received_power_dbm")
+    except ValueError:
+        return {}
+    series: dict[str, list[list]] = {}
+    for row in rows:
+        if max(ts_idx, sat_idx, rx_idx) >= len(row):
+            continue
+        sat_id = str(row[sat_idx])
+        ts = str(row[ts_idx])
+        rx = _to_float_or_none(row[rx_idx])
+        if rx is None:
+            continue
+        series.setdefault(sat_id, []).append([ts, rx])
+    for sat_id in series:
+        series[sat_id].sort(key=lambda item: item[0])
+    return series
+
+
+def _extract_satellite_rx_map(columns: list[str] | None, rows: list[list] | None) -> dict[str, float]:
+    """Map satellite id to received power (dBm) for a single poll snapshot."""
+    if not columns or not rows:
+        return {}
+    try:
+        sat_idx = columns.index("sat_id")
+        rx_idx = columns.index("received_power_dbm")
+    except ValueError:
+        return {}
+    rx_map: dict[str, float] = {}
+    for row in rows:
+        if max(sat_idx, rx_idx) >= len(row):
+            continue
+        sat_id = str(row[sat_idx])
+        rx = _to_float_or_none(row[rx_idx])
+        if rx is not None:
+            rx_map[sat_id] = rx
+    return rx_map
 
 
 def compute_temporal_coverage_grid(
@@ -1839,6 +1916,20 @@ def index():
             "CLUTTER_LOSS_DB": CLUTTER_LOSS_DB,
             "CLUTTER_CLASS_LABELS": CLUTTER_CLASS_LABELS,
             "CLUTTER_FALLBACK_DB": CLUTTER_FALLBACK_DB,
+            "RF_LOSS_LIMITS": {
+                "additional_losses_db": {
+                    "min": ADDITIONAL_LOSSES_DB_MIN,
+                    "max": ADDITIONAL_LOSSES_DB_MAX,
+                },
+                "polarization_loss_db": {
+                    "min": POLARIZATION_LOSS_DB_MIN,
+                    "max": POLARIZATION_LOSS_DB_MAX,
+                },
+                "clutter_loss_db": {
+                    "min": CLUTTER_LOSS_DB_MIN,
+                    "max": CLUTTER_LOSS_DB_MAX,
+                },
+            },
         },
     )
 
@@ -1874,7 +1965,11 @@ def view():
     ready_mode = params.get("ready") == "1"
 
     # Use the loading/progress flow for live mode and GEO manual entry.
-    if (const_mode == "live" or (const_mode == "geo" and geo_source == "manual")) and not prepare_mode and not ready_mode:
+    if (
+        (const_mode == "live" or (const_mode == "geo" and geo_source == "manual"))
+        and not prepare_mode
+        and not ready_mode
+    ):
         query_params = {k: v for k, v in params.items() if k not in ["prepare", "ready"]}
         query_string = "&".join(f"{k}={v}" for k, v in query_params.items())
         return redirect(f"/view_loading?{query_string}")
@@ -1882,6 +1977,7 @@ def view():
     # Reset progress for new preparation
     if prepare_mode:
         PROGRESS.reset()
+        _remove_stale_last_run_config_from_current()
         PROGRESS.add_message("Starting point analysis...")
 
     # RF parameters (common to both modes)
@@ -2226,7 +2322,6 @@ def view():
 
             if prepare_mode:
                 PROGRESS.add_message(f"Mode: GEO manual ({len(geo_satellites)} satellites)")
-                PROGRESS.complete = True
                 if not geo_satellites:
                     PROGRESS.error = 'No satellites defined. Click "+ Add Satellite" to add one.'
                     PROGRESS.complete = True
@@ -2354,20 +2449,21 @@ def view():
                 _w.writerow(_http_result["columns"])
                 _w.writerows(_http_result["rows"])
 
-    # Cache data and return JSON for prepare mode (live satellites only)
-    if prepare_mode and const_mode == "live":
-        PROGRESS.prepared_view_data = {
-            "period": period,
-            "start_iso": start_iso,
-            "sat_data": sat_data,
-            "plane_meta": plane_meta,
-            "ring_series": ring_series,
-            "constellation_name": constellation_name,
-            "alt_km": alt_km,
-            "inc_deg": inc_deg,
-            "num_planes": num_planes,
-            "sats_per_plane": sats_per_plane,
-        }
+    # Prepare mode: finish only after CSV/logging is done, then return JSON for loading page.
+    if prepare_mode:
+        if const_mode == "live":
+            PROGRESS.prepared_view_data = {
+                "period": period,
+                "start_iso": start_iso,
+                "sat_data": sat_data,
+                "plane_meta": plane_meta,
+                "ring_series": ring_series,
+                "constellation_name": constellation_name,
+                "alt_km": alt_km,
+                "inc_deg": inc_deg,
+                "num_planes": num_planes,
+                "sats_per_plane": sats_per_plane,
+            }
         PROGRESS.complete = True
         PROGRESS.add_message("Ready! Loading visualization...")
         return jsonify({"ready": True})
@@ -2389,11 +2485,20 @@ def view():
     else:
         const_info_html = f'<span class="stat">{num_planes} planes</span><span class="stat">{sats_per_plane} sats/plane</span><span class="stat">{alt_km:.0f} km</span><span class="stat">{inc_deg:.1f}&deg; inc</span>'
 
-    cn_metrics_for_config = locals().get("point_cn_metrics", {})
-    if not cn_metrics_for_config and locals().get("initial_point_result"):
-        cn_metrics_for_config = summarize_point_cn_metrics(
+    rx_power_series = {}
+    satellite_rx_map = {}
+    if const_mode != "live":
+        _http_result_for_rx = locals().get("_http_result")
+        if isinstance(_http_result_for_rx, dict) and "columns" in _http_result_for_rx:
+            rx_power_series = _build_rx_power_series(
+                _http_result_for_rx.get("columns"), _http_result_for_rx.get("rows")
+            )
+    elif locals().get("initial_point_result"):
+        satellite_rx_map = _extract_satellite_rx_map(
             initial_point_result.get("columns"), initial_point_result.get("rows")
         )
+
+    g_over_t_db_per_k = rx_gain_dbi - 10.0 * math.log10(system_noise_temp_k)
 
     # Build config for JavaScript
     js_config = {
@@ -2428,7 +2533,9 @@ def view():
         "availabilityPercent": availability_percent,
         "systemNoiseTempK": system_noise_temp_k,
         "bandwidthHz": bandwidth_hz,
-        "cnMetrics": cn_metrics_for_config,
+        "gOverTDbPerK": g_over_t_db_per_k,
+        "rxPowerSeries": rx_power_series,
+        "satelliteRx": satellite_rx_map,
     }
 
     return render_template(
@@ -2442,6 +2549,7 @@ def view():
         eirp_dbw=eirp_dbw,
         rx_gain_dbi=rx_gain_dbi,
         freq_ghz=freq_ghz,
+        g_over_t_db_per_k=g_over_t_db_per_k,
         duration_h=duration_h,
         config=js_config,
     )
@@ -2560,6 +2668,7 @@ def globe():
     # Reset progress for new preparation
     if prepare_mode:
         PROGRESS.reset()
+        _remove_stale_last_run_config_from_current()
         PROGRESS.add_message("Starting coverage prediction...")
 
     # Parse country/state for display names (needed in both cached and computed paths)
@@ -3736,6 +3845,7 @@ def view_poll():
     elapsed_seconds = 0.0
     write_error = None
     cn_metrics = {}
+    satellite_rx = {}
 
     if POINT_ANALYSIS_SESSION_START:
         elapsed_seconds = (wall_clock_now - POINT_ANALYSIS_SESSION_START).total_seconds()
@@ -3758,6 +3868,7 @@ def view_poll():
             )
             if point_result:
                 cn_metrics = summarize_point_cn_metrics(point_result.get("columns"), point_result.get("rows"))
+                satellite_rx = _extract_satellite_rx_map(point_result.get("columns"), point_result.get("rows"))
         except (OSError, PermissionError) as e:
             # File locked (e.g., opened in Excel) - stop session
             POINT_ANALYSIS_SESSION_ACTIVE = False
@@ -3773,6 +3884,7 @@ def view_poll():
             "duration_seconds": POINT_ANALYSIS_SESSION_DURATION,
             "error": write_error,
             "cn_metrics": cn_metrics,
+            "satellite_rx": satellite_rx,
         }
     )
 
@@ -4204,21 +4316,18 @@ def store_last_run_config():
         "config": snapshot,
     }
 
-    # Persist in user's Current folder when possible, otherwise use global path
-    try:
-        out_dir = resolve_output_dir()
-    except Exception:
-        out_dir = None
-
-    target_path = (out_dir / "LastRunConfig.json") if out_dir is not None else LAST_RUN_CONFIG_PATH
+    # Never persist LastRunConfig in Current (CSV working folder). Keep a single
+    # diagnostic copy under the app base dir for access-report / e2e tooling.
+    _remove_stale_last_run_config_from_current()
+    target_path = LAST_RUN_CONFIG_PATH
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         with open(target_path, "w", encoding="utf-8") as fp:
             json.dump(payload, fp, indent=2)
         return jsonify({"success": True})
     except OSError as exc:
-        logging.exception("Failed to write LastRunConfig.json to %s", target_path)
-        return jsonify({"error": f"Failed to store last run config: {exc}"}), 500
+        logging.warning("Failed to write LastRunConfig.json to %s: %s", target_path, exc)
+        return jsonify({"success": False, "warning": str(exc)})
 
 
 def _do_save_project(data: dict, user_id: str | None = None) -> None:

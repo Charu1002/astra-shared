@@ -13,8 +13,7 @@ const PointAnalysis = {
     receivedPowerLabelEntity: null,
     sessionActive: true,
     DEBUG_SATELLITES: false,
-    liveCnTotals: null,
-    cnMetricKeys: ['cn0_db_hz', 'cn_db', 'g_over_t_db_per_k'],
+    satelliteRx: null,
 
     /**
      * Initialize the point analysis viewer
@@ -93,104 +92,9 @@ const PointAnalysis = {
 
         // Initialize diagnostics panel (Ctrl+Shift+D)
         CesiumHelpers.initLabelDiagnostics(this.viewer);
-        if (this.config.constMode === 'live') {
-            this.liveCnTotals = this.createCnTotals();
-            this.addCnMetricsToLiveMean(this.config.cnMetrics);
-            this.renderCnMetrics(this.getLiveMeanCnMetrics());
-        } else {
-            this.renderCnMetrics(this.config.cnMetrics);
+        if (this.config.constMode === 'live' && this.config.satelliteRx) {
+            this.satelliteRx = { ...this.config.satelliteRx };
         }
-    },
-
-    formatCnMetric(metric, unit) {
-        if (!metric || !metric.count || metric.mean === null || metric.mean === undefined || isNaN(metric.mean)) {
-            return 'N/A';
-        }
-        return `${metric.mean.toFixed(2)} ${unit}`;
-    },
-
-    renderCnMetrics(metrics) {
-        const el = document.getElementById('point-cn-metrics');
-        if (!el || !metrics) return;
-        const hasAnyMetric = this.cnMetricKeys.some(key => metrics[key]);
-        if (!hasAnyMetric) {
-            el.style.display = 'none';
-            return;
-        }
-        el.innerHTML = `
-            <div class="cn-metric" title="Mean C/N0 across visible rows">
-                <div class="cn-label">C/N0</div>
-                <div class="cn-value">${this.formatCnMetric(metrics.cn0_db_hz, 'dB-Hz')}</div>
-            </div>
-            <div class="cn-metric" title="Mean C/N across visible rows">
-                <div class="cn-label">C/N</div>
-                <div class="cn-value">${this.formatCnMetric(metrics.cn_db, 'dB')}</div>
-            </div>
-            <div class="cn-metric" title="Mean G/T across visible rows">
-                <div class="cn-label">G/T</div>
-                <div class="cn-value">${this.formatCnMetric(metrics.g_over_t_db_per_k, 'dB/K')}</div>
-            </div>
-        `;
-        el.style.display = '';
-    },
-
-    createCnTotals() {
-        const totals = {};
-        this.cnMetricKeys.forEach(key => {
-            totals[key] = { sum: 0, count: 0, min: null, max: null };
-        });
-        return totals;
-    },
-
-    addCnMetricsToLiveMean(metrics) {
-        if (!metrics || !this.liveCnTotals) return false;
-        let changed = false;
-        this.cnMetricKeys.forEach(key => {
-            const metric = metrics[key];
-            if (!metric || !metric.count || metric.mean === null || metric.mean === undefined || isNaN(metric.mean)) {
-                return;
-            }
-            const count = Number(metric.count);
-            const mean = Number(metric.mean);
-            if (!isFinite(count) || count <= 0 || !isFinite(mean)) return;
-
-            const total = this.liveCnTotals[key];
-            total.sum += mean * count;
-            total.count += count;
-            const minValue = Number.isFinite(Number(metric.min)) ? Number(metric.min) : mean;
-            const maxValue = Number.isFinite(Number(metric.max)) ? Number(metric.max) : mean;
-            total.min = total.min === null ? minValue : Math.min(total.min, minValue);
-            total.max = total.max === null ? maxValue : Math.max(total.max, maxValue);
-            changed = true;
-        });
-        return changed;
-    },
-
-    getLiveMeanCnMetrics() {
-        if (!this.liveCnTotals) return {};
-        const metrics = {};
-        this.cnMetricKeys.forEach(key => {
-            const total = this.liveCnTotals[key];
-            metrics[key] = total.count
-                ? {
-                    min: total.min,
-                    mean: total.sum / total.count,
-                    max: total.max,
-                    count: total.count,
-                }
-                : null;
-        });
-        return metrics;
-    },
-
-    updateCnMetrics(metrics) {
-        if (this.config.constMode === 'live') {
-            if (this.addCnMetricsToLiveMean(metrics)) {
-                this.renderCnMetrics(this.getLiveMeanCnMetrics());
-            }
-            return;
-        }
-        this.renderCnMetrics(metrics);
     },
 
     /**
@@ -249,12 +153,89 @@ const PointAnalysis = {
     },
 
     /**
-     * Calculate received power from satellite position
+     * Normalize ISO timestamp for lookup against CSV rows.
+     * @param {string} iso
+     * @returns {string}
+     */
+    normalizeIso(iso) {
+        return String(iso || '').replace('+00:00', 'Z');
+    },
+
+    /**
+     * Look up received power (dBm) from backend CSV series for a satellite at the current time.
+     * @param {string} satId
+     * @returns {number|null}
+     */
+    lookupRxPowerDbm(satId) {
+        const series = this.config.rxPowerSeries?.[satId];
+        if (!series || !series.length || !this.viewer) return null;
+
+        const currentIso = this.normalizeIso(
+            Cesium.JulianDate.toIso8601(this.viewer.clock.currentTime)
+        );
+        for (let i = 0; i < series.length; i++) {
+            const entryIso = this.normalizeIso(series[i][0]);
+            if (entryIso === currentIso) {
+                return series[i][1];
+            }
+        }
+
+        const currentMs = Cesium.JulianDate.toDate(this.viewer.clock.currentTime).getTime();
+        let bestRx = null;
+        let bestDiff = Infinity;
+        series.forEach(([entryIso, rxDbm]) => {
+            const entryMs = Date.parse(this.normalizeIso(entryIso));
+            if (!Number.isFinite(entryMs)) return;
+            const diff = Math.abs(entryMs - currentMs);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                bestRx = rxDbm;
+            }
+        });
+        return bestRx;
+    },
+
+    /**
+     * Resolve satellite id/name for backend Rx lookup.
+     * @param {Object} sat
+     * @returns {string}
+     */
+    resolveSatKey(sat) {
+        return String(sat?.id || sat?.name || '');
+    },
+
+    /**
+     * Get received power in dBm using backend CSV values when available.
+     * @param {Object} sat
      * @param {Cesium.Cartesian3} satPos
      * @returns {number|null}
      */
-    calcReceivedPower(satPos) {
-        return CesiumHelpers.calcReceivedPower(satPos, this.groundCart, {
+    getLiveRxDbm(sat) {
+        const keys = [sat?.id, sat?.name].filter(Boolean).map(String);
+        for (let i = 0; i < keys.length; i++) {
+            const liveRx = this.satelliteRx?.[keys[i]];
+            if (liveRx !== undefined && liveRx !== null && !isNaN(liveRx)) {
+                return liveRx;
+            }
+        }
+        return null;
+    },
+
+    getReceivedPowerDbm(sat, satPos) {
+        const satKey = this.resolveSatKey(sat);
+        if (this.config.constMode === 'live') {
+            const liveRx = this.getLiveRxDbm(sat);
+            if (liveRx !== null) {
+                return liveRx;
+            }
+        } else if (satKey) {
+            const seriesRx = this.lookupRxPowerDbm(satKey);
+            if (seriesRx !== null && seriesRx !== undefined && !isNaN(seriesRx)) {
+                return seriesRx;
+            }
+        }
+
+        const rxDbw = CesiumHelpers.calcReceivedPower(satPos, this.groundCart, {
             freqHz: this.config.freqHz,
             txGainDbi: this.config.txGainDbi,
             txDbw: this.config.txDbw,
@@ -263,6 +244,7 @@ const PointAnalysis = {
             additionalLossesDb: this.config.additionalLossesDb,
             polarizationLossDb: this.config.polarizationLossDb,
         });
+        return rxDbw !== null ? rxDbw + 30 : null;
     },
 
     /**
@@ -310,7 +292,7 @@ const PointAnalysis = {
             });
 
             // Link line with RSSI label (using CallbackProperty for animation)
-            this.addAnimatedLinkLine(prop, idx);
+            this.addAnimatedLinkLine(prop, idx, sat);
         });
 
         // Debug: check elevations after 1 second
@@ -336,8 +318,9 @@ const PointAnalysis = {
      * Add animated link line for synthetic mode
      * @param {Cesium.SampledPositionProperty} prop
      * @param {number} idx
+     * @param {Object} sat
      */
-    addAnimatedLinkLine(prop, idx) {
+    addAnimatedLinkLine(prop, idx, sat) {
         const self = this;
 
         const linkPos = new Cesium.CallbackProperty(() => {
@@ -358,8 +341,8 @@ const PointAnalysis = {
             const satPos = prop.getValue(self.viewer.clock.currentTime);
             const elev = self.calcElevDeg(satPos);
             if (elev === null || elev < self.config.minElDeg || !satPos) return "";
-            const receivedPower = self.calcReceivedPower(satPos);
-            return receivedPower !== null ? `Rx Power: ${(receivedPower + 30).toFixed(1)} dBm` : "";
+            const receivedPowerDbm = self.getReceivedPowerDbm(sat, satPos);
+            return receivedPowerDbm !== null ? `Rx Power: ${receivedPowerDbm.toFixed(1)} dBm` : "";
         }, false);
 
         this.viewer.entities.add({
@@ -466,7 +449,7 @@ const PointAnalysis = {
      * Update display for live mode (find best satellite and update link)
      */
     updateLiveDisplay() {
-        let bestReceivedPower = -Infinity;
+        let bestReceivedPowerDbm = -Infinity;
         let bestSatEntry = null;
         let bestSatPos = null;
 
@@ -475,9 +458,9 @@ const PointAnalysis = {
             const satCart = Cesium.Cartesian3.fromDegrees(sat.lon, sat.lat, sat.alt_km * 1000);
             const elev = this.calcElevDeg(satCart);
             if (elev !== null && elev >= this.config.minElDeg) {
-                const receivedPower = this.calcReceivedPower(satCart);
-                if (receivedPower !== null && receivedPower > bestReceivedPower) {
-                    bestReceivedPower = receivedPower;
+                const receivedPowerDbm = this.getReceivedPowerDbm(sat, satCart);
+                if (receivedPowerDbm !== null && receivedPowerDbm > bestReceivedPowerDbm) {
+                    bestReceivedPowerDbm = receivedPowerDbm;
                     bestSatEntry = entry;
                     bestSatPos = satCart;
                 }
@@ -489,7 +472,7 @@ const PointAnalysis = {
             this.linkEntity.polyline.positions = [this.groundCart, bestSatPos];
             const midPos = Cesium.Cartesian3.midpoint(this.groundCart, bestSatPos, new Cesium.Cartesian3());
             this.receivedPowerLabelEntity.position = midPos;
-            this.receivedPowerLabelEntity.label.text = `Rx Power: ${(bestReceivedPower + 30).toFixed(1)} dBm`;
+            this.receivedPowerLabelEntity.label.text = `Rx Power: ${bestReceivedPowerDbm.toFixed(1)} dBm`;
         } else {
             this.linkEntity.polyline.positions = [];
             this.receivedPowerLabelEntity.label.text = '';
@@ -583,12 +566,15 @@ const PointAnalysis = {
                     }
                 });
 
+                if (data.satellite_rx) {
+                    this.satelliteRx = data.satellite_rx;
+                }
+
                 // Update link to best satellite
                 this.updateLiveDisplay();
 
                 // Update recording status
                 this.updateRecordingUI('Recording', data.elapsed_seconds, data.duration_seconds);
-                this.updateCnMetrics(data.cn_metrics || data.cnMetrics);
             })
             .catch(err => {
                 console.error('[Poll] Network error:', err);

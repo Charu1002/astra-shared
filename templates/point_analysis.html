@@ -17,8 +17,7 @@
     <h3>NetSim Astra - Point Analysis</h3>
     <div>{{ const_info_html|safe }}</div>
     <div class="info">Ground: {{ "%.4f"|format(point_lat) }}&deg;, {{ "%.4f"|format(point_lon) }}&deg; | Min Elev: {{ "%.0f"|format(min_el_deg) }}&deg;</div>
-    <div class="info">EIRP: {{ "%.0f"|format(eirp_dbw) }} dBW | Rx Gain: {{ "%.0f"|format(rx_gain_dbi) }} dBi | Freq: {{ "%.1f"|format(freq_ghz) }} GHz</div>
-    <div id="point-cn-metrics" class="cn-metrics" style="display:none;"></div>
+    <div class="info">EIRP: {{ "%.0f"|format(eirp_dbw) }} dBW | Rx Gain: {{ "%.0f"|format(rx_gain_dbi) }} dBi | Freq: {{ "%.1f"|format(freq_ghz) }} GHz | G/T: {{ "%.2f"|format(g_over_t_db_per_k) }} dB/K</div>
     <div class="info" style="margin-top: 8px;">
         <a href="/rf_log?project=current" style="color: #26c6da;">Open Point Analysis</a>
         {% if const_mode in ('synthetic', 'live') %}
