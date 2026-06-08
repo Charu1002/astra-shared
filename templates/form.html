@@ -705,8 +705,8 @@
                     <input type="number" name="system_noise_temp_k" value="290" min="10" max="10000" step="0.1">
                 </div>
                 <div class="field cn-receiver-field">
-                    <label>Bandwidth (Hz)</label>
-                    <input type="number" name="bandwidth_hz" min="0.000001" step="any" placeholder="Optional">
+                    <label>Bandwidth (MHz)</label>
+                    <input type="number" name="bandwidth_mhz" value="10" min="0.000001" step="any" required>
                 </div>
             </div>
 
@@ -801,7 +801,7 @@
             <div id="clutter-values-section" style="display: none;">
                 <details id="clutter-values-details">
                     <summary>
-                        Clutter Loss Values (dB)
+                        Clutter Loss Values (dB, valid: {{ config.RF_LOSS_LIMITS.clutter_loss_db.min|int }}–{{ config.RF_LOSS_LIMITS.clutter_loss_db.max|int }} each)
                         <button type="button" id="clutter-reset-btn" class="clutter-reset-btn"
                             onclick="event.preventDefault(); event.stopPropagation(); resetClutterDefaults();">Reset</button>
                     </summary>
@@ -817,7 +817,8 @@
                             <tr>
                                 <td>Fallback (unknown class)</td>
                                 <td><input type="number" id="clutter_fallback" name="clutter_fallback" value="3.0"
-                                        min="0" max="30" step="0.1"></td>
+                                        min="{{ config.RF_LOSS_LIMITS.clutter_loss_db.min }}"
+                                        max="{{ config.RF_LOSS_LIMITS.clutter_loss_db.max }}" step="0.1"></td>
                             </tr>
                         </tfoot>
                     </table>
@@ -827,6 +828,7 @@
                 const CLUTTER_DEFAULTS = {{ config.CLUTTER_LOSS_DB | tojson }};
                 const CLUTTER_LABELS = {{ config.CLUTTER_CLASS_LABELS | tojson }};
                 const CLUTTER_FALLBACK_DEFAULT = {{ config.CLUTTER_FALLBACK_DB }};
+                const RF_LOSS_LIMITS = {{ config.RF_LOSS_LIMITS | tojson }};
             </script>
             <div id="atmospheric-disabled-notice"
                 style="display: none; font-size: 11px; color: #f0a030; background: rgba(240, 160, 48, 0.1); padding: 8px 12px; border-radius: 4px; margin: 8px 0; border-left: 3px solid #f0a030;">
@@ -842,13 +844,17 @@
                 </div>
                 <div class="field">
                     <label>Additional Losses (dB)</label>
-                    <input type="number" name="additional_losses_db" value="2.0" min="0" max="20" step="0.1">
-                    <div class="field-hint">Implementation, pointing, cable</div>
+                    <input type="number" name="additional_losses_db" value="2.0"
+                        min="{{ config.RF_LOSS_LIMITS.additional_losses_db.min }}"
+                        max="{{ config.RF_LOSS_LIMITS.additional_losses_db.max }}" step="0.1">
+                    <div class="field-hint">Implementation, pointing, cable (valid: {{ config.RF_LOSS_LIMITS.additional_losses_db.min|int }}–{{ config.RF_LOSS_LIMITS.additional_losses_db.max|int }} dB)</div>
                 </div>
                 <div class="field">
                     <label>Polarization Loss (dB)</label>
-                    <input type="number" name="polarization_loss_db" value="0.0" min="0" max="10" step="0.1">
-                    <div class="field-hint">Cross-pol mismatch (0 = matched)</div>
+                    <input type="number" name="polarization_loss_db" value="0.0"
+                        min="{{ config.RF_LOSS_LIMITS.polarization_loss_db.min }}"
+                        max="{{ config.RF_LOSS_LIMITS.polarization_loss_db.max }}" step="0.1">
+                    <div class="field-hint">Cross-pol mismatch, 0 = matched (valid: {{ config.RF_LOSS_LIMITS.polarization_loss_db.min|int }}–{{ config.RF_LOSS_LIMITS.polarization_loss_db.max|int }} dB)</div>
                 </div>
             </div>
         </div>

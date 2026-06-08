@@ -8,7 +8,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from astra_shared.defaults import VALID_CLUTTER_CLASS_IDS
+from astra_shared.defaults import (
+    ADDITIONAL_LOSSES_DB_MAX,
+    ADDITIONAL_LOSSES_DB_MIN,
+    CLUTTER_LOSS_DB_MAX,
+    CLUTTER_LOSS_DB_MIN,
+    POLARIZATION_LOSS_DB_MAX,
+    POLARIZATION_LOSS_DB_MIN,
+    VALID_CLUTTER_CLASS_IDS,
+)
 from astra_shared.param_parsing import parse_rf_params
 from astra_shared.worldcover import get_geojson_bounding_box, load_country_boundary
 
@@ -178,12 +186,18 @@ def validate_config(config: dict) -> list[str]:
         elif not math.isfinite(system_noise_temp_k) or system_noise_temp_k < 10 or system_noise_temp_k > 10000:
             errors.append(f"rf.system_noise_temp_k must be between 10 and 10000 K (got {system_noise_temp_k!r})")
 
+    bandwidth_mhz = rf.get("bandwidth_mhz")
     bandwidth_hz = rf.get("bandwidth_hz")
-    if bandwidth_hz is not None:
+    if bandwidth_mhz is not None:
+        if not isinstance(bandwidth_mhz, (int, float)):
+            errors.append(f"rf.bandwidth_mhz must be a number > 0 MHz (got {type(bandwidth_mhz).__name__})")
+        elif not math.isfinite(bandwidth_mhz) or bandwidth_mhz <= 0:
+            errors.append(f"rf.bandwidth_mhz must be > 0 MHz (got {bandwidth_mhz!r})")
+    elif bandwidth_hz is not None:
         if not isinstance(bandwidth_hz, (int, float)):
-            errors.append(f"rf.bandwidth_hz must be blank/null or a number > 0 Hz (got {type(bandwidth_hz).__name__})")
+            errors.append(f"rf.bandwidth_hz must be a number > 0 Hz (got {type(bandwidth_hz).__name__})")
         elif not math.isfinite(bandwidth_hz) or bandwidth_hz <= 0:
-            errors.append(f"rf.bandwidth_hz must be blank/null or > 0 Hz (got {bandwidth_hz!r})")
+            errors.append(f"rf.bandwidth_hz must be > 0 Hz (got {bandwidth_hz!r})")
 
     clutter_vals = rf.get("clutter_values")
     if clutter_vals is not None:
@@ -204,8 +218,10 @@ def validate_config(config: dict) -> list[str]:
                     errors.append(f"rf.clutter_values[{k}] must be a number (got {type(v).__name__})")
                 elif not math.isfinite(v):
                     errors.append(f"rf.clutter_values[{k}] must be finite (got {v})")
-                elif v < 0 or v > 30:
-                    errors.append(f"rf.clutter_values[{k}] must be 0-30 dB (got {v})")
+                elif v < CLUTTER_LOSS_DB_MIN or v > CLUTTER_LOSS_DB_MAX:
+                    errors.append(
+                        f"rf.clutter_values[{k}] must be {CLUTTER_LOSS_DB_MIN:g}-{CLUTTER_LOSS_DB_MAX:g} dB (got {v})"
+                    )
 
     clutter_fb = rf.get("clutter_fallback")
     if clutter_fb is not None:
@@ -213,8 +229,10 @@ def validate_config(config: dict) -> list[str]:
             errors.append(f"rf.clutter_fallback must be a number (got {type(clutter_fb).__name__})")
         elif not math.isfinite(clutter_fb):
             errors.append(f"rf.clutter_fallback must be finite (got {clutter_fb})")
-        elif clutter_fb < 0 or clutter_fb > 30:
-            errors.append(f"rf.clutter_fallback must be 0-30 dB (got {clutter_fb})")
+        elif clutter_fb < CLUTTER_LOSS_DB_MIN or clutter_fb > CLUTTER_LOSS_DB_MAX:
+            errors.append(
+                f"rf.clutter_fallback must be {CLUTTER_LOSS_DB_MIN:g}-{CLUTTER_LOSS_DB_MAX:g} dB (got {clutter_fb})"
+            )
 
     return errors
 

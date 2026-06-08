@@ -112,7 +112,9 @@ def _load_config() -> dict:
 
     log.info(
         "Config loaded: branch=%s service=%s repo=%s extra_repos=%d",
-        cfg["git_branch"], cfg["service_name"], cfg["repo_path"],
+        cfg["git_branch"],
+        cfg["service_name"],
+        cfg["repo_path"],
         len(cfg.get("extra_repos", [])),
     )
     return cfg
@@ -236,9 +238,9 @@ def _enforce_csrf() -> None:
 # ── Dev bypass ─────────────────────────────────────────────────────────────────
 
 _DEV_USER: dict = {
-    "sub":      "dev-local-user",
+    "sub": "dev-local-user",
     "username": "dev-admin",
-    "roles":    ["deploy-admin"],
+    "roles": ["deploy-admin"],
 }
 
 
@@ -292,6 +294,7 @@ def release_lock() -> None:
 
 
 # ── Git helpers ────────────────────────────────────────────────────────────────
+
 
 def _git(args: list[str], repo_path: Path | None = None, timeout: int = 60) -> tuple[bool, str]:
     """Run a git command in repo_path (defaults to primary REPO_PATH)."""
@@ -364,13 +367,13 @@ def git_status() -> dict:
     ok_d, dirty = _git(["status", "--porcelain"])
     ok_b, behind = _git(["rev-list", f"HEAD..origin/{GIT_BRANCH}", "--count"])
     return {
-        "branch":         branch.strip() or GIT_BRANCH,
-        "commit_hash":    head.strip(),
-        "short_hash":     short.strip(),
-        "commit_msg":     msg.strip(),
-        "author":         author.strip(),
-        "date":           date.strip(),
-        "is_dirty":       bool(dirty.strip()) if ok_d else False,
+        "branch": branch.strip() or GIT_BRANCH,
+        "commit_hash": head.strip(),
+        "short_hash": short.strip(),
+        "commit_msg": msg.strip(),
+        "author": author.strip(),
+        "date": date.strip(),
+        "is_dirty": bool(dirty.strip()) if ok_d else False,
         "commits_behind": int(behind.strip()) if ok_b and behind.strip().isdigit() else 0,
     }
 
@@ -511,20 +514,18 @@ def write_last_good(
     extra_commits maps str(repo_path) -> commit_hash for engine repos.
     Top-level commit_hash / short_hash are the primary (UI) repo for backward compat.
     """
-    repos: dict[str, dict] = {
-        str(REPO_PATH): {"commit_hash": commit_hash, "short_hash": short_hash}
-    }
+    repos: dict[str, dict] = {str(REPO_PATH): {"commit_hash": commit_hash, "short_hash": short_hash}}
     if extra_commits:
         for rp, ch in extra_commits.items():
             repos[rp] = {"commit_hash": ch}
 
     data = {
         "commit_hash": commit_hash,
-        "short_hash":  short_hash,
-        "commit_msg":  msg,
-        "ts":          datetime.now(timezone.utc).isoformat(),
-        "user":        user,
-        "repos":       repos,
+        "short_hash": short_hash,
+        "commit_msg": msg,
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "user": user,
+        "repos": repos,
     }
     LAST_GOOD_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
@@ -568,6 +569,7 @@ def write_audit_log(
 
 
 # ── Auto-rollback ──────────────────────────────────────────────────────────────
+
 
 def auto_rollback(
     target_hash: str,
@@ -631,11 +633,11 @@ def deploy_sequence(
     Lock must be acquired by the caller. This function does NOT release the lock —
     the caller's try/finally handles that.
     """
-    start_ts  = time.time()
-    steps:     list[dict] = []
-    git_lines: list[str]  = []
-    username  = user.get("username", "unknown")
-    user_sub  = user.get("sub", "")
+    start_ts = time.time()
+    steps: list[dict] = []
+    git_lines: list[str] = []
+    username = user.get("username", "unknown")
+    user_sub = user.get("sub", "")
 
     def add_step(name: str, ok: bool, msg: str = "") -> None:
         steps.append({"name": name, "success": ok, "message": msg})
@@ -659,11 +661,8 @@ def deploy_sequence(
 
     # ── Step 1: record from_commit for all repos ───────────────────────────────
     from_commit = git_current_head()
-    to_commit   = from_commit
-    extra_from_commits: dict[str, str] = {
-        str(r["path"]): git_current_head(r["path"])
-        for r in EXTRA_REPOS
-    }
+    to_commit = from_commit
+    extra_from_commits: dict[str, str] = {str(r["path"]): git_current_head(r["path"]) for r in EXTRA_REPOS}
 
     # ── Step 2: stop all services ──────────────────────────────────────────────
     ok, msg = stop_all_services()
@@ -674,7 +673,7 @@ def deploy_sequence(
 
     # ── Step 3: git operation on all repos ────────────────────────────────────
     global _last_fetch_ts
-    all_git_ok    = True
+    all_git_ok = True
     combined_out: list[str] = []
 
     if action == "pull":
@@ -698,7 +697,7 @@ def deploy_sequence(
     else:
         # Rollback: primary repo to target_hash, engine repos to their last_good commits
         last_good = read_last_good()
-        lg_repos  = last_good.get("repos", {})
+        lg_repos = last_good.get("repos", {})
 
         ok_p, out_p = _git(["checkout", target_hash])
         combined_out.append(f"[{REPO_PATH.name}] {out_p[-300:]}")
@@ -706,7 +705,7 @@ def deploy_sequence(
             all_git_ok = False
 
         for r in EXTRA_REPOS:
-            rp_str  = str(r["path"])
+            rp_str = str(r["path"])
             lg_hash = lg_repos.get(rp_str, {}).get("commit_hash", "")
             if lg_hash:
                 ok_r, out_r = _git(["checkout", lg_hash], r["path"])
@@ -749,12 +748,9 @@ def deploy_sequence(
 
     if h["healthy"]:
         entries = git_log(1)
-        short   = entries[0]["short_hash"] if entries else to_commit[:8]
-        cmsg    = entries[0]["subject"]    if entries else ""
-        extra_to_commits = {
-            str(r["path"]): git_current_head(r["path"])
-            for r in EXTRA_REPOS
-        }
+        short = entries[0]["short_hash"] if entries else to_commit[:8]
+        cmsg = entries[0]["subject"] if entries else ""
+        extra_to_commits = {str(r["path"]): git_current_head(r["path"]) for r in EXTRA_REPOS}
         write_last_good(to_commit, short, cmsg, username, extra_to_commits)
         _audit("success", "running", "healthy", h.get("http_status", 0))
         return {"status": "success", "steps": steps, "from_commit": from_commit, "to_commit": to_commit}
@@ -768,22 +764,20 @@ def deploy_sequence(
     if ok_rb:
         _audit("warning_auto_rolled_back", "running", "healthy", h_rb.get("http_status", 0))
         return {
-            "status":         "warning",
-            "steps":          steps,
-            "from_commit":    from_commit,
-            "to_commit":      to_commit,
+            "status": "warning",
+            "steps": steps,
+            "from_commit": from_commit,
+            "to_commit": to_commit,
             "rolled_back_to": from_commit,
-            "message":        f"Deploy failed health check. Auto-rolled back to {from_commit[:8]}.",
+            "message": f"Deploy failed health check. Auto-rolled back to {from_commit[:8]}.",
         }
 
     # ── Auto-rollback: try last_good as fallback ──────────────────────────────
-    last_good      = read_last_good()
+    last_good = read_last_good()
     last_good_hash = last_good.get("commit_hash")
-    lg_repos       = last_good.get("repos", {})
+    lg_repos = last_good.get("repos", {})
     lg_extra: dict[str, str] = {
-        rp_str: info.get("commit_hash", "")
-        for rp_str, info in lg_repos.items()
-        if rp_str != str(REPO_PATH)
+        rp_str: info.get("commit_hash", "") for rp_str, info in lg_repos.items() if rp_str != str(REPO_PATH)
     }
 
     if last_good_hash and last_good_hash != from_commit:
@@ -792,12 +786,12 @@ def deploy_sequence(
         if ok_lg:
             _audit("warning_auto_rolled_back", "running", "healthy", h_lg.get("http_status", 0))
             return {
-                "status":         "warning",
-                "steps":          steps,
-                "from_commit":    from_commit,
-                "to_commit":      to_commit,
+                "status": "warning",
+                "steps": steps,
+                "from_commit": from_commit,
+                "to_commit": to_commit,
                 "rolled_back_to": last_good_hash,
-                "message":        (
+                "message": (
                     f"Deploy failed health check. from_commit rollback also failed. "
                     f"Rolled back to last_good {last_good_hash[:8]}."
                 ),
@@ -806,12 +800,12 @@ def deploy_sequence(
     # ── Both rollbacks failed ─────────────────────────────────────────────────
     _audit("critical", "unknown", "failed", 0)
     return {
-        "status":         "critical",
-        "steps":          steps,
-        "from_commit":    from_commit,
-        "to_commit":      to_commit,
+        "status": "critical",
+        "steps": steps,
+        "from_commit": from_commit,
+        "to_commit": to_commit,
         "last_good_hash": last_good_hash,
-        "message":        (
+        "message": (
             "CRITICAL: Deploy failed and all auto-rollback attempts failed. "
             f"Last known good commit: {last_good_hash or 'none'}. "
             "Manual intervention required."
@@ -924,36 +918,40 @@ def api_repos_status():
     """Return branch / commit / service state for all managed repos."""
     results = []
 
-    _, head   = _git(["rev-parse", "--short", "HEAD"])
+    _, head = _git(["rev-parse", "--short", "HEAD"])
     _, branch = _git(["rev-parse", "--abbrev-ref", "HEAD"])
-    _, msg    = _git(["log", "-1", "--format=%s"])
-    results.append({
-        "label":         "ui",
-        "repo_path":     str(REPO_PATH),
-        "service_name":  SERVICE_NAME,
-        "short_hash":    head.strip(),
-        "branch":        branch.strip(),
-        "commit_msg":    msg.strip(),
-        "service_state": _sc_state(SERVICE_NAME),
-        "primary":       True,
-    })
+    _, msg = _git(["log", "-1", "--format=%s"])
+    results.append(
+        {
+            "label": "ui",
+            "repo_path": str(REPO_PATH),
+            "service_name": SERVICE_NAME,
+            "short_hash": head.strip(),
+            "branch": branch.strip(),
+            "commit_msg": msg.strip(),
+            "service_state": _sc_state(SERVICE_NAME),
+            "primary": True,
+        }
+    )
 
     for r in EXTRA_REPOS:
-        rp  = r["path"]
+        rp = r["path"]
         svc = r["service_name"]
-        _, h  = _git(["rev-parse", "--short", "HEAD"], rp)
+        _, h = _git(["rev-parse", "--short", "HEAD"], rp)
         _, br = _git(["rev-parse", "--abbrev-ref", "HEAD"], rp)
-        _, m  = _git(["log", "-1", "--format=%s"], rp)
-        results.append({
-            "label":         rp.name,
-            "repo_path":     str(rp),
-            "service_name":  svc,
-            "short_hash":    h.strip(),
-            "branch":        br.strip(),
-            "commit_msg":    m.strip(),
-            "service_state": _sc_state(svc) if svc else "N/A",
-            "primary":       False,
-        })
+        _, m = _git(["log", "-1", "--format=%s"], rp)
+        results.append(
+            {
+                "label": rp.name,
+                "repo_path": str(rp),
+                "service_name": svc,
+                "short_hash": h.strip(),
+                "branch": br.strip(),
+                "commit_msg": m.strip(),
+                "service_state": _sc_state(svc) if svc else "N/A",
+                "primary": False,
+            }
+        )
 
     return jsonify(results)
 
@@ -991,7 +989,9 @@ def api_clear_lock():
     age_s = int(time.time() - LOCK_FILE.stat().st_mtime)
     LOCK_FILE.unlink(missing_ok=True)
     ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
-    log.warning("deploy.lock manually cleared by %s from %s (was %ds old)", session["user"].get("username", "?"), ip, age_s)
+    log.warning(
+        "deploy.lock manually cleared by %s from %s (was %ds old)", session["user"].get("username", "?"), ip, age_s
+    )
     return jsonify({"cleared": True, "message": f"Lock cleared (was {age_s}s old)"})
 
 

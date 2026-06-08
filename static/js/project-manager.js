@@ -95,9 +95,10 @@ function collectFormData() {
             eirp_dbw: parseFloat(document.querySelector('[name="eirp_dbw"]')?.value || 50),
             rx_gain_dbi: parseFloat(document.querySelector('[name="rx_gain_dbi"]')?.value || 0),
             system_noise_temp_k: parseFloat(document.querySelector('[name="system_noise_temp_k"]')?.value || 290),
-            bandwidth_hz: (() => {
-                const raw = document.querySelector('[name="bandwidth_hz"]')?.value;
-                return raw ? parseFloat(raw) : null;
+            bandwidth_mhz: (() => {
+                const raw = document.querySelector('[name="bandwidth_mhz"]')?.value;
+                const parsed = raw ? parseFloat(raw) : 10;
+                return Number.isFinite(parsed) && parsed > 0 ? parsed : 10;
             })(),
             frequency_band: document.querySelector('[name="frequency_band"]')?.value || 'ku',
             frequency_ghz: parseFloat(document.querySelector('[name="frequency_ghz"]')?.value || 12),
@@ -348,7 +349,11 @@ function populateForm(data) {
     }
     if (rf.rx_gain_dbi !== undefined) document.querySelector('[name="rx_gain_dbi"]').value = rf.rx_gain_dbi;
     if (rf.system_noise_temp_k !== undefined) document.querySelector('[name="system_noise_temp_k"]').value = rf.system_noise_temp_k;
-    if (rf.bandwidth_hz !== undefined && rf.bandwidth_hz !== null) document.querySelector('[name="bandwidth_hz"]').value = rf.bandwidth_hz;
+    if (rf.bandwidth_mhz !== undefined && rf.bandwidth_mhz !== null) {
+        document.querySelector('[name="bandwidth_mhz"]').value = rf.bandwidth_mhz;
+    } else if (rf.bandwidth_hz !== undefined && rf.bandwidth_hz !== null) {
+        document.querySelector('[name="bandwidth_mhz"]').value = rf.bandwidth_hz / 1e6;
+    }
     if (rf.frequency_band !== undefined) document.querySelector('[name="frequency_band"]').value = rf.frequency_band;
     if (rf.frequency_ghz !== undefined) document.querySelector('[name="frequency_ghz"]').value = rf.frequency_ghz;
     if (rf.antenna_model !== undefined) {

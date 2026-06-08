@@ -473,6 +473,9 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 lines.push(`<div class="coords">N (noise): ${nearest.n_dbm.toFixed(1)} dBm</div>`);
             }
             lines.push(`<div class="coords">Rx Power: ${hasValidRx ? rxPowerVal.toFixed(1) + ' dBm' : 'N/A'}</div>`);
+            const cnValMb = nearest.cn_db;
+            const hasCnMb = cnValMb !== null && cnValMb !== undefined && !isNaN(cnValMb);
+            lines.push(`<div class="coords">C/N: ${hasCnMb ? cnValMb.toFixed(1) + ' dB' : 'N/A'}</div>`);
         } else {
             // Standard coverage click info
             const title = isSingleSat ? 'Satellite Link Analysis' : 'Best Satellite Link Analysis';
@@ -483,6 +486,9 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 lines.push(`<div class="coords">${satLabel}: ${nearest.sat_id}</div>`);
             }
             lines.push(`<div class="coords">Rx Power: ${hasValidRx ? rxPowerVal.toFixed(1) + ' dBm' : 'N/A'}</div>`);
+            const cnVal = nearest.cn_db;
+            const hasCn = cnVal !== null && cnVal !== undefined && !isNaN(cnVal);
+            lines.push(`<div class="coords">C/N: ${hasCn ? cnVal.toFixed(1) + ' dB' : 'N/A'}</div>`);
         }
 
         // Optional metrics - only show if defined

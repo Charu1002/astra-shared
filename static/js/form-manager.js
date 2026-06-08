@@ -259,11 +259,92 @@ function isPureFootprintMode() {
     return analysisMode === 'footprint' && !isMultibeamOverlayEnabled();
 }
 
+function getRfLossLimits() {
+    if (typeof RF_LOSS_LIMITS !== 'undefined') {
+        return RF_LOSS_LIMITS;
+    }
+    return {
+        additional_losses_db: { min: 0, max: 20 },
+        polarization_loss_db: { min: 0, max: 10 },
+        clutter_loss_db: { min: 0, max: 30 },
+    };
+}
+
+function validateNumberInRange(input, label, min, max) {
+    if (!input) return true;
+    input.setCustomValidity('');
+    const raw = input.value?.trim() || '';
+    const value = parseFloat(raw);
+    if (!raw || !Number.isFinite(value)) {
+        input.setCustomValidity(`${label} must be a number.`);
+        input.reportValidity();
+        input.focus();
+        return false;
+    }
+    if (value < min || value > max) {
+        input.setCustomValidity(
+            `${label} must be between ${min} and ${max} dB .`
+        );
+        input.reportValidity();
+        input.focus();
+        return false;
+    }
+    return true;
+}
+
+function validateRfLossInputs() {
+    const limits = getRfLossLimits();
+
+    if (!validateNumberInRange(
+        document.querySelector('[name="additional_losses_db"]'),
+        'Additional losses',
+        limits.additional_losses_db.min,
+        limits.additional_losses_db.max
+    )) {
+        return false;
+    }
+
+    if (!validateNumberInRange(
+        document.querySelector('[name="polarization_loss_db"]'),
+        'Polarization loss',
+        limits.polarization_loss_db.min,
+        limits.polarization_loss_db.max
+    )) {
+        return false;
+    }
+
+    const clutterEnabled = document.querySelector('[name="clutter_mode"]')?.value === 'enable';
+    if (clutterEnabled) {
+        if (!validateNumberInRange(
+            document.getElementById('clutter_fallback'),
+            'Clutter fallback',
+            limits.clutter_loss_db.min,
+            limits.clutter_loss_db.max
+        )) {
+            return false;
+        }
+
+        const clutterInputs = document.querySelectorAll('#clutter-table-body input[data-class-id]');
+        for (const input of clutterInputs) {
+            if (!validateNumberInRange(
+                input,
+                'Clutter loss',
+                limits.clutter_loss_db.min,
+                limits.clutter_loss_db.max
+            )) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 function validateCnReceiverInputs() {
     if (isPureFootprintMode()) return true;
 
     const noiseInput = document.querySelector('[name="system_noise_temp_k"]');
-    const bandwidthInput = document.querySelector('[name="bandwidth_hz"]');
+    const bandwidthInput = document.querySelector('[name="bandwidth_mhz"]');
     const noiseValue = parseFloat(noiseInput?.value || '290');
     const bandwidthRaw = bandwidthInput?.value?.trim() || '';
 
@@ -281,18 +362,16 @@ function validateCnReceiverInputs() {
         return false;
     }
 
-    if (bandwidthRaw !== '') {
-        const bandwidthValue = parseFloat(bandwidthRaw);
-        if (!Number.isFinite(bandwidthValue) || bandwidthValue <= 0) {
-            if (bandwidthInput) {
-                bandwidthInput.setCustomValidity('Bandwidth may be blank, or must be greater than 0 Hz.');
-                bandwidthInput.reportValidity();
-                bandwidthInput.focus();
-            } else {
-                alert('Bandwidth may be blank, or must be greater than 0 Hz.');
-            }
-            return false;
+    const bandwidthValue = parseFloat(bandwidthRaw);
+    if (!bandwidthRaw || !Number.isFinite(bandwidthValue) || bandwidthValue <= 0) {
+        if (bandwidthInput) {
+            bandwidthInput.setCustomValidity('Bandwidth must be greater than 0 MHz.');
+            bandwidthInput.reportValidity();
+            bandwidthInput.focus();
+        } else {
+            alert('Bandwidth must be greater than 0 MHz.');
         }
+        return false;
     }
 
     return true;
@@ -427,10 +506,11 @@ function initClutterTable() {
     classIds.forEach(classId => {
         const label = (typeof CLUTTER_LABELS !== 'undefined' && CLUTTER_LABELS[classId]) || `Class ${classId}`;
         const defaultVal = CLUTTER_DEFAULTS[classId];
+        const clutterMax = getRfLossLimits().clutter_loss_db.max;
         const tr = document.createElement('tr');
         tr.innerHTML = `<td>${label} (${classId})</td>` +
             `<td><input type="number" name="clutter_class_${classId}" data-class-id="${classId}" ` +
-            `value="${defaultVal}" min="0" max="30" step="0.1"></td>`;
+            `value="${defaultVal}" min="0" max="${clutterMax}" step="0.1"></td>`;
         tbody.appendChild(tr);
     });
 }
@@ -729,6 +809,10 @@ if (runBtn) {
         const analysisMode = analysisModeEl.value;
         console.log('[Form Manager] Mode:', constMode, '+', analysisMode);
 
+        if (!validateRfLossInputs()) {
+            return;
+        }
+
         if (!validateCnReceiverInputs()) {
             return;
         }
@@ -860,8 +944,10 @@ if (runBtn) {
     params.set('rx_gain', document.querySelector('[name="rx_gain_dbi"]').value);
     if (!isPureFootprintMode()) {
         params.set('system_noise_temp_k', document.querySelector('[name="system_noise_temp_k"]')?.value || '290');
-        const bandwidthHz = document.querySelector('[name="bandwidth_hz"]')?.value || '';
-        if (bandwidthHz !== '') params.set('bandwidth_hz', bandwidthHz);
+        const bandwidthMhz = parseFloat(document.querySelector('[name="bandwidth_mhz"]')?.value || '10');
+        if (Number.isFinite(bandwidthMhz) && bandwidthMhz > 0) {
+            params.set('bandwidth_hz', String(bandwidthMhz * 1e6));
+        }
     }
     params.set('frequency_ghz', document.querySelector('[name="frequency_ghz"]').value);
     params.set('antenna_model', document.querySelector('[name="antenna_model"]').value);
