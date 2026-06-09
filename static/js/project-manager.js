@@ -899,8 +899,7 @@ async function newProject(skipConfirmation = false) {
             console.warn('[ProjectManager] Failed to clear backend state:', err);
         });
 
-    // Reset form to defaults
-    resetFormToDefaults();
+    
 
     // Clear project state
     currentProjectName = null;
@@ -908,6 +907,9 @@ async function newProject(skipConfirmation = false) {
     window.currentProjectTles = null;
     window.replayInfo = null;
     window.footprintReplayInfo = null;
+
+    // Reset form to defaults
+    resetFormToDefaults();
 
     // Update UI
     document.getElementById('projectNameInput').value = '';
@@ -998,6 +1000,9 @@ function saveProject(name, overwrite = false) {
 
     let formData;
     try {
+        if (typeof window.validateGeoSatellitesForUi === 'function' && !window.validateGeoSatellitesForUi()) {
+            return;
+        }
         formData = collectFormData();
         console.log('[ProjectManager] Form data collected successfully');
     } catch (err) {
@@ -1226,9 +1231,19 @@ document.querySelectorAll('input, select').forEach(el => {
 });
 
 // Initial load
-refreshProjectList();
+resetFormToDefaults();
+currentProjectName = null;
+savedFormState = null;
+window.currentProjectTles = null;
+window.replayInfo = null;
+window.footprintReplayInfo = null;
+document.getElementById('projectNameInput').value = '';
+hideTleStatusDisplay();
+hideReplayOptions();
+hideFootprintReplayOptions();
 updateProjectDisplay();
-setEpochInputToCurrent();
+
+refreshProjectList();
 
 // =============== URL Query Parameter Auto-Load ===============
 // Supports: /?project=MyProject        (load project into form)
@@ -2220,6 +2235,9 @@ function hideReplayOptions() {
         container.style.display = 'none';
         container.classList.remove('replay-error');
     }
+    document.querySelectorAll('input[name="replay_mode"]').forEach(radio => {
+        radio.checked = false;
+    });
 
     // Unlock tabs when replay options are hidden
     updateReplayModeTabs(null);
@@ -2390,6 +2408,9 @@ function hideFootprintReplayOptions() {
     if (container) {
         container.style.display = 'none';
     }
+    document.querySelectorAll('input[name="footprint_replay_mode"]').forEach(radio => {
+        radio.checked = false;
+    });
 }
 
 /**

@@ -8,6 +8,16 @@
 {% endblock %}
 
 {% block content %}
+{# Prevent browser from restoring stale form values on page refresh #}
+<script>
+  // Run before any HTML is parsed — if the browser is restoring from bfcache
+  // (back/forward cache) we force a full reload from the server.
+  window.addEventListener('pageshow', function(e) {
+    if (e.persisted) {
+      window.location.reload();
+    }
+  });
+</script>
 <!-- Project Widget - Top Right -->
 <div class="top-right-controls">
     <div class="project-widget">
@@ -281,9 +291,14 @@
                     <span id="footprint-replay-info-text"></span>
                 </div>
                 <div class="replay-choices">
+                    
                     <label class="radio-label">
                         <input type="radio" name="footprint_replay_mode" value="replay" checked>
                         <span>Replay footprint recording</span>
+                    </label>
+                    <label class="radio-label">
+                        <input type="radio" name="footprint_replay_mode" value="resimulate">
+                        <span>Re-simulate from saved epoch</span>
                     </label>
                     <label class="radio-label">
                         <input type="radio" name="footprint_replay_mode" value="fresh">
@@ -1065,6 +1080,13 @@
         </div>
     </main>
 </div>
+<script>
+  // Disable browser autocomplete/form-history on all inputs so refresh
+  // never pre-fills fields with the user's last session values.
+  document.querySelectorAll('input, select, textarea').forEach(function(el) {
+    el.setAttribute('autocomplete', 'off');
+  });
+</script>
 {% endblock %}
 
 {% block scripts %}
