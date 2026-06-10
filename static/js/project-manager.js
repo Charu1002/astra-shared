@@ -2391,12 +2391,19 @@ function showFootprintReplayOptions(sessionData) {
     ];
 
     infoText.innerHTML = infoLines.join('<br>');
-    container.style.display = 'block';
+    const constMode = document.querySelector('input[name="const_mode"]:checked')?.value;
+    const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
+    const shouldShow = constMode === 'live' && analysisMode === 'footprint';
+    container.style.display = shouldShow ? 'block' : 'none';
 
     // Default to replay mode
     const replayRadio = document.querySelector('input[name="footprint_replay_mode"][value="replay"]');
-    if (replayRadio) {
+    if (replayRadio && shouldShow) {
         replayRadio.checked = true;
+    } else {
+        document.querySelectorAll('input[name="footprint_replay_mode"]').forEach(radio => {
+            radio.checked = false;
+        });
     }
 }
 

@@ -437,6 +437,19 @@ function updateSettingsVisibility() {
         const hasLoadedReplay = Boolean(window.currentProjectName && window.replayInfo);
         replayOptionsContainer.style.display = isLive && !isFootprint && hasLoadedReplay ? 'block' : 'none';
     }
+    const footprintReplayOptionsContainer = document.getElementById('footprint-replay-options');
+    if (footprintReplayOptionsContainer) {
+        const hasLoadedFootprintReplay = Boolean(window.currentProjectName && window.footprintReplayInfo);
+        footprintReplayOptionsContainer.style.display = isLive && isFootprint && hasLoadedFootprintReplay ? 'block' : 'none';
+        if (!isLive || !isFootprint || !hasLoadedFootprintReplay) {
+            document.querySelectorAll('input[name="footprint_replay_mode"]').forEach(radio => {
+                radio.checked = false;
+            });
+        } else if (!document.querySelector('input[name="footprint_replay_mode"]:checked')) {
+            const replayRadio = document.querySelector('input[name="footprint_replay_mode"][value="replay"]');
+            if (replayRadio) replayRadio.checked = true;
+        }
+    }
 
     // Multibeam CINR section (only for GEO + Coverage + Manual source)
     const multibeamSection = document.getElementById('multibeam-section');

@@ -605,8 +605,7 @@ body {
     font-weight: 600;
     color: var(--color-text-muted, #8b9ab4);
     margin-bottom: 8px;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
+    letter-spacing: 0.25px;
 }
 .field input, .field select {
     width: 100%;
@@ -1353,7 +1352,7 @@ a:hover {
 .geo-sat-field label {
     font-size: 9px;
     color: var(--color-text-muted, #8b9ab4);
-    text-transform: uppercase;
+    letter-spacing: 0.2px;
 }
 
 .geo-sat-field input {
@@ -1521,8 +1520,7 @@ a:hover {
     color: var(--clutter-header-text, var(--color-text-muted, #8b9ab4));
     font-weight: 600;
     font-size: 10px;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
+    letter-spacing: 0.25px;
     border-bottom: 1px solid var(--clutter-panel-border, var(--color-border-subtle, #101827));
 }
 .clutter-table td {
