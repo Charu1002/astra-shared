@@ -201,7 +201,7 @@ const PointAnalysis = {
      * @returns {string}
      */
     resolveSatKey(sat) {
-        return String(sat?.id || sat?.name || '');
+        return String(sat?.name || sat?.id || '');
     },
 
     /**
@@ -222,16 +222,18 @@ const PointAnalysis = {
     },
 
     getReceivedPowerDbm(sat, satPos) {
-        const satKey = this.resolveSatKey(sat);
         if (this.config.constMode === 'live') {
             const liveRx = this.getLiveRxDbm(sat);
             if (liveRx !== null) {
                 return liveRx;
             }
-        } else if (satKey) {
-            const seriesRx = this.lookupRxPowerDbm(satKey);
-            if (seriesRx !== null && seriesRx !== undefined && !isNaN(seriesRx)) {
-                return seriesRx;
+        } else {
+            const keys = [sat?.name, sat?.id].filter(Boolean).map(String);
+            for (let i = 0; i < keys.length; i++) {
+                const seriesRx = this.lookupRxPowerDbm(keys[i]);
+                if (seriesRx !== null && seriesRx !== undefined && !isNaN(seriesRx)) {
+                    return seriesRx;
+                }
             }
         }
 
@@ -269,13 +271,13 @@ const PointAnalysis = {
                 } catch (e) {}
             }
 
-            satProps.push({id: sat.id, prop: prop});
+            satProps.push({id: sat.id, sat: sat, prop: prop});
             if (this.DEBUG_SATELLITES && idx < 3) {
                 console.log(`${sat.id}: ${sampleCount} samples added`);
             }
 
             const color = CesiumHelpers.getSatelliteColor(idx, satellites.length);
-            const satName = sat.id || sat.name || `SAT-${idx+1}`;
+            const satName = sat.name || sat.id || `SAT-${idx+1}`;
             this.viewer.entities.add({
                 position: prop,
                 point: { pixelSize: 8, color: color.withAlpha(0.9) },
@@ -291,9 +293,15 @@ const PointAnalysis = {
                 },
             });
 
-            // Link line with RSSI label (using CallbackProperty for animation)
-            this.addAnimatedLinkLine(prop, idx, sat);
+            // Replay should match live point analysis: one best satellite link.
+            if (this.config.constMode !== 'replay') {
+                this.addAnimatedLinkLine(prop, idx, sat);
+            }
         });
+
+        if (this.config.constMode === 'replay') {
+            this.addReplayBestLinkLine(satProps);
+        }
 
         // Debug: check elevations after 1 second
         if (this.DEBUG_SATELLITES) {
@@ -312,6 +320,67 @@ const PointAnalysis = {
                 console.log(`Visible: ${visibleCount}/${satProps.length}`);
             }, 1000);
         }
+    },
+
+    /**
+     * Add one animated replay link to the best visible satellite.
+     * Live point analysis shows a single green link, so replay follows the same behavior.
+     * @param {Array<{sat:Object, prop:Cesium.SampledPositionProperty}>} satProps
+     */
+    addReplayBestLinkLine(satProps) {
+        const self = this;
+
+        function getBestVisibleSatellite() {
+            let best = null;
+            let bestRx = -Infinity;
+
+            satProps.forEach(entry => {
+                const satPos = entry.prop.getValue(self.viewer.clock.currentTime);
+                if (!satPos) return;
+                const elev = self.calcElevDeg(satPos);
+                if (elev === null || elev < self.config.minElDeg) return;
+
+                const rx = self.getReceivedPowerDbm(entry.sat, satPos);
+                if (rx !== null && rx !== undefined && !isNaN(rx) && rx > bestRx) {
+                    bestRx = rx;
+                    best = { satPos, rx };
+                }
+            });
+
+            return best;
+        }
+
+        const linkPos = new Cesium.CallbackProperty(() => {
+            const best = getBestVisibleSatellite();
+            return best ? [self.groundCart, best.satPos] : [];
+        }, false);
+
+        const linkMid = new Cesium.CallbackProperty(() => {
+            const best = getBestVisibleSatellite();
+            return best ? Cesium.Cartesian3.midpoint(self.groundCart, best.satPos, new Cesium.Cartesian3()) : undefined;
+        }, false);
+
+        const linkText = new Cesium.CallbackProperty(() => {
+            const best = getBestVisibleSatellite();
+            return best ? `Rx Power: ${best.rx.toFixed(1)} dBm` : '';
+        }, false);
+
+        this.viewer.entities.add({
+            position: linkMid,
+            polyline: {
+                positions: linkPos,
+                width: 2,
+                material: Cesium.Color.LIME.withAlpha(0.7),
+            },
+            label: {
+                text: linkText,
+                font: '11px sans-serif',
+                fillColor: Cesium.Color.LIME,
+                showBackground: true,
+                backgroundColor: Cesium.Color.BLACK.withAlpha(0.6),
+                pixelOffset: new Cesium.Cartesian2(0, -10),
+            },
+        });
     },
 
     /**
@@ -558,7 +627,10 @@ const PointAnalysis = {
 
                 // Update satellite positions
                 data.satellites.forEach(newSat => {
-                    const entry = this.satEntities.find(e => e.sat.name === newSat.name);
+                    const entry = this.satEntities.find(e =>
+                        (e.sat.name && newSat.name && e.sat.name === newSat.name) ||
+                        (e.sat.id && newSat.id && String(e.sat.id) === String(newSat.id))
+                    );
                     if (entry) {
                         const newPos = Cesium.Cartesian3.fromDegrees(newSat.lon, newSat.lat, newSat.alt_km * 1000);
                         entry.entity.position = newPos;

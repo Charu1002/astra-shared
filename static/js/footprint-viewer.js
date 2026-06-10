@@ -21,6 +21,50 @@ const RX_THRESHOLD = parseFloat(configEl.dataset.rxThreshold || '-110');
 const EPOCH_ISO = configEl.dataset.epochIso || null;
 const IS_MULTIBEAM = configEl.dataset.multibeam === 'true';
 
+function positionFootprintPanels() {
+    const info = document.getElementById('info');
+    const loading = document.getElementById('loading');
+    const legend = document.getElementById('legend');
+    const toggle = document.getElementById('cinr-toggle');
+
+    if (!info) return;
+
+    const infoRect = info.getBoundingClientRect();
+
+    // Loading panel
+    if (loading) {
+        loading.style.left = `${infoRect.left}px`;
+        loading.style.top = `${infoRect.bottom + 10}px`;
+        loading.style.width = `${infoRect.width}px`;
+    }
+
+    // Legend panel
+    if (legend) {
+        let legendTop = infoRect.bottom + 10;
+
+        if (loading && loading.style.display !== 'none') {
+            const loadingRect = loading.getBoundingClientRect();
+            legendTop = loadingRect.bottom + 10;
+        }
+
+        legend.style.left = `${infoRect.left}px`;
+        legend.style.top = `${legendTop}px`;
+    }
+    
+    if (legend && toggle) {
+        const legendRect = legend.getBoundingClientRect();
+
+        toggle.style.left = `${legendRect.left}px`;
+        toggle.style.top = `${legendRect.bottom + 10}px`;
+        toggle.style.right = 'auto';
+    }
+
+}
+
+
+positionFootprintPanels();
+window.addEventListener('resize', positionFootprintPanels);
+
 // === Animation Debug Instrumentation ===
 // Activated via ?debug=animation URL parameter. Zero overhead when disabled.
 const ANIM_DEBUG = new URLSearchParams(window.location.search).get('debug') === 'animation';
@@ -443,7 +487,9 @@ function showMultibeamLegend(beams, cinrFloorDb = -5) {
     const legend = document.getElementById('legend');
     if (!legend || !beams) return;
 
-    let html = '<div class="legend-title">Beam Tessellation</div>';
+    const satelliteName = multibeamConfig?.satellite_name || multibeamConfig?.satellite_id || 'GEO-1';
+    let html = `<div class="legend-title">Beam Tessellation</div>
+        <div class="legend-item"><span>Satellite: ${satelliteName}</span></div>`;
     beams.forEach((beam, idx) => {
         const fg = beam.freq_group || 1;
         const color = FREQ_GROUP_COLORS[(fg - 1) % FREQ_GROUP_COLORS.length];
@@ -828,6 +874,7 @@ if (IS_MULTIBEAM) {
     if (multibeamConfig && multibeamConfig.beams) {
         addBeamTargetMarkers(multibeamConfig.beams);
         showMultibeamLegend(multibeamConfig.beams, cinrFloorDb);
+        positionFootprintPanels();
     }
 
     // CINR / Rx Power toggle (styled via footprint.css #cinr-toggle)
@@ -839,10 +886,13 @@ if (IS_MULTIBEAM) {
             <label><input type="radio" name="display_mode" value="rx"> <span>Rx Power (dBm)</span></label>
         `;
         document.body.appendChild(toggleDiv);
+        positionFootprintPanels(); 
 
         toggleDiv.querySelectorAll('input[name="display_mode"]').forEach(radio => {
             radio.addEventListener('change', function() {
                 switchDisplayMode(this.value, multibeamConfig.beams, cinrFloorDb);
+
+                positionFootprintPanels();
             });
         });
     }
@@ -876,6 +926,7 @@ if (IS_MULTIBEAM) {
 
 console.log(`[Footprint Viewer] Initialized: mode=${CONST_MODE}, timesteps=${NUM_TIMESTEPS}, threshold=${RX_THRESHOLD} dBm, multibeam=${IS_MULTIBEAM}`);
 
+positionFootprintPanels();
 // Initialize debug overlay (only when ?debug=animation is set)
 if (ANIM_DEBUG) {
     const debugOverlay = createDebugOverlay();

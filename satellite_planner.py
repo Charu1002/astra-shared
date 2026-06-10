@@ -882,6 +882,13 @@ def build_geo_coverage_constellation(
     """
     global CONSTELLATION_EPOCH, CONSTELLATION_SATS, CONSTELLATION_PARAMS
 
+    validation_errors = validate_geo_satellite_definitions(satellites)
+    if validation_errors:
+        PROGRESS.error = validation_errors[0]
+        for msg in validation_errors:
+            PROGRESS.add_message(msg)
+        return []
+
     if not satellites:
         PROGRESS.add_message("No GEO satellites defined")
         return []
@@ -923,6 +930,29 @@ def build_geo_coverage_constellation(
     n = len(satellites)
     PROGRESS.add_message(f"GEO constellation: {n} satellite(s), positions via CONST engine (static fallback ready)")
     return static_sats
+
+
+def validate_geo_satellite_definitions(satellites: list[dict] | None) -> list[str]:
+    """Validate manually defined GEO/IGSO longitude slots."""
+    errors: list[str] = []
+    for i, sat_def in enumerate(satellites or []):
+        label = str(sat_def.get("name") or f"GEO-{i + 1}").strip() or f"GEO-{i + 1}"
+        try:
+            sat_lon = float(sat_def.get("lon"))
+        except (TypeError, ValueError):
+            errors.append(f"{label}: longitude must be a number between -180 and +180 degrees.")
+            sat_lon = None
+        if sat_lon is not None and not -180.0 <= sat_lon <= 180.0:
+            errors.append(f"{label}: longitude must be between -180 and +180 degrees.")
+
+        try:
+            sat_inc = float(sat_def.get("inc", 0.0))
+        except (TypeError, ValueError):
+            errors.append(f"{label}: inclination must be a number between 0 and 90 degrees.")
+            sat_inc = None
+        if sat_inc is not None and not 0.0 <= sat_inc <= 90.0:
+            errors.append(f"{label}: inclination must be between 0 and 90 degrees.")
+    return errors
 
 
 def propagate_satellite_positions(sim_time: _dt.datetime, satellites: list[dict] | None = None) -> list[dict]:  # noqa: C901
@@ -1909,6 +1939,8 @@ def _render_antenna_pattern(params: dict) -> str:
 @login_required
 def index():
     """Main form page."""
+    global ACTIVE_PROJECT_NAME
+    ACTIVE_PROJECT_NAME = None
     return render_template(
         "form.html",
         live_source_selection_v2_enabled=get_live_source_selection_enabled(),
@@ -1951,7 +1983,97 @@ def proxy_live_categories():
 @login_required
 def view():
     """Point analysis viewer (Cesium + RSSI plot)."""
+    global LIVE_SESSION_TIMESTEPS, CACHED_POLLING_INTERVAL, CACHED_RF_PARAMS
+
     params = request.args.to_dict()
+
+    if params.get("replay_mode") == "1":
+        if not PRECOMPUTED_TIMESTEPS:
+            return "No replay data loaded. Please load a project with recorded session first.", 400
+
+        epoch_iso = params.get("epoch_iso") or (CONSTELLATION_EPOCH.isoformat() if CONSTELLATION_EPOCH else None)
+        step_s = float(params.get("step_s", 5))
+        first_ts = PRECOMPUTED_TIMESTEPS[0]
+        replay_points = first_ts.get("points") or first_ts.get("satellites") or []
+        point_lat = _get_float(params, "lat", 0.0)
+        point_lon = _get_float(params, "lon", 0.0)
+        min_el_deg = _get_float(params, "min_el_deg", 10.0, min_val=0.0, max_val=90.0)
+        eirp_dbw = float(CACHED_RF_PARAMS.get("eirp_dbw") or params.get("eirp", 50.0))
+        rx_gain_dbi = float(CACHED_RF_PARAMS.get("rx_gain_dbi") or params.get("rx_gain", 0.0))
+        freq_hz = float(CACHED_RF_PARAMS.get("frequency_hz") or CACHED_RF_PARAMS.get("freq_hz") or 12e9)
+        freq_ghz = freq_hz / 1e9
+        system_noise_temp_k = float(CACHED_RF_PARAMS.get("system_noise_temp_k") or 290.0)
+        g_over_t_db_per_k = rx_gain_dbi - 10.0 * math.log10(system_noise_temp_k)
+
+        by_sat: dict[str, dict] = {}
+        for idx, ts in enumerate(PRECOMPUTED_TIMESTEPS):
+            iso = ts.get("time_iso") or ts.get("timestamp") or epoch_iso
+            for sat in ts.get("points") or ts.get("satellites") or []:
+                sat_name = str(
+                    sat.get("name") or sat.get("satname") or sat.get("id") or sat.get("norad_id") or f"SAT-{idx + 1}"
+                )
+                sat_id = str(sat.get("id") or sat.get("norad_id") or sat_name)
+                entry = by_sat.setdefault(
+                    sat_id,
+                    {
+                        "id": sat_id,
+                        "name": sat_name,
+                        "positions": [],
+                    },
+                )
+                x_km, y_km, z_km = latlon_to_ecef(
+                    float(sat.get("lat", 0.0)),
+                    float(sat.get("lon", 0.0)),
+                    float(sat.get("alt_km", 0.0)),
+                )
+                entry["positions"].extend([iso, x_km * 1000.0, y_km * 1000.0, z_km * 1000.0, 0.0, 0.0, 0.0])
+
+        js_config = {
+            "satellites": list(by_sat.values()),
+            "planeMeta": [],
+            "ringSeries": [],
+            "groundLat": point_lat,
+            "groundLon": point_lon,
+            "minElDeg": min_el_deg,
+            "eirpDbw": eirp_dbw,
+            "rxGainDbi": rx_gain_dbi,
+            "txBwDeg": float(CACHED_RF_PARAMS.get("beamwidth_deg") or 3.0),
+            "freqHz": freq_hz,
+            "txDbw": 0,
+            "txGainDbi": eirp_dbw,
+            "additionalLossesDb": float(CACHED_RF_PARAMS.get("additional_losses_db") or 0.0),
+            "polarizationLossDb": float(CACHED_RF_PARAMS.get("polarization_loss_db") or 0.0),
+            "antennaModel": CACHED_RF_PARAMS.get("antenna_model", "gaussian"),
+            "apertureRadiusM": 1.0,
+            "maxGainDbi": 30.0,
+            "lnDb": -20.0,
+            "ellipticityRatio": 1.0,
+            "altKm": replay_points[0].get("alt_km", 0.0) if replay_points else 0.0,
+            "durationH": max(len(PRECOMPUTED_TIMESTEPS) * step_s / 3600.0, step_s / 3600.0),
+            "stepS": step_s,
+            "startIso": epoch_iso or first_ts.get("time_iso"),
+            "constMode": "replay",
+            "cesiumToken": CESIUM_TOKEN or "",
+            "rxPowerSeries": {},
+            "satelliteRx": {},
+            "maxDurationS": len(PRECOMPUTED_TIMESTEPS) * step_s,
+        }
+        return render_template(
+            "point_analysis.html",
+            cesium_base_url="/cesium/",
+            cesium_token=CESIUM_TOKEN,
+            config=js_config,
+            const_mode="replay",
+            const_info_html=f'<span class="stat">Replay</span><span class="stat">{len(by_sat)} satellites</span>',
+            point_lat=point_lat,
+            point_lon=point_lon,
+            min_el_deg=min_el_deg,
+            eirp_dbw=eirp_dbw,
+            rx_gain_dbi=rx_gain_dbi,
+            freq_ghz=freq_ghz,
+            g_over_t_db_per_k=g_over_t_db_per_k,
+            duration_h=max(len(PRECOMPUTED_TIMESTEPS) * step_s / 3600.0, step_s / 3600.0),
+        )
 
     # Check for SGP4
     if not HAS_SGP4:
@@ -2149,7 +2271,6 @@ def view():
             # Initialize live session tracking for CSV logging
             global POINT_ANALYSIS_SESSION_ACTIVE, POINT_ANALYSIS_SESSION_START
             global POINT_ANALYSIS_SESSION_DURATION, POINT_ANALYSIS_GROUND, POINT_ANALYSIS_RF_PARAMS
-
             # Compute clutter for ground station (once - ground doesn't move)
             live_clutter_db = 0.0
             if point_clutter_enable:
@@ -2166,6 +2287,8 @@ def view():
             POINT_ANALYSIS_SESSION_ACTIVE = True
             POINT_ANALYSIS_SESSION_START = _dt.datetime.now(_dt.timezone.utc)
             POINT_ANALYSIS_GROUND = (point_lat, point_lon)
+            LIVE_SESSION_TIMESTEPS = []
+            CACHED_POLLING_INTERVAL = step_s
             POINT_ANALYSIS_RF_PARAMS = {
                 "min_el_deg": min_el_deg,
                 "freq_hz": freq_hz,
@@ -2188,6 +2311,8 @@ def view():
                 "spacing_wl": rf["spacing_wl"],
                 "element_exponent": rf["element_exponent"],
             }
+            CACHED_RF_PARAMS = dict(POINT_ANALYSIS_RF_PARAMS)
+            CACHED_RF_PARAMS["frequency_hz"] = freq_hz
 
             # Write initial CSV with header (new file)
             out_dir = resolve_output_dir()
@@ -2200,6 +2325,13 @@ def view():
                 out_path=out_path,
                 rf_params=POINT_ANALYSIS_RF_PARAMS,
                 append=False,  # Start fresh file
+            )
+            LIVE_SESSION_TIMESTEPS.append(
+                {
+                    "time_iso": start_iso,
+                    "points": initial_positions,
+                    "satellites": initial_positions,
+                }
             )
 
             if prepare_mode:
@@ -2330,6 +2462,14 @@ def view():
 
         # Build constellation for manual/preset sources
         if geo_satellites:
+            geo_errors = validate_geo_satellite_definitions(geo_satellites)
+            if geo_errors:
+                PROGRESS.error = geo_errors[0]
+                PROGRESS.complete = True
+                if prepare_mode:
+                    return jsonify({"ready": False, "error": geo_errors[0], "validation_errors": geo_errors})
+                return f"<html><body><h3 style='color:red;'>{geo_errors[0]}</h3></body></html>", 400
+
             epoch_raw = _get_str(params, "epoch", "")
             try:
                 start_dt = (
@@ -2929,7 +3069,10 @@ def globe():
                     return jsonify({"ready": False, "error": PROGRESS.error})
 
                 # Populates CONSTELLATION_PARAMS (mode="geo") and CONSTELLATION_EPOCH
-                build_geo_coverage_constellation(geo_satellites, start_dt)
+                geo_static_sats = build_geo_coverage_constellation(geo_satellites, start_dt)
+                if not geo_static_sats and PROGRESS.error:
+                    PROGRESS.complete = True
+                    return jsonify({"ready": False, "error": PROGRESS.error})
 
             num_planes = 1
             sats_per_plane = len(geo_satellites) if geo_satellites else 0
@@ -3190,6 +3333,8 @@ def globe():
                 "altKm": alt_km,
                 "multibeam": True,
                 "multibeam_config": {
+                    "satellite_name": sat.get("name") or sat.get("id") or "GEO-1",
+                    "satellite_id": sat.get("id") or sat.get("name") or "GEO-1",
                     "beams": multibeam_beams,
                     "freq_reuse_factor": freq_reuse_factor,
                     "bandwidth_mhz": multibeam_bandwidth_mhz,
@@ -3823,7 +3968,7 @@ def view_poll():
     calculated using CONSTELLATION_EPOCH + elapsed_time instead of datetime.now().
     This ensures identical positions when replaying a saved project.
     """
-    global POINT_ANALYSIS_SESSION_ACTIVE
+    global POINT_ANALYSIS_SESSION_ACTIVE, LIVE_SESSION_TIMESTEPS
 
     if not CONSTELLATION_SATS:
         return jsonify({"satellites": [], "time_iso": "", "session_active": False})
@@ -3856,15 +4001,23 @@ def view_poll():
     # Log to CSV if session is active
     if POINT_ANALYSIS_SESSION_ACTIVE and POINT_ANALYSIS_GROUND and POINT_ANALYSIS_RF_PARAMS:
         try:
+            time_iso = now.isoformat().replace("+00:00", "Z")
             out_dir = resolve_output_dir()
             out_path = (out_dir / "point_analysis.csv") if out_dir is not None else (BASE_DIR / "point_analysis.csv")
             point_result = write_point_analysis_live_csv(
                 satellites=positions,
                 ground_lat=POINT_ANALYSIS_GROUND[0],
                 ground_lon=POINT_ANALYSIS_GROUND[1],
-                time_iso=now.isoformat().replace("+00:00", "Z"),
+                time_iso=time_iso,
                 out_path=out_path,
                 rf_params=POINT_ANALYSIS_RF_PARAMS,
+            )
+            LIVE_SESSION_TIMESTEPS.append(
+                {
+                    "time_iso": time_iso,
+                    "points": positions,
+                    "satellites": positions,
+                }
             )
             if point_result:
                 cn_metrics = summarize_point_cn_metrics(point_result.get("columns"), point_result.get("rows"))
@@ -3892,7 +4045,7 @@ def view_poll():
 @APP.route("/stop_point_analysis", methods=["POST"])
 def stop_point_analysis():
     """Stop live point analysis recording session."""
-    global POINT_ANALYSIS_SESSION_ACTIVE
+    global POINT_ANALYSIS_SESSION_ACTIVE, PRECOMPUTED_TIMESTEPS, LIVE_SESSION_TIMESTEPS
 
     elapsed_seconds = 0.0
     if POINT_ANALYSIS_SESSION_START:
@@ -3900,6 +4053,12 @@ def stop_point_analysis():
 
     was_active = POINT_ANALYSIS_SESSION_ACTIVE
     POINT_ANALYSIS_SESSION_ACTIVE = False
+
+    num_timesteps = len(LIVE_SESSION_TIMESTEPS)
+    if num_timesteps > 0:
+        PRECOMPUTED_TIMESTEPS = LIVE_SESSION_TIMESTEPS.copy()
+        LIVE_SESSION_TIMESTEPS = []
+        print(f"[StopPointAnalysis] Transferred {num_timesteps} timesteps to PRECOMPUTED_TIMESTEPS")
 
     if was_active:
         print(f"[StopPointAnalysis] Session stopped manually after {elapsed_seconds:.1f}s")
@@ -3909,6 +4068,8 @@ def stop_point_analysis():
             "stopped": True,
             "was_active": was_active,
             "elapsed_seconds": elapsed_seconds,
+            "num_timesteps": num_timesteps,
+            "replay_available": num_timesteps > 0,
         }
     )
 
@@ -4387,6 +4548,7 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
 
         # Save replay only for live constellation mode.
         constellation_mode = data.get("constellation", {}).get("mode", "synthetic")
+        analysis_mode = data.get("analysis", {}).get("mode", "point")
         replay_path = project_dir / "replay.json"
 
         # Check for recorded session to save as replay.json in project folder
@@ -4398,6 +4560,7 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
             update_progress(f"Writing replay data ({num_timesteps} timesteps)...")
             replay_data = {
                 "version": "1.0",
+                "analysis_type": "coverage" if analysis_mode == "coverage" else "live_point",
                 "timesteps": timesteps_src,
                 "epoch_iso": CONSTELLATION_EPOCH.isoformat() if CONSTELLATION_EPOCH else None,
                 "step_s": CACHED_POLLING_INTERVAL,
@@ -4406,13 +4569,24 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                 # Store country/state for boundary loading during replay
                 "country": COVERAGE_AOI.get("country") if COVERAGE_AOI else None,
                 "state": COVERAGE_AOI.get("state") if COVERAGE_AOI else None,
+                "analysis_context": {
+                    "point": data.get("analysis", {}).get("point", {}),
+                    "coverage": data.get("analysis", {}).get("coverage", {}),
+                },
                 # Store RF settings used during recording for reference
                 "rf_settings": {
                     "clutter_enabled": CACHED_RF_PARAMS.get("clutter_enable", False),
+                    "clutter_enable": CACHED_RF_PARAMS.get("clutter_enable", False),
                     "atmospheric_mode": CACHED_RF_PARAMS.get("atmospheric_mode", "disable"),
                     "antenna_model": CACHED_RF_PARAMS.get("antenna_model", "gaussian"),
                     "frequency_hz": CACHED_RF_PARAMS.get("frequency_hz") or CACHED_RF_PARAMS.get("freq_hz"),
                     "eirp_dbw": CACHED_RF_PARAMS.get("eirp_dbw"),
+                    "rx_gain_dbi": CACHED_RF_PARAMS.get("rx_gain_dbi"),
+                    "beamwidth_deg": CACHED_RF_PARAMS.get("beamwidth_deg"),
+                    "additional_losses_db": CACHED_RF_PARAMS.get("additional_losses_db"),
+                    "polarization_loss_db": CACHED_RF_PARAMS.get("polarization_loss_db"),
+                    "system_noise_temp_k": CACHED_RF_PARAMS.get("system_noise_temp_k"),
+                    "bandwidth_hz": CACHED_RF_PARAMS.get("bandwidth_hz"),
                 },
             }
             try:
@@ -4432,7 +4606,6 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
             data["has_replay"] = False
 
         # Save footprint replay only for footprint analysis mode.
-        analysis_mode = data.get("analysis", {}).get("mode", "point")
         footprint_replay_path = project_dir / "footprint_replay.json"
 
         # Snapshot with list() for thread safety; fall back to PRECOMPUTED_*
@@ -4442,6 +4615,7 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
             update_progress(f"Writing footprint replay data ({num_fp_timesteps} timesteps)...")
             footprint_replay_data = {
                 "version": "1.0",
+                "analysis_type": "footprint",
                 "timesteps": footprints_src,
                 "epoch_iso": CONSTELLATION_EPOCH.isoformat() if CONSTELLATION_EPOCH else None,
                 "step_s": CACHED_FOOTPRINT_POLLING_INTERVAL,
@@ -4653,6 +4827,13 @@ def save_project():
     if not safe_name:
         return jsonify({"error": "Invalid project name"}), 400
 
+    constellation = data.get("constellation", {})
+    geo_config = constellation.get("geo", {})
+    if constellation.get("mode") == "geo" and geo_config.get("source", "manual") == "manual":
+        geo_errors = validate_geo_satellite_definitions(geo_config.get("satellites", []))
+        if geo_errors:
+            return jsonify({"error": geo_errors[0], "validation_errors": geo_errors}), 400
+
     # Get project directory path (scoped to current user when available)
     if current_user_id:
         project_dir = get_project_dir(project_name, user_id=current_user_id)
@@ -4860,6 +5041,8 @@ def load_project(name):
                     "epoch_iso": replay_meta.get("epoch_iso"),
                     "step_s": replay_meta.get("step_s"),
                     "saved_at": replay_meta.get("saved_at"),
+                    "analysis_type": replay_meta.get("analysis_type", "coverage"),
+                    "analysis_context": replay_meta.get("analysis_context", {}),
                     "rf_settings": replay_meta.get("rf_settings", {}),
                 }
                 print(f"[Load] Found replay file with {replay_meta.get('num_timesteps')} timesteps")
@@ -4889,6 +5072,7 @@ def load_project(name):
                     "num_timesteps": fp_replay_meta.get("num_timesteps"),
                     "epoch_iso": fp_replay_meta.get("epoch_iso"),
                     "step_s": fp_replay_meta.get("step_s"),
+                    "analysis_type": fp_replay_meta.get("analysis_type", "footprint"),
                     "rx_power_threshold_dbm": fp_replay_meta.get("rx_power_threshold_dbm"),
                     "saved_at": fp_replay_meta.get("saved_at"),
                     "rf_settings": fp_replay_meta.get("rf_settings", {}),
@@ -5022,7 +5206,7 @@ def serve_user_manual():
 @APP.route("/load_replay/<name>", methods=["POST"])
 def load_replay(name):
     """Load replay timesteps from folder/replay.json into PRECOMPUTED_TIMESTEPS."""
-    global PRECOMPUTED_TIMESTEPS, CONSTELLATION_EPOCH, REPLAY_BOUNDARY
+    global PRECOMPUTED_TIMESTEPS, CONSTELLATION_EPOCH, REPLAY_BOUNDARY, CACHED_RF_PARAMS, CACHED_POLLING_INTERVAL
 
     safe_name = sanitize_project_name(name)
     if not safe_name:
@@ -5046,6 +5230,34 @@ def load_replay(name):
             data = json.load(f)
 
         PRECOMPUTED_TIMESTEPS = data.get("timesteps", [])
+        config_path = project_dir / "config.json"
+        if config_path.exists():
+            try:
+                with open(config_path, encoding="utf-8") as f:
+                    project_config = json.load(f)
+                saved_tles = (
+                    project_config.get("constellation", {}).get("live", {}).get("saved_tles", {}).get("satellites", [])
+                )
+                name_by_key = {}
+                for tle in saved_tles:
+                    satname = str(tle.get("satname") or "").strip()
+                    if not satname:
+                        continue
+                    for key in (tle.get("norad_id"), tle.get("satid"), tle.get("id"), satname):
+                        if key is not None and str(key).strip():
+                            name_by_key[str(key).strip()] = satname
+                if name_by_key:
+                    for ts in PRECOMPUTED_TIMESTEPS:
+                        for sat in (ts.get("points") or []) + (ts.get("satellites") or []):
+                            sat_id = str(sat.get("id") or sat.get("norad_id") or "").strip()
+                            current_name = str(sat.get("name") or sat.get("satname") or "").strip()
+                            if sat_id in name_by_key and (not current_name or current_name == sat_id):
+                                sat["name"] = name_by_key[sat_id]
+            except (OSError, json.JSONDecodeError) as e:
+                print(f"[LoadReplay] Warning: Could not enrich satellite names from config.json: {e}")
+        CACHED_RF_PARAMS = data.get("rf_settings", {}) or {}
+        if data.get("step_s") is not None:
+            CACHED_POLLING_INTERVAL = data.get("step_s")
 
         epoch_str = data.get("epoch_iso")
         if epoch_str:
@@ -5073,6 +5285,8 @@ def load_replay(name):
             {
                 "success": True,
                 "loaded": len(PRECOMPUTED_TIMESTEPS),
+                "analysis_type": data.get("analysis_type", "coverage"),
+                "analysis_context": data.get("analysis_context", {}),
                 "epoch_iso": epoch_str,
                 "step_s": data.get("step_s"),
                 "country": country,
@@ -5131,6 +5345,7 @@ def load_footprint_replay(name: str):
         {
             "success": True,
             "num_timesteps": len(PRECOMPUTED_FOOTPRINTS),
+            "analysis_type": data.get("analysis_type", "footprint"),
             "step_s": data.get("step_s", 5),
         }
     )
@@ -5497,6 +5712,14 @@ def footprint():
             else:
                 geo_sats = []
 
+            geo_errors = validate_geo_satellite_definitions(geo_sats)
+            if geo_errors:
+                PROGRESS.error = geo_errors[0]
+                PROGRESS.complete = True
+                if prepare_mode:
+                    return jsonify({"ready": False, "error": geo_errors[0], "validation_errors": geo_errors})
+                return redirect("/footprint?ready=1")
+
             satellites = []
             for i, gs in enumerate(geo_sats):
                 sat_lon = float(gs.get("lon", 0))
@@ -5677,6 +5900,8 @@ def footprint():
                     "cinr_grid": cinr_grid,
                     "cinr_bounds": cinr_bounds,
                     "multibeam_config": {
+                        "satellite_name": sat.get("name") or sat.get("id") or "GEO-1",
+                        "satellite_id": sat.get("id") or sat.get("name") or "GEO-1",
                         "beams": multibeam_beams,
                         "freq_reuse_factor": freq_reuse_factor,
                         "bandwidth_mhz": multibeam_bandwidth_mhz,

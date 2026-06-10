@@ -455,10 +455,12 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         if (isMultibeam) {
             // Multibeam CINR click info
             const title = 'Multibeam CINR Analysis';
+            const satelliteName = multibeamConfig?.satellite_name || multibeamConfig?.satellite_id || 'GEO-1';
             lines.push(`<div class="metrics">${title}</div>`);
             lines.push(`<div class="coords">Lat: ${nearest.lat.toFixed(4)}, Lon: ${nearest.lon.toFixed(4)}</div>`);
+            lines.push(`<div class="coords">Satellite: ${satelliteName}</div>`);
             if (nearest.serving_beam) {
-                lines.push(`<div class="coords">Serving Beam: ${nearest.serving_beam} (G${nearest.serving_freq_group || '?'})</div>`);
+                lines.push(`<div class="coords">Beam: ${nearest.serving_beam} (G${nearest.serving_freq_group || '?'})</div>`);
             }
             const cinrVal = nearest.cinr_db;
             const hasCinr = cinrVal !== null && cinrVal !== undefined && !isNaN(cinrVal) && cinrVal > -900;

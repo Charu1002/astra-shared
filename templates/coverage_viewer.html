@@ -19,7 +19,9 @@
     <div class="coords">Center: {{ "%.4f"|format(center_lat) }}, {{ "%.4f"|format(center_lon) }} | Side: {{ "%.0f"|format(side_length_km) }} km</div>
     {% endif %}
     <div class="coords">
-        {% if const_mode != 'live' %}
+        {% if const_mode == 'replay' %}
+        Playback from recorded session
+        {% elif const_mode != 'live' %}
         Sats: {{ num_planes }}p x {{ sats_per_plane }}s | Alt: {{ "%.0f"|format(alt_km) }} km
         {% else %}
         Live tracking | Refresh: {{ refresh_sec }}s

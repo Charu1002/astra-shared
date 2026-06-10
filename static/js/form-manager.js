@@ -432,6 +432,11 @@ function updateSettingsVisibility() {
     if (footprintLiveSettings) {
         footprintLiveSettings.style.display = isLive && isFootprint ? '' : 'none';
     }
+    const replayOptionsContainer = document.getElementById('replay-options');
+    if (replayOptionsContainer) {
+        const hasLoadedReplay = Boolean(window.currentProjectName && window.replayInfo);
+        replayOptionsContainer.style.display = isLive && !isFootprint && hasLoadedReplay ? 'block' : 'none';
+    }
 
     // Multibeam CINR section (only for GEO + Coverage + Manual source)
     const multibeamSection = document.getElementById('multibeam-section');
@@ -774,7 +779,7 @@ async function storeLastRunConfigSnapshot() {
     try {
         const response = await fetch('/store_last_run_config', {
             method: 'POST',
-            headers: {'Content-Type': 'application/json'},
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(config)
         });
 
@@ -809,6 +814,10 @@ if (runBtn) {
         const analysisMode = analysisModeEl.value;
         console.log('[Form Manager] Mode:', constMode, '+', analysisMode);
 
+        if (constMode === 'geo' && !validateGeoSatellitesForUi()) {
+            return;
+        }
+
         if (!validateRfLossInputs()) {
             return;
         }
@@ -817,266 +826,284 @@ if (runBtn) {
             return;
         }
 
-    // Check for replay mode (only applicable for live coverage projects with recorded sessions)
-    const replayModeEl = document.querySelector('input[name="replay_mode"]:checked');
-    const replayMode = replayModeEl ? replayModeEl.value : null;
-    const replayOptionsVisible = document.getElementById('replay-options')?.style.display !== 'none';
+        // Check for replay mode (only applicable for live coverage projects with recorded sessions)
+        const replayModeEl = document.querySelector('input[name="replay_mode"]:checked');
+        const replayMode = replayModeEl ? replayModeEl.value : null;
+        const replayOptionsVisible = Boolean(
+            window.currentProjectName &&
+            window.replayInfo &&
+            document.getElementById('replay-options')?.style.display !== 'none'
+        );
 
-    if (replayOptionsVisible && replayMode === 'replay' && window.replayInfo && window.currentProjectName) {
-        console.log('[Form Manager] Replay mode selected, loading recorded session...');
+        if (replayOptionsVisible && replayMode === 'replay' && window.replayInfo && window.currentProjectName) {
+            console.log('[Form Manager] Replay mode selected, loading recorded session...');
 
-        // Load replay data from .replay.json file
-        fetch(`/load_replay/${encodeURIComponent(window.currentProjectName)}`, {
-            method: 'POST'
-        })
-        .then(r => r.json())
-        .then(data => {
-            if (!data.success) {
-                alert('Failed to load replay data: ' + (data.error || 'Unknown error'));
-                return;
-            }
-            console.log(`[Form Manager] Loaded ${data.loaded} replay timesteps, opening viewer...`);
+            // Load replay data from .replay.json file
+            fetch(`/load_replay/${encodeURIComponent(window.currentProjectName)}`, {
+                method: 'POST'
+            })
+                .then(r => r.json())
+                .then(data => {
+                    if (!data.success) {
+                        alert('Failed to load replay data: ' + (data.error || 'Unknown error'));
+                        return;
+                    }
+                    console.log(`[Form Manager] Loaded ${data.loaded} replay timesteps, opening viewer...`);
 
-            // Open viewer with replay flag - uses /timestep/<idx> like synthetic mode
-            const params = new URLSearchParams();
-            params.set('replay_mode', '1');
-            params.set('num_timesteps', window.replayInfo.num_timesteps);
-            params.set('epoch_iso', window.replayInfo.epoch_iso);
-            params.set('step_s', window.replayInfo.step_s);
-            // Include coverage bounds if available
-            if (window.replayInfo.bounds) {
-                params.set('replay_bounds', JSON.stringify(window.replayInfo.bounds));
-            }
-            window.open('/globe?' + params.toString(), '_blank');
-        })
-        .catch(err => {
-            console.error('[Form Manager] Failed to load replay data:', err);
-            alert('Failed to load replay data: ' + err.message);
-        });
-        return; // Don't continue with normal submission
-    }
-
-    // Check for footprint replay mode
-    const fpReplayModeEl = document.querySelector('input[name="footprint_replay_mode"]:checked');
-    const fpReplayMode = fpReplayModeEl ? fpReplayModeEl.value : null;
-    const fpReplayOptionsVisible = document.getElementById('footprint-replay-options')?.style.display !== 'none';
-
-    if (fpReplayOptionsVisible && fpReplayMode === 'replay' && window.footprintReplayInfo && window.currentProjectName) {
-        console.log('[Form Manager] Footprint replay mode selected, loading recorded session...');
-
-        fetch(`/load_footprint_replay/${encodeURIComponent(window.currentProjectName)}`, {
-            method: 'POST'
-        })
-        .then(r => r.json())
-        .then(data => {
-            if (!data.success) {
-                alert('Failed to load footprint replay: ' + (data.error || 'Unknown error'));
-                return;
-            }
-            console.log(`[Form Manager] Loaded ${data.num_timesteps} footprint replay timesteps, opening viewer...`);
-            window.open('/footprint?replay_mode=1', '_blank');
-        })
-        .catch(err => {
-            console.error('[Form Manager] Failed to load footprint replay:', err);
-            alert('Failed to load footprint replay: ' + err.message);
-        });
-        return; // Don't continue with normal submission
-    }
-
-    storeLastRunConfigSnapshot();
-
-    // Collect all form data
-    const params = new URLSearchParams();
-    params.set('const_mode', constMode);
-    params.set('analysis_mode', analysisMode);
-
-    // Constellation parameters
-    if (constMode === 'synthetic') {
-        params.set('num_planes', document.querySelector('[name="num_planes"]').value);
-        params.set('sats_per_plane', document.querySelector('[name="sats_per_plane"]').value);
-        params.set('altitude_km', document.querySelector('[name="altitude_km"]').value);
-        params.set('inclination_deg', document.querySelector('[name="inclination_deg"]').value);
-        params.set('raan_spacing', document.querySelector('[name="raan_spacing"]').value);
-        params.set('phase_offset', document.querySelector('[name="phase_offset"]').value);
-        params.set('constellation_pattern', document.querySelector('[name="constellation_pattern"]')?.value || 'delta');
-        params.set('duration_h', document.querySelector('[name="duration_h"]').value);
-        params.set('step_s', document.querySelector('[name="step_s"]').value);
-        params.set('epoch', document.querySelector('[name="epoch"]').value);
-    } else if (constMode === 'live') {
-        params.set('live_constellation', document.querySelector('[name="live_constellation"]').value);
-        params.set('tle_source', document.querySelector('[name="tle_source"]').value);
-        params.set('max_sats', document.querySelector('[name="max_sats"]').value);
-        params.set('polling_interval_s', document.querySelector('[name="polling_interval_s"]').value);
-    } else if (constMode === 'fixed') {
-        // Fixed satellite mode: single stationary satellite at specified coordinates
-        params.set('fixed_sat_lat', document.querySelector('[name="fixed_sat_lat"]').value);
-        params.set('fixed_sat_lon', document.querySelector('[name="fixed_sat_lon"]').value);
-        params.set('fixed_sat_alt_km', document.querySelector('[name="fixed_sat_alt_km"]').value);
-    } else if (constMode === 'geo') {
-        // GEO/IGSO mode
-        const geoSource = document.querySelector('input[name="geo_source"]:checked')?.value || 'manual';
-        params.set('geo_source', geoSource);
-
-        if (geoSource === 'manual') {
-            syncGeoSatellitesFromDom();
-            params.set('geo_satellites_json', document.getElementById('geo_satellites_json')?.value || '[]');
-        } else if (geoSource === 'preset') {
-            params.set('geo_preset', document.querySelector('[name="geo_preset"]')?.value || 'india_insat');
-        } else if (geoSource === 'live') {
-            params.set('geo_category', document.querySelector('[name="geo_category"]')?.value || '100');
-            params.set('max_geo_sats', document.querySelector('[name="max_geo_sats"]')?.value || '50');
+                    // Open viewer with replay flag - uses /timestep/<idx> like synthetic mode
+                    const params = new URLSearchParams();
+                    params.set('replay_mode', '1');
+                    params.set('num_timesteps', window.replayInfo.num_timesteps);
+                    params.set('epoch_iso', window.replayInfo.epoch_iso);
+                    params.set('step_s', window.replayInfo.step_s);
+                    // Include coverage bounds if available
+                    if (window.replayInfo.bounds) {
+                        params.set('replay_bounds', JSON.stringify(window.replayInfo.bounds));
+                    }
+                    const analysisType = data.analysis_type || window.replayInfo.analysis_type || 'coverage';
+                    const replayRoute = analysisType === 'live_point' ? '/view'
+                        : analysisType === 'footprint' ? '/footprint'
+                            : '/globe';
+                    if (analysisType === 'live_point') {
+                        const pointCtx = data.analysis_context?.point || window.replayInfo.analysis_context?.point || {};
+                        params.set('lat', pointCtx.lat ?? document.querySelector('[name="point_lat"]')?.value ?? '0');
+                        params.set('lon', pointCtx.lon ?? document.querySelector('[name="point_lon"]')?.value ?? '0');
+                        params.set('min_el_deg', pointCtx.min_el ?? document.querySelector('[name="point_min_el"]')?.value ?? '10');
+                    }
+                    window.open(replayRoute + '?' + params.toString(), '_blank');
+                })
+                .catch(err => {
+                    console.error('[Form Manager] Failed to load replay data:', err);
+                    alert('Failed to load replay data: ' + err.message);
+                });
+            return; // Don't continue with normal submission
         }
 
-        // GEO simulation time parameters
-        params.set('duration_h', document.querySelector('[name="geo_duration_h"]')?.value || '1');
-        params.set('step_s', document.querySelector('[name="geo_step_s"]')?.value || '300');
+        // Check for footprint replay mode
+        const fpReplayModeEl = document.querySelector('input[name="footprint_replay_mode"]:checked');
+        const fpReplayMode = fpReplayModeEl ? fpReplayModeEl.value : null;
+        const fpReplayOptionsVisible = Boolean(
+            window.currentProjectName &&
+            window.footprintReplayInfo &&
+            document.getElementById('footprint-replay-options')?.style.display !== 'none'
+        );
 
-        // Multibeam CINR parameters
-        params.set('multibeam_enabled', document.getElementById('multibeam_enabled')?.checked ? '1' : '0');
-        params.set('multibeam_bandwidth_mhz', document.querySelector('[name="multibeam_bandwidth_mhz"]')?.value || '500');
-        params.set('freq_reuse_factor', document.getElementById('freq_reuse_factor')?.value || '3');
-        params.set('cinr_floor_db', document.getElementById('cinr_floor_db')?.value || '-5');
-        params.set('multibeam_json', document.getElementById('multibeam_json')?.value || '[]');
-    }
+        if (fpReplayOptionsVisible && fpReplayMode === 'replay' && window.footprintReplayInfo && window.currentProjectName) {
+            console.log('[Form Manager] Footprint replay mode selected, loading recorded session...');
 
-    // RF parameters
-    params.set('eirp', document.querySelector('[name="eirp_dbw"]').value);
-    params.set('rx_gain', document.querySelector('[name="rx_gain_dbi"]').value);
-    if (!isPureFootprintMode()) {
-        params.set('system_noise_temp_k', document.querySelector('[name="system_noise_temp_k"]')?.value || '290');
-        const bandwidthMhz = parseFloat(document.querySelector('[name="bandwidth_mhz"]')?.value || '10');
-        if (Number.isFinite(bandwidthMhz) && bandwidthMhz > 0) {
-            params.set('bandwidth_hz', String(bandwidthMhz * 1e6));
+            fetch(`/load_footprint_replay/${encodeURIComponent(window.currentProjectName)}`, {
+                method: 'POST'
+            })
+                .then(r => r.json())
+                .then(data => {
+                    if (!data.success) {
+                        alert('Failed to load footprint replay: ' + (data.error || 'Unknown error'));
+                        return;
+                    }
+                    console.log(`[Form Manager] Loaded ${data.num_timesteps} footprint replay timesteps, opening viewer...`);
+                    window.open('/footprint?replay_mode=1', '_blank');
+                })
+                .catch(err => {
+                    console.error('[Form Manager] Failed to load footprint replay:', err);
+                    alert('Failed to load footprint replay: ' + err.message);
+                });
+            return; // Don't continue with normal submission
         }
-    }
-    params.set('frequency_ghz', document.querySelector('[name="frequency_ghz"]').value);
-    params.set('antenna_model', document.querySelector('[name="antenna_model"]').value);
-    params.set('num_beams', document.querySelector('[name="num_beams"]').value);
-    params.set('antenna_pointing', document.querySelector('[name="antenna_pointing"]').value);
-    params.set('beamwidth_deg', document.querySelector('[name="beamwidth_deg"]').value);
-    params.set('aperture_radius_wl', document.querySelector('[name="aperture_radius_wl"]').value);
-    // ITU-R S.672 parameters
-    params.set('max_gain_dbi', document.querySelector('[name="max_gain_dbi"]')?.value || '30');
-    params.set('ln_db', document.querySelector('[name="ln_db"]')?.value || '-20');
-    params.set('ellipticity_ratio', document.querySelector('[name="ellipticity_ratio"]')?.value || '1.0');
-    // Phased array parameters
-    params.set('num_elements_x', document.querySelector('[name="num_elements_x"]')?.value || '8');
-    params.set('num_elements_y', document.querySelector('[name="num_elements_y"]')?.value || '8');
-    params.set('spacing_wl', document.querySelector('[name="spacing_wl"]')?.value || '0.5');
-    params.set('element_exponent', document.querySelector('[name="element_exponent"]')?.value || '1.3');
-    params.set('clutter_mode', document.querySelector('[name="clutter_mode"]').value);
-    // Custom clutter values (serialize as JSON)
-    const clutterInputs = document.querySelectorAll('#clutter-table-body input[data-class-id]');
-    if (clutterInputs.length > 0) {
-        const clutterValues = {};
-        clutterInputs.forEach(input => {
-            clutterValues[input.dataset.classId] = parseFloat(input.value) || 0;
-        });
-        params.set('clutter_values', JSON.stringify(clutterValues));
-    }
-    const clutterFallback = document.getElementById('clutter_fallback');
-    if (clutterFallback) {
-        params.set('clutter_fallback', clutterFallback.value);
-    }
-    // ITU-R P.618 atmospheric loss parameters
-    params.set('atmospheric_mode', document.querySelector('[name="atmospheric_mode"]').value);
-    params.set('availability_percent', document.querySelector('[name="availability_percent"]').value);
-    // Additional losses
-    params.set('additional_losses_db', document.querySelector('[name="additional_losses_db"]')?.value || '2.0');
-    params.set('polarization_loss_db', document.querySelector('[name="polarization_loss_db"]')?.value || '0.0');
 
-    // Analysis parameters
-    if (analysisMode === 'point') {
-        params.set('lat', document.querySelector('[name="point_lat"]').value);
-        params.set('lon', document.querySelector('[name="point_lon"]').value);
-        params.set('min_el_deg', document.querySelector('[name="point_min_el"]').value);
-        // Live mode recording duration for point analysis
-        if (constMode === 'live') {
-            params.set('live_recording_duration_h', document.querySelector('[name="point_recording_duration_h"]').value);
-        }
-    } else if (analysisMode === 'coverage') {
-        params.set('cov_lat', document.querySelector('[name="coverage_lat"]').value);
-        params.set('cov_lon', document.querySelector('[name="coverage_lon"]').value);
-        params.set('cov_side', document.querySelector('[name="coverage_side_km"]').value);
-        params.set('grid_granularity', document.querySelector('[name="grid_granularity_km"]').value);
-        params.set('min_el_deg', document.querySelector('[name="coverage_min_el"]').value);
-        // Temporal/recording parameters depend on constellation mode
+        storeLastRunConfigSnapshot();
+
+        // Collect all form data
+        const params = new URLSearchParams();
+        params.set('const_mode', constMode);
+        params.set('analysis_mode', analysisMode);
+
+        // Constellation parameters
         if (constMode === 'synthetic') {
-            params.set('time_mult', document.querySelector('[name="time_multiplier"]').value);
-            params.set('refresh_sec', document.querySelector('[name="refresh_sec"]').value);
-            params.set('coverage_duration_h', document.querySelector('[name="coverage_duration_h"]').value);
-            params.set('coverage_step_s', document.querySelector('[name="coverage_step_s"]').value);
+            params.set('num_planes', document.querySelector('[name="num_planes"]').value);
+            params.set('sats_per_plane', document.querySelector('[name="sats_per_plane"]').value);
+            params.set('altitude_km', document.querySelector('[name="altitude_km"]').value);
+            params.set('inclination_deg', document.querySelector('[name="inclination_deg"]').value);
+            params.set('raan_spacing', document.querySelector('[name="raan_spacing"]').value);
+            params.set('phase_offset', document.querySelector('[name="phase_offset"]').value);
+            params.set('constellation_pattern', document.querySelector('[name="constellation_pattern"]')?.value || 'delta');
+            params.set('duration_h', document.querySelector('[name="duration_h"]').value);
+            params.set('step_s', document.querySelector('[name="step_s"]').value);
+            params.set('epoch', document.querySelector('[name="epoch"]').value);
+        } else if (constMode === 'live') {
+            params.set('live_constellation', document.querySelector('[name="live_constellation"]').value);
+            params.set('tle_source', document.querySelector('[name="tle_source"]').value);
+            params.set('max_sats', document.querySelector('[name="max_sats"]').value);
+            params.set('polling_interval_s', document.querySelector('[name="polling_interval_s"]').value);
+        } else if (constMode === 'fixed') {
+            // Fixed satellite mode: single stationary satellite at specified coordinates
+            params.set('fixed_sat_lat', document.querySelector('[name="fixed_sat_lat"]').value);
+            params.set('fixed_sat_lon', document.querySelector('[name="fixed_sat_lon"]').value);
+            params.set('fixed_sat_alt_km', document.querySelector('[name="fixed_sat_alt_km"]').value);
         } else if (constMode === 'geo') {
-            params.set('time_mult', document.querySelector('[name="time_multiplier"]').value);
-            params.set('refresh_sec', document.querySelector('[name="refresh_sec"]').value);
+            // GEO/IGSO mode
+            const geoSource = document.querySelector('input[name="geo_source"]:checked')?.value || 'manual';
+            params.set('geo_source', geoSource);
+
+            if (geoSource === 'manual') {
+                syncGeoSatellitesFromDom();
+                params.set('geo_satellites_json', document.getElementById('geo_satellites_json')?.value || '[]');
+            } else if (geoSource === 'preset') {
+                params.set('geo_preset', document.querySelector('[name="geo_preset"]')?.value || 'india_insat');
+            } else if (geoSource === 'live') {
+                params.set('geo_category', document.querySelector('[name="geo_category"]')?.value || '100');
+                params.set('max_geo_sats', document.querySelector('[name="max_geo_sats"]')?.value || '50');
+            }
+
+            // GEO simulation time parameters
             params.set('duration_h', document.querySelector('[name="geo_duration_h"]')?.value || '1');
             params.set('step_s', document.querySelector('[name="geo_step_s"]')?.value || '300');
-        } else {
-            // Live mode: recording duration
-            params.set('live_recording_duration_h', document.querySelector('[name="live_recording_duration_h"]').value);
-        }
-        const countryVal = document.getElementById('country_preset').value;
-        params.set('country', countryVal);
-        // Include state parameter for countries that support state presets (India, USA)
-        if (countryVal === 'india' || countryVal === 'usa') {
-            params.set('state', document.getElementById('state_preset').value);
-        }
-    } else if (analysisMode === 'footprint') {
-        // Footprint mode parameters
-        params.set('rx_power_threshold_dbm', document.querySelector('[name="rx_power_threshold_dbm"]').value);
-        // Temporal/recording parameters depend on constellation mode
-        if (constMode === 'synthetic' || constMode === 'geo' || constMode === 'fixed') {
-            params.set('footprint_duration_h', document.querySelector('[name="footprint_duration_h"]').value);
-            params.set('footprint_step_s', document.querySelector('[name="footprint_step_s"]').value);
-        } else {
-            // Live mode: recording duration
-            params.set('live_recording_duration_h', document.querySelector('[name="footprint_recording_duration_h"]').value);
-        }
-    }
 
-    // Check if we should use saved TLEs (only for live mode)
-    // Skip saved TLEs if user selected "fresh" replay mode (want new TLEs)
-    const useSavedTles = replayOptionsVisible && replayMode === 'fresh' ? false :
-                         (window.shouldUseSavedTles && window.shouldUseSavedTles());
-    if (constMode === 'live' && useSavedTles) {
-        const savedTlesData = window.getSavedTlesWithMetadata();
-        if (savedTlesData && savedTlesData.satellites.length > 0) {
-            // Pre-load TLEs to backend before opening viewer
-            // Include captured_at timestamp for reproducibility (used as simulation epoch)
-            console.log('[Form Manager] Pre-loading saved TLEs to backend...');
-            fetch('/store_project_tles', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({
-                    tles: savedTlesData.satellites,
-                    captured_at: savedTlesData.captured_at,
-                    category_id: savedTlesData.category_id,
-                    tle_source: savedTlesData.tle_source
-                })
-            })
-            .then(r => r.json())
-            .then(data => {
-                if (data.success) {
-                    console.log(`[Form Manager] Stored ${data.count} TLEs, opening viewer...`);
-                    params.set('use_saved_tles', '1');
-                }
-                // Open viewer (with or without saved TLEs flag)
-                const route = getRouteForAnalysisMode(analysisMode);
-                openViewerWithConfig(route, params);
-            })
-            .catch(err => {
-                console.error('[Form Manager] Failed to store TLEs:', err);
-                // Continue without saved TLEs
-                const route = getRouteForAnalysisMode(analysisMode);
-                openViewerWithConfig(route, params);
+            // Multibeam CINR parameters
+            params.set('multibeam_enabled', document.getElementById('multibeam_enabled')?.checked ? '1' : '0');
+            params.set('multibeam_bandwidth_mhz', document.querySelector('[name="multibeam_bandwidth_mhz"]')?.value || '500');
+            params.set('freq_reuse_factor', document.getElementById('freq_reuse_factor')?.value || '3');
+            params.set('cinr_floor_db', document.getElementById('cinr_floor_db')?.value || '-5');
+            params.set('multibeam_json', document.getElementById('multibeam_json')?.value || '[]');
+        }
+
+        // RF parameters
+        params.set('eirp', document.querySelector('[name="eirp_dbw"]').value);
+        params.set('rx_gain', document.querySelector('[name="rx_gain_dbi"]').value);
+        if (!isPureFootprintMode()) {
+            params.set('system_noise_temp_k', document.querySelector('[name="system_noise_temp_k"]')?.value || '290');
+            const bandwidthMhz = parseFloat(document.querySelector('[name="bandwidth_mhz"]')?.value || '10');
+            if (Number.isFinite(bandwidthMhz) && bandwidthMhz > 0) {
+                params.set('bandwidth_hz', String(bandwidthMhz * 1e6));
+            }
+        }
+        params.set('frequency_ghz', document.querySelector('[name="frequency_ghz"]').value);
+        params.set('antenna_model', document.querySelector('[name="antenna_model"]').value);
+        params.set('num_beams', document.querySelector('[name="num_beams"]').value);
+        params.set('antenna_pointing', document.querySelector('[name="antenna_pointing"]').value);
+        params.set('beamwidth_deg', document.querySelector('[name="beamwidth_deg"]').value);
+        params.set('aperture_radius_wl', document.querySelector('[name="aperture_radius_wl"]').value);
+        // ITU-R S.672 parameters
+        params.set('max_gain_dbi', document.querySelector('[name="max_gain_dbi"]')?.value || '30');
+        params.set('ln_db', document.querySelector('[name="ln_db"]')?.value || '-20');
+        params.set('ellipticity_ratio', document.querySelector('[name="ellipticity_ratio"]')?.value || '1.0');
+        // Phased array parameters
+        params.set('num_elements_x', document.querySelector('[name="num_elements_x"]')?.value || '8');
+        params.set('num_elements_y', document.querySelector('[name="num_elements_y"]')?.value || '8');
+        params.set('spacing_wl', document.querySelector('[name="spacing_wl"]')?.value || '0.5');
+        params.set('element_exponent', document.querySelector('[name="element_exponent"]')?.value || '1.3');
+        params.set('clutter_mode', document.querySelector('[name="clutter_mode"]').value);
+        // Custom clutter values (serialize as JSON)
+        const clutterInputs = document.querySelectorAll('#clutter-table-body input[data-class-id]');
+        if (clutterInputs.length > 0) {
+            const clutterValues = {};
+            clutterInputs.forEach(input => {
+                clutterValues[input.dataset.classId] = parseFloat(input.value) || 0;
             });
-            return; // Don't open window here, will be opened in promise handler
+            params.set('clutter_values', JSON.stringify(clutterValues));
         }
-    }
+        const clutterFallback = document.getElementById('clutter_fallback');
+        if (clutterFallback) {
+            params.set('clutter_fallback', clutterFallback.value);
+        }
+        // ITU-R P.618 atmospheric loss parameters
+        params.set('atmospheric_mode', document.querySelector('[name="atmospheric_mode"]').value);
+        params.set('availability_percent', document.querySelector('[name="availability_percent"]').value);
+        // Additional losses
+        params.set('additional_losses_db', document.querySelector('[name="additional_losses_db"]')?.value || '2.0');
+        params.set('polarization_loss_db', document.querySelector('[name="polarization_loss_db"]')?.value || '0.0');
 
-    // Open appropriate viewer (default path)
-    const route = getRouteForAnalysisMode(analysisMode);
-    openViewerWithConfig(route, params);
+        // Analysis parameters
+        if (analysisMode === 'point') {
+            params.set('lat', document.querySelector('[name="point_lat"]').value);
+            params.set('lon', document.querySelector('[name="point_lon"]').value);
+            params.set('min_el_deg', document.querySelector('[name="point_min_el"]').value);
+            // Live mode recording duration for point analysis
+            if (constMode === 'live') {
+                params.set('live_recording_duration_h', document.querySelector('[name="point_recording_duration_h"]').value);
+            }
+        } else if (analysisMode === 'coverage') {
+            params.set('cov_lat', document.querySelector('[name="coverage_lat"]').value);
+            params.set('cov_lon', document.querySelector('[name="coverage_lon"]').value);
+            params.set('cov_side', document.querySelector('[name="coverage_side_km"]').value);
+            params.set('grid_granularity', document.querySelector('[name="grid_granularity_km"]').value);
+            params.set('min_el_deg', document.querySelector('[name="coverage_min_el"]').value);
+            // Temporal/recording parameters depend on constellation mode
+            if (constMode === 'synthetic') {
+                params.set('time_mult', document.querySelector('[name="time_multiplier"]').value);
+                params.set('refresh_sec', document.querySelector('[name="refresh_sec"]').value);
+                params.set('coverage_duration_h', document.querySelector('[name="coverage_duration_h"]').value);
+                params.set('coverage_step_s', document.querySelector('[name="coverage_step_s"]').value);
+            } else if (constMode === 'geo') {
+                params.set('time_mult', document.querySelector('[name="time_multiplier"]').value);
+                params.set('refresh_sec', document.querySelector('[name="refresh_sec"]').value);
+                params.set('duration_h', document.querySelector('[name="geo_duration_h"]')?.value || '1');
+                params.set('step_s', document.querySelector('[name="geo_step_s"]')?.value || '300');
+            } else {
+                // Live mode: recording duration
+                params.set('live_recording_duration_h', document.querySelector('[name="live_recording_duration_h"]').value);
+            }
+            const countryVal = document.getElementById('country_preset').value;
+            params.set('country', countryVal);
+            // Include state parameter for countries that support state presets (India, USA)
+            if (countryVal === 'india' || countryVal === 'usa') {
+                params.set('state', document.getElementById('state_preset').value);
+            }
+        } else if (analysisMode === 'footprint') {
+            // Footprint mode parameters
+            params.set('rx_power_threshold_dbm', document.querySelector('[name="rx_power_threshold_dbm"]').value);
+            // Temporal/recording parameters depend on constellation mode
+            if (constMode === 'synthetic' || constMode === 'geo' || constMode === 'fixed') {
+                params.set('footprint_duration_h', document.querySelector('[name="footprint_duration_h"]').value);
+                params.set('footprint_step_s', document.querySelector('[name="footprint_step_s"]').value);
+            } else {
+                // Live mode: recording duration
+                params.set('live_recording_duration_h', document.querySelector('[name="footprint_recording_duration_h"]').value);
+            }
+        }
+
+        // Check if we should use saved TLEs (only for live mode)
+        // Skip saved TLEs if user selected "fresh" replay mode (want new TLEs)
+        const useSavedTles = replayOptionsVisible && replayMode === 'fresh' ? false :
+            (window.shouldUseSavedTles && window.shouldUseSavedTles());
+        if (constMode === 'live' && useSavedTles) {
+            const savedTlesData = window.getSavedTlesWithMetadata();
+            if (savedTlesData && savedTlesData.satellites.length > 0) {
+                // Pre-load TLEs to backend before opening viewer
+                // Include captured_at timestamp for reproducibility (used as simulation epoch)
+                console.log('[Form Manager] Pre-loading saved TLEs to backend...');
+                fetch('/store_project_tles', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        tles: savedTlesData.satellites,
+                        captured_at: savedTlesData.captured_at,
+                        category_id: savedTlesData.category_id,
+                        tle_source: savedTlesData.tle_source
+                    })
+                })
+                    .then(r => r.json())
+                    .then(data => {
+                        if (data.success) {
+                            console.log(`[Form Manager] Stored ${data.count} TLEs, opening viewer...`);
+                            params.set('use_saved_tles', '1');
+                        }
+                        // Open viewer (with or without saved TLEs flag)
+                        const route = getRouteForAnalysisMode(analysisMode);
+                        openViewerWithConfig(route, params);
+                    })
+                    .catch(err => {
+                        console.error('[Form Manager] Failed to store TLEs:', err);
+                        // Continue without saved TLEs
+                        const route = getRouteForAnalysisMode(analysisMode);
+                        openViewerWithConfig(route, params);
+                    });
+                return; // Don't open window here, will be opened in promise handler
+            }
+        }
+
+        // Open appropriate viewer (default path)
+        const route = getRouteForAnalysisMode(analysisMode);
+        openViewerWithConfig(route, params);
     });
 }
 
@@ -1087,7 +1114,7 @@ function openViewerWithConfig(route, params) {
     const configData = collectFormData();
     params.set('run_token', `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
     // Clear user's Current folder of old CSV/JSON files before running
-    fetch('/clear_current', {method: 'POST'})
+    fetch('/clear_current', { method: 'POST' })
         .then(r => r.json())
         .then(data => {
             if (data && data.success) {
@@ -1101,18 +1128,18 @@ function openViewerWithConfig(route, params) {
             // Fire-and-forget auto-save of form config, then open viewer immediately.
             fetch('/save_run_config', {
                 method: 'POST',
-                headers: {'Content-Type': 'application/json'},
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(configData)
             })
-            .then(r => r.json())
-            .then(data => {
-                if (data.success) {
-                    console.log('[Form Manager] Auto-saved config.json');
-                } else {
-                    console.warn('[Form Manager] Config auto-save failed:', data.error);
-                }
-            })
-            .catch(err => console.warn('[Form Manager] Config auto-save failed:', err));
+                .then(r => r.json())
+                .then(data => {
+                    if (data.success) {
+                        console.log('[Form Manager] Auto-saved config.json');
+                    } else {
+                        console.warn('[Form Manager] Config auto-save failed:', data.error);
+                    }
+                })
+                .catch(err => console.warn('[Form Manager] Config auto-save failed:', err));
 
             // Fire-and-forget: open viewer immediately, don't wait for save
             window.open(route + '?' + params.toString(), '_blank');
@@ -1234,7 +1261,7 @@ function renderGeoSatelliteList() {
                 </div>
                 <div class="geo-sat-field">
                     <label>Inc (°)</label>
-                    <input type="number" class="geo-sat-inc" value="${sat.inc}" step="0.1" min="0" max="15"
+                    <input type="number" class="geo-sat-inc" value="${sat.inc}" step="0.1" min="0" max="90"
                            onchange="updateGeoSatellite(${sat.id}, 'inc', this.value)">
                 </div>
             </div>
@@ -1259,6 +1286,29 @@ function syncGeoSatellitesFromDom() {
     updateGeoSatellitesJson();
 }
 
+function validateGeoSatellitesForUi() {
+    const geoSource = document.querySelector('input[name="geo_source"]:checked')?.value || 'manual';
+    if (geoSource !== 'manual') return true;
+
+    syncGeoSatellitesFromDom();
+    const errors = [];
+    geoSatellites.forEach((sat, index) => {
+        const label = (sat.name || `GEO-${index + 1}`).trim();
+        if (!Number.isFinite(sat.lon) || sat.lon < -180 || sat.lon > 180) {
+            errors.push(`${label}: longitude must be between -180 and +180 degrees.`);
+        }
+        if (!Number.isFinite(sat.inc) || sat.inc < 0 || sat.inc > 90) {
+            errors.push(`${label}: inclination must be between 0 and 90 degrees.`);
+        }
+    });
+
+    if (errors.length > 0) {
+        alert(errors.join('\n'));
+        return false;
+    }
+    return true;
+}
+
 function updateGeoSatellitesJson() {
     const jsonEl = document.getElementById('geo_satellites_json');
     if (jsonEl) {
@@ -1275,10 +1325,11 @@ function updateGeoSatellitesJson() {
 window.addGeoSatellite = addGeoSatellite;
 window.removeGeoSatellite = removeGeoSatellite;
 window.updateGeoSatellite = updateGeoSatellite;
+window.validateGeoSatellitesForUi = validateGeoSatellitesForUi;
 window.geoSatellites = geoSatellites;  // Export array for project-manager access
 
 // Helper to clear and reload satellites
-window.clearGeoSatellites = function() {
+window.clearGeoSatellites = function () {
     geoSatellites = [];
     geoSatIdCounter = 0;
     window.geoSatellites = geoSatellites;
@@ -1409,7 +1460,7 @@ window.addBeam = addBeam;
 window.removeBeam = removeBeam;
 window.updateBeam = updateBeam;
 
-window.clearBeams = function() {
+window.clearBeams = function () {
     multibeamBeams = [];
     beamIdCounter = 0;
     renderBeamList();
@@ -1417,7 +1468,7 @@ window.clearBeams = function() {
 };
 
 // Multibeam checkbox handler
-document.getElementById('multibeam_enabled')?.addEventListener('change', function() {
+document.getElementById('multibeam_enabled')?.addEventListener('change', function () {
     const cfg = document.getElementById('multibeam-config');
     if (cfg) cfg.style.display = this.checked ? '' : 'none';
     updateCnReceiverVisibility();
