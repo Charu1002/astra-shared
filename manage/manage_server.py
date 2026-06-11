@@ -694,6 +694,31 @@ def deploy_sequence(
 
         add_step("Git pull (all repos)", all_git_ok, " | ".join(combined_out)[-500:])
 
+        # Install any new packages added to requirements.txt since last deploy
+        pip_ok   = True
+        pip_msgs: list[str] = []
+        for rp in _ALL_REPO_PATHS:
+            req = rp / "requirements.txt"
+            if not req.exists():
+                continue
+            try:
+                r = subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "-r", str(req), "--quiet"],
+                    capture_output=True, text=True,
+                    timeout=300,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                if r.returncode != 0:
+                    pip_ok = False
+                    pip_msgs.append(f"[{rp.name}] FAILED: {(r.stdout + r.stderr).strip()[-200:]}")
+                    log.warning("pip install failed for %s: %s", rp.name, (r.stdout + r.stderr).strip()[-200:])
+                else:
+                    pip_msgs.append(f"[{rp.name}] ok")
+            except subprocess.TimeoutExpired:
+                pip_ok = False
+                pip_msgs.append(f"[{rp.name}] timed out")
+        add_step("pip install (all repos)", pip_ok, " | ".join(pip_msgs)[-500:])
+
     else:
         # Rollback: primary repo to target_hash, engine repos to their last_good commits
         last_good = read_last_good()
