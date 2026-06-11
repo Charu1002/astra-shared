@@ -21,8 +21,10 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -604,6 +606,45 @@ def auto_rollback(
     return False, f"Health check failed after rollback to {target_hash[:8]}", h
 
 
+# ── Manage self-update ─────────────────────────────────────────────────────────
+
+
+def _self_update_manage() -> tuple[bool, str, bool]:
+    """Copy manage_server.py + templates/static from UI repo to BASE_DIR.
+
+    Returns (ok, message, needs_restart). needs_restart is True when
+    manage_server.py itself changed — caller should restart the service so the
+    new code takes effect.
+    """
+    src_dir = REPO_PATH / "manage"
+    if not (src_dir / "manage_server.py").exists():
+        return True, "no manage/ in UI repo — skipped", False
+
+    copied: list[str] = []
+    needs_restart = False
+    try:
+        src_py = src_dir / "manage_server.py"
+        dst_py = BASE_DIR / "manage_server.py"
+        if not dst_py.exists() or src_py.read_bytes() != dst_py.read_bytes():
+            shutil.copy2(src_py, dst_py)
+            copied.append("manage_server.py")
+            needs_restart = True
+
+        for sub in ("templates", "static"):
+            src_sub = src_dir / sub
+            if src_sub.exists():
+                shutil.copytree(src_sub, BASE_DIR / sub, dirs_exist_ok=True)
+                copied.append(f"{sub}/")
+    except Exception as exc:
+        return False, f"copy failed: {exc}", False
+
+    if not copied:
+        return True, "already up to date", False
+
+    suffix = " — service restart scheduled" if needs_restart else ""
+    return True, f"updated: {', '.join(copied)}{suffix}", needs_restart
+
+
 # ── Deploy sequence ────────────────────────────────────────────────────────────
 
 
@@ -662,6 +703,7 @@ def deploy_sequence(
     # ── Step 1: record from_commit for all repos ───────────────────────────────
     from_commit = git_current_head()
     to_commit = from_commit
+    _restart_manage = False
     extra_from_commits: dict[str, str] = {str(r["path"]): git_current_head(r["path"]) for r in EXTRA_REPOS}
 
     # ── Step 2: stop all services ──────────────────────────────────────────────
@@ -718,6 +760,10 @@ def deploy_sequence(
                 pip_ok = False
                 pip_msgs.append(f"[{rp.name}] timed out")
         add_step("pip install (all repos)", pip_ok, " | ".join(pip_msgs)[-500:])
+
+        # Self-update: copy manage_server.py + templates/static from UI repo
+        ok_su, msg_su, _restart_manage = _self_update_manage()
+        add_step("Self-update manage server", ok_su, msg_su)
 
     else:
         # Rollback: primary repo to target_hash, engine repos to their last_good commits
@@ -778,7 +824,7 @@ def deploy_sequence(
         extra_to_commits = {str(r["path"]): git_current_head(r["path"]) for r in EXTRA_REPOS}
         write_last_good(to_commit, short, cmsg, username, extra_to_commits)
         _audit("success", "running", "healthy", h.get("http_status", 0))
-        return {"status": "success", "steps": steps, "from_commit": from_commit, "to_commit": to_commit}
+        return {"status": "success", "steps": steps, "from_commit": from_commit, "to_commit": to_commit, "restart_manage": _restart_manage}
 
     # ── Auto-rollback: try from_commit first ──────────────────────────────────
     add_step("Auto-rollback triggered", False, "Health failed — attempting rollback")
@@ -987,14 +1033,25 @@ def api_pull():
     if not acquire_lock():
         return jsonify({"error": "Deploy already in progress"}), 409
     ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
+    restart_manage = False
     try:
         result = deploy_sequence("pull", None, session["user"], ip)
+        restart_manage = result.pop("restart_manage", False)
         return jsonify(result)
     except Exception:
         log.exception("Unexpected error in deploy_sequence (pull)")
         return jsonify({"error": "Unexpected server error", "status": "error"}), 500
     finally:
         release_lock()
+        if restart_manage:
+            def _do_restart():
+                time.sleep(5)
+                subprocess.run(
+                    ["nssm", "restart", "netsim-astra-manage"],
+                    capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=15,
+                )
+                log.info("manage service restarted to load updated manage_server.py")
+            threading.Thread(target=_do_restart, daemon=True).start()
 
 
 @APP.route("/manage/api/lock-status", methods=["GET"])
