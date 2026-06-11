@@ -90,7 +90,13 @@ except ImportError:
 # Resolve paths relative to repository root
 BASE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BASE_DIR
-USER_MANUAL_DIR = REPO_ROOT.parent / "astra-docs" / "user"
+USER_MANUAL_DIR = next(
+    (p for p in [
+        REPO_ROOT.parent / "astra-docs" / "user",
+        REPO_ROOT.parent / "docs" / "user",
+    ] if p.exists()),
+    REPO_ROOT.parent / "astra-docs" / "user",
+)
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -666,7 +672,14 @@ def user_files_zip(project_name: str):
 
 
 # Country boundaries directory
-BOUNDARIES_DIR = REPO_ROOT.parent / "astra-data" / "data" / "boundaries"
+BOUNDARIES_DIR = next(
+    (p for p in [
+        REPO_ROOT.parent / "astra-data" / "data" / "boundaries",
+        REPO_ROOT.parent / "data" / "data" / "boundaries",
+        REPO_ROOT / "data" / "boundaries",
+    ] if p.exists()),
+    REPO_ROOT.parent / "astra-data" / "data" / "boundaries",
+)
 BOUNDARIES_DIR.mkdir(parents=True, exist_ok=True)
 
 # Country presets for coverage analysis
