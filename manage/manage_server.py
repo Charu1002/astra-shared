@@ -129,6 +129,24 @@ GIT_BRANCH = CONFIG["git_branch"]
 SERVICE_NAME = CONFIG["service_name"]
 HEALTH_URL = CONFIG["health_url"]
 
+# ── Multi-repo / multi-service setup ──────────────────────────────────────────
+# EXTRA_REPOS: list of dicts — path (Path), service_name (str), branch (str)
+# _ALL_SERVICES:   stop order  — primary UI first, then engines
+# _ALL_REPO_PATHS: pull order  — engines first, primary UI last
+
+EXTRA_REPOS: list[dict] = []
+for _er in CONFIG.get("extra_repos", []):
+    EXTRA_REPOS.append({
+        "path":         Path(_er["repo_path"]),
+        "service_name": _er.get("service_name", ""),
+        "branch":       _er.get("git_branch", GIT_BRANCH),
+    })
+
+_ALL_SERVICES: list[str] = [
+    s for s in [SERVICE_NAME] + [r["service_name"] for r in EXTRA_REPOS] if s
+]
+_ALL_REPO_PATHS: list[Path] = [r["path"] for r in EXTRA_REPOS] + [REPO_PATH]
+
 LOCK_FILE = BASE_DIR / "deploy.lock"
 LAST_GOOD_FILE = BASE_DIR / "last_good.json"
 AUDIT_LOG_FILE = BASE_DIR / "manage_audit.log"
