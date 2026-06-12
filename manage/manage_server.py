@@ -1164,6 +1164,69 @@ def api_pull():
             threading.Thread(target=_do_exit, daemon=True).start()
 
 
+@APP.route("/manage/api/restart", methods=["POST"])
+@admin_required
+def api_restart():
+    """Stop and start all managed services at the current code version (no git pull)."""
+    if not acquire_lock():
+        return jsonify({"error": "Deploy already in progress"}), 409
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
+    try:
+        start_ts = time.time()
+        user = session["user"]
+        steps: list[dict] = []
+
+        def add_step(name: str, ok: bool, msg: str = "") -> None:
+            steps.append({"name": name, "success": ok, "message": msg})
+            log.info("Step [%s] %s — %s", "OK" if ok else "FAIL", name, msg[:120])
+
+        ok_stop, msg_stop = stop_all_services()
+        add_step("Stop services", ok_stop, msg_stop)
+
+        # Attempt the start even when the stop timed out — some services may
+        # already be down and starting is the only way back to a good state.
+        ok_start, msg_start = start_all_services()
+        add_step("Start services", ok_start, msg_start)
+
+        h = {"healthy": False, "http_status": 0, "elapsed_ms": 0}
+        if ok_start:
+            time.sleep(8)  # Wait for Flask to bind after the service reports RUNNING
+            h = health_check()
+            add_step(
+                "Health check",
+                h["healthy"],
+                f"HTTP {h.get('http_status')} in {h.get('elapsed_ms')}ms",
+            )
+
+        status = "success" if (ok_stop and ok_start and h["healthy"]) else "error"
+        head = git_current_head()
+        write_audit_log(
+            user=user.get("username", "unknown"),
+            user_sub=user.get("sub", ""),
+            ip=ip,
+            action="restart",
+            from_commit=head,
+            to_commit=head,
+            result=status,
+            service_restart_result="running" if ok_start else "failed",
+            health_result="healthy" if h["healthy"] else "failed",
+            health_http_status=h.get("http_status", 0),
+            duration_ms=int((time.time() - start_ts) * 1000),
+            output_tail="",
+        )
+        message = (
+            "Services restarted successfully"
+            if status == "success"
+            else "Restart finished with errors — check steps"
+        )
+        return jsonify({"status": status, "steps": steps, "message": message})
+    except Exception:
+        log.exception("Unexpected error in api_restart")
+        return jsonify({"error": "Unexpected server error", "status": "error"}), 500
+    finally:
+        release_lock()
+
+
 @APP.route("/manage/api/lock-status", methods=["GET"])
 @admin_required
 def api_lock_status():

@@ -56,6 +56,10 @@
       <div class="spinner"></div>
       <span class="btn-label">Pull Latest from {{ branch }}</span>
     </button>
+    <button id="btn-restart" class="btn btn-secondary">
+      <div class="spinner"></div>
+      <span class="btn-label">Restart Services</span>
+    </button>
   </div>
 
   <!-- ── Last Known Good ──────────────────────────────────────────────────── -->
@@ -111,20 +115,14 @@
 
 </main>
 
-<!-- ── Confirmation modal ───────────────────────────────────────────────────── -->
+<!-- ── Confirmation modal (title/body/confirm label set by manage.js) ───────── -->
 <div id="modal-overlay" class="modal-overlay">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-    <div class="modal-title" id="modal-title">Confirm Rollback</div>
-    <div class="modal-body">
-      Roll back to commit <code id="confirm-hash">—</code>:<br>
-      <em id="confirm-subject">—</em>
-      <br><br>
-      The service will be stopped, the commit checked out, the service restarted, and a health
-      check will run. Auto-rollback is triggered automatically if the health check fails.
-    </div>
+    <div class="modal-title" id="modal-title">Confirm</div>
+    <div class="modal-body" id="modal-body"></div>
     <div class="modal-actions">
       <button id="btn-modal-cancel" class="btn btn-secondary">Cancel</button>
-      <button id="btn-modal-confirm" class="btn btn-danger">Yes, Roll Back</button>
+      <button id="btn-modal-confirm" class="btn btn-danger">Confirm</button>
     </div>
   </div>
 </div>

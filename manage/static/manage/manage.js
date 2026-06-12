@@ -17,7 +17,7 @@ const hide = id => el(id).classList.remove('visible');
 
 function setDeploying(on) {
   _deploying = on;
-  ['btn-pull', 'btn-rollback-lkg'].forEach(id => {
+  ['btn-pull', 'btn-restart', 'btn-rollback-lkg'].forEach(id => {
     const b = el(id);
     if (!b) return;
     b.disabled = on;
@@ -156,7 +156,9 @@ function renderResult(result) {
 
   if (result.status === 'success') {
     banner.classList.add('success');
-    banner.textContent = `✓ Deployed successfully  (${from} → ${to})`;
+    banner.textContent = result.message
+      ? `✓ ${result.message}`
+      : `✓ Deployed successfully  (${from} → ${to})`;
   } else if (result.status === 'warning') {
     banner.classList.add('warning');
     banner.textContent = `⚠ ${result.message || 'Deploy completed with auto-rollback.'}`;
@@ -245,13 +247,66 @@ async function rollbackToLastGood() {
   confirmRollback(_lastGoodHash, _lastGoodHash.slice(0, 8), lkgMsg);
 }
 
+// ── Confirmation modal (shared by rollback and restart) ───────────────────────
+function openConfirmModal(title, bodyHTML, confirmLabel, cb) {
+  el('modal-title').textContent       = title;
+  el('modal-body').innerHTML          = bodyHTML;
+  el('btn-modal-confirm').textContent = confirmLabel;
+  _confirmCallback = cb;
+  el('modal-overlay').classList.add('visible');
+}
+
 // ── Rollback to specific hash ─────────────────────────────────────────────────
 function confirmRollback(hash, shortHash, subject) {
   if (_deploying) return;
-  el('confirm-hash').textContent    = shortHash;
-  el('confirm-subject').textContent = subject;
-  _confirmCallback = () => doRollback(hash);
-  el('modal-overlay').classList.add('visible');
+  openConfirmModal(
+    'Confirm Rollback',
+    `Roll back to commit <code>${esc(shortHash)}</code>:<br>
+     <em>${esc(subject)}</em>
+     <br><br>
+     The service will be stopped, the commit checked out, the service restarted, and a health
+     check will run. Auto-rollback is triggered automatically if the health check fails.`,
+    'Yes, Roll Back',
+    () => doRollback(hash),
+  );
+}
+
+// ── Restart services (no git pull) ────────────────────────────────────────────
+function confirmRestart() {
+  if (_deploying) return;
+  openConfirmModal(
+    'Confirm Restart',
+    `All managed services (UI + engines) will be stopped and started again at the
+     <strong>current</strong> code version — no git pull is performed.
+     <br><br>
+     Users will see a brief outage while the services come back up.`,
+    'Yes, Restart',
+    doRestart,
+  );
+}
+
+async function doRestart() {
+  if (_deploying) return;
+  setDeploying(true);
+  renderPending('Restarting services…');
+
+  try {
+    const { ok, status, data } = await apiFetch('/manage/api/restart', { method: 'POST', body: '{}' });
+    if (status === 409) {
+      renderBannerOnly('error', '✗ Another deploy is already in progress. Try again shortly.');
+      return;
+    }
+    if (!ok && !data.steps) {
+      renderBannerOnly('error', `✗ Server error: ${data.error || 'Unknown error'}`);
+      return;
+    }
+    renderResult(data);
+    await refreshStatus();
+  } catch (err) {
+    renderBannerOnly('error', `✗ Request failed: ${err.message}`);
+  } finally {
+    setDeploying(false);
+  }
 }
 
 function closeModal() {
@@ -310,6 +365,7 @@ function esc(s) {
 document.addEventListener('DOMContentLoaded', async () => {
   // Static button bindings (no inline onclick — required for CSP)
   el('btn-pull').addEventListener('click', pullLatest);
+  el('btn-restart').addEventListener('click', confirmRestart);
   el('btn-rollback-lkg').addEventListener('click', rollbackToLastGood);
   el('btn-modal-cancel').addEventListener('click', closeModal);
   el('btn-modal-confirm').addEventListener('click', confirmOk);
