@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <title>NetSim Astra — Service Logs</title>
+  <link rel="stylesheet" href="/static/manage/manage.css">
+</head>
+<body>
+
+<!-- ── Header ──────────────────────────────────────────────────────────────── -->
+<header class="header">
+  <div class="header-title">
+    <span class="logo-dot"></span>
+    NetSim Astra &mdash; Service Logs
+  </div>
+  <div class="user-strip">
+    <a href="/manage" class="btn-logout">&larr; Dashboard</a>
+    <span>Logged in as <span class="username">{{ session.user.username }}</span> (deploy-admin)</span>
+    <a href="/manage/logout" class="btn-logout">Logout</a>
+  </div>
+</header>
+
+<!-- ── Main content ────────────────────────────────────────────────────────── -->
+<main class="page page-wide">
+
+  <div class="logs-controls">
+    <button id="btn-refresh" class="btn btn-secondary btn-sm">
+      <span class="btn-label">Refresh</span>
+    </button>
+    <label class="logs-option">
+      <input type="checkbox" id="chk-auto" checked>
+      Auto-refresh (5s)
+    </label>
+    <label class="logs-option">
+      Lines:
+      <select id="lines-select">
+        <option value="50" selected>50</option>
+        <option value="100">100</option>
+        <option value="200">200</option>
+        <option value="500">500</option>
+      </select>
+    </label>
+    <span id="logs-updated" class="logs-updated">&mdash;</span>
+  </div>
+
+  <div id="logs-error" class="banner critical"></div>
+
+  <div id="services">
+    <div class="card"><span class="log-loading-inline">Loading service logs&hellip;</span></div>
+  </div>
+
+</main>
+
+<script src="/static/manage/logs.js"></script>
+</body>
+</html>

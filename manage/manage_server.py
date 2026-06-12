@@ -1045,6 +1045,95 @@ def api_repos_status():
     return jsonify(results)
 
 
+# ── Service log tailing ────────────────────────────────────────────────────────
+
+LOG_TAIL_DEFAULT_LINES = 50
+LOG_TAIL_MAX_LINES = 500
+_LOG_TAIL_MAX_BYTES = 1_000_000  # read at most this much from the end of a file
+
+# Multi-repo deploys (deploy.ps1) write logs\stdout.log; the older single-repo
+# install bat wrote logs\app_stdout.log for the UI service. Check both names.
+_LOG_FILE_CANDIDATES = {
+    "stdout": ("stdout.log", "app_stdout.log"),
+    "stderr": ("stderr.log", "app_stderr.log"),
+}
+
+
+def _tail_lines(path: Path, n: int) -> list[str]:
+    """Return the last n lines of path, reading only the tail of the file."""
+    with open(path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        pos = fh.tell()
+        data = b""
+        while pos > 0 and data.count(b"\n") <= n and len(data) < _LOG_TAIL_MAX_BYTES:
+            step = min(65536, pos)
+            pos -= step
+            fh.seek(pos)
+            data = fh.read(step) + data
+    text = data.decode("utf-8", errors="replace")
+    if pos == 0:
+        text = text.removeprefix("\N{ZERO WIDTH NO-BREAK SPACE}")  # UTF-8 BOM
+    return text.splitlines()[-n:]
+
+
+def _tail_stream(repo_path: Path, stream: str, n: int) -> dict:
+    """Tail one service stream ('stdout' or 'stderr'). Returns a JSON-safe dict."""
+    log_dir = repo_path / "logs"
+    path = next(
+        (log_dir / name for name in _LOG_FILE_CANDIDATES[stream] if (log_dir / name).exists()),
+        None,
+    )
+    if path is None:
+        return {"file": None, "lines": [], "error": f"No {stream} log file found in {log_dir}"}
+    try:
+        st = path.stat()
+        return {
+            "file": str(path),
+            "lines": _tail_lines(path, n),
+            "size_bytes": st.st_size,
+            "modified": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
+            "error": None,
+        }
+    except OSError as exc:
+        return {"file": str(path), "lines": [], "error": str(exc)}
+
+
+@APP.route("/manage/logs")
+@admin_required
+def manage_logs():
+    return render_template("manage/logs.html", csrf_token=_csrf_token())
+
+
+@APP.route("/manage/api/service-logs")
+@admin_required
+def api_service_logs():
+    """Tail stdout/stderr logs of all managed services (UI + engines)."""
+    try:
+        n = int(request.args.get("lines", LOG_TAIL_DEFAULT_LINES))
+    except ValueError:
+        n = LOG_TAIL_DEFAULT_LINES
+    n = max(1, min(n, LOG_TAIL_MAX_LINES))
+
+    services = [{"label": REPO_PATH.name, "path": REPO_PATH, "service_name": SERVICE_NAME}]
+    services += [
+        {"label": r["path"].name, "path": r["path"], "service_name": r["service_name"]}
+        for r in EXTRA_REPOS
+    ]
+
+    results = []
+    for svc in services:
+        results.append(
+            {
+                "label": svc["label"],
+                "service_name": svc["service_name"],
+                "service_state": _sc_state(svc["service_name"]) if svc["service_name"] else "N/A",
+                "stdout": _tail_stream(svc["path"], "stdout", n),
+                "stderr": _tail_stream(svc["path"], "stderr", n),
+            }
+        )
+    return jsonify({"lines": n, "services": results})
+
+
 @APP.route("/manage/api/pull", methods=["POST"])
 @admin_required
 def api_pull():

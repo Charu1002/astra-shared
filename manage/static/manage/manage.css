@@ -388,6 +388,114 @@ html, body {
 .card-table { padding: 0; overflow: hidden; }
 .log-loading { text-align: center; color: var(--text-muted); padding: 24px; }
 
+/* ── Service log viewer (/manage/logs) ───────────────────────────────────── */
+.page-wide { max-width: 1400px; }
+
+a.btn { text-decoration: none; }
+a.btn-logout { text-decoration: none; }
+
+.logs-controls {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.logs-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.logs-option select {
+  background: var(--surface2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 3px 8px;
+  font-family: var(--font);
+  font-size: 13px;
+}
+
+.logs-updated { margin-left: auto; font-size: 12px; color: var(--text-muted); }
+
+.log-loading-inline { color: var(--text-muted); }
+
+.service-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.service-name { font-size: 14px; font-weight: 600; color: var(--text); }
+.service-file { font-family: var(--mono); font-size: 11px; color: var(--text-muted); }
+
+.badge-stopped {
+  background: var(--red-bg);
+  border: 1px solid var(--red-border);
+  color: var(--red);
+}
+
+.badge-muted {
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.log-panes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+@media (max-width: 900px) { .log-panes { grid-template-columns: 1fr; } }
+
+.log-pane-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .05em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.log-pane-file {
+  font-family: var(--mono);
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 60%;
+}
+
+.log-pane pre {
+  background: #0a0c14;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: #8fa0b8;
+  height: 320px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.log-pane pre.empty { color: var(--text-muted); font-style: italic; }
+
 /* ── Scrollbar ────────────────────────────────────────────────────────────── */
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: var(--bg); }
