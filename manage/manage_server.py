@@ -1151,14 +1151,17 @@ def api_pull():
     finally:
         release_lock()
         if restart_manage:
-            def _do_restart():
+            # Spawning `nssm restart` here does not work: NSSM kills the
+            # service's whole process tree on stop, taking the spawned
+            # nssm.exe with it before it can start the service again.
+            # Exiting our own process instead lets NSSM's exit action
+            # (Restart, the default) bring the service back up running the
+            # updated manage_server.py.
+            def _do_exit():
                 time.sleep(5)
-                subprocess.run(
-                    ["nssm", "restart", "netsim-astra-manage"],
-                    capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=15,
-                )
-                log.info("manage service restarted to load updated manage_server.py")
-            threading.Thread(target=_do_restart, daemon=True).start()
+                log.info("manage_server.py updated — exiting so NSSM restarts the service with the new code")
+                os._exit(0)
+            threading.Thread(target=_do_exit, daemon=True).start()
 
 
 @APP.route("/manage/api/lock-status", methods=["GET"])
