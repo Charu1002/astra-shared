@@ -539,12 +539,9 @@ def compute_coverage_timestep(
     step_km = float(analysis_params.get("granularity_km", 25))
     min_el_deg = float(analysis_params.get("min_el", 10))
 
-    _exclude = {"clutter_enable", "clutter_values", "clutter_fallback"}
-    rf_params_clean = {k: v for k, v in rf_params.items() if k not in _exclude}
-
     result = _radio_coverage_http(
         satellites=positions,
-        rf_params=rf_params_clean,
+        rf_params=rf_params,
         center_lat=center_lat,
         center_lon=center_lon,
         span_km=span_km,

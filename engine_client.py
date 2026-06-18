@@ -219,6 +219,9 @@ def _rf_to_payload(rf_params: dict) -> dict:
         "polarization_loss_db": rf_params.get("polarization_loss_db", 0.0),
         "system_noise_temp_k": rf_params.get("system_noise_temp_k", 290.0),
         "bandwidth_hz": rf_params.get("bandwidth_hz"),
+        "clutter_enable": rf_params.get("clutter_enable", False),
+        "clutter_values": rf_params.get("clutter_values"),
+        "clutter_fallback": rf_params.get("clutter_fallback"),
     }
 
 

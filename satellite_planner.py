@@ -1204,6 +1204,9 @@ def build_coverage_grid(
         "polarization_loss_db": polarization_loss_db,
         "system_noise_temp_k": system_noise_temp_k,
         "bandwidth_hz": bandwidth_hz,
+        "clutter_enable": clutter_enable,
+        "clutter_values": clutter_values,
+        "clutter_fallback": clutter_fallback,
     }
 
     def _progress_cb(pct):
