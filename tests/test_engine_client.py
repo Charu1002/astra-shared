@@ -412,28 +412,64 @@ class TestRfToPayload:
 
 
 class TestPostAsyncTimeout:
-    def test_post_async_timeout(self, monkeypatch):
-        """When polling never completes, _post_async raises TimeoutError."""
+    def test_post_async_cancelled_raises_runtime_error(self, monkeypatch):
+        """When _job_cancel is set, _post_async stops polling and raises RuntimeError."""
         monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
+        engine_client._job_cancel.set()  # pre-cancel so loop exits immediately
 
-        job_id = "timeout-job"
+        job_id = "slow-job"
         post_resp = _mock_response({"id": job_id})
-        # Always return RUNNING status
         running_resp = _mock_response({"status": "RUNNING", "progress_percent": 10})
 
         with (
             patch("requests.post", return_value=post_resp),
             patch("requests.get", return_value=running_resp),
-            patch("time.monotonic", side_effect=[0.0, 200.0, 200.0]),
+            patch("time.monotonic", return_value=0.0),
+            patch("time.sleep", return_value=None),
         ):
-            with pytest.raises(TimeoutError):
+            with pytest.raises(RuntimeError, match="cancelled"):
                 _post_async(
                     "http://localhost:8010",
                     "/jobs/footprint",
                     {},
-                    max_wait=0.001,
+                    max_wait=1,
                     poll_interval=0.0,
                 )
+
+    def test_post_async_sets_waiting_status_after_max_wait(self, monkeypatch):
+        """After max_wait elapsed, _engine_status shows type='waiting' with elapsed time."""
+        monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
+        engine_client.reset_http_retries()
+
+        job_id = "slow-job"
+        post_resp = _mock_response({"id": job_id})
+        running_resp = _mock_response({"status": "RUNNING", "progress_percent": 10})
+
+        # Set _job_cancel after first poll so the loop exits after one iteration
+        def mock_get(*args, **kwargs):
+            engine_client._job_cancel.set()
+            return running_resp
+
+        with (
+            patch("requests.post", return_value=post_resp),
+            patch("requests.get", side_effect=mock_get),
+            # start=0.0, then elapsed call returns 200.0 (well past max_wait=1)
+            patch("time.monotonic", side_effect=[0.0] + [200.0] * 10),
+            patch("time.sleep", return_value=None),
+        ):
+            with pytest.raises(RuntimeError, match="cancelled"):
+                _post_async(
+                    "http://localhost:8010",
+                    "/jobs/footprint",
+                    {},
+                    max_wait=1,
+                    poll_interval=0.0,
+                )
+
+        with engine_client._engine_status_lock:
+            status = dict(engine_client._engine_status)
+        assert status["type"] == "waiting"
+        assert status["elapsed"] == 200
 
 
 # ---------------------------------------------------------------------------
