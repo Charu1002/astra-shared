@@ -48,16 +48,29 @@ const LoadingProgress = {
         const msg = document.getElementById('retry-msg');
         if (!panel || !msg) return;
         if (retry && retry.active) {
-            const wait = retry.wait_remaining || 0;
-            const attempt = retry.attempt || 0;
-            const max = retry.max || 10;
-            msg.textContent = `Attempt ${attempt} of ${max} — retrying in ${wait}s…`;
+            const title = document.getElementById('retry-panel-title');
+            let text = '';
+            if (retry.type === 'retry') {
+                if (title) title.textContent = '⚠ Engine unreachable';
+                const wait = retry.wait_remaining || 0;
+                const attempt = retry.attempt || 0;
+                const max = retry.max || 10;
+                text = `Attempt ${attempt} of ${max} — retrying in ${wait}s…`;
+            } else if (retry.type === 'waiting') {
+                if (title) title.textContent = '⏳ Computation in progress';
+                const elapsed = retry.elapsed || 0;
+                const mins = Math.floor(elapsed / 60);
+                const secs = elapsed % 60;
+                const t = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+                text = `Large area — ${t} elapsed. Still computing on engine. Click Stop to fall back to local processing.`;
+            }
+            msg.textContent = text;
             panel.style.display = 'block';
         } else {
             panel.style.display = 'none';
             this._retryCancelling = false;
             const btn = document.getElementById('btn-cancel-retry');
-            if (btn) { btn.textContent = 'Stop Retrying'; btn.disabled = false; }
+            if (btn) { btn.textContent = 'Stop'; btn.disabled = false; }
         }
     },
 

@@ -52,60 +52,72 @@ ENGINE_HTTP_RETRY_INTERVAL: float = float(os.environ.get("ENGINE_HTTP_RETRY_INTE
 # Retry state — shared across all HTTP calls in this process
 # ---------------------------------------------------------------------------
 
-_retry_cancel = threading.Event()
-_retry_status_lock = threading.Lock()
-_retry_status: dict = {
-    "active": False,
-    "attempt": 0,
+# ---------------------------------------------------------------------------
+# Unified engine status — covers both connection retries and long poll waits.
+#
+#   type "retry"  : engine unreachable, waiting between reconnect attempts
+#   type "waiting": engine running, job taking longer than ENGINE_POLL_MAX_WAIT
+# ---------------------------------------------------------------------------
+_job_cancel = threading.Event()
+_engine_status_lock = threading.Lock()
+_engine_status: dict = {
+    "active": False,  # True while user should see the panel
+    "type": None,  # "retry" | "waiting"
+    "attempt": 0,  # retry: current attempt number
     "max": ENGINE_HTTP_MAX_RETRIES,
-    "wait_remaining": 0,
+    "wait_remaining": 0,  # retry: countdown seconds until next attempt
+    "elapsed": 0,  # waiting: seconds elapsed since job was submitted
 }
 
 
 def cancel_http_retries() -> None:
-    """Signal the retry loop to stop and fall back to in-process."""
-    _retry_cancel.set()
+    """Cancel in-progress retry wait or long poll — falls back to in-process."""
+    _job_cancel.set()
 
 
 def reset_http_retries() -> None:
-    """Clear the cancel flag and reset retry status (called before each new request)."""
-    _retry_cancel.clear()
-    with _retry_status_lock:
-        _retry_status.update({"active": False, "attempt": 0, "wait_remaining": 0})
+    """Clear cancel flag and reset status. Called before each new request."""
+    _job_cancel.clear()
+    with _engine_status_lock:
+        _engine_status.update(
+            {
+                "active": False,
+                "type": None,
+                "attempt": 0,
+                "wait_remaining": 0,
+                "elapsed": 0,
+            }
+        )
 
 
 def get_retry_status() -> dict:
-    """Return a snapshot of current retry state (for the UI progress endpoint)."""
-    with _retry_status_lock:
-        return dict(_retry_status)
+    """Return a snapshot of current engine status for the UI progress endpoint."""
+    with _engine_status_lock:
+        return dict(_engine_status)
 
 
 def _interruptible_sleep(seconds: float) -> bool:
     """Sleep for `seconds`, waking every 1s to check the cancel event.
-    Returns True if cancelled, False if sleep completed normally."""
+    Returns True if cancelled, False if completed normally."""
     remaining = int(seconds)
     while remaining > 0:
-        if _retry_cancel.is_set():
+        if _job_cancel.is_set():
             return True
-        with _retry_status_lock:
-            _retry_status["wait_remaining"] = remaining
+        with _engine_status_lock:
+            _engine_status["wait_remaining"] = remaining
         time.sleep(1)
         remaining -= 1
-    with _retry_status_lock:
-        _retry_status["wait_remaining"] = 0
-    return _retry_cancel.is_set()
+    with _engine_status_lock:
+        _engine_status["wait_remaining"] = 0
+    return _job_cancel.is_set()
 
 
-def _post_with_retry(
-    fn: Callable,
-    *args,
-    **kwargs,
-) -> dict:
+def _post_with_retry(fn: Callable, *args, **kwargs) -> dict:
     """Call fn(*args, **kwargs), retrying on ConnectionError/Timeout.
 
+    Handles the case where the engine process is not yet running.
     Retries up to ENGINE_HTTP_MAX_RETRIES times with ENGINE_HTTP_RETRY_INTERVAL
-    seconds between attempts. The cancel event stops the loop early.
-    Raises the last exception if all retries are exhausted or cancelled.
+    seconds between attempts.
     """
     reset_http_retries()
     last_exc: Exception | None = None
@@ -117,10 +129,11 @@ def _post_with_retry(
             last_exc = exc
             if attempt >= ENGINE_HTTP_MAX_RETRIES:
                 break
-            with _retry_status_lock:
-                _retry_status.update(
+            with _engine_status_lock:
+                _engine_status.update(
                     {
                         "active": True,
+                        "type": "retry",
                         "attempt": attempt + 1,
                         "max": ENGINE_HTTP_MAX_RETRIES,
                         "wait_remaining": int(ENGINE_HTTP_RETRY_INTERVAL),
@@ -133,14 +146,13 @@ def _post_with_retry(
                 ENGINE_HTTP_MAX_RETRIES,
                 int(ENGINE_HTTP_RETRY_INTERVAL),
             )
-            cancelled = _interruptible_sleep(ENGINE_HTTP_RETRY_INTERVAL)
-            if cancelled:
-                with _retry_status_lock:
-                    _retry_status["active"] = False
+            if _interruptible_sleep(ENGINE_HTTP_RETRY_INTERVAL):
+                with _engine_status_lock:
+                    _engine_status["active"] = False
                 raise RuntimeError("HTTP retries cancelled by user") from exc
 
-    with _retry_status_lock:
-        _retry_status["active"] = False
+    with _engine_status_lock:
+        _engine_status["active"] = False
     raise last_exc
 
 
@@ -209,9 +221,11 @@ def _post_async(
     poll_interval: float = ENGINE_POLL_INTERVAL,
     max_wait: float = ENGINE_POLL_MAX_WAIT,
 ) -> dict:
-    """
-    POST JSON payload to an async job endpoint (expects {"id": "uuid"} back),
-    then poll /jobs/{id}/status until COMPLETED, then fetch /jobs/{id}/result.
+    """POST to an async job endpoint, then poll until COMPLETED or user cancels.
+
+    Polls indefinitely — no hard deadline. After max_wait seconds the UI
+    panel changes to "still computing" so the user can choose to stop waiting.
+    Polling stops when: job completes, job fails, or _job_cancel is set.
     """
     url = f"{base_url}{path}"
     r = requests.post(url, json=payload, timeout=timeout)
@@ -219,12 +233,15 @@ def _post_async(
     job = r.json()
     job_id = job.get("id") or job.get("job_id")
     if not job_id:
-        # Endpoint returned result directly (sync endpoint)
         return job
 
-    deadline = time.monotonic() + max_wait
-    while time.monotonic() < deadline:
+    start = time.monotonic()
+    warned = False
+
+    while not _job_cancel.is_set():
         time.sleep(poll_interval)
+        elapsed = int(time.monotonic() - start)
+
         sr = requests.get(f"{base_url}/jobs/{job_id}/status", timeout=timeout)
         sr.raise_for_status()
         status = sr.json()
@@ -238,13 +255,35 @@ def _post_async(
                 pass
 
         if status.get("result_ready") or status.get("status") == "COMPLETED":
+            with _engine_status_lock:
+                _engine_status["active"] = False
             rr = requests.get(f"{base_url}/jobs/{job_id}/result", timeout=timeout)
             rr.raise_for_status()
             return rr.json()
+
         if status.get("status") == "FAILED":
+            with _engine_status_lock:
+                _engine_status["active"] = False
             raise RuntimeError(f"Engine job {job_id} failed: {status.get('error', 'unknown')}")
 
-    raise TimeoutError(f"Engine job {job_id} did not complete within {max_wait}s")
+        # After max_wait seconds show the "still computing" panel
+        if not warned and elapsed >= max_wait:
+            warned = True
+            logger.warning("Engine job %s still running after %ds — waiting for user to stop", job_id, elapsed)
+
+        if warned:
+            with _engine_status_lock:
+                _engine_status.update(
+                    {
+                        "active": True,
+                        "type": "waiting",
+                        "elapsed": elapsed,
+                    }
+                )
+
+    with _engine_status_lock:
+        _engine_status["active"] = False
+    raise RuntimeError(f"Engine job {job_id} cancelled by user after {int(time.monotonic() - start)}s")
 
 
 def _health_check(base_url: str, timeout: float = 3.0) -> bool:
