@@ -29,6 +29,7 @@ import time
 from typing import Callable
 
 import requests
+import requests.adapters
 
 logger = logging.getLogger(__name__)
 
@@ -49,67 +50,76 @@ ENGINE_HTTP_MAX_RETRIES: int = int(os.environ.get("ENGINE_HTTP_MAX_RETRIES", "10
 ENGINE_HTTP_RETRY_INTERVAL: float = float(os.environ.get("ENGINE_HTTP_RETRY_INTERVAL", "120"))
 
 # ---------------------------------------------------------------------------
-# Retry state — shared across all HTTP calls in this process
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
 # Unified engine status — covers both connection retries and long poll waits.
 #
 #   type "retry"  : engine unreachable, waiting between reconnect attempts
 #   type "waiting": engine running, job taking longer than ENGINE_POLL_MAX_WAIT
+#
+# Both the cancel event and status dict are thread-local: each Flask request
+# thread owns its own state, so one user clicking Stop cannot cancel another
+# user's in-flight job.
 # ---------------------------------------------------------------------------
-_job_cancel = threading.Event()
-_engine_status_lock = threading.Lock()
-_engine_status: dict = {
-    "active": False,  # True while user should see the panel
-    "type": None,  # "retry" | "waiting"
-    "attempt": 0,  # retry: current attempt number
+
+_DEFAULT_STATUS: dict = {
+    "active": False,
+    "type": None,
+    "attempt": 0,
     "max": ENGINE_HTTP_MAX_RETRIES,
-    "wait_remaining": 0,  # retry: countdown seconds until next attempt
-    "elapsed": 0,  # waiting: seconds elapsed since job was submitted
+    "wait_remaining": 0,
+    "elapsed": 0,
 }
+
+
+def _job_cancel() -> threading.Event:
+    if not hasattr(_thread_local, "cancel_event"):
+        _thread_local.cancel_event = threading.Event()
+    return _thread_local.cancel_event
+
+
+def _engine_status() -> dict:
+    if not hasattr(_thread_local, "engine_status"):
+        _thread_local.engine_status = dict(_DEFAULT_STATUS)
+    return _thread_local.engine_status
 
 
 def cancel_http_retries() -> None:
     """Cancel in-progress retry wait or long poll — falls back to in-process."""
-    _job_cancel.set()
+    _job_cancel().set()
 
 
 def reset_http_retries() -> None:
     """Clear cancel flag and reset status. Called before each new request."""
-    _job_cancel.clear()
-    with _engine_status_lock:
-        _engine_status.update(
-            {
-                "active": False,
-                "type": None,
-                "attempt": 0,
-                "wait_remaining": 0,
-                "elapsed": 0,
-            }
-        )
+    _job_cancel().clear()
+    _engine_status().update(
+        {
+            "active": False,
+            "type": None,
+            "attempt": 0,
+            "wait_remaining": 0,
+            "elapsed": 0,
+        }
+    )
 
 
 def get_retry_status() -> dict:
     """Return a snapshot of current engine status for the UI progress endpoint."""
-    with _engine_status_lock:
-        return dict(_engine_status)
+    return dict(_engine_status())
 
 
 def _interruptible_sleep(seconds: float) -> bool:
     """Sleep for `seconds`, waking every 1s to check the cancel event.
     Returns True if cancelled, False if completed normally."""
+    cancel = _job_cancel()
+    status = _engine_status()
     remaining = int(seconds)
     while remaining > 0:
-        if _job_cancel.is_set():
+        if cancel.is_set():
             return True
-        with _engine_status_lock:
-            _engine_status["wait_remaining"] = remaining
+        status["wait_remaining"] = remaining
         time.sleep(1)
         remaining -= 1
-    with _engine_status_lock:
-        _engine_status["wait_remaining"] = 0
-    return _job_cancel.is_set()
+    status["wait_remaining"] = 0
+    return cancel.is_set()
 
 
 def _post_with_retry(fn: Callable, *args, **kwargs) -> dict:
@@ -120,6 +130,7 @@ def _post_with_retry(fn: Callable, *args, **kwargs) -> dict:
     seconds between attempts.
     """
     reset_http_retries()
+    status = _engine_status()
     last_exc: Exception | None = None
 
     for attempt in range(ENGINE_HTTP_MAX_RETRIES + 1):
@@ -129,16 +140,15 @@ def _post_with_retry(fn: Callable, *args, **kwargs) -> dict:
             last_exc = exc
             if attempt >= ENGINE_HTTP_MAX_RETRIES:
                 break
-            with _engine_status_lock:
-                _engine_status.update(
-                    {
-                        "active": True,
-                        "type": "retry",
-                        "attempt": attempt + 1,
-                        "max": ENGINE_HTTP_MAX_RETRIES,
-                        "wait_remaining": int(ENGINE_HTTP_RETRY_INTERVAL),
-                    }
-                )
+            status.update(
+                {
+                    "active": True,
+                    "type": "retry",
+                    "attempt": attempt + 1,
+                    "max": ENGINE_HTTP_MAX_RETRIES,
+                    "wait_remaining": int(ENGINE_HTTP_RETRY_INTERVAL),
+                }
+            )
             logger.warning(
                 "Engine HTTP call failed (%s) — retry %d/%d in %ds",
                 exc,
@@ -147,12 +157,10 @@ def _post_with_retry(fn: Callable, *args, **kwargs) -> dict:
                 int(ENGINE_HTTP_RETRY_INTERVAL),
             )
             if _interruptible_sleep(ENGINE_HTTP_RETRY_INTERVAL):
-                with _engine_status_lock:
-                    _engine_status["active"] = False
+                status["active"] = False
                 raise RuntimeError("HTTP retries cancelled by user") from exc
 
-    with _engine_status_lock:
-        _engine_status["active"] = False
+    status["active"] = False
     raise last_exc
 
 
@@ -200,6 +208,27 @@ if USE_ENGINE_HTTP:
 
 
 # ---------------------------------------------------------------------------
+# Persistent HTTP sessions — one per (thread, base_url) pair.
+# Thread-local storage avoids sharing cookie jars across threads while still
+# reusing TCP connections within the same thread's POST→poll→GET sequence.
+# ---------------------------------------------------------------------------
+
+_thread_local = threading.local()
+
+
+def _session(base_url: str) -> requests.Session:
+    if not hasattr(_thread_local, "sessions"):
+        _thread_local.sessions = {}
+    if base_url not in _thread_local.sessions:
+        s = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=1, pool_maxsize=4)
+        s.mount("http://", adapter)
+        s.mount("https://", adapter)
+        _thread_local.sessions[base_url] = s
+    return _thread_local.sessions[base_url]
+
+
+# ---------------------------------------------------------------------------
 # Low-level helpers
 # ---------------------------------------------------------------------------
 
@@ -207,7 +236,7 @@ if USE_ENGINE_HTTP:
 def _post_sync(base_url: str, path: str, payload: dict, timeout: float = ENGINE_HTTP_TIMEOUT) -> dict:
     """POST JSON payload, return parsed response dict. Raises on error."""
     url = f"{base_url}{path}"
-    r = requests.post(url, json=payload, timeout=timeout)
+    r = _session(base_url).post(url, json=payload, timeout=timeout)
     r.raise_for_status()
     return r.json()
 
@@ -228,7 +257,8 @@ def _post_async(
     Polling stops when: job completes, job fails, or _job_cancel is set.
     """
     url = f"{base_url}{path}"
-    r = requests.post(url, json=payload, timeout=timeout)
+    sess = _session(base_url)
+    r = sess.post(url, json=payload, timeout=timeout)
     r.raise_for_status()
     job = r.json()
     job_id = job.get("id") or job.get("job_id")
@@ -237,34 +267,34 @@ def _post_async(
 
     start = time.monotonic()
     warned = False
+    cancel = _job_cancel()
+    eng_status = _engine_status()
 
-    while not _job_cancel.is_set():
+    while not cancel.is_set():
         time.sleep(poll_interval)
         elapsed = int(time.monotonic() - start)
 
-        sr = requests.get(f"{base_url}/jobs/{job_id}/status", timeout=timeout)
+        sr = sess.get(f"{base_url}/jobs/{job_id}/status", timeout=timeout)
         sr.raise_for_status()
-        status = sr.json()
+        job_status = sr.json()
 
         if progress_cb:
-            pct = status.get("progress_percent", 0)
-            stage = status.get("stage")
+            pct = job_status.get("progress_percent", 0)
+            stage = job_status.get("stage")
             try:
                 progress_cb(int(pct), stage)
             except Exception:
                 pass
 
-        if status.get("result_ready") or status.get("status") == "COMPLETED":
-            with _engine_status_lock:
-                _engine_status["active"] = False
-            rr = requests.get(f"{base_url}/jobs/{job_id}/result", timeout=timeout)
+        if job_status.get("result_ready") or job_status.get("status") == "COMPLETED":
+            eng_status["active"] = False
+            rr = sess.get(f"{base_url}/jobs/{job_id}/result", timeout=timeout)
             rr.raise_for_status()
             return rr.json()
 
-        if status.get("status") == "FAILED":
-            with _engine_status_lock:
-                _engine_status["active"] = False
-            raise RuntimeError(f"Engine job {job_id} failed: {status.get('error', 'unknown')}")
+        if job_status.get("status") == "FAILED":
+            eng_status["active"] = False
+            raise RuntimeError(f"Engine job {job_id} failed: {job_status.get('error', 'unknown')}")
 
         # After max_wait seconds show the "still computing" panel
         if not warned and elapsed >= max_wait:
@@ -272,24 +302,22 @@ def _post_async(
             logger.warning("Engine job %s still running after %ds — waiting for user to stop", job_id, elapsed)
 
         if warned:
-            with _engine_status_lock:
-                _engine_status.update(
-                    {
-                        "active": True,
-                        "type": "waiting",
-                        "elapsed": elapsed,
-                    }
-                )
+            eng_status.update(
+                {
+                    "active": True,
+                    "type": "waiting",
+                    "elapsed": elapsed,
+                }
+            )
 
-    with _engine_status_lock:
-        _engine_status["active"] = False
+    eng_status["active"] = False
     raise RuntimeError(f"Engine job {job_id} cancelled by user after {int(time.monotonic() - start)}s")
 
 
 def _health_check(base_url: str, timeout: float = 3.0) -> bool:
     """Return True if the engine's /health endpoint responds OK."""
     try:
-        r = requests.get(f"{base_url}/health", timeout=timeout)
+        r = _session(base_url).get(f"{base_url}/health", timeout=timeout)
         return r.ok and r.json().get("status") == "ok"
     except Exception:
         return False
@@ -303,7 +331,7 @@ def fetch_live_categories() -> dict:
     send the selected category ID directly to the existing TLE fetch path.
     """
     try:
-        r = requests.get(f"{CONSTELLATION_ENGINE_URL}/api/categories", timeout=ENGINE_HTTP_TIMEOUT)
+        r = _session(CONSTELLATION_ENGINE_URL).get(f"{CONSTELLATION_ENGINE_URL}/api/categories", timeout=ENGINE_HTTP_TIMEOUT)
         r.raise_for_status()
         return r.json()
     except Exception as exc:
@@ -716,9 +744,7 @@ def constellation_fetch_tles(
     try:
         url = f"{CONSTELLATION_ENGINE_URL}/api/tles"
         params = {"category_id": category_id, "max_sats": max_sats, "tle_source": tle_source}
-        import requests as _requests
-
-        r = _requests.get(url, params=params, timeout=ENGINE_HTTP_TIMEOUT)
+        r = _session(CONSTELLATION_ENGINE_URL).get(url, params=params, timeout=ENGINE_HTTP_TIMEOUT)
         if not r.ok:
             detail = ""
             try:
