@@ -71,7 +71,7 @@ class TestUseEngineHttpFalse:
 
     def test_radio_footprint_disabled_returns_error_dict(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", False)
-        with patch("requests.post") as mock_post:
+        with patch.object(requests.Session, "post") as mock_post:
             result = radio_footprint([], {}, -100.0, "2024-01-01T00:00:00")
             assert isinstance(result, dict)
             assert result.get("error") == "Radio engine HTTP routing is disabled"
@@ -79,35 +79,35 @@ class TestUseEngineHttpFalse:
 
     def test_radio_multibeam_cinr_returns_none(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", False)
-        with patch("requests.post") as mock_post:
+        with patch.object(requests.Session, "post") as mock_post:
             result = radio_multibeam_cinr(0.0, 0.0, 550.0, [], {})
             assert result is None
             mock_post.assert_not_called()
 
     def test_radio_point_analysis_returns_none(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", False)
-        with patch("requests.post") as mock_post:
+        with patch.object(requests.Session, "post") as mock_post:
             result = radio_point_analysis({"lat": 0, "lon": 0})
             assert result is None
             mock_post.assert_not_called()
 
     def test_radio_coverage_returns_none(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", False)
-        with patch("requests.post") as mock_post:
+        with patch.object(requests.Session, "post") as mock_post:
             result = radio_coverage([], {})
             assert result is None
             mock_post.assert_not_called()
 
     def test_constellation_pass_analysis_returns_none(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", False)
-        with patch("requests.post") as mock_post:
+        with patch.object(requests.Session, "post") as mock_post:
             result = constellation_pass_analysis({})
             assert result is None
             mock_post.assert_not_called()
 
     def test_constellation_access_report_returns_none(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", False)
-        with patch("requests.post") as mock_post:
+        with patch.object(requests.Session, "post") as mock_post:
             result = constellation_access_report({})
             assert result is None
             mock_post.assert_not_called()
@@ -131,8 +131,8 @@ class TestRadioFootprint:
         health_resp = _mock_response({"status": "ok"})
 
         with (
-            patch("requests.post", return_value=post_resp),
-            patch("requests.get", side_effect=[health_resp, status_resp, result_resp]),
+            patch.object(requests.Session, "post", return_value=post_resp),
+            patch.object(requests.Session, "get", side_effect=[health_resp, status_resp, result_resp]),
         ):
             result = radio_footprint(
                 satellites=[{"id": "1", "lat": 10.0, "lon": 20.0, "alt_km": 550.0}],
@@ -149,8 +149,8 @@ class TestRadioFootprint:
         health_resp = _mock_response({"status": "ok"})
 
         with (
-            patch("requests.get", return_value=health_resp),
-            patch("requests.post", side_effect=requests.ConnectionError("refused")),
+            patch.object(requests.Session, "get", return_value=health_resp),
+            patch.object(requests.Session, "post", side_effect=requests.ConnectionError("refused")),
         ):
             result = radio_footprint([], {}, -100.0, "2024-01-01T00:00:00")
 
@@ -162,7 +162,10 @@ class TestRadioFootprint:
         health_resp = _mock_response({"status": "ok"})
         err_resp = _mock_response({}, status_code=500, ok=False)
 
-        with patch("requests.get", return_value=health_resp), patch("requests.post", return_value=err_resp):
+        with (
+            patch.object(requests.Session, "get", return_value=health_resp),
+            patch.object(requests.Session, "post", return_value=err_resp),
+        ):
             result = radio_footprint([], {}, -100.0, "2024-01-01T00:00:00")
 
         assert isinstance(result, dict)
@@ -188,8 +191,8 @@ class TestRadioMultibeamCinr:
         )
 
         with (
-            patch("requests.post", return_value=post_resp),
-            patch("requests.get", side_effect=[status_resp, result_resp]),
+            patch.object(requests.Session, "post", return_value=post_resp),
+            patch.object(requests.Session, "get", side_effect=[status_resp, result_resp]),
         ):
             result = radio_multibeam_cinr(
                 sat_lat=0.0,
@@ -212,7 +215,7 @@ class TestRadioMultibeamCinr:
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
 
         err_resp = _mock_response({}, status_code=500, ok=False)
-        with patch("requests.post", return_value=err_resp):
+        with patch.object(requests.Session, "post", return_value=err_resp):
             result = radio_multibeam_cinr(0.0, 0.0, 550.0, [], {})
 
         assert result is None
@@ -230,7 +233,7 @@ class TestRadioPointAnalysis:
         expected = {"snr_db": 12.5, "eirp_dbw": 70.0}
         post_resp = _mock_response(expected)
 
-        with patch("requests.post", return_value=post_resp):
+        with patch.object(requests.Session, "post", return_value=post_resp):
             result = radio_point_analysis({"lat": 45.0, "lon": -90.0})
 
         assert result == expected
@@ -238,7 +241,7 @@ class TestRadioPointAnalysis:
     def test_radio_point_analysis_failure_returns_none(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
 
-        with patch("requests.post", side_effect=requests.Timeout("timed out")):
+        with patch.object(requests.Session, "post", side_effect=requests.Timeout("timed out")):
             result = radio_point_analysis({"lat": 45.0, "lon": -90.0})
 
         assert result is None
@@ -261,8 +264,8 @@ class TestRadioCoverage:
         post_resp, status_resp, result_resp = _async_sequence(job_id, result_data)
 
         with (
-            patch("requests.post", return_value=post_resp),
-            patch("requests.get", side_effect=[status_resp, result_resp]),
+            patch.object(requests.Session, "post", return_value=post_resp),
+            patch.object(requests.Session, "get", side_effect=[status_resp, result_resp]),
         ):
             result = radio_coverage(
                 satellites=[{"lat": 0.0, "lon": 0.0, "alt_km": 550.0}],
@@ -291,7 +294,7 @@ class TestConstellationPassAnalysis:
         expected = {"passes": [{"rise": "12:00", "set": "12:10"}]}
         post_resp = _mock_response(expected)
 
-        with patch("requests.post", return_value=post_resp):
+        with patch.object(requests.Session, "post", return_value=post_resp):
             result = constellation_pass_analysis({"gs_lat": 45.0, "gs_lon": -90.0})
 
         assert result == expected
@@ -312,8 +315,8 @@ class TestConstellationAccessReport:
         post_resp, status_resp, result_resp = _async_sequence(job_id, expected)
 
         with (
-            patch("requests.post", return_value=post_resp),
-            patch("requests.get", side_effect=[status_resp, result_resp]),
+            patch.object(requests.Session, "post", return_value=post_resp),
+            patch.object(requests.Session, "get", side_effect=[status_resp, result_resp]),
         ):
             result = constellation_access_report({"walker": "53/53/1"})
 
@@ -328,25 +331,25 @@ class TestConstellationAccessReport:
 class TestHealthChecks:
     def test_is_radio_available_true(self):
         ok_resp = _mock_response({"status": "ok"})
-        with patch("requests.get", return_value=ok_resp):
+        with patch.object(requests.Session, "get", return_value=ok_resp):
             assert is_radio_available() is True
 
     def test_is_radio_available_false_connection_error(self):
-        with patch("requests.get", side_effect=requests.ConnectionError("refused")):
+        with patch.object(requests.Session, "get", side_effect=requests.ConnectionError("refused")):
             assert is_radio_available() is False
 
     def test_is_radio_available_false_bad_json(self):
         bad_resp = _mock_response({"status": "degraded"})
-        with patch("requests.get", return_value=bad_resp):
+        with patch.object(requests.Session, "get", return_value=bad_resp):
             assert is_radio_available() is False
 
     def test_is_constellation_available_true(self):
         ok_resp = _mock_response({"status": "ok"})
-        with patch("requests.get", return_value=ok_resp):
+        with patch.object(requests.Session, "get", return_value=ok_resp):
             assert is_constellation_available() is True
 
     def test_is_constellation_available_false(self):
-        with patch("requests.get", side_effect=requests.ConnectionError("refused")):
+        with patch.object(requests.Session, "get", side_effect=requests.ConnectionError("refused")):
             assert is_constellation_available() is False
 
 
@@ -415,15 +418,15 @@ class TestPostAsyncTimeout:
     def test_post_async_cancelled_raises_runtime_error(self, monkeypatch):
         """When _job_cancel is set, _post_async stops polling and raises RuntimeError."""
         monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
-        engine_client._job_cancel.set()  # pre-cancel so loop exits immediately
+        engine_client._job_cancel().set()  # pre-cancel so loop exits immediately
 
         job_id = "slow-job"
         post_resp = _mock_response({"id": job_id})
         running_resp = _mock_response({"status": "RUNNING", "progress_percent": 10})
 
         with (
-            patch("requests.post", return_value=post_resp),
-            patch("requests.get", return_value=running_resp),
+            patch.object(requests.Session, "post", return_value=post_resp),
+            patch.object(requests.Session, "get", return_value=running_resp),
             patch("time.monotonic", return_value=0.0),
             patch("time.sleep", return_value=None),
         ):
@@ -447,12 +450,12 @@ class TestPostAsyncTimeout:
 
         # Set _job_cancel after first poll so the loop exits after one iteration
         def mock_get(*args, **kwargs):
-            engine_client._job_cancel.set()
+            engine_client._job_cancel().set()
             return running_resp
 
         with (
-            patch("requests.post", return_value=post_resp),
-            patch("requests.get", side_effect=mock_get),
+            patch.object(requests.Session, "post", return_value=post_resp),
+            patch.object(requests.Session, "get", side_effect=mock_get),
             # start=0.0, then elapsed call returns 200.0 (well past max_wait=1)
             patch("time.monotonic", side_effect=[0.0] + [200.0] * 10),
             patch("time.sleep", return_value=None),
@@ -466,8 +469,7 @@ class TestPostAsyncTimeout:
                     poll_interval=0.0,
                 )
 
-        with engine_client._engine_status_lock:
-            status = dict(engine_client._engine_status)
+        status = engine_client._engine_status()
         assert status["type"] == "waiting"
         assert status["elapsed"] == 200
 
@@ -537,8 +539,8 @@ class TestRadioMultibeamCinrCnPayload:
         result_resp = _mock_response({"points": [], "bounds": {}})
 
         with (
-            patch("requests.post", side_effect=fake_post),
-            patch("requests.get", side_effect=[status_resp, result_resp]),
+            patch.object(requests.Session, "post", side_effect=fake_post),
+            patch.object(requests.Session, "get", side_effect=[status_resp, result_resp]),
         ):
             radio_multibeam_cinr(
                 sat_lat=0.0,
@@ -573,8 +575,8 @@ class TestRadioMultibeamCinrCnPayload:
         result_resp = _mock_response({"points": [], "bounds": {}})
 
         with (
-            patch("requests.post", side_effect=fake_post),
-            patch("requests.get", side_effect=[status_resp, result_resp]),
+            patch.object(requests.Session, "post", side_effect=fake_post),
+            patch.object(requests.Session, "get", side_effect=[status_resp, result_resp]),
         ):
             radio_multibeam_cinr(
                 sat_lat=0.0,
@@ -601,8 +603,8 @@ class TestRadioMultibeamCinrCnPayload:
         result_resp = _mock_response({"points": [], "bounds": {}})
 
         with (
-            patch("requests.post", side_effect=fake_post),
-            patch("requests.get", side_effect=[status_resp, result_resp]),
+            patch.object(requests.Session, "post", side_effect=fake_post),
+            patch.object(requests.Session, "get", side_effect=[status_resp, result_resp]),
         ):
             radio_multibeam_cinr(
                 sat_lat=0.0,
@@ -641,8 +643,8 @@ class TestRadioCoverageCnPayload:
         result_resp = _mock_response({"points": [], "bounds": {}})
 
         with (
-            patch("requests.post", side_effect=fake_post),
-            patch("requests.get", side_effect=[status_resp, result_resp]),
+            patch.object(requests.Session, "post", side_effect=fake_post),
+            patch.object(requests.Session, "get", side_effect=[status_resp, result_resp]),
         ):
             radio_coverage(
                 satellites=[{"lat": 0.0, "lon": 0.0, "alt_km": 550.0}],
