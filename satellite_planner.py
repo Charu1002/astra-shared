@@ -163,6 +163,7 @@ from engine_client import (
     radio_point_analysis_bulk as _radio_point_analysis_bulk,
 )
 from engine_client import radio_rf_log as _radio_rf_log_http
+from engine_client import cancel_http_retries, get_retry_status
 
 # Settings module (optional - falls back to environment variables for CI)
 try:
@@ -2714,7 +2715,14 @@ def view():
 @APP.route("/view_progress")
 def view_progress() -> str:
     """Return current progress messages for point analysis loading page."""
-    return jsonify(PROGRESS.to_dict())
+    return jsonify(PROGRESS.to_dict(retry_status=get_retry_status()))
+
+
+@APP.route("/cancel_retry", methods=["POST"])
+def cancel_retry() -> str:
+    """Cancel in-progress HTTP engine retries and fall back to in-process."""
+    cancel_http_retries()
+    return jsonify({"cancelled": True})
 
 
 @APP.route("/view_loading")

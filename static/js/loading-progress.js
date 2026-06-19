@@ -7,6 +7,7 @@ const LoadingProgress = {
     targetUrl: null,
     progressEndpoint: null,
     lastMsgCount: 0,
+    _retryCancelling: false,
 
     /**
      * Initialize the loading progress handler.
@@ -18,12 +19,46 @@ const LoadingProgress = {
         this.targetUrl = config.targetUrl;
         this.progressEndpoint = config.progressEndpoint;
         this.lastMsgCount = 0;
+        this._retryCancelling = false;
+
+        // Wire up the cancel button
+        const btn = document.getElementById('btn-cancel-retry');
+        if (btn) {
+            btn.addEventListener('click', () => this.cancelRetry());
+        }
 
         // Start preparation
         this.startPreparation();
 
         // Start polling for progress
         this.updateProgress();
+    },
+
+    cancelRetry() {
+        if (this._retryCancelling) return;
+        this._retryCancelling = true;
+        const btn = document.getElementById('btn-cancel-retry');
+        if (btn) { btn.textContent = 'Cancelling…'; btn.disabled = true; }
+        fetch('/cancel_retry', { method: 'POST' })
+            .catch(() => {});
+    },
+
+    updateRetryPanel(retry) {
+        const panel = document.getElementById('retry-panel');
+        const msg = document.getElementById('retry-msg');
+        if (!panel || !msg) return;
+        if (retry && retry.active) {
+            const wait = retry.wait_remaining || 0;
+            const attempt = retry.attempt || 0;
+            const max = retry.max || 10;
+            msg.textContent = `Attempt ${attempt} of ${max} — retrying in ${wait}s…`;
+            panel.style.display = 'block';
+        } else {
+            panel.style.display = 'none';
+            this._retryCancelling = false;
+            const btn = document.getElementById('btn-cancel-retry');
+            if (btn) { btn.textContent = 'Stop Retrying'; btn.disabled = false; }
+        }
     },
 
     /**
@@ -67,6 +102,7 @@ const LoadingProgress = {
                     log.scrollTop = log.scrollHeight;
                     this.lastMsgCount = data.messages.length;
                 }
+                this.updateRetryPanel(data.retry);
                 if (data.error) {
                     document.getElementById('error').textContent = data.error;
                     document.getElementById('error').style.display = 'block';

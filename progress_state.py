@@ -42,13 +42,15 @@ class ProgressState:
         self.prepared_payload = None
         self.prepared_boundary = None
 
-    def to_dict(self) -> dict:
+    def to_dict(self, retry_status: dict | None = None) -> dict:
         """Convert to dictionary for JSON response."""
-        return {
+        d: dict = {
             "messages": self.messages.copy(),
             "complete": self.complete,
             "error": self.error,
+            "retry": retry_status or {"active": False},
         }
+        return d
 
 
 def create_progress_state() -> ProgressState:

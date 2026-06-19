@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from typing import Callable
 
@@ -44,6 +45,104 @@ USE_ENGINE_HTTP: bool = os.environ.get("USE_ENGINE_HTTP", "0") == "1"
 ENGINE_HTTP_TIMEOUT: float = float(os.environ.get("ENGINE_HTTP_TIMEOUT", "180"))
 ENGINE_POLL_INTERVAL: float = float(os.environ.get("ENGINE_POLL_INTERVAL", "0.2"))
 ENGINE_POLL_MAX_WAIT: float = float(os.environ.get("ENGINE_POLL_MAX_WAIT", "120"))
+ENGINE_HTTP_MAX_RETRIES: int = int(os.environ.get("ENGINE_HTTP_MAX_RETRIES", "10"))
+ENGINE_HTTP_RETRY_INTERVAL: float = float(os.environ.get("ENGINE_HTTP_RETRY_INTERVAL", "120"))
+
+# ---------------------------------------------------------------------------
+# Retry state — shared across all HTTP calls in this process
+# ---------------------------------------------------------------------------
+
+_retry_cancel = threading.Event()
+_retry_status_lock = threading.Lock()
+_retry_status: dict = {
+    "active": False,
+    "attempt": 0,
+    "max": ENGINE_HTTP_MAX_RETRIES,
+    "wait_remaining": 0,
+}
+
+
+def cancel_http_retries() -> None:
+    """Signal the retry loop to stop and fall back to in-process."""
+    _retry_cancel.set()
+
+
+def reset_http_retries() -> None:
+    """Clear the cancel flag and reset retry status (called before each new request)."""
+    _retry_cancel.clear()
+    with _retry_status_lock:
+        _retry_status.update({"active": False, "attempt": 0, "wait_remaining": 0})
+
+
+def get_retry_status() -> dict:
+    """Return a snapshot of current retry state (for the UI progress endpoint)."""
+    with _retry_status_lock:
+        return dict(_retry_status)
+
+
+def _interruptible_sleep(seconds: float) -> bool:
+    """Sleep for `seconds`, waking every 1s to check the cancel event.
+    Returns True if cancelled, False if sleep completed normally."""
+    remaining = int(seconds)
+    while remaining > 0:
+        if _retry_cancel.is_set():
+            return True
+        with _retry_status_lock:
+            _retry_status["wait_remaining"] = remaining
+        time.sleep(1)
+        remaining -= 1
+    with _retry_status_lock:
+        _retry_status["wait_remaining"] = 0
+    return _retry_cancel.is_set()
+
+
+def _post_with_retry(
+    fn: Callable,
+    *args,
+    **kwargs,
+) -> dict:
+    """Call fn(*args, **kwargs), retrying on ConnectionError/Timeout.
+
+    Retries up to ENGINE_HTTP_MAX_RETRIES times with ENGINE_HTTP_RETRY_INTERVAL
+    seconds between attempts. The cancel event stops the loop early.
+    Raises the last exception if all retries are exhausted or cancelled.
+    """
+    reset_http_retries()
+    last_exc: Exception | None = None
+
+    for attempt in range(ENGINE_HTTP_MAX_RETRIES + 1):
+        try:
+            return fn(*args, **kwargs)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+            last_exc = exc
+            if attempt >= ENGINE_HTTP_MAX_RETRIES:
+                break
+            with _retry_status_lock:
+                _retry_status.update(
+                    {
+                        "active": True,
+                        "attempt": attempt + 1,
+                        "max": ENGINE_HTTP_MAX_RETRIES,
+                        "wait_remaining": int(ENGINE_HTTP_RETRY_INTERVAL),
+                    }
+                )
+            logger.warning(
+                "Engine HTTP call failed (%s) — retry %d/%d in %ds",
+                exc,
+                attempt + 1,
+                ENGINE_HTTP_MAX_RETRIES,
+                int(ENGINE_HTTP_RETRY_INTERVAL),
+            )
+            cancelled = _interruptible_sleep(ENGINE_HTTP_RETRY_INTERVAL)
+            if cancelled:
+                with _retry_status_lock:
+                    _retry_status["active"] = False
+                raise RuntimeError("HTTP retries cancelled by user") from exc
+
+    with _retry_status_lock:
+        _retry_status["active"] = False
+    raise last_exc
+
 
 LIVE_CATEGORY_GROUPS: list[dict] = [
     {
@@ -438,7 +537,8 @@ def radio_coverage(
         }
         if bbox is not None:
             payload["bbox"] = list(bbox)
-        result = _post_async(
+        result = _post_with_retry(
+            _post_async,
             RADIO_ENGINE_URL,
             "/jobs/coverage",
             payload,
