@@ -10,7 +10,7 @@ Configuration (environment variables):
   USE_ENGINE_HTTP           Set to "1" to route compute through HTTP engines.
                             Default: "0" (use in-process fallback).
   ENGINE_HTTP_TIMEOUT       Per-request timeout in seconds. Default: 30.
-  ENGINE_POLL_INTERVAL      Polling interval for async jobs in seconds. Default: 0.2.
+  ENGINE_POLL_INTERVAL      Polling interval for async jobs in seconds. Default: 5.
   ENGINE_POLL_MAX_WAIT      Max total wait for async jobs in seconds. Default: 120.
 
 Usage:
@@ -44,7 +44,7 @@ RADIO_ENGINE_URL = (_radio_url_from_env or "http://localhost:8010").rstrip("/")
 CONSTELLATION_ENGINE_URL = (_const_url_from_env or "http://localhost:8020").rstrip("/")
 USE_ENGINE_HTTP: bool = os.environ.get("USE_ENGINE_HTTP", "0") == "1"
 ENGINE_HTTP_TIMEOUT: float = float(os.environ.get("ENGINE_HTTP_TIMEOUT", "180"))
-ENGINE_POLL_INTERVAL: float = float(os.environ.get("ENGINE_POLL_INTERVAL", "0.2"))
+ENGINE_POLL_INTERVAL: float = float(os.environ.get("ENGINE_POLL_INTERVAL", "5"))
 ENGINE_POLL_MAX_WAIT: float = float(os.environ.get("ENGINE_POLL_MAX_WAIT", "120"))
 ENGINE_HTTP_MAX_RETRIES: int = int(os.environ.get("ENGINE_HTTP_MAX_RETRIES", "10"))
 ENGINE_HTTP_RETRY_INTERVAL: float = float(os.environ.get("ENGINE_HTTP_RETRY_INTERVAL", "120"))

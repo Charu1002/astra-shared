@@ -42,6 +42,12 @@ from pathlib import Path
 from urllib.parse import quote as url_quote
 from urllib.parse import urlparse
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+
 import numpy as np
 import orjson
 from authlib.integrations.flask_client import OAuth
@@ -509,6 +515,10 @@ WORLDCOVER_DIR.mkdir(parents=True, exist_ok=True)
 PROJECTS_DIR = REPO_ROOT / "projects"
 PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 
+# Cache of paths already confirmed to exist — avoids repeated nt.mkdir syscalls
+# which take ~1.5s each on Windows even when exist_ok=True and the dir is present.
+_KNOWN_DIRS: set[Path] = set()
+
 LAST_RUN_CONFIG_PATH = BASE_DIR / "LastRunConfig.json"
 
 # Working folder name for unsaved/current outputs under each user's projects
@@ -530,7 +540,9 @@ def get_user_projects_base(user_id: str | None = None) -> Path:
     if user_id is None:
         user_id = get_user_id()
     base = PROJECTS_DIR / str(user_id)
-    base.mkdir(parents=True, exist_ok=True)
+    if base not in _KNOWN_DIRS:
+        base.mkdir(parents=True, exist_ok=True)
+        _KNOWN_DIRS.add(base)
     return base
 
 
@@ -544,7 +556,9 @@ def get_project_dir(project_name: str, user_id: str | None = None) -> Path:
 def ensure_project_folder(project_name: str, user_id: str | None = None) -> Path:
     """Create project folder if needed for the specified user, return path."""
     folder = get_project_dir(project_name, user_id)
-    folder.mkdir(parents=True, exist_ok=True)
+    if folder not in _KNOWN_DIRS:
+        folder.mkdir(parents=True, exist_ok=True)
+        _KNOWN_DIRS.add(folder)
     return folder
 
 
@@ -1210,9 +1224,14 @@ def build_coverage_grid(
         "clutter_fallback": clutter_fallback,
     }
 
-    def _progress_cb(pct):
+    def _progress_cb(pct_or_msg, stage=None):
         if not silent:
-            PROGRESS.add_message(f"Building coverage grid... {pct}%")
+            if isinstance(pct_or_msg, str):
+                PROGRESS.add_message(pct_or_msg)
+            elif stage:
+                PROGRESS.add_message(stage)
+            else:
+                PROGRESS.add_message(f"Building coverage grid... {pct_or_msg}%")
 
     result = _radio_coverage_http(
         satellites=satellites,
@@ -4192,7 +4211,9 @@ def get_session_tles():
 @APP.route("/globe_progress")
 def globe_progress() -> str:
     """Return current progress messages for loading page."""
-    return jsonify(PROGRESS.to_dict())
+    data = PROGRESS.to_dict()
+    data["retry"] = get_retry_status()
+    return jsonify(data)
 
 
 @APP.route("/globe_loading")
@@ -6496,7 +6517,7 @@ def main():
     print(f"|  Running at: {url:<34}|")
     print("|  Press Ctrl+C to quit                           |")
     print("+-------------------------------------------------+")
-    print("test")  # For testing log capture
+
 
     def open_browser():
         time.sleep(1.0)
