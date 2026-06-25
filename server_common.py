@@ -282,6 +282,8 @@ def _write_footprint_csv(
         output_dir: Optional output directory override (production uses
                     ``resolve_output_dir()``; localhost omits this).
     """
+    if output_dir is None:
+            raise RuntimeError("Cannot write footprint CSV: no authenticated user context")
     try:
         kwargs = {"output_dir": output_dir} if output_dir is not None else {}
         _write_footprint_csv_impl(
@@ -308,6 +310,8 @@ def _write_all_footprints_csv(
         output_dir: Optional output directory override (production uses
                     ``resolve_output_dir()``; localhost omits this).
     """
+    if output_dir is None:
+            raise RuntimeError("Cannot write footprint CSV: no authenticated user context")
     try:
         target = (
             (Path(output_dir) / "satellite_footprint.csv")

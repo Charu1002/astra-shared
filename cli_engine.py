@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 from astra_shared.geo_math import ecef_to_geodetic, latlon_to_ecef, teme_to_ecef, teme_vel_to_ecef
 from astra_shared.param_parsing import _get_float, _get_int
-from astra_shared.worldcover import clutter_loss_db, set_active_bbox
+from astra_shared.worldcover import clutter_loss_db
 from sgp4.api import jday
 
 from cli_config import (
@@ -627,17 +627,6 @@ def run_point_analysis(
     ground_lon = float(analysis_params.get("lon", 77.5946))
     min_el = float(analysis_params.get("min_el", 10))
 
-    if rf_params.get("clutter_enable"):
-        # Set bbox around ground station for efficient tile loading
-        set_active_bbox(
-            (
-                ground_lon - 1.0,
-                ground_lat - 1.0,
-                ground_lon + 1.0,
-                ground_lat + 1.0,
-            )
-        )
-
     if state.sat_payload is None:
         log("Error: No satellite payload for point analysis")
         return out_path
@@ -701,9 +690,6 @@ def run_coverage(
         _cv = rf_params.get("clutter_values")
         _cf = rf_params.get("clutter_fallback")
         clutter_func_arg = lambda lat, lon: clutter_loss_db(lat, lon, 0, loss_table=_cv, fallback_db=_cf)  # noqa: E731
-        if bbox:
-            set_active_bbox(bbox)
-
     sat_count = (
         state.constellation_params.get("sats_per_plane", 0) * state.constellation_params.get("planes", 0)
         if state.constellation_params
@@ -900,9 +886,6 @@ def run_multibeam_cinr(
         _cv = rf_params.get("clutter_values")
         _cf = rf_params.get("clutter_fallback")
         clutter_func = lambda lat, lon: clutter_loss_db(lat, lon, 0, loss_table=_cv, fallback_db=_cf)  # noqa: E731
-        if bbox:
-            set_active_bbox(bbox)
-
     # Propagate — single timestep for GEO
     if state.constellation_params and state.constellation_params.get("mode") == "geo":
         p = state.constellation_params
