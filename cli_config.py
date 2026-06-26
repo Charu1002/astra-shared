@@ -8,19 +8,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from astra_shared.custom_antenna_schema import default_custom_antenna, normalize_custom_antenna
 from astra_shared.defaults import (
-    ADDITIONAL_LOSSES_DB_MAX,
-    ADDITIONAL_LOSSES_DB_MIN,
     CLUTTER_LOSS_DB_MAX,
     CLUTTER_LOSS_DB_MIN,
-    POLARIZATION_LOSS_DB_MAX,
-    POLARIZATION_LOSS_DB_MIN,
     VALID_CLUTTER_CLASS_IDS,
 )
 from astra_shared.param_parsing import parse_rf_params
 from astra_shared.worldcover import get_geojson_bounding_box, load_country_boundary
 
 BOUNDARIES_DIR = Path(__file__).parent / "data" / "boundaries"
+CUSTOM_ANTENNA_PROJECT_FILENAME = "custom_antenna.json"
 
 REQUIRED_SECTIONS = ("constellation", "rf", "analysis")
 
@@ -37,6 +35,7 @@ def load_config(path: str | Path, overrides: list[str] | None = None) -> dict:
     """
     with open(path, encoding="utf-8") as f:
         config = json.load(f)
+    _hydrate_custom_antenna_reference(config, Path(path).parent)
 
     for ov in overrides or []:
         if "=" not in ov:
@@ -45,6 +44,23 @@ def load_config(path: str | Path, overrides: list[str] | None = None) -> dict:
         _set_dotted(config, key.strip(), _auto_cast(value.strip()))
 
     return config
+
+
+def _hydrate_custom_antenna_reference(config: dict, project_dir: Path) -> None:
+    """Resolve the durable, project-local custom antenna payload when present."""
+    rf = config.get("rf")
+    if not isinstance(rf, dict) or str(rf.get("antenna_model", "")).lower() != "custom":
+        return
+    if rf.get("custom_antenna_ref") != CUSTOM_ANTENNA_PROJECT_FILENAME:
+        return
+    pattern_path = project_dir / CUSTOM_ANTENNA_PROJECT_FILENAME
+    if not pattern_path.is_file():
+        return
+    try:
+        with open(pattern_path, encoding="utf-8") as handle:
+            rf["custom_antenna"] = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        rf["custom_antenna"] = default_custom_antenna()
 
 
 def normalize_config(config: dict) -> dict:
@@ -77,6 +93,14 @@ def normalize_config(config: dict) -> dict:
     # Gap 2: GEO source "live" → "celestrak"
     if geo.get("source") == "live":
         geo["source"] = "celestrak"
+
+    rf = config.get("rf")
+    if isinstance(rf, dict):
+        antenna_model = str(rf.get("antenna_model", "")).strip().lower()
+        if "custom_antenna" in rf:
+            rf["custom_antenna"] = normalize_custom_antenna(rf.get("custom_antenna"))
+        elif antenna_model == "custom":
+            rf["custom_antenna"] = default_custom_antenna()
 
     return config
 
