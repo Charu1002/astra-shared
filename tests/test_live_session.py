@@ -4,6 +4,11 @@ Unit tests for live coverage session tracking functionality.
 
 Tests the session state management for continuous RF logging
 during live satellite coverage mode.
+
+Multi-user note: per-session state now lives on the per-user ``UserState``
+(see ``progress_state.UserState``) keyed by the authenticated user's ``sub``,
+not on module-level globals. Each test seeds a Flask session for ``USER_ID``
+and reads/writes state via ``sp.get_user_state(USER_ID)``.
 """
 
 import datetime as dt
@@ -14,43 +19,56 @@ import pytest
 
 # Import the Flask app for testing
 import satellite_planner as sp
+from progress_state import UserState
+
+# Authenticated subject used by every test client below.
+USER_ID = "test-user"
+
+
+def _make_client():
+    """Return a test client with a seeded session and a fresh UserState."""
+    sp.APP.config["TESTING"] = True
+    sp._USER_STATES.pop(USER_ID, None)
+    client = sp.APP.test_client()
+    with client.session_transaction() as session:
+        session["user"] = {"sub": USER_ID}
+    return client
 
 
 class TestLiveSessionGlobals:
-    """Tests for live session global state variables."""
+    """Tests for live session state on the per-user UserState."""
 
     def test_initial_state_inactive(self):
-        """Verify session is inactive at startup."""
-        # Reset globals to initial state
-        sp.LIVE_SESSION_ACTIVE = False
-        sp.LIVE_SESSION_START = None
-        sp.LIVE_SESSION_DURATION = 0.0
+        """Verify a fresh UserState is inactive."""
+        us = UserState()
 
-        assert sp.LIVE_SESSION_ACTIVE is False
-        assert sp.LIVE_SESSION_START is None
-        assert sp.LIVE_SESSION_DURATION == 0.0
+        assert us.live_session_active is False
+        assert us.live_session_start is None
+        assert us.live_session_duration == 0.0
 
     def test_session_activation(self):
         """Test session can be activated with proper values."""
-        sp.LIVE_SESSION_ACTIVE = True
-        sp.LIVE_SESSION_START = dt.datetime.now(dt.timezone.utc)
-        sp.LIVE_SESSION_DURATION = 3600.0  # 1 hour
+        us = UserState()
+        us.live_session_active = True
+        us.live_session_start = dt.datetime.now(dt.timezone.utc)
+        us.live_session_duration = 3600.0  # 1 hour
 
-        assert sp.LIVE_SESSION_ACTIVE is True
-        assert sp.LIVE_SESSION_START is not None
-        assert sp.LIVE_SESSION_DURATION == 3600.0
+        assert us.live_session_active is True
+        assert us.live_session_start is not None
+        assert us.live_session_duration == 3600.0
 
     def test_session_deactivation(self):
         """Test session can be deactivated."""
-        sp.LIVE_SESSION_ACTIVE = True
-        sp.LIVE_SESSION_START = dt.datetime.now(dt.timezone.utc)
+        us = UserState()
+        us.live_session_active = True
+        us.live_session_start = dt.datetime.now(dt.timezone.utc)
 
         # Deactivate
-        sp.LIVE_SESSION_ACTIVE = False
+        us.live_session_active = False
 
-        assert sp.LIVE_SESSION_ACTIVE is False
+        assert us.live_session_active is False
         # START should remain for elapsed time calculation
-        assert sp.LIVE_SESSION_START is not None
+        assert us.live_session_start is not None
 
 
 class TestStopRecordingEndpoint:
@@ -58,30 +76,31 @@ class TestStopRecordingEndpoint:
 
     @pytest.fixture
     def client(self):
-        """Create test client."""
-        sp.APP.config["TESTING"] = True
-        with sp.APP.test_client() as client:
+        """Create an authenticated test client with a fresh UserState."""
+        with _make_client() as client:
             yield client
 
     def test_stop_recording_deactivates_session(self, client):
-        """Test that POST /stop_recording sets LIVE_SESSION_ACTIVE to False."""
+        """Test that POST /stop_recording sets live_session_active to False."""
         # Setup: activate session
-        sp.LIVE_SESSION_ACTIVE = True
-        sp.LIVE_SESSION_START = dt.datetime.now(dt.timezone.utc)
-        sp.LIVE_SESSION_DURATION = 3600.0
+        us = sp.get_user_state(USER_ID)
+        us.live_session_active = True
+        us.live_session_start = dt.datetime.now(dt.timezone.utc)
+        us.live_session_duration = 3600.0
 
         # Call endpoint
         response = client.post("/stop_recording")
 
         assert response.status_code == 200
-        assert sp.LIVE_SESSION_ACTIVE is False
+        assert sp.get_user_state(USER_ID).live_session_active is False
 
     def test_stop_recording_returns_elapsed_time(self, client):
         """Test that stop_recording returns elapsed seconds."""
         # Setup: activate session 10 seconds ago
-        sp.LIVE_SESSION_ACTIVE = True
-        sp.LIVE_SESSION_START = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=10)
-        sp.LIVE_SESSION_DURATION = 3600.0
+        us = sp.get_user_state(USER_ID)
+        us.live_session_active = True
+        us.live_session_start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=10)
+        us.live_session_duration = 3600.0
 
         response = client.post("/stop_recording")
         data = json.loads(response.data)
@@ -91,8 +110,9 @@ class TestStopRecordingEndpoint:
 
     def test_stop_recording_when_already_stopped(self, client):
         """Test stop_recording when session is already inactive."""
-        sp.LIVE_SESSION_ACTIVE = False
-        sp.LIVE_SESSION_START = None
+        us = sp.get_user_state(USER_ID)
+        us.live_session_active = False
+        us.live_session_start = None
 
         response = client.post("/stop_recording")
         data = json.loads(response.data)
@@ -107,15 +127,15 @@ class TestPollSessionTracking:
 
     @pytest.fixture
     def client(self):
-        """Create test client."""
-        sp.APP.config["TESTING"] = True
-        with sp.APP.test_client() as client:
+        """Create an authenticated test client with a fresh UserState."""
+        with _make_client() as client:
             yield client
 
     def test_poll_returns_session_status_for_live_mode(self, client):
         """Test that /poll returns session_active for live mode."""
         # Setup coverage AOI for live mode
-        sp.COVERAGE_AOI = {
+        us = sp.get_user_state(USER_ID)
+        us.coverage_aoi = {
             "lat": 35.0,
             "lon": 139.0,
             "side_length_km": 1000,
@@ -132,10 +152,10 @@ class TestPollSessionTracking:
             "category_id": 52,
             "duration_h": 1.0,
         }
-        sp.SIM_START_TIME = dt.datetime.now(dt.timezone.utc)
-        sp.LIVE_SESSION_ACTIVE = True
-        sp.LIVE_SESSION_START = dt.datetime.now(dt.timezone.utc)
-        sp.LIVE_SESSION_DURATION = 3600.0
+        us.sim_start_time = dt.datetime.now(dt.timezone.utc)
+        us.live_session_active = True
+        us.live_session_start = dt.datetime.now(dt.timezone.utc)
+        us.live_session_duration = 3600.0
 
         # Mock propagate_satellite_positions with a sample satellite
         mock_sat = [
@@ -195,7 +215,8 @@ class TestPollSessionTracking:
     def test_poll_auto_stops_when_duration_exceeded(self, client):
         """Test that /poll auto-stops session when duration is exceeded."""
         # Setup: session started 2 hours ago with 1 hour duration
-        sp.COVERAGE_AOI = {
+        us = sp.get_user_state(USER_ID)
+        us.coverage_aoi = {
             "lat": 35.0,
             "lon": 139.0,
             "side_length_km": 1000,
@@ -212,20 +233,24 @@ class TestPollSessionTracking:
             "category_id": 52,
             "duration_h": 1.0,
         }
-        sp.SIM_START_TIME = dt.datetime.now(dt.timezone.utc)
-        sp.LIVE_SESSION_ACTIVE = True
-        sp.LIVE_SESSION_START = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)
-        sp.LIVE_SESSION_DURATION = 3600.0  # 1 hour
+        us.sim_start_time = dt.datetime.now(dt.timezone.utc)
+        us.live_session_active = True
+        us.live_session_start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)
+        us.live_session_duration = 3600.0  # 1 hour
 
-        with patch.object(sp, "compute_live_samples", return_value=[]):
+        with (
+            patch.object(sp, "propagate_satellite_positions", return_value=[]),
+            patch.object(sp, "_radio_coverage_http", return_value=([], {})),
+        ):
             client.get("/poll")
 
         # Session should have been auto-stopped
-        assert sp.LIVE_SESSION_ACTIVE is False
+        assert sp.get_user_state(USER_ID).live_session_active is False
 
     def test_poll_returns_none_for_synthetic_mode(self, client):
         """Test that /poll returns None for session fields in synthetic mode."""
-        sp.COVERAGE_AOI = {
+        us = sp.get_user_state(USER_ID)
+        us.coverage_aoi = {
             "lat": 35.0,
             "lon": 139.0,
             "side_length_km": 1000,
@@ -242,9 +267,9 @@ class TestPollSessionTracking:
             "category_id": 52,
             "duration_h": 1.0,
         }
-        sp.SIM_START_TIME = dt.datetime.now(dt.timezone.utc)
-        sp.CONSTELLATION_EPOCH = dt.datetime.now(dt.timezone.utc)
-        sp.CONSTELLATION_SATS = []
+        us.sim_start_time = dt.datetime.now(dt.timezone.utc)
+        us.constellation_epoch = dt.datetime.now(dt.timezone.utc)
+        us.constellation_sats = []
 
         with patch.object(sp, "propagate_satellite_positions", return_value=[]):
             response = client.get("/poll")
@@ -258,13 +283,6 @@ class TestPollSessionTracking:
 
 class TestCoverageCSVLogging:
     """Tests for coverage CSV logging behavior."""
-
-    @pytest.fixture
-    def client(self):
-        """Create test client."""
-        sp.APP.config["TESTING"] = True
-        with sp.APP.test_client() as client:
-            yield client
 
     def test_write_coverage_grid_csv_append_mode(self):
         """Test that write_coverage_grid_csv supports append mode."""
@@ -338,93 +356,67 @@ class TestPointAnalysisViewPollCnMetrics:
 
     @pytest.fixture
     def client(self):
-        sp.APP.config["TESTING"] = True
-        with sp.APP.test_client() as client:
+        """Create an authenticated test client with a fresh UserState."""
+        with _make_client() as client:
             yield client
 
     def test_view_poll_returns_cn_metrics_when_bandwidth_provided(self, client):
-        original_state = {
-            "CONSTELLATION_SATS": sp.CONSTELLATION_SATS,
-            "POINT_ANALYSIS_SESSION_ACTIVE": sp.POINT_ANALYSIS_SESSION_ACTIVE,
-            "POINT_ANALYSIS_SESSION_START": sp.POINT_ANALYSIS_SESSION_START,
-            "POINT_ANALYSIS_SESSION_DURATION": sp.POINT_ANALYSIS_SESSION_DURATION,
-            "POINT_ANALYSIS_GROUND": sp.POINT_ANALYSIS_GROUND,
-            "POINT_ANALYSIS_RF_PARAMS": sp.POINT_ANALYSIS_RF_PARAMS,
-            "USING_SAVED_EPOCH": sp.USING_SAVED_EPOCH,
-            "CONSTELLATION_EPOCH": sp.CONSTELLATION_EPOCH,
+        us = sp.get_user_state(USER_ID)
+        us.constellation_sats = [{"id": "SAT-A"}]
+        us.point_analysis_session_active = True
+        us.point_analysis_session_start = dt.datetime.now(dt.timezone.utc)
+        us.point_analysis_session_duration = 1800.0
+        us.point_analysis_ground = (12.97, 77.59)
+        us.point_analysis_rf_params = {
+            "system_noise_temp_k": 345.0,
+            "bandwidth_hz": 25e6,
         }
-        try:
-            sp.CONSTELLATION_SATS = [{"id": "SAT-A"}]
-            sp.POINT_ANALYSIS_SESSION_ACTIVE = True
-            sp.POINT_ANALYSIS_SESSION_START = dt.datetime.now(dt.timezone.utc)
-            sp.POINT_ANALYSIS_SESSION_DURATION = 1800.0
-            sp.POINT_ANALYSIS_GROUND = (12.97, 77.59)
-            sp.POINT_ANALYSIS_RF_PARAMS = {
-                "system_noise_temp_k": 345.0,
-                "bandwidth_hz": 25e6,
-            }
-            sp.USING_SAVED_EPOCH = False
-            sp.CONSTELLATION_EPOCH = None
+        us.using_saved_epoch = False
+        us.constellation_epoch = None
 
-            mock_positions = [{"id": "SAT-A", "name": "SAT-A", "lat": 13.0, "lon": 77.6, "alt_km": 550.0}]
-            point_result = {
-                "columns": ["timestamp", "sat_id", "cn0_db_hz", "cn_db", "g_over_t_db_per_k"],
-                "rows": [["2026-01-01T00:00:00Z", "SAT-A", 92.5, 18.2, -24.6]],
-            }
+        mock_positions = [{"id": "SAT-A", "name": "SAT-A", "lat": 13.0, "lon": 77.6, "alt_km": 550.0}]
+        point_result = {
+            "columns": ["timestamp", "sat_id", "cn0_db_hz", "cn_db", "g_over_t_db_per_k"],
+            "rows": [["2026-01-01T00:00:00Z", "SAT-A", 92.5, 18.2, -24.6]],
+        }
 
-            with (
-                patch.object(sp, "propagate_satellite_positions", return_value=mock_positions),
-                patch.object(sp, "write_point_analysis_live_csv", return_value=point_result),
-            ):
-                response = client.get("/view_poll")
+        with (
+            patch.object(sp, "propagate_satellite_positions", return_value=mock_positions),
+            patch.object(sp, "write_point_analysis_live_csv", return_value=point_result),
+        ):
+            response = client.get("/view_poll")
 
-            assert response.status_code == 200
-            data = json.loads(response.data)
-            metrics = data["cn_metrics"]
-            assert metrics["cn0_db_hz"]["mean"] == pytest.approx(92.5)
-            assert metrics["cn_db"]["mean"] == pytest.approx(18.2)
-            assert metrics["g_over_t_db_per_k"]["mean"] == pytest.approx(-24.6)
-        finally:
-            for name, value in original_state.items():
-                setattr(sp, name, value)
+        assert response.status_code == 200
+        data = json.loads(response.data)
+        metrics = data["cn_metrics"]
+        assert metrics["cn0_db_hz"]["mean"] == pytest.approx(92.5)
+        assert metrics["cn_db"]["mean"] == pytest.approx(18.2)
+        assert metrics["g_over_t_db_per_k"]["mean"] == pytest.approx(-24.6)
 
     def test_view_poll_returns_cn_metrics_with_cn_db_absent(self, client):
-        original_state = {
-            "CONSTELLATION_SATS": sp.CONSTELLATION_SATS,
-            "POINT_ANALYSIS_SESSION_ACTIVE": sp.POINT_ANALYSIS_SESSION_ACTIVE,
-            "POINT_ANALYSIS_SESSION_START": sp.POINT_ANALYSIS_SESSION_START,
-            "POINT_ANALYSIS_SESSION_DURATION": sp.POINT_ANALYSIS_SESSION_DURATION,
-            "POINT_ANALYSIS_GROUND": sp.POINT_ANALYSIS_GROUND,
-            "POINT_ANALYSIS_RF_PARAMS": sp.POINT_ANALYSIS_RF_PARAMS,
-            "USING_SAVED_EPOCH": sp.USING_SAVED_EPOCH,
-            "CONSTELLATION_EPOCH": sp.CONSTELLATION_EPOCH,
+        us = sp.get_user_state(USER_ID)
+        us.constellation_sats = [{"id": "SAT-A"}]
+        us.point_analysis_session_active = True
+        us.point_analysis_session_start = dt.datetime.now(dt.timezone.utc)
+        us.point_analysis_session_duration = 1800.0
+        us.point_analysis_ground = (12.97, 77.59)
+        us.point_analysis_rf_params = {"system_noise_temp_k": 345.0, "bandwidth_hz": None}
+        us.using_saved_epoch = False
+        us.constellation_epoch = None
+
+        point_result = {
+            "columns": ["timestamp", "sat_id", "cn0_db_hz", "cn_db", "g_over_t_db_per_k"],
+            "rows": [["2026-01-01T00:00:00Z", "SAT-A", 92.5, "", -24.6]],
         }
-        try:
-            sp.CONSTELLATION_SATS = [{"id": "SAT-A"}]
-            sp.POINT_ANALYSIS_SESSION_ACTIVE = True
-            sp.POINT_ANALYSIS_SESSION_START = dt.datetime.now(dt.timezone.utc)
-            sp.POINT_ANALYSIS_SESSION_DURATION = 1800.0
-            sp.POINT_ANALYSIS_GROUND = (12.97, 77.59)
-            sp.POINT_ANALYSIS_RF_PARAMS = {"system_noise_temp_k": 345.0, "bandwidth_hz": None}
-            sp.USING_SAVED_EPOCH = False
-            sp.CONSTELLATION_EPOCH = None
 
-            point_result = {
-                "columns": ["timestamp", "sat_id", "cn0_db_hz", "cn_db", "g_over_t_db_per_k"],
-                "rows": [["2026-01-01T00:00:00Z", "SAT-A", 92.5, "", -24.6]],
-            }
+        with (
+            patch.object(sp, "propagate_satellite_positions", return_value=[]),
+            patch.object(sp, "write_point_analysis_live_csv", return_value=point_result),
+        ):
+            response = client.get("/view_poll")
 
-            with (
-                patch.object(sp, "propagate_satellite_positions", return_value=[]),
-                patch.object(sp, "write_point_analysis_live_csv", return_value=point_result),
-            ):
-                response = client.get("/view_poll")
-
-            data = json.loads(response.data)
-            metrics = data["cn_metrics"]
-            assert metrics["cn0_db_hz"]["mean"] == pytest.approx(92.5)
-            assert metrics["cn_db"] is None
-            assert metrics["g_over_t_db_per_k"]["mean"] == pytest.approx(-24.6)
-        finally:
-            for name, value in original_state.items():
-                setattr(sp, name, value)
+        data = json.loads(response.data)
+        metrics = data["cn_metrics"]
+        assert metrics["cn0_db_hz"]["mean"] == pytest.approx(92.5)
+        assert metrics["cn_db"] is None
+        assert metrics["g_over_t_db_per_k"]["mean"] == pytest.approx(-24.6)
