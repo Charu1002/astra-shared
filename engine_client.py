@@ -48,6 +48,8 @@ ENGINE_POLL_INTERVAL: float = float(os.environ.get("ENGINE_POLL_INTERVAL", "5"))
 ENGINE_POLL_MAX_WAIT: float = float(os.environ.get("ENGINE_POLL_MAX_WAIT", "120"))
 ENGINE_HTTP_MAX_RETRIES: int = int(os.environ.get("ENGINE_HTTP_MAX_RETRIES", "10"))
 ENGINE_HTTP_RETRY_INTERVAL: float = float(os.environ.get("ENGINE_HTTP_RETRY_INTERVAL", "120"))
+ENGINE_SECRET_TOKEN = os.environ.get("ENGINE_SECRET_TOKEN", "dev-shared-token")
+OWNED_JOB_IDS_MAX: int = int(os.environ.get("UI_OWNED_JOB_IDS_MAX", "1024"))
 
 # ---------------------------------------------------------------------------
 # Unified engine status — covers both connection retries and long poll waits.
@@ -70,10 +72,17 @@ _DEFAULT_STATUS: dict = {
 }
 
 
-def _job_cancel() -> threading.Event:
+def _job_cancel(cancel_event: threading.Event | None = None) -> threading.Event:
+    if cancel_event is not None:
+        return cancel_event
     if not hasattr(_thread_local, "cancel_event"):
         _thread_local.cancel_event = threading.Event()
     return _thread_local.cancel_event
+
+
+def bind_engine_cancel_event(cancel_event: threading.Event) -> None:
+    """Bind the current request thread to its owning user's cancel event."""
+    _thread_local.cancel_event = cancel_event
 
 
 def _engine_status() -> dict:
@@ -82,14 +91,14 @@ def _engine_status() -> dict:
     return _thread_local.engine_status
 
 
-def cancel_http_retries() -> None:
+def cancel_http_retries(cancel_event: threading.Event | None = None) -> None:
     """Cancel in-progress retry wait or long poll — falls back to in-process."""
-    _job_cancel().set()
+    _job_cancel(cancel_event).set()
 
 
-def reset_http_retries() -> None:
+def reset_http_retries(cancel_event: threading.Event | None = None) -> None:
     """Clear cancel flag and reset status. Called before each new request."""
-    _job_cancel().clear()
+    _job_cancel(cancel_event).clear()
     _engine_status().update(
         {
             "active": False,
@@ -106,10 +115,12 @@ def get_retry_status() -> dict:
     return dict(_engine_status())
 
 
-def _interruptible_sleep(seconds: float) -> bool:
+def _interruptible_sleep(
+    seconds: float, cancel_event: threading.Event | None = None
+) -> bool:
     """Sleep for `seconds`, waking every 1s to check the cancel event.
     Returns True if cancelled, False if completed normally."""
-    cancel = _job_cancel()
+    cancel = _job_cancel(cancel_event)
     status = _engine_status()
     remaining = int(seconds)
     while remaining > 0:
@@ -122,14 +133,21 @@ def _interruptible_sleep(seconds: float) -> bool:
     return cancel.is_set()
 
 
-def _post_with_retry(fn: Callable, *args, **kwargs) -> dict:
+def _post_with_retry(
+    fn: Callable,
+    *args,
+    cancel_event: threading.Event | None = None,
+    **kwargs,
+) -> dict:
     """Call fn(*args, **kwargs), retrying on ConnectionError/Timeout.
 
     Handles the case where the engine process is not yet running.
     Retries up to ENGINE_HTTP_MAX_RETRIES times with ENGINE_HTTP_RETRY_INTERVAL
     seconds between attempts.
     """
-    reset_http_retries()
+    reset_http_retries(cancel_event)
+    if cancel_event is not None:
+        kwargs["cancel_event"] = cancel_event
     status = _engine_status()
     last_exc: Exception | None = None
 
@@ -156,7 +174,7 @@ def _post_with_retry(fn: Callable, *args, **kwargs) -> dict:
                 ENGINE_HTTP_MAX_RETRIES,
                 int(ENGINE_HTTP_RETRY_INTERVAL),
             )
-            if _interruptible_sleep(ENGINE_HTTP_RETRY_INTERVAL):
+            if _interruptible_sleep(ENGINE_HTTP_RETRY_INTERVAL, cancel_event):
                 status["active"] = False
                 raise RuntimeError("HTTP retries cancelled by user") from exc
 
@@ -228,6 +246,29 @@ def _session(base_url: str) -> requests.Session:
     return _thread_local.sessions[base_url]
 
 
+def _engine_headers() -> dict[str, str]:
+    """Forward the authenticated UI user to internal engine services."""
+    headers: dict[str, str] = {}
+    try:
+        from flask import has_request_context, session
+
+        if has_request_context():
+            user_sub = session.get("user", {}).get("sub")
+            if user_sub:
+                headers["X-User-Sub"] = str(user_sub)
+    except Exception:
+        pass
+    if ENGINE_SECRET_TOKEN:
+        headers["X-Engine-Token"] = ENGINE_SECRET_TOKEN
+    return headers
+
+
+def _assert_job_owned(job_id: str, owned_job_ids: set[str] | None) -> None:
+    """Ensure a radio-engine job belongs to the current user's state."""
+    if owned_job_ids is not None and job_id not in owned_job_ids:
+        raise PermissionError(f"Engine job {job_id} is not owned by this user")
+
+
 # ---------------------------------------------------------------------------
 # Low-level helpers
 # ---------------------------------------------------------------------------
@@ -236,7 +277,9 @@ def _session(base_url: str) -> requests.Session:
 def _post_sync(base_url: str, path: str, payload: dict, timeout: float = ENGINE_HTTP_TIMEOUT) -> dict:
     """POST JSON payload, return parsed response dict. Raises on error."""
     url = f"{base_url}{path}"
-    r = _session(base_url).post(url, json=payload, timeout=timeout)
+    r = _session(base_url).post(
+        url, json=payload, timeout=timeout, headers=_engine_headers()
+    )
     r.raise_for_status()
     return r.json()
 
@@ -249,6 +292,8 @@ def _post_async(
     timeout: float = ENGINE_HTTP_TIMEOUT,
     poll_interval: float = ENGINE_POLL_INTERVAL,
     max_wait: float = ENGINE_POLL_MAX_WAIT,
+    cancel_event: threading.Event | None = None,
+    owned_job_ids: set[str] | None = None,
 ) -> dict:
     """POST to an async job endpoint, then poll until COMPLETED or user cancels.
 
@@ -258,23 +303,36 @@ def _post_async(
     """
     url = f"{base_url}{path}"
     sess = _session(base_url)
-    r = sess.post(url, json=payload, timeout=timeout)
+    r = sess.post(url, json=payload, timeout=timeout, headers=_engine_headers())
     r.raise_for_status()
     job = r.json()
     job_id = job.get("id") or job.get("job_id")
     if not job_id:
         return job
 
+    if owned_job_ids is not None:
+        owned_job_ids.add(job_id)
+        if len(owned_job_ids) > OWNED_JOB_IDS_MAX:
+            owned_job_ids.discard(job_id)
+            while len(owned_job_ids) >= OWNED_JOB_IDS_MAX:
+                owned_job_ids.pop()
+            owned_job_ids.add(job_id)
+
     start = time.monotonic()
     warned = False
-    cancel = _job_cancel()
+    cancel = _job_cancel(cancel_event)
     eng_status = _engine_status()
 
     while not cancel.is_set():
         time.sleep(poll_interval)
         elapsed = int(time.monotonic() - start)
 
-        sr = sess.get(f"{base_url}/jobs/{job_id}/status", timeout=timeout)
+        _assert_job_owned(job_id, owned_job_ids)
+        sr = sess.get(
+            f"{base_url}/jobs/{job_id}/status",
+            timeout=timeout,
+            headers=_engine_headers(),
+        )
         sr.raise_for_status()
         job_status = sr.json()
 
@@ -288,7 +346,12 @@ def _post_async(
 
         if job_status.get("result_ready") or job_status.get("status") == "COMPLETED":
             eng_status["active"] = False
-            rr = sess.get(f"{base_url}/jobs/{job_id}/result", timeout=timeout)
+            _assert_job_owned(job_id, owned_job_ids)
+            rr = sess.get(
+                f"{base_url}/jobs/{job_id}/result",
+                timeout=timeout,
+                headers=_engine_headers(),
+            )
             rr.raise_for_status()
             return rr.json()
 
@@ -403,6 +466,8 @@ def radio_footprint(
     timestamp_iso: str,
     beams: list[dict] | None = None,
     progress_cb: Callable | None = None,
+    cancel_event: threading.Event | None = None,
+    owned_job_ids: set[str] | None = None,
 ) -> dict:
     """
     Call POST /jobs/footprint on the radio engine.
@@ -451,6 +516,8 @@ def radio_footprint(
             "/jobs/footprint",
             payload,
             progress_cb=_make_progress_adapter(progress_cb),
+            cancel_event=cancel_event,
+            owned_job_ids=owned_job_ids,
         )
     except Exception as exc:
         logger.error("radio_footprint HTTP call failed: %s", exc)
@@ -485,6 +552,8 @@ def radio_multibeam_cinr(
     additional_losses_db: float = 0.0,
     polarization_loss_db: float = 0.0,
     progress_callback: Callable | None = None,
+    cancel_event: threading.Event | None = None,
+    owned_job_ids: set[str] | None = None,
     **kwargs,
 ) -> tuple[list[dict], dict] | None:
     """
@@ -535,6 +604,8 @@ def radio_multibeam_cinr(
             "/jobs/multibeam-cinr",
             payload,
             progress_cb=_make_progress_adapter(progress_callback),
+            cancel_event=cancel_event,
+            owned_job_ids=owned_job_ids,
         )
         points = result.get("points", [])
         bounds = result.get("bounds", {})
@@ -581,6 +652,8 @@ def radio_coverage(
     atmospheric_mode: str = "disable",
     availability_percent: float = 99.0,
     aperture_radius_wl: float = 10.0,
+    cancel_event: threading.Event | None = None,
+    owned_job_ids: set[str] | None = None,
     **kwargs,
 ) -> tuple[list[dict], dict] | None:
     """
@@ -610,6 +683,8 @@ def radio_coverage(
             "/jobs/coverage",
             payload,
             progress_cb=_make_progress_adapter(progress_cb),
+            cancel_event=cancel_event,
+            owned_job_ids=owned_job_ids,
         )
         points = result.get("points", [])
         bounds = result.get("bounds", {})
@@ -744,7 +819,12 @@ def constellation_fetch_tles(
     try:
         url = f"{CONSTELLATION_ENGINE_URL}/api/tles"
         params = {"category_id": category_id, "max_sats": max_sats, "tle_source": tle_source}
-        r = _session(CONSTELLATION_ENGINE_URL).get(url, params=params, timeout=ENGINE_HTTP_TIMEOUT)
+        r = _session(CONSTELLATION_ENGINE_URL).get(
+            url,
+            params=params,
+            timeout=ENGINE_HTTP_TIMEOUT,
+            headers=_engine_headers(),
+        )
         if not r.ok:
             detail = ""
             try:
@@ -1088,6 +1168,8 @@ def radio_rf_log(
     ground_lon_deg: float,
     rf_params: dict,
     progress_cb: Callable | None = None,
+    cancel_event: threading.Event | None = None,
+    owned_job_ids: set[str] | None = None,
 ) -> dict:
     """
     Call POST /jobs/rf-log on the radio engine.
@@ -1131,6 +1213,8 @@ def radio_rf_log(
             "/jobs/rf-log",
             payload,
             progress_cb=_make_progress_adapter(progress_cb),
+            cancel_event=cancel_event,
+            owned_job_ids=owned_job_ids,
         )
     except Exception as exc:
         logger.error("radio_rf_log HTTP call failed: %s", exc)

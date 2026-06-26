@@ -8,6 +8,8 @@ Progress tracking for long-running coverage computation operations.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import datetime as _dt
+import threading
 
 
 @dataclass
@@ -28,6 +30,7 @@ class ProgressState:
     error: str | None = None
     prepared_payload: dict | None = None
     prepared_boundary: dict | None = None
+    prepared_view_data: dict | None = None
 
     def add_message(self, msg: str) -> None:
         """Add a progress message and print to console."""
@@ -41,6 +44,7 @@ class ProgressState:
         self.error = None
         self.prepared_payload = None
         self.prepared_boundary = None
+        self.prepared_view_data = None
 
     def to_dict(self, retry_status: dict | None = None) -> dict:
         """Convert to dictionary for JSON response."""
@@ -52,6 +56,68 @@ class ProgressState:
         }
         return d
 
+
+@dataclass
+class UserState:
+    # Progress
+    progress: ProgressState = field(default_factory=ProgressState)
+    save_progress: dict = field(default_factory=lambda: {
+        "active": False, "messages": [], "complete": False,
+        "success": False, "error": None, "result": None,
+    })
+    save_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    engine_cancel_event: threading.Event = field(default_factory=threading.Event)
+    radio_engine_jobs: set[str] = field(default_factory=set)
+
+    # Constellation
+    constellation_epoch: _dt.datetime | None = None
+    constellation_sats: list = field(default_factory=list)
+    constellation_params: dict | None = None
+    using_saved_epoch: bool = False
+
+    # Coverage
+    coverage_aoi: dict | None = None
+    sim_start_time: _dt.datetime | None = None
+    precomputed_timesteps: list = field(default_factory=list)
+    replay_boundary: dict | None = None
+    cached_polling_interval: float = 5.0
+    cached_rf_params: dict = field(default_factory=dict)
+    active_project_name: str | None = None
+
+    # Live session (coverage)
+    live_session_active: bool = False
+    live_session_start: _dt.datetime | None = None
+    live_session_duration: float = 0.0
+    live_session_timesteps: list = field(default_factory=list)
+
+    # Point analysis
+    point_analysis_session_active: bool = False
+    point_analysis_session_start: _dt.datetime | None = None
+    point_analysis_session_duration: float = 0.0
+    point_analysis_ground: tuple | None = None
+    point_analysis_rf_params: dict | None = None
+    precomputed_point_analysis_timesteps: list = field(default_factory=list)
+    live_point_analysis_timesteps: list = field(default_factory=list)
+
+    # Footprint
+    footprint_session_active: bool = False
+    footprint_session_start: _dt.datetime | None = None
+    footprint_session_duration: float = 0.0
+    footprint_rx_power_threshold: float = -110.0
+    footprint_rf_params: dict = field(default_factory=dict)
+    precomputed_footprints: list = field(default_factory=list)
+    live_footprint_timesteps: list = field(default_factory=list)
+    cached_footprint_polling_interval: float = 5.0
+    footprint_replay_epoch: _dt.datetime | None = None
+    multibeam_footprint_data: dict | None = None
+
+    # TLEs
+    saved_project_tles: dict | None = None
+    session_tles: dict | None = None
+
+    # Registry housekeeping
+    last_access: float = 0.0
 
 def create_progress_state() -> ProgressState:
     """Factory function to create a new ProgressState instance."""

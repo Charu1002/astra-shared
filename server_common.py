@@ -282,15 +282,16 @@ def _write_footprint_csv(
         output_dir: Optional output directory override (production uses
                     ``resolve_output_dir()``; localhost omits this).
     """
+    if output_dir is None:
+        raise RuntimeError("Cannot write footprint CSV: no authenticated user context")
     try:
-        kwargs = {"output_dir": output_dir} if output_dir is not None else {}
         _write_footprint_csv_impl(
             footprints,
             timestamp_iso,
             REPO_ROOT / "satellite_footprint.csv",
             mode,
             include_cn_columns=include_cn_columns,
-            **kwargs,
+            output_dir=output_dir,
         )
     except Exception as e:
         print(f"[Footprint] Error writing CSV: {e}")
@@ -308,19 +309,16 @@ def _write_all_footprints_csv(
         output_dir: Optional output directory override (production uses
                     ``resolve_output_dir()``; localhost omits this).
     """
+    if output_dir is None:
+        raise RuntimeError("Cannot write footprint CSV: no authenticated user context")
     try:
-        target = (
-            (Path(output_dir) / "satellite_footprint.csv")
-            if output_dir is not None
-            else (REPO_ROOT / "satellite_footprint.csv")
-        )
+        target = Path(output_dir) / "satellite_footprint.csv"
         logging.info("[Footprint] Writing all footprints CSV to %s", target)
-        kwargs = {"output_dir": output_dir} if output_dir is not None else {}
         _write_all_footprints_csv_impl(
             timesteps,
             REPO_ROOT / "satellite_footprint.csv",
             include_cn_columns=include_cn_columns,
-            **kwargs,
+            output_dir=output_dir,
         )
     except Exception as e:
         print(f"[Footprint] Error writing CSV: {e}")

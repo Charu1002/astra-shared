@@ -33,29 +33,38 @@ CSV_ENDPOINTS = {
 # ---------------------------------------------------------------------------
 
 
+# Authenticated subject used by the download endpoints (all @login_required).
+USER_ID = "test-user"
+
+
 @pytest.fixture()
 def production_client(tmp_path):
-    """Create a Flask test client for the production server with BASE_DIR pointed at tmp_path."""
+    """Create a Flask test client for the production server with BASE_DIR pointed at tmp_path.
+
+    The download endpoints are ``@login_required`` and resolve per-user state via
+    ``get_user_state()``, so the client's session is seeded for ``USER_ID`` and that
+    user's state is reset to its defaults (``active_project_name = None``) for each test.
+    """
     import satellite_planner as sp
 
     original_base = sp.BASE_DIR
     original_repo = sp.REPO_ROOT
     original_manual_dir = sp.USER_MANUAL_DIR
-    original_project = sp.ACTIVE_PROJECT_NAME
 
     sp.BASE_DIR = tmp_path
     sp.REPO_ROOT = tmp_path
     sp.USER_MANUAL_DIR = tmp_path
-    sp.ACTIVE_PROJECT_NAME = None
     sp.APP.config["TESTING"] = True
+    sp._USER_STATES.pop(USER_ID, None)
 
     with patch.object(sp, "resolve_output_dir", return_value=None), sp.APP.test_client() as client:
+        with client.session_transaction() as session:
+            session["user"] = {"sub": USER_ID}
         yield client, tmp_path
 
     sp.BASE_DIR = original_base
     sp.REPO_ROOT = original_repo
     sp.USER_MANUAL_DIR = original_manual_dir
-    sp.ACTIVE_PROJECT_NAME = original_project
 
 
 class TestCSVEndpoints:

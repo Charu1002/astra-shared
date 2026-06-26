@@ -14,7 +14,7 @@ import csv
 import os
 from pathlib import Path
 
-# Single source of truth for footprint CSV column headers.
+# Single source of truth for footprint CSV column headers. 
 FOOTPRINT_CSV_COLUMNS = [
     "timestamp",
     "sat_id",
