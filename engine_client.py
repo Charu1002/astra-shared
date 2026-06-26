@@ -49,6 +49,7 @@ ENGINE_POLL_MAX_WAIT: float = float(os.environ.get("ENGINE_POLL_MAX_WAIT", "120"
 ENGINE_HTTP_MAX_RETRIES: int = int(os.environ.get("ENGINE_HTTP_MAX_RETRIES", "10"))
 ENGINE_HTTP_RETRY_INTERVAL: float = float(os.environ.get("ENGINE_HTTP_RETRY_INTERVAL", "120"))
 ENGINE_SECRET_TOKEN = os.environ.get("ENGINE_SECRET_TOKEN", "")
+OWNED_JOB_IDS_MAX: int = int(os.environ.get("UI_OWNED_JOB_IDS_MAX", "1024"))
 
 # ---------------------------------------------------------------------------
 # Unified engine status — covers both connection retries and long poll waits.
@@ -311,6 +312,11 @@ def _post_async(
 
     if owned_job_ids is not None:
         owned_job_ids.add(job_id)
+        if len(owned_job_ids) > OWNED_JOB_IDS_MAX:
+            owned_job_ids.discard(job_id)
+            while len(owned_job_ids) >= OWNED_JOB_IDS_MAX:
+                owned_job_ids.pop()
+            owned_job_ids.add(job_id)
 
     start = time.monotonic()
     warned = False
@@ -813,7 +819,12 @@ def constellation_fetch_tles(
     try:
         url = f"{CONSTELLATION_ENGINE_URL}/api/tles"
         params = {"category_id": category_id, "max_sats": max_sats, "tle_source": tle_source}
-        r = _session(CONSTELLATION_ENGINE_URL).get(url, params=params, timeout=ENGINE_HTTP_TIMEOUT)
+        r = _session(CONSTELLATION_ENGINE_URL).get(
+            url,
+            params=params,
+            timeout=ENGINE_HTTP_TIMEOUT,
+            headers=_engine_headers(),
+        )
         if not r.ok:
             detail = ""
             try:

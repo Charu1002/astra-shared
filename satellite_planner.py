@@ -223,6 +223,29 @@ from progress_state import UserState
 
 _USER_STATES: dict[str, UserState] = {}
 _USER_STATES_LOCK = _threading.Lock()
+_USER_STATE_TTL_S = float(os.environ.get("UI_USER_STATE_TTL_S", "3600"))
+_USER_STATE_MAX = int(os.environ.get("UI_USER_STATE_MAX", "256"))
+
+
+def _evict_user_states_locked(now: float | None = None) -> None:
+    """Drop stale per-user state. Caller must hold _USER_STATES_LOCK."""
+    now = time.time() if now is None else now
+    stale = [
+        user_id
+        for user_id, state in _USER_STATES.items()
+        if state.last_access and now - state.last_access > _USER_STATE_TTL_S
+    ]
+    for user_id in stale:
+        _USER_STATES.pop(user_id, None)
+
+    overflow = len(_USER_STATES) - _USER_STATE_MAX
+    if overflow > 0:
+        oldest = sorted(
+            _USER_STATES,
+            key=lambda user_id: _USER_STATES[user_id].last_access or 0.0,
+        )
+        for user_id in oldest[:overflow]:
+            _USER_STATES.pop(user_id, None)
 
 # =============================================================================
 # Flask App Setup
@@ -427,6 +450,11 @@ def callback():
 
 @APP.route("/logout")
 def logout():
+    user_id = session.get("user", {}).get("sub")
+    if user_id:
+        with _USER_STATES_LOCK:
+            _USER_STATES.pop(str(user_id), None)
+
     # Local dev bypass: just clear and reseed dev user (no Keycloak)
     if _dev_auth_bypass_active():
         session.clear()
@@ -443,86 +471,12 @@ def logout():
 CESIUM_TOKEN = get_cesium_token()
 CESIUM_LOCAL = REPO_ROOT / "Cesium/Build/Cesium"
 
-# =============================================================================
-# Coverage Mode - Global State and Constants
-# =============================================================================
-
-# Global constellation state for coverage mode
-# CONSTELLATION_EPOCH: _dt.datetime | None = None
-# CONSTELLATION_SATS: list[dict] = []
-# CONSTELLATION_PARAMS: dict | None = None  # Walker params for synthetic mode (CONST engine)
-# SIM_START_TIME: _dt.datetime | None = None
-# COVERAGE_AOI: dict | None = None
-# PRECOMPUTED_TIMESTEPS: list[dict] = []  # Pre-computed timesteps for synthetic playback
-
-# # Live coverage session tracking for continuous RF logging
-# LIVE_SESSION_ACTIVE: bool = False
-# LIVE_SESSION_START: _dt.datetime | None = None
-# LIVE_SESSION_DURATION: float = 0.0  # seconds
-
-# # Point analysis live session tracking for continuous RF logging
-# POINT_ANALYSIS_SESSION_ACTIVE: bool = False
-# POINT_ANALYSIS_SESSION_START: _dt.datetime | None = None
-# POINT_ANALYSIS_SESSION_DURATION: float = 0.0  # seconds (max 30 min = 1800s)
-# POINT_ANALYSIS_GROUND: tuple[float, float] | None = None  # (lat, lon)
-# POINT_ANALYSIS_RF_PARAMS: dict | None = None  # RF parameters for logging
-
-# # Satellite Footprint session tracking
-# FOOTPRINT_SESSION_ACTIVE: bool = False
-# FOOTPRINT_SESSION_START: _dt.datetime | None = None
-# FOOTPRINT_SESSION_DURATION: float = 0.0  # seconds
-# FOOTPRINT_RX_POWER_THRESHOLD: float = -110.0  # dBm
-# FOOTPRINT_RF_PARAMS: dict = {}  # RF parameters for footprint computation
-# PRECOMPUTED_FOOTPRINTS: list[dict] = []  # Pre-computed footprints for synthetic playback
-# MULTIBEAM_FOOTPRINT_DATA: dict | None = None  # Multibeam footprint data (beam contours + CINR grid)
-
-# # Saved TLEs for project reproducibility (populated via /store_project_tles)
-# # Structure: {"satellites": list[dict], "captured_at": str | None}
-# SAVED_PROJECT_TLES: dict | None = None
-
-# # Session TLEs - raw TLEs from most recent API fetch (for frontend to capture and save with project)
-# SESSION_TLES: dict | None = None  # {captured_at: str, source: str, satellites: list}
-
-# # Flag to indicate we're using a saved epoch for TLE reproducibility
-# # When True, polling endpoints use CONSTELLATION_EPOCH + elapsed instead of datetime.now()
-# USING_SAVED_EPOCH: bool = False
-
-# # Live session replay: accumulate timesteps during live recording
-# LIVE_SESSION_TIMESTEPS: list[dict] = []  # Accumulated during live recording for replay
-# CACHED_POLLING_INTERVAL: float = 5.0  # Store polling interval for replay metadata
-# REPLAY_BOUNDARY: dict | None = None  # Boundary loaded for replay mode
-# CACHED_RF_PARAMS: dict = {}  # Store RF settings for replay metadata
-
-# # Live footprint replay: accumulate timesteps during live footprint recording
-# LIVE_FOOTPRINT_TIMESTEPS: list[dict] = []  # Accumulated during live footprint recording
-# CACHED_FOOTPRINT_POLLING_INTERVAL: float = 5.0  # For footprint replay timing
-# FOOTPRINT_REPLAY_EPOCH: _dt.datetime | None = None  # Epoch for footprint replay timeline
-
-# # Currently active project name (set on save/load, cleared on New Project)
-# ACTIVE_PROJECT_NAME: str | None = None
-
-# # Save operation progress tracking
-# SAVE_PROGRESS: dict = {
-#     "active": False,
-#     "messages": [],
-#     "complete": False,
-#     "success": False,
-#     "error": None,
-#     "result": None,  # Final response data
-# }
-# SAVE_LOCK = threading.Lock()
-
 # Ensure WorldCover directory exists
 WORLDCOVER_DIR.mkdir(parents=True, exist_ok=True)
 
 # Projects directory for saving/loading configurations
 PROJECTS_DIR = REPO_ROOT / "projects"
 PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
-
-# Cache of paths already confirmed to exist — avoids repeated nt.mkdir syscalls
-# which take ~1.5s each on Windows even when exist_ok=True and the dir is present.
-
-# LAST_RUN_CONFIG_PATH = BASE_DIR / "LastRunConfig.json"
 
 # Working folder name for unsaved/current outputs under each user's projects
 CURRENT_PROJECT_FOLDER = "Current"
@@ -531,10 +485,13 @@ def get_user_state(user_id: str | None = None) -> UserState:
     """Return (creating if needed) the UserState for the current or given user."""
     if user_id is None:
         user_id = get_user_id()          # raises RuntimeError if unauthenticated
+    now = time.time()
     with _USER_STATES_LOCK:
+        _evict_user_states_locked(now)
         if user_id not in _USER_STATES:
             _USER_STATES[user_id] = UserState()
         user_state = _USER_STATES[user_id]
+        user_state.last_access = now
     bind_engine_cancel_event(user_state.engine_cancel_event)
     return user_state
 
@@ -728,40 +685,11 @@ COUNTRY_DISPLAY_NAMES = {
     "usa": "USA",
 }
 
-# =============================================================================
-# Response Slimming, Progress State, display helpers — imported from server_common
-# =============================================================================
-
-# Global progress state instance
-# PROGRESS = ProgressState(
-#     messages=[],
-#     complete=False,
-#     error=None,
-#     prepared_payload=None,
-#     prepared_boundary=None,
-#     prepared_view_data=None,
-#     message="",
-#     percent=0,
-# )
-
 
 # =============================================================================
 # Parameter Parsing Helpers (imported from param_parsing.py)
 # =============================================================================
 from astra_shared.param_parsing import _get_float, _get_int, _get_str, _parse_eirp, parse_rf_params
-
-# =============================================================================
-# TLE Generation and Orbit Propagation - MOVED TO orbit_propagation.py
-# =============================================================================
-# - _build_synthetic_constellation, _build_live_constellation
-
-
-# =============================================================================
-# Coverage Mode - WorldCover Clutter Functions (imported from worldcover.py)
-# =============================================================================
-# Functions imported from worldcover.py:
-# - clutter_loss_db, clear_clutter_cache, clear_tile_cache, load_country_boundary
-
 
 # =============================================================================
 # Coverage Mode - Constellation and Grid Building
@@ -2066,12 +1994,13 @@ def view():
     params = request.args.to_dict()
 
     if params.get("replay_mode") == "1":
-        if not us.precomputed_timesteps:
+        point_timesteps = us.precomputed_point_analysis_timesteps
+        if not point_timesteps:
             return "No replay data loaded. Please load a project with recorded session first.", 400
 
         epoch_iso = params.get("epoch_iso") or (us.constellation_epoch.isoformat() if us.constellation_epoch else None)
         step_s = float(params.get("step_s", 5))
-        first_ts = us.precomputed_timesteps[0]
+        first_ts = point_timesteps[0]
         replay_points = first_ts.get("points") or first_ts.get("satellites") or []
         point_lat = _get_float(params, "lat", 0.0)
         point_lon = _get_float(params, "lon", 0.0)
@@ -2084,7 +2013,7 @@ def view():
         g_over_t_db_per_k = rx_gain_dbi - 10.0 * math.log10(system_noise_temp_k)
 
         by_sat: dict[str, dict] = {}
-        for idx, ts in enumerate(us.precomputed_timesteps):
+        for idx, ts in enumerate(point_timesteps):
             iso = ts.get("time_iso") or ts.get("timestamp") or epoch_iso
             for sat in ts.get("points") or ts.get("satellites") or []:
                 sat_name = str(
@@ -2127,14 +2056,14 @@ def view():
             "lnDb": -20.0,
             "ellipticityRatio": 1.0,
             "altKm": replay_points[0].get("alt_km", 0.0) if replay_points else 0.0,
-            "durationH": max(len(us.precomputed_timesteps) * step_s / 3600.0, step_s / 3600.0),
+            "durationH": max(len(point_timesteps) * step_s / 3600.0, step_s / 3600.0),
             "stepS": step_s,
             "startIso": epoch_iso or first_ts.get("time_iso"),
             "constMode": "replay",
             "cesiumToken": CESIUM_TOKEN or "",
             "rxPowerSeries": {},
             "satelliteRx": {},
-            "maxDurationS": len(us.precomputed_timesteps) * step_s,
+            "maxDurationS": len(point_timesteps) * step_s,
         }
         return render_template(
             "point_analysis.html",
@@ -2150,7 +2079,7 @@ def view():
             rx_gain_dbi=rx_gain_dbi,
             freq_ghz=freq_ghz,
             g_over_t_db_per_k=g_over_t_db_per_k,
-            duration_h=max(len(us.precomputed_timesteps) * step_s / 3600.0, step_s / 3600.0),
+            duration_h=max(len(point_timesteps) * step_s / 3600.0, step_s / 3600.0),
         )
 
     # Check for SGP4
@@ -2365,7 +2294,7 @@ def view():
             us.point_analysis_session_active = True
             us.point_analysis_session_start = _dt.datetime.now(_dt.timezone.utc)
             us.point_analysis_ground = (point_lat, point_lon)
-            us.live_session_timesteps = []
+            us.live_point_analysis_timesteps = []
             us.cached_polling_interval = step_s
             us.point_analysis_rf_params = {
                 "min_el_deg": min_el_deg,
@@ -2404,7 +2333,7 @@ def view():
                 rf_params=us.point_analysis_rf_params,
                 append=False,  # Start fresh file
             )
-            us.live_session_timesteps.append(
+            us.live_point_analysis_timesteps.append(
                 {
                     "time_iso": start_iso,
                     "points": initial_positions,
@@ -2819,6 +2748,7 @@ def view_loading():
 
 
 @APP.route("/globe")
+@login_required
 def globe():
     """Coverage viewer (Cesium + heatmap)."""
 
@@ -4035,6 +3965,7 @@ def reset_timesteps():
 
 
 @APP.route("/stop_recording", methods=["POST"])
+@login_required
 def stop_recording():
     """Stop live coverage recording session."""
     us = get_user_state()
@@ -4125,7 +4056,7 @@ def view_poll():
                 out_path=out_path,
                 rf_params=us.point_analysis_rf_params,
             )
-            us.live_session_timesteps.append(
+            us.live_point_analysis_timesteps.append(
                 {
                     "time_iso": time_iso,
                     "points": positions,
@@ -4156,6 +4087,7 @@ def view_poll():
 
 
 @APP.route("/stop_point_analysis", methods=["POST"])
+@login_required
 def stop_point_analysis():
     """Stop live point analysis recording session."""
     us = get_user_state()
@@ -4167,11 +4099,11 @@ def stop_point_analysis():
     was_active = us.point_analysis_session_active
     us.point_analysis_session_active = False
 
-    num_timesteps = len(us.live_session_timesteps)
+    num_timesteps = len(us.live_point_analysis_timesteps)
     if num_timesteps > 0:
-        us.precomputed_timesteps = us.live_session_timesteps.copy()
-        us.live_session_timesteps = []
-        print(f"[StopPointAnalysis] Transferred {num_timesteps} timesteps to PRECOMPUTED_TIMESTEPS")
+        us.precomputed_point_analysis_timesteps = us.live_point_analysis_timesteps.copy()
+        us.live_point_analysis_timesteps = []
+        print(f"[StopPointAnalysis] Transferred {num_timesteps} timesteps to point-analysis replay")
 
     if was_active:
         print(f"[StopPointAnalysis] Session stopped manually after {elapsed_seconds:.1f}s")
@@ -4188,6 +4120,7 @@ def stop_point_analysis():
 
 
 @APP.route("/clear_active_project", methods=["POST"])
+@login_required
 def clear_active_project():
     """Clear active project (called when user clicks New Project)."""
     us = get_user_state()
@@ -4196,6 +4129,7 @@ def clear_active_project():
 
 
 @APP.route("/store_project_tles", methods=["POST"])
+@login_required
 def store_project_tles():
     """
     Store TLEs from a loaded project for use in simulation.
@@ -4256,6 +4190,7 @@ def store_project_tles():
 
 
 @APP.route("/get_session_tles")
+@login_required
 def get_session_tles():
     """
     Get TLEs from the most recent API fetch.
@@ -4290,6 +4225,7 @@ def globe_progress() -> str:
 
 
 @APP.route("/globe_loading")
+@login_required
 def globe_loading():
     """Show loading page for coverage prediction with progress updates."""
     us = get_user_state()
@@ -4312,6 +4248,7 @@ def globe_loading():
 
 
 @APP.route("/rf_log")
+@login_required
 def rf_log():
     """Open point analysis CSV. Check project folder first, fall back to BASE_DIR."""
     us = get_user_state()
@@ -4353,6 +4290,7 @@ def rf_log():
 
 
 @APP.route("/access_report")
+@login_required
 def access_report():
     """Access Report page — satellite visibility statistics from point_analysis.csv."""
     us = get_user_state()
@@ -4401,6 +4339,7 @@ def access_report():
 
 
 @APP.route("/coverage_log")
+@login_required
 def coverage_log():
     """Open coverage predictions CSV. Check project folder first, fall back to BASE_DIR."""
     us = get_user_state()
@@ -4435,6 +4374,7 @@ def coverage_log():
 
 
 @APP.route("/multibeam_log")
+@login_required
 def multibeam_log():
     """Open multibeam CINR CSV."""
     us = get_user_state()
@@ -4524,6 +4464,7 @@ def antenna_pattern():
 
 
 @APP.route("/list_projects")
+@login_required
 def list_projects():
     """List all saved projects (folder-based structure)."""
     projects = []
@@ -4678,7 +4619,13 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
         # Check for recorded session to save as replay.json in project folder
         # Snapshot with list() for thread safety; fall back to PRECOMPUTED_*
         # in case recording was already stopped (LIVE_* cleared).
-        timesteps_src = list(us.live_session_timesteps or us.precomputed_timesteps)
+        if analysis_mode == "coverage":
+            timesteps_src = list(us.live_session_timesteps or us.precomputed_timesteps)
+        else:
+            timesteps_src = list(
+                us.live_point_analysis_timesteps
+                or us.precomputed_point_analysis_timesteps
+            )
         if constellation_mode == "live" and timesteps_src:
             num_timesteps = len(timesteps_src)
             update_progress(f"Writing replay data ({num_timesteps} timesteps)...")
@@ -4889,6 +4836,7 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
 
 
 @APP.route("/save_progress")
+@login_required
 def save_progress():
     """Return current save operation progress."""
     us = get_user_state()
@@ -4897,6 +4845,7 @@ def save_progress():
 
 
 @APP.route("/save_run_config", methods=["POST"])
+@login_required
 def save_run_config():
     """Auto-save run configuration to root directory alongside CSVs."""
     data = request.get_json()
@@ -4925,6 +4874,7 @@ def save_run_config():
 
 
 @APP.route("/save_project", methods=["POST"])
+@login_required
 def save_project():
     """Save current configuration as a project in folder structure.
 
@@ -5127,6 +5077,7 @@ def import_project():
 
 
 @APP.route("/load_project/<name>")
+@login_required
 def load_project(name):
     """Load a saved project configuration from folder structure."""
     us = get_user_state()
@@ -5235,6 +5186,7 @@ def load_project(name):
 
 
 @APP.route("/delete_project/<name>", methods=["DELETE", "POST"])
+@login_required
 def delete_project(name):
     """Delete a project folder and all its contents."""
     us = get_user_state()
@@ -5355,7 +5307,12 @@ def load_replay(name):
         with open(replay_path, encoding="utf-8") as f:
             data = json.load(f)
 
-        us.precomputed_timesteps = data.get("timesteps", [])
+        replay_timesteps = data.get("timesteps", [])
+        analysis_type = data.get("analysis_type", "coverage")
+        if analysis_type == "live_point":
+            us.precomputed_point_analysis_timesteps = replay_timesteps
+        else:
+            us.precomputed_timesteps = replay_timesteps
         config_path = project_dir / "config.json"
         if config_path.exists():
             try:
@@ -5373,7 +5330,7 @@ def load_replay(name):
                         if key is not None and str(key).strip():
                             name_by_key[str(key).strip()] = satname
                 if name_by_key:
-                    for ts in us.precomputed_timesteps:
+                    for ts in replay_timesteps:
                         for sat in (ts.get("points") or []) + (ts.get("satellites") or []):
                             sat_id = str(sat.get("id") or sat.get("norad_id") or "").strip()
                             current_name = str(sat.get("name") or sat.get("satname") or "").strip()
@@ -5405,13 +5362,13 @@ def load_replay(name):
             except Exception as e:
                 print(f"[LoadReplay] Warning: Could not load boundary: {e}")
 
-        print(f"[LoadReplay] Loaded {len(us.precomputed_timesteps)} timesteps from {replay_path}")
+        print(f"[LoadReplay] Loaded {len(replay_timesteps)} timesteps from {replay_path}")
 
         return jsonify(
             {
                 "success": True,
-                "loaded": len(us.precomputed_timesteps),
-                "analysis_type": data.get("analysis_type", "coverage"),
+                "loaded": len(replay_timesteps),
+                "analysis_type": analysis_type,
                 "analysis_context": data.get("analysis_context", {}),
                 "epoch_iso": epoch_str,
                 "step_s": data.get("step_s"),
@@ -5483,6 +5440,7 @@ def load_footprint_replay(name: str):
 
 
 @APP.route("/footprint_loading")
+@login_required
 def footprint_loading():
     """Loading screen for footprint computation."""
     us = get_user_state()
@@ -5514,6 +5472,7 @@ def footprint_progress():
 
 
 @APP.route("/footprint")
+@login_required
 def footprint():
     """Satellite footprint viewer - shows coverage polygons for each satellite."""
     us = get_user_state()
@@ -6498,6 +6457,7 @@ def footprint_timestep(index: int):
 
 
 @APP.route("/stop_footprint_recording", methods=["POST"])
+@login_required
 def stop_footprint_recording():
     """Stop live footprint recording session."""
     us = get_user_state()
@@ -6531,6 +6491,7 @@ def stop_footprint_recording():
 
 
 @APP.route("/footprint_log")
+@login_required
 def footprint_log():
     """Open the footprint CSV file in default application."""
     us = get_user_state()
@@ -6563,6 +6524,7 @@ def footprint_log():
 
 
 @APP.route("/multibeam_footprint_log")
+@login_required
 def multibeam_footprint_log():
     """Open multibeam footprint CSV."""
     us = get_user_state()

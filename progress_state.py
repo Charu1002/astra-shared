@@ -97,6 +97,8 @@ class UserState:
     point_analysis_session_duration: float = 0.0
     point_analysis_ground: tuple | None = None
     point_analysis_rf_params: dict | None = None
+    precomputed_point_analysis_timesteps: list = field(default_factory=list)
+    live_point_analysis_timesteps: list = field(default_factory=list)
 
     # Footprint
     footprint_session_active: bool = False
@@ -113,6 +115,9 @@ class UserState:
     # TLEs
     saved_project_tles: dict | None = None
     session_tles: dict | None = None
+
+    # Registry housekeeping
+    last_access: float = 0.0
 
 def create_progress_state() -> ProgressState:
     """Factory function to create a new ProgressState instance."""
