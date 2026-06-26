@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+
+import json
+from pathlib import Path
+
+import satellite_planner
+from satellite_planner import APP, get_user_settings_path
+
+
+def _login(client, user_id="user-settings-test"):
+    with client.session_transaction() as sess:
+        sess["user"] = {"sub": user_id, "username": "Settings Test User"}
+
+
+def test_user_settings_tab_is_rendered_above_documentation():
+    template = (Path(APP.root_path) / "templates" / "form.html").read_text(encoding="utf-8")
+    assert 'data-tab="user-settings"' in template
+    assert ">Settings" in template
+    assert "User Settings" not in template
+    assert template.index('data-tab="user-settings"') < template.index("/docs/user-manual")
+    assert 'id="userCesiumToken"' in template
+    assert 'id="userN2yoToken"' in template
+    assert 'id="userCesiumToken" name="user_cesium_token" spellcheck="false" autocomplete="new-password"' in template
+    assert 'id="userN2yoToken" name="user_n2yo_token" spellcheck="false" autocomplete="new-password"' in template
+
+
+def test_user_settings_api_saves_loads_and_resets_tokens(monkeypatch):
+    user_id = "user-settings-api-test"
+    monkeypatch.setattr(satellite_planner, "_validate_user_tokens", lambda cesium, n2yo: {})
+    path = get_user_settings_path(user_id)
+    if path.exists():
+        path.unlink()
+    valid_cesium = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJqdGkiOiJiN2E5M2E5NS02ODdmLTRmNWEtOGM4ZS02YzNhNmY0M2ZhMWMiLCJpZCI6MzU5NjQ1LCJpYXQiOjE3NjI5NDM0NjN9."
+        "JdlFA1qVXDSWl_k9m9BzItqWOpMsCLqalK4gv9iX6-Q"
+    )
+    valid_n2yo = "2HQPKE-K6Q4WP-JRRDUS-5LOY"
+
+    with APP.test_client() as client:
+        _login(client, user_id)
+        response = client.post(
+            "/api/user-settings",
+            json={"CESIUM_TOKEN": f" {valid_cesium} ", "N2YO_TOKEN": f" {valid_n2yo} "},
+        )
+        assert response.status_code == 200
+        assert response.get_json()["success"] is True
+
+        assert path.exists()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data == {"CESIUM_TOKEN": valid_cesium, "N2YO_TOKEN": valid_n2yo}
+
+        loaded = client.get("/api/user-settings")
+        assert loaded.status_code == 200
+        body = loaded.get_json()
+        assert body["settings"]["CESIUM_TOKEN"] == ""
+        assert body["settings"]["N2YO_TOKEN"] == ""
+        assert body["effective"]["using_user_cesium_token"] is True
+        assert body["effective"]["using_user_n2yo_token"] is True
+
+        followup = client.post("/api/user-settings", json={"CESIUM_TOKEN": "", "N2YO_TOKEN": ""})
+        assert followup.status_code == 200
+        assert json.loads(path.read_text(encoding="utf-8")) == {
+            "CESIUM_TOKEN": valid_cesium,
+            "N2YO_TOKEN": valid_n2yo,
+        }
+
+        reset = client.delete("/api/user-settings")
+        assert reset.status_code == 200
+        assert reset.get_json()["success"] is True
+        assert not path.exists()
+
+
+def test_user_settings_refresh_shows_blank_token_fields_with_default_n2yo(monkeypatch):
+    user_id = "user-settings-default-token"
+    path = get_user_settings_path(user_id)
+    if path.exists():
+        path.unlink()
+    monkeypatch.setattr(satellite_planner, "get_n2yo_token", lambda: "DEFAULT-N2YO")
+
+    with APP.test_client() as client:
+        _login(client, user_id)
+        response = client.get("/api/user-settings")
+
+    body = response.get_json()
+    assert response.status_code == 200
+    assert body["settings"]["CESIUM_TOKEN"] == ""
+    assert body["settings"]["N2YO_TOKEN"] == ""
+    assert body["effective"]["using_user_cesium_token"] is False
+    assert body["effective"]["using_user_n2yo_token"] is False
+
+
+def test_coverage_viewer_uses_request_time_cesium_token(monkeypatch):
+    user_id = "user-settings-cesium-viewer"
+    monkeypatch.setattr(satellite_planner, "CESIUM_TOKEN", "stale-global-token")
+    monkeypatch.setattr(satellite_planner, "get_cesium_token", lambda: "saved-user-token")
+    us = satellite_planner.get_user_state(user_id)
+    us.precomputed_timesteps = [{"grid": [], "bounds": {}}]
+
+    with APP.test_client() as client:
+        _login(client, user_id)
+        response = client.get("/globe?replay_mode=1")
+
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert 'data-cesium-token="saved-user-token"' in body
+    assert "stale-global-token" not in body
+
+
+def test_user_settings_api_rejects_overlong_token():
+    with APP.test_client() as client:
+        _login(client, "user-settings-long-token")
+        response = client.post("/api/user-settings", json={"CESIUM_TOKEN": "x" * 4097})
+    assert response.status_code == 400
+    assert "too long" in response.get_json()["error"]
+
+
+def test_user_settings_api_rejects_invalid_tokens_without_saving(monkeypatch):
+    user_id = "user-settings-invalid-token"
+    path = get_user_settings_path(user_id)
+    if path.exists():
+        path.unlink()
+
+    monkeypatch.setattr(
+        satellite_planner,
+        "_validate_user_tokens",
+        lambda cesium, n2yo: {"CESIUM_TOKEN": "Cesium rejected this token."},
+    )
+
+    with APP.test_client() as client:
+        _login(client, user_id)
+        response = client.post(
+            "/api/user-settings",
+            json={"CESIUM_TOKEN": "bad-token", "N2YO_TOKEN": ""},
+        )
+
+    body = response.get_json()
+    assert response.status_code == 400
+    assert body["success"] is False
+    assert "CESIUM_TOKEN" in body["errors"]
+    assert not path.exists()
+
+
+def test_token_format_validation_messages_are_specific():
+    assert satellite_planner._validate_cesium_token_format("not-a-jwt")
+    assert satellite_planner._validate_n2yo_token_format("bad-n2yo-key")
+    assert satellite_planner._validate_n2yo_token_format("2HQPKE-K6Q4WP-JRRDUS-5LOY") is None
+
+
+def test_cesium_online_validation_uses_ion_asset_endpoint(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"url": "https://assets.cesium.com/example"}
+
+    def fake_get(url, **kwargs):
+        captured["url"] = url
+        captured["kwargs"] = kwargs
+        return FakeResponse()
+
+    monkeypatch.setitem(__import__("sys").modules, "requests", type("Requests", (), {"get": staticmethod(fake_get)}))
+
+    error = satellite_planner._validate_cesium_token_online("valid-token")
+
+    assert error is None
+    assert captured["url"] == "https://api.cesium.com/v1/assets/1/endpoint"
+    assert captured["kwargs"]["params"] == {"access_token": "valid-token"}

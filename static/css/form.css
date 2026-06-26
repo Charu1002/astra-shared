@@ -1563,3 +1563,220 @@ a:hover {
     -webkit-appearance: none;
     display: none;
 }
+/* Settings / API tokens */
+.settings-page-header {
+    margin-bottom: 18px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid color-mix(in srgb, var(--color-border-subtle, #101827) 70%, transparent);
+}
+.settings-page-header h2 {
+    margin-bottom: 5px;
+    font-size: clamp(24px, 2.5vw, 30px);
+    letter-spacing: -0.035em;
+}
+.user-settings-panel {
+    width: 100%;
+    max-width: 980px;
+}
+.settings-section-header {
+    margin-bottom: 10px;
+    color: #3167cf;
+}
+.settings-intro,
+.settings-note,
+.settings-storage-note,
+.user-settings-status,
+.user-token-card-subtitle {
+    color: var(--color-text-muted, #8b9ab4);
+}
+.settings-intro {
+    max-width: 700px;
+    margin: 0 0 16px;
+    font-size: 13px;
+    line-height: 1.45;
+}
+.settings-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    max-width: 780px;
+    margin: 0 0 22px;
+    font-size: 12px;
+    line-height: 1.45;
+}
+.settings-note-icon {
+    flex: 0 0 auto;
+    width: 14px;
+    height: 14px;
+    margin-top: 2px;
+    border: 1px solid color-mix(in srgb, var(--color-text-muted, #8b9ab4) 60%, transparent);
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    font-weight: 800;
+}
+.user-settings-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(280px, 1fr));
+    gap: 20px;
+    width: 100%;
+}
+.user-token-card {
+    min-width: 0;
+    padding: 20px 20px 18px;
+    border: 1px solid color-mix(in srgb, var(--color-border-subtle, #101827) 74%, transparent);
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 94%, white 6%);
+    box-shadow: 0 14px 30px rgba(2, 6, 23, 0.14);
+}
+.user-token-card-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 13px;
+}
+.user-token-card label {
+    display: block;
+    margin: 0 0 4px;
+    color: var(--color-text, #e5f0ff);
+    font-size: 15px;
+    font-weight: 700;
+}
+.token-status-badge {
+    flex: 0 0 auto;
+    min-height: 24px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    white-space: nowrap;
+    font-size: 11px;
+    font-weight: 700;
+}
+.token-status-default {
+    background: color-mix(in srgb, var(--color-text-muted, #8b9ab4) 16%, transparent);
+    color: var(--color-text-muted, #8b9ab4);
+}
+.token-status-custom {
+    background: color-mix(in srgb, #22c55e 16%, transparent);
+    color: #2f9d5b;
+}
+.user-token-input-wrap {
+    position: relative;
+    display: flex;
+    width: 100%;
+    margin-bottom: 12px;
+}
+.user-token-input-wrap input {
+    width: 100%;
+    max-width: none;
+    height: 42px;
+    padding: 0 78px 0 14px;
+    border: 1px solid color-mix(in srgb, var(--color-border-subtle, #101827) 45%, var(--color-text-muted, #8b9ab4) 22%);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 96%, white 4%);
+    color: var(--color-text, #e5f0ff);
+    font-family: Consolas, 'Courier New', monospace;
+    font-size: 13px;
+    box-shadow: none;
+    outline: none;
+}
+.token-visibility-btn {
+    position: absolute;
+    right: 0;
+    top: 0;
+    min-width: 68px;
+    height: 42px;
+    border: 1px solid color-mix(in srgb, var(--color-border-subtle, #101827) 90%, white 10%);
+    border-radius: 0 8px 8px 0;
+    background: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 96%, white 4%);
+    color: var(--color-text, #e5f0ff);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.token-help-link {
+    color: #2f67d8;
+    font-size: 12px;
+    font-weight: 700;
+    text-decoration: none;
+}
+.user-settings-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin-top: 22px;
+}
+.settings-primary-btn,
+.settings-secondary-btn {
+    min-height: 40px;
+    border-radius: 9px;
+    padding: 10px 20px;
+    font-size: 13px;
+    font-weight: 800;
+    cursor: pointer;
+}
+.settings-primary-btn {
+    border: 1px solid #3f6fe5;
+    background: linear-gradient(180deg, #4d7cff 0%, #3468df 100%);
+    color: #ffffff;
+    box-shadow: 0 14px 26px rgba(52, 104, 223, 0.25);
+}
+.settings-secondary-btn {
+    background: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 88%, var(--color-accent-soft, rgba(38, 198, 218, 0.14)) 12%);
+    color: var(--color-text, #e5f0ff);
+    border: 1px solid color-mix(in srgb, var(--color-accent, #26c6da) 18%, var(--color-border-subtle, #101827));
+}
+.user-settings-status.success {
+    color: #66bb6a;
+}
+.user-settings-status.error {
+    color: #ff5252;
+}
+
+.toggle-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    line-height: 16px;
+    cursor: pointer;
+    color: var(--color-text-muted, #8b9ab4);
+}
+.toggle-label input[type="checkbox"] {
+    flex: 0 0 auto;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    accent-color: #26c6da;
+    cursor: pointer;
+}
+.toggle-label:hover {
+    color: var(--color-text, #e5f0ff);
+}
+
+:root[data-theme="light"] .user-token-card {
+    background: #ffffff;
+    border-color: #e5e7eb;
+}
+:root[data-theme="light"] .user-token-card label,
+:root[data-theme="light"] .user-token-input-wrap input,
+:root[data-theme="light"] .token-visibility-btn,
+:root[data-theme="light"] .settings-secondary-btn {
+    color: #172033;
+}
+:root[data-theme="light"] .user-token-input-wrap input,
+:root[data-theme="light"] .token-visibility-btn,
+:root[data-theme="light"] .settings-secondary-btn {
+    background: #ffffff;
+    border-color: #cbd5e1;
+}
+@media (max-width: 900px) {
+    .user-settings-grid {
+        grid-template-columns: 1fr;
+    }
+}

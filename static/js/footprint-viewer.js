@@ -350,7 +350,8 @@ function updateFootprints(footprints) {
     footprints.forEach(fp => {
         if (!fp.has_footprint || !fp.boundary || fp.boundary.length < 3) return;
 
-        const satId = fp.sat_id;
+        const satId = fp.sat_id || fp.beam_id || fp.beam_label || fp.label;
+        if (!satId) return;
         validIds.add(satId);
 
         // Convert boundary to flat array [lon, lat, lon, lat, ...]
@@ -518,7 +519,32 @@ function showMultibeamLegend(beams, cinrFloorDb = -5) {
  * @param {Object} bounds - {west, south, east, north, latSteps, lonSteps}
  * @returns {Cesium.ImageryLayer|null} - The imagery layer
  */
-function createRxHeatmapOverlay(grid, bounds) {
+function beamFootprintsToGeoJson(footprints) {
+    const features = (footprints || [])
+        .filter(fp => fp.has_footprint && Array.isArray(fp.boundary) && fp.boundary.length >= 3)
+        .map(fp => {
+            const ring = fp.boundary.map(pt => [pt[1], pt[0]]);
+            const first = ring[0];
+            const last = ring[ring.length - 1];
+            if (first && last && (first[0] !== last[0] || first[1] !== last[1])) {
+                ring.push([...first]);
+            }
+            return {
+                type: 'Feature',
+                properties: {
+                    beam_label: fp.beam_label || fp.beam_id || fp.label || '',
+                },
+                geometry: {
+                    type: 'Polygon',
+                    coordinates: [ring],
+                },
+            };
+        });
+
+    return features.length > 0 ? { type: 'FeatureCollection', features } : null;
+}
+
+function createRxHeatmapOverlay(grid, bounds, footprints = null) {
     if (!grid || !bounds || typeof HeatmapGenerator === 'undefined') {
         return null;
     }
@@ -542,7 +568,8 @@ function createRxHeatmapOverlay(grid, bounds) {
         return HeatmapGenerator.receivedPowerToRgba(v);
     };
 
-    const canvas = HeatmapGenerator.generate(maskedGrid, bounds, 4, null, null, rxColorFunc);
+    const footprintMask = beamFootprintsToGeoJson(footprints);
+    const canvas = HeatmapGenerator.generate(maskedGrid, bounds, 4, footprintMask, null, rxColorFunc);
     if (!canvas) return null;
 
     try {
@@ -579,7 +606,7 @@ function switchDisplayMode(mode, beams, cinrFloorDb) {
         if (tessellationLayer) tessellationLayer.show = false;
         // Lazy-create Rx heatmap on first switch
         if (!rxHeatmapLayer && cinrGrid && cinrBounds) {
-            rxHeatmapLayer = createRxHeatmapOverlay(cinrGrid, cinrBounds);
+            rxHeatmapLayer = createRxHeatmapOverlay(cinrGrid, cinrBounds, beamFootprints);
         }
         if (rxHeatmapLayer) rxHeatmapLayer.show = true;
         showRxPowerLegend();
@@ -876,6 +903,10 @@ if (IS_MULTIBEAM) {
         showMultibeamLegend(multibeamConfig.beams, cinrFloorDb);
         positionFootprintPanels();
     }
+
+    // Draw per-beam footprint polygons. Multibeam footprints are keyed by
+    // beam_label rather than sat_id, so updateFootprints handles both shapes.
+    updateFootprints(beamFootprints || []);
 
     // CINR / Rx Power toggle (styled via footprint.css #cinr-toggle)
     if (multibeamConfig && multibeamConfig.beams) {

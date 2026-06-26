@@ -2,7 +2,7 @@
 """
 satellite_planner.py
 
-NetSim Astra — Satellite Planning & RF Coverage Studio
+NetSim Astra â€” Satellite Planning & RF Coverage Studio
 
 Combines functionality from:
 - orbit_web_ui.py (Synthetic + Point Analysis)
@@ -21,6 +21,7 @@ Port: 8000
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures as _cf
 import csv
 import datetime as _dt
@@ -28,6 +29,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -97,10 +99,14 @@ except ImportError:
 BASE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BASE_DIR
 USER_MANUAL_DIR = next(
-    (p for p in [
-        REPO_ROOT.parent / "astra-docs" / "user",
-        REPO_ROOT.parent / "docs" / "user",
-    ] if p.exists()),
+    (
+        p
+        for p in [
+            REPO_ROOT.parent / "astra-docs" / "user",
+            REPO_ROOT.parent / "docs" / "user",
+        ]
+        if p.exists()
+    ),
     REPO_ROOT.parent / "astra-docs" / "user",
 )
 if str(REPO_ROOT) not in sys.path:
@@ -155,6 +161,7 @@ from config_ui import (
     WORLDCOVER_DIR,
 )
 from csv_writers import write_coverage_grid_csv
+from engine_client import bind_engine_cancel_event, get_retry_status
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import constellation_fetch_tles as _constellation_fetch_tles_http
@@ -169,7 +176,6 @@ from engine_client import (
     radio_point_analysis_bulk as _radio_point_analysis_bulk,
 )
 from engine_client import radio_rf_log as _radio_rf_log_http
-from engine_client import bind_engine_cancel_event, get_retry_status
 
 # Settings module (optional - falls back to environment variables for CI)
 try:
@@ -195,6 +201,8 @@ except ImportError:
 CESIUM_TOKEN = get_cesium_token()
 N2YO_KEY = get_n2yo_token()
 
+import threading as _threading
+
 from astra_shared.worldcover import (
     clear_clutter_cache,
     clear_tile_cache,
@@ -217,8 +225,6 @@ from engine_client import (
 from engine_client import (
     radio_multibeam_cinr as _radio_multibeam_cinr_http,
 )
-
-import threading as _threading
 from progress_state import UserState
 
 _USER_STATES: dict[str, UserState] = {}
@@ -246,6 +252,7 @@ def _evict_user_states_locked(now: float | None = None) -> None:
         )
         for user_id in oldest[:overflow]:
             _USER_STATES.pop(user_id, None)
+
 
 # =============================================================================
 # Flask App Setup
@@ -480,11 +487,15 @@ PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 
 # Working folder name for unsaved/current outputs under each user's projects
 CURRENT_PROJECT_FOLDER = "Current"
+USER_SETTINGS_FILENAME = "UserSettings.json"
+RESERVED_PROJECT_NAMES = {CURRENT_PROJECT_FOLDER.lower()}
+RESERVED_PROJECT_NAMES = {CURRENT_PROJECT_FOLDER.lower()}
+
 
 def get_user_state(user_id: str | None = None) -> UserState:
     """Return (creating if needed) the UserState for the current or given user."""
     if user_id is None:
-        user_id = get_user_id()          # raises RuntimeError if unauthenticated
+        user_id = get_user_id()  # raises RuntimeError if unauthenticated
     now = time.time()
     with _USER_STATES_LOCK:
         _evict_user_states_locked(now)
@@ -495,6 +506,7 @@ def get_user_state(user_id: str | None = None) -> UserState:
     bind_engine_cancel_event(user_state.engine_cancel_event)
     return user_state
 
+
 def get_user_id() -> str:
     """Return current authenticated user's subject identifier from session.
 
@@ -504,21 +516,183 @@ def get_user_id() -> str:
         raise RuntimeError("Unauthenticated")
     return str(session["user"]["sub"])
 
+
 def _last_run_config_path() -> Path:
     """Return per-user LastRunConfig path under their Current folder."""
     try:
         user_id = get_user_id()
         return get_project_dir(CURRENT_PROJECT_FOLDER, user_id) / "LastRunConfig.json"
     except RuntimeError:
-        return BASE_DIR / "LastRunConfig.json"   # unauthenticated fallback (dev only)
+        return BASE_DIR / "LastRunConfig.json"  # unauthenticated fallback (dev only)
+
 
 def get_user_projects_base(user_id: str | None = None) -> Path:
     """Return base projects folder for a given user and ensure it exists."""
     if user_id is None:
         user_id = get_user_id()
     base = PROJECTS_DIR / str(user_id)
-    base.mkdir(parents=True, exist_ok=True)   # idempotent, fast after first call
+    base.mkdir(parents=True, exist_ok=True)  # idempotent, fast after first call
     return base
+
+
+def get_user_settings_path(user_id: str | None = None) -> Path:
+    """Return the per-user settings JSON path."""
+    return get_user_projects_base(user_id) / USER_SETTINGS_FILENAME
+
+
+def _sanitize_user_token(value) -> str:
+    """Normalize UI token input before storing it in UserSettings.json."""
+    token = str(value or "").strip()
+    if len(token) > 4096:
+        raise ValueError("Token is too long")
+    return token
+
+
+def _decode_base64url_json(segment: str) -> dict:
+    padding = "=" * (-len(segment) % 4)
+    raw = base64.urlsafe_b64decode((segment + padding).encode("ascii"))
+    data = json.loads(raw.decode("utf-8"))
+    return data if isinstance(data, dict) else {}
+
+
+def _validate_cesium_token_format(token: str) -> str | None:
+    parts = token.split(".")
+    if len(parts) != 3 or any(not part for part in parts):
+        return "Cesium token should look like a Cesium ion JWT with three dot-separated parts."
+    try:
+        header = _decode_base64url_json(parts[0])
+        payload = _decode_base64url_json(parts[1])
+    except Exception:
+        return "Cesium token is not a valid base64url JWT payload."
+    if header.get("typ") != "JWT":
+        return "Cesium token header is not marked as a JWT."
+    if not payload.get("id") and not payload.get("jti"):
+        return "Cesium token payload is missing expected ion token fields."
+    return None
+
+
+def _validate_n2yo_token_format(token: str) -> str | None:
+    parts = token.split("-")
+    if len(parts) != 4 or [len(part) for part in parts] != [6, 6, 6, 4]:
+        return "N2YO API key should look like XXXXYY-XXXXYY-XXXXYY-XXXX."
+    if not all(part.isalnum() and part.upper() == part for part in parts):
+        return "N2YO API key should contain only uppercase letters, numbers, and hyphens."
+    return None
+
+
+def _validate_cesium_token_online(token: str) -> str | None:
+    try:
+        import requests
+
+        response = requests.get(
+            "https://api.cesium.com/v1/assets/1/endpoint",
+            params={"access_token": token},
+            timeout=6,
+        )
+    except Exception as exc:
+        return f"Could not validate Cesium token online: {exc}"
+
+    if response.status_code in {401, 403}:
+        return "Cesium rejected this token. Check that it is an active Cesium ion access token."
+    if response.status_code == 404:
+        return (
+            "Cesium token was accepted by format checks, but the default Cesium World Terrain asset endpoint "
+            "was not available for this token. Check that the token can access Cesium ion asset 1."
+        )
+    if response.status_code >= 400:
+        return f"Cesium validation failed with HTTP {response.status_code}."
+
+    try:
+        payload = response.json()
+    except ValueError:
+        return "Cesium validation did not return JSON."
+    if not isinstance(payload, dict) or not payload.get("url"):
+        return "Cesium validation response did not include an asset endpoint URL."
+    return None
+
+
+def _validate_n2yo_token_online(token: str) -> str | None:
+    try:
+        import requests
+
+        response = requests.get(
+            "https://api.n2yo.com/rest/v1/satellite/above/0/0/0/1/52/",
+            params={"apiKey": token},
+            timeout=6,
+        )
+    except Exception as exc:
+        return f"Could not validate N2YO API key online: {exc}"
+
+    if response.status_code in {401, 403}:
+        return "N2YO rejected this API key."
+    if response.status_code >= 400:
+        return f"N2YO validation failed with HTTP {response.status_code}."
+
+    try:
+        payload = response.json()
+    except ValueError:
+        return "N2YO validation did not return JSON."
+
+    if isinstance(payload, dict) and payload.get("error"):
+        return f"N2YO rejected this API key: {payload.get('error')}"
+    if not isinstance(payload, dict) or "info" not in payload:
+        return "N2YO validation response did not include expected account/API info."
+    return None
+
+
+def _validate_user_tokens(cesium_token: str, n2yo_token: str) -> dict[str, str]:
+    errors: dict[str, str] = {}
+    if cesium_token:
+        errors["CESIUM_TOKEN"] = _validate_cesium_token_format(cesium_token) or _validate_cesium_token_online(
+            cesium_token
+        )
+        if errors["CESIUM_TOKEN"] is None:
+            errors.pop("CESIUM_TOKEN")
+    if n2yo_token:
+        errors["N2YO_TOKEN"] = _validate_n2yo_token_format(n2yo_token) or _validate_n2yo_token_online(n2yo_token)
+        if errors["N2YO_TOKEN"] is None:
+            errors.pop("N2YO_TOKEN")
+    return errors
+
+
+def _load_user_settings(user_id: str | None = None) -> dict:
+    path = get_user_settings_path(user_id)
+    try:
+        with path.open(encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return {}
+    except (OSError, json.JSONDecodeError):
+        logging.exception("Failed to read user settings: %s", path)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_user_settings(settings_data: dict, user_id: str | None = None) -> None:
+    path = get_user_settings_path(user_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".json.tmp")
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        json.dump(settings_data, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    tmp_path.replace(path)
+
+
+def _refresh_runtime_tokens() -> None:
+    """Refresh module-level token caches after per-user settings change."""
+    global CESIUM_TOKEN, N2YO_KEY
+    CESIUM_TOKEN = get_cesium_token()
+    N2YO_KEY = get_n2yo_token()
+
+
+def _current_cesium_token() -> str:
+    """Resolve the Cesium token for the active request/user."""
+    return get_cesium_token() or ""
+
+
+def _current_n2yo_token() -> str:
+    """Resolve the N2YO token for the active request/user."""
+    return get_n2yo_token() or ""
 
 
 def get_project_dir(project_name: str, user_id: str | None = None) -> Path:
@@ -661,11 +835,15 @@ def user_files_zip(project_name: str):
 
 # Country boundaries directory
 BOUNDARIES_DIR = next(
-    (p for p in [
-        REPO_ROOT.parent / "astra-data" / "data" / "boundaries",
-        REPO_ROOT.parent / "data" / "data" / "boundaries",
-        REPO_ROOT / "data" / "boundaries",
-    ] if p.exists()),
+    (
+        p
+        for p in [
+            REPO_ROOT.parent / "astra-data" / "data" / "boundaries",
+            REPO_ROOT.parent / "data" / "data" / "boundaries",
+            REPO_ROOT / "data" / "boundaries",
+        ]
+        if p.exists()
+    ),
     REPO_ROOT.parent / "astra-data" / "data" / "boundaries",
 )
 BOUNDARIES_DIR.mkdir(parents=True, exist_ok=True)
@@ -707,7 +885,7 @@ def build_coverage_constellation(
     epoch: _dt.datetime | None = None,
     user_id: str | None = None,
 ) -> list[dict]:
-    """Store Walker constellation params for coverage mode — positions fetched from CONST engine per timestep."""
+    """Store Walker constellation params for coverage mode â€” positions fetched from CONST engine per timestep."""
     us = get_user_state(user_id)
 
     resolved_epoch = epoch or _dt.datetime.now(_dt.timezone.utc)
@@ -722,9 +900,9 @@ def build_coverage_constellation(
         "pattern": constellation_pattern,
         "epoch_iso": resolved_epoch.isoformat(),
     }
-    us.constellation_sats = []  # No Satrec objects — CONST engine handles propagation
+    us.constellation_sats = []  # No Satrec objects â€” CONST engine handles propagation
     n = planes * sats_per_plane
-    us.progress.add_message(f"Walker constellation: {planes} planes × {sats_per_plane} sats = {n} total")
+    us.progress.add_message(f"Walker constellation: {planes} planes Ã— {sats_per_plane} sats = {n} total")
     return []
 
 
@@ -795,7 +973,9 @@ def build_live_coverage_constellation(
         }
         us.progress.add_message(f"Stored {len(us.session_tles['satellites'])} TLEs for project reproducibility")
 
-    us.progress.add_message(f"{'Using' if preloaded_tles else 'Fetched'} {len(tles)} TLEs, building satellite objects...")
+    us.progress.add_message(
+        f"{'Using' if preloaded_tles else 'Fetched'} {len(tles)} TLEs, building satellite objects..."
+    )
 
     # Set epoch: use saved_epoch for reproducibility, otherwise current time
     if saved_epoch:
@@ -871,7 +1051,7 @@ def build_geo_coverage_constellation(
         epoch = _dt.datetime.now(_dt.timezone.utc)
     us.constellation_epoch = epoch
 
-    # Store params — positions fetched per-poll from constellation engine
+    # Store params â€” positions fetched per-poll from constellation engine
     us.constellation_params = {
         "mode": "geo",
         "satellites": satellites,
@@ -927,6 +1107,38 @@ def validate_geo_satellite_definitions(satellites: list[dict] | None) -> list[st
         if sat_inc is not None and not 0.0 <= sat_inc <= 90.0:
             errors.append(f"{label}: inclination must be between 0 and 90 degrees.")
     return errors
+
+
+def _parse_multibeam_beams(params) -> list[dict]:
+    """Parse multibeam beam definitions from request parameters."""
+    multibeam_json_str = _get_str(params, "multibeam_json", "[]")
+    try:
+        beams = json.loads(multibeam_json_str)
+    except json.JSONDecodeError:
+        return []
+    return beams if isinstance(beams, list) else []
+
+
+def _repair_geo_satellite_names_for_multibeam(
+    satellites: list[dict] | None,
+    beams: list[dict] | None,
+) -> list[dict]:
+    """Undo accidental beam-label leakage into GEO satellite names."""
+    beam_labels = {
+        str(beam.get("label") or "").strip()
+        for beam in beams or []
+        if isinstance(beam, dict) and str(beam.get("label") or "").strip()
+    }
+    repaired: list[dict] = []
+    for index, sat in enumerate(satellites or []):
+        if not isinstance(sat, dict):
+            continue
+        item = dict(sat)
+        name = str(item.get("name") or "").strip()
+        if name in beam_labels or re.fullmatch(r"Beam-\d+", name, flags=re.IGNORECASE):
+            item["name"] = f"GEO-{index + 1}"
+        repaired.append(item)
+    return repaired
 
 
 def propagate_satellite_positions(
@@ -1327,7 +1539,7 @@ def write_point_analysis_live_csv(
     """
     _result = _radio_point_analysis_bulk(satellites, ground_lat, ground_lon, rf_params)
     if "error" in _result:
-        return  # silently skip — error already logged by engine_client
+        return  # silently skip â€” error already logged by engine_client
 
     import csv as _csv
 
@@ -1718,14 +1930,15 @@ def find_live_satellites_above(
 ) -> list[dict]:
     """Use N2YO /above API to find satellites above the observer."""
     us = get_user_state()
-    if not N2YO_KEY:
+    n2yo_key = _current_n2yo_token()
+    if not n2yo_key:
         us.progress.add_message("N2YO API key not configured")
         return []
 
     import requests
 
     us.progress.add_message("Querying N2YO API for live satellites...")
-    url = f"https://api.n2yo.com/rest/v1/satellite/above/{lat}/{lon}/{alt_m}/{radius_deg}/{category_id}/&apiKey={N2YO_KEY}"
+    url = f"https://api.n2yo.com/rest/v1/satellite/above/{lat}/{lon}/{alt_m}/{radius_deg}/{category_id}/&apiKey={n2yo_key}"
 
     try:
         resp = requests.get(url, timeout=8)
@@ -1876,9 +2089,9 @@ def _render_antenna_pattern(params: dict) -> str:
     if model == "itu_s672":
         param_info = f"Model: {model_display} | Beamwidth: {beamwidth} deg | Gm: {max_gain_dbi} dBi | LN: {ln_db} dB | z: {ellipticity_ratio}"
     elif model == "bessel":
-        param_info = f"Model: {model_display} | Beamwidth: {beamwidth} deg | Aperture: {aperture_wl} λ | Frequency: {freq_ghz} GHz"
+        param_info = f"Model: {model_display} | Beamwidth: {beamwidth} deg | Aperture: {aperture_wl} Î» | Frequency: {freq_ghz} GHz"
     elif model == "phased_array":
-        param_info = f"Model: {model_display} | Elements: {num_elements_x}×{num_elements_y} | Spacing: {spacing_wl}λ | φ={phi_deg}°"
+        param_info = f"Model: {model_display} | Elements: {num_elements_x}Ã—{num_elements_y} | Spacing: {spacing_wl}Î» | Ï†={phi_deg}Â°"
     else:
         param_info = f"Model: {model_display} | Beamwidth: {beamwidth} deg"
 
@@ -2060,7 +2273,7 @@ def view():
             "stepS": step_s,
             "startIso": epoch_iso or first_ts.get("time_iso"),
             "constMode": "replay",
-            "cesiumToken": CESIUM_TOKEN or "",
+            "cesiumToken": _current_cesium_token(),
             "rxPowerSeries": {},
             "satelliteRx": {},
             "maxDurationS": len(point_timesteps) * step_s,
@@ -2068,7 +2281,7 @@ def view():
         return render_template(
             "point_analysis.html",
             cesium_base_url="/cesium/",
-            cesium_token=CESIUM_TOKEN,
+            cesium_token=_current_cesium_token(),
             config=js_config,
             const_mode="replay",
             const_info_html=f'<span class="stat">Replay</span><span class="stat">{len(by_sat)} satellites</span>',
@@ -2624,7 +2837,7 @@ def view():
 
     # Cesium paths - use the /cesium/ route which serves from CESIUM_LOCAL
     cesium_base_url = "/cesium/"
-    cesium_token = CESIUM_TOKEN or ""
+    cesium_token = _current_cesium_token()
 
     # Prepare constellation info for display
     if const_mode == "live":
@@ -2801,7 +3014,7 @@ def globe():
         return render_template(
             "coverage_viewer.html",
             cesium_base_url="/cesium/",
-            cesium_token=CESIUM_TOKEN,
+            cesium_token=_current_cesium_token(),
             config=payload,
             const_mode="replay",  # New mode for frontend
             constellation_name="Replay Session",
@@ -2915,7 +3128,7 @@ def globe():
             center_lat = (coverage_bbox[1] + coverage_bbox[3]) / 2.0
             center_lon = (coverage_bbox[0] + coverage_bbox[2]) / 2.0
             us.progress.add_message(
-                f"Using boundary bbox: {bbox[1]:.2f}°N to {bbox[3]:.2f}°N, {bbox[0]:.2f}°E to {bbox[2]:.2f}°E"
+                f"Using boundary bbox: {bbox[1]:.2f}Â°N to {bbox[3]:.2f}Â°N, {bbox[0]:.2f}Â°E to {bbox[2]:.2f}Â°E"
             )
         # RF parameters
         invalid_rf_response = _reject_invalid_cn_rf_inputs(params)
@@ -3041,6 +3254,8 @@ def globe():
             constellation_name = "GEO"
 
             geo_satellites = []
+            multibeam_enabled = _get_str(params, "multibeam_enabled", "0") == "1"
+            multibeam_beams = _parse_multibeam_beams(params) if multibeam_enabled else []
 
             if geo_source == "preset":
                 preset_key = _get_str(params, "geo_preset", "india_insat")
@@ -3078,6 +3293,8 @@ def globe():
                 except json.JSONDecodeError:
                     geo_satellites = []
                 us.progress.add_message(f"Mode: GEO manual ({len(geo_satellites)} satellites)")
+                if multibeam_enabled:
+                    geo_satellites = _repair_geo_satellite_names_for_multibeam(geo_satellites, multibeam_beams)
 
             # Build GEO constellation for manual/preset sources
             if geo_source != "live":
@@ -3106,13 +3323,7 @@ def globe():
             sats_per_plane = len(geo_satellites) if geo_satellites else 0
 
             # Multibeam CINR parameters (GEO + Coverage + Manual only)
-            multibeam_enabled = _get_str(params, "multibeam_enabled", "0") == "1"
             if multibeam_enabled:
-                multibeam_json_str = _get_str(params, "multibeam_json", "[]")
-                try:
-                    multibeam_beams = json.loads(multibeam_json_str)
-                except json.JSONDecodeError:
-                    multibeam_beams = []
                 multibeam_bandwidth_mhz = _get_float(
                     params, "multibeam_bandwidth_mhz", 500.0, min_val=1.0, max_val=10000.0
                 )
@@ -3389,7 +3600,7 @@ def globe():
             return render_template(
                 "coverage_viewer.html",
                 cesium_base_url="/cesium/",
-                cesium_token=CESIUM_TOKEN,
+                cesium_token=_current_cesium_token(),
                 config=payload,
                 const_mode=const_mode,
                 constellation_name=constellation_name,
@@ -3483,7 +3694,9 @@ def globe():
                     f"Building coverage grid ({bbox_width_km:.0f} x {bbox_height_km:.0f} km, {step_km:.0f} km step)..."
                 )
             else:
-                us.progress.add_message(f"Building coverage grid ({side_length_km:.0f} km side, {step_km:.0f} km step)...")
+                us.progress.add_message(
+                    f"Building coverage grid ({side_length_km:.0f} km side, {step_km:.0f} km step)..."
+                )
 
             if not all_sats:
                 # No visible satellites - write N/A grid
@@ -3650,7 +3863,7 @@ def globe():
     return render_template(
         "coverage_viewer.html",
         cesium_base_url="/cesium/",
-        cesium_token=CESIUM_TOKEN,
+        cesium_token=_current_cesium_token(),
         config=payload,
         const_mode=const_mode,
         constellation_name=constellation_name,
@@ -4292,7 +4505,7 @@ def rf_log():
 @APP.route("/access_report")
 @login_required
 def access_report():
-    """Access Report page — satellite visibility statistics from point_analysis.csv."""
+    """Access Report page â€” satellite visibility statistics from point_analysis.csv."""
     us = get_user_state()
     from access_report import build_report_context, find_output_csv
 
@@ -4499,6 +4712,8 @@ def list_projects():
     # Scan for project folders containing config.json within the user's project root
     for config_file in project_root.glob("*/config.json"):
         project_dir = config_file.parent
+        if project_dir.name.lower() in RESERVED_PROJECT_NAMES:
+            continue
         try:
             with open(config_file, encoding="utf-8") as fp:
                 data = json.load(fp)
@@ -4622,10 +4837,7 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
         if analysis_mode == "coverage":
             timesteps_src = list(us.live_session_timesteps or us.precomputed_timesteps)
         else:
-            timesteps_src = list(
-                us.live_point_analysis_timesteps
-                or us.precomputed_point_analysis_timesteps
-            )
+            timesteps_src = list(us.live_point_analysis_timesteps or us.precomputed_point_analysis_timesteps)
         if constellation_mode == "live" and timesteps_src:
             num_timesteps = len(timesteps_src)
             update_progress(f"Writing replay data ({num_timesteps} timesteps)...")
@@ -4901,6 +5113,10 @@ def save_project():
     safe_name = sanitize_project_name(project_name)
     if not safe_name:
         return jsonify({"error": "Invalid project name"}), 400
+    if safe_name.lower() in RESERVED_PROJECT_NAMES:
+        return jsonify(
+            {"error": "'Current' is reserved for temporary run output. Choose a different project name."}
+        ), 400
 
     constellation = data.get("constellation", {})
     geo_config = constellation.get("geo", {})
@@ -4929,7 +5145,7 @@ def save_project():
         try:
             with open(config_path, encoding="utf-8") as _f:
                 _existing = json.load(_f)
-            _analysis_mode = _existing.get("analysis", {}).get("mode", "—")
+            _analysis_mode = _existing.get("analysis", {}).get("mode", "â€”")
             _country = ""
             if _analysis_mode == "coverage":
                 _country = _existing.get("country") or _existing.get("analysis", {}).get("coverage", {}).get(
@@ -4937,7 +5153,7 @@ def save_project():
                 )
             existing_details = {
                 "analysis_mode": _analysis_mode,
-                "constellation_mode": _existing.get("constellation", {}).get("mode", "—"),
+                "constellation_mode": _existing.get("constellation", {}).get("mode", "â€”"),
                 "modified_at": _existing.get("modified_at", ""),
                 "antenna_model": _existing.get("rf", {}).get("antenna_model", ""),
                 "country": _country,
@@ -5028,6 +5244,10 @@ def import_project():
     safe_name = sanitize_project_name(raw_name)
     if not safe_name:
         return jsonify({"error": "Invalid project name"}), 400
+    if safe_name.lower() in RESERVED_PROJECT_NAMES:
+        return jsonify(
+            {"error": "'Current' is reserved for temporary run output. Choose a different project name."}
+        ), 400
     if len(safe_name) > 128:
         return jsonify({"error": "Project name too long"}), 400
 
@@ -5086,6 +5306,8 @@ def load_project(name):
     safe_name = sanitize_project_name(name)
     if not safe_name:
         return jsonify({"error": "Invalid project name"}), 400
+    if safe_name.lower() in RESERVED_PROJECT_NAMES:
+        return jsonify({"error": "Project not found"}), 404
 
     try:
         project_dir = get_project_dir(name, user_id=get_user_id())
@@ -5272,6 +5494,108 @@ def clear_current():
         return jsonify({"success": True, "deleted_files": deleted_files})
     except OSError as e:
         return jsonify({"error": f"Failed to clear Current folder: {str(e)}"}), 500
+
+
+@APP.route("/api/user-settings", methods=["GET"])
+@login_required
+def get_user_settings():
+    """Return saved per-user token overrides and current effective status."""
+    try:
+        user_id = get_user_id()
+    except RuntimeError:
+        return jsonify({"error": "Unauthenticated"}), 401
+
+    settings_data = _load_user_settings(user_id)
+    return jsonify(
+        {
+            "success": True,
+            "settings": {
+                "CESIUM_TOKEN": "",
+                "N2YO_TOKEN": "",
+            },
+            "effective": {
+                "has_cesium_token": bool(get_cesium_token()),
+                "has_n2yo_token": bool(get_n2yo_token()),
+                "using_user_cesium_token": bool(str(settings_data.get("CESIUM_TOKEN") or "").strip()),
+                "using_user_n2yo_token": bool(
+                    str(settings_data.get("N2YO_TOKEN") or settings_data.get("N2YO_API_KEY") or "").strip()
+                ),
+            },
+        }
+    )
+
+
+@APP.route("/api/user-settings", methods=["POST"])
+@login_required
+def save_user_settings():
+    """Save per-user Cesium and N2YO token overrides."""
+    try:
+        user_id = get_user_id()
+    except RuntimeError:
+        return jsonify({"error": "Unauthenticated"}), 401
+
+    body = request.get_json(silent=True) or {}
+    try:
+        cesium_token = _sanitize_user_token(body.get("CESIUM_TOKEN"))
+        n2yo_token = _sanitize_user_token(body.get("N2YO_TOKEN") or body.get("N2YO_API_KEY"))
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+
+    validation_errors = _validate_user_tokens(cesium_token, n2yo_token)
+    if validation_errors:
+        return jsonify(
+            {
+                "success": False,
+                "error": "Token validation failed. Invalid tokens were not saved, so existing defaults/fallbacks remain active.",
+                "errors": validation_errors,
+            }
+        ), 400
+
+    settings_data: dict[str, str] = _load_user_settings(user_id)
+    if cesium_token:
+        settings_data["CESIUM_TOKEN"] = cesium_token
+    if n2yo_token:
+        settings_data["N2YO_TOKEN"] = n2yo_token
+
+    try:
+        _write_user_settings(settings_data, user_id)
+        _refresh_runtime_tokens()
+    except OSError as exc:
+        logging.exception("Failed to save user settings")
+        return jsonify({"success": False, "error": f"Failed to save user settings: {exc}"}), 500
+
+    return jsonify(
+        {
+            "success": True,
+            "message": "User settings saved",
+            "effective": {
+                "has_cesium_token": bool(CESIUM_TOKEN),
+                "has_n2yo_token": bool(N2YO_KEY),
+                "using_user_cesium_token": bool(settings_data.get("CESIUM_TOKEN")),
+                "using_user_n2yo_token": bool(settings_data.get("N2YO_TOKEN") or settings_data.get("N2YO_API_KEY")),
+            },
+        }
+    )
+
+
+@APP.route("/api/user-settings", methods=["DELETE"])
+@login_required
+def reset_user_settings():
+    """Remove per-user token overrides."""
+    try:
+        path = get_user_settings_path(get_user_id())
+    except RuntimeError:
+        return jsonify({"error": "Unauthenticated"}), 401
+
+    try:
+        if path.exists():
+            path.unlink()
+        _refresh_runtime_tokens()
+    except OSError as exc:
+        logging.exception("Failed to reset user settings")
+        return jsonify({"success": False, "error": f"Failed to reset user settings: {exc}"}), 500
+
+    return jsonify({"success": True, "message": "User settings reset"})
 
 
 @APP.route("/docs/user-manual")
@@ -5481,6 +5805,7 @@ def footprint():
         return jsonify({"error": "Radio engine HTTP routing is disabled", "detail": "Set USE_ENGINE_HTTP=1"}), 503
 
     params = request.args
+    prepare_mode = params.get("prepare") == "1"
 
     # Check for replay mode FIRST (before ready check)
     if params.get("replay_mode") == "1":
@@ -5493,7 +5818,7 @@ def footprint():
         return render_template(
             "footprint_viewer.html",
             config={**us.footprint_rf_params, "step_s": step_s},
-            cesium_token=CESIUM_TOKEN,
+            cesium_token=_current_cesium_token(),
             cesium_base_url="/cesium/",
             const_mode="replay",
             constellation_name="Footprint Replay",
@@ -5513,7 +5838,7 @@ def footprint():
         return render_template(
             "footprint_viewer.html",
             config=config,
-            cesium_token=CESIUM_TOKEN,
+            cesium_token=_current_cesium_token(),
             cesium_base_url="/cesium/",
             const_mode=us.cached_rf_params.get("const_mode", "synthetic"),
             constellation_name=us.cached_rf_params.get("constellation_name", "Constellation"),
@@ -5767,6 +6092,11 @@ def footprint():
             if geo_source == "manual":
                 geo_json = params.get("geo_satellites_json", "[]")
                 geo_sats = json.loads(geo_json) if geo_json else []
+                multibeam_beams_for_repair = (
+                    _parse_multibeam_beams(params) if _get_str(params, "multibeam_enabled", "0") == "1" else []
+                )
+                if multibeam_beams_for_repair:
+                    geo_sats = _repair_geo_satellite_names_for_multibeam(geo_sats, multibeam_beams_for_repair)
             elif geo_source == "preset":
                 preset_key = params.get("geo_preset", "india_insat")
                 preset = GEO_PRESETS.get(preset_key, {})
@@ -5832,7 +6162,7 @@ def footprint():
             if geo_source == "manual":
                 multibeam_enabled = _get_str(params, "multibeam_enabled", "0") == "1"
                 if multibeam_enabled:
-                    multibeam_beams = json.loads(_get_str(params, "multibeam_json", "[]"))
+                    multibeam_beams = _parse_multibeam_beams(params)
 
             if multibeam_enabled and multibeam_beams and satellites:
                 multibeam_bandwidth_mhz = _get_float(params, "multibeam_bandwidth_mhz", 500.0)
@@ -5863,7 +6193,7 @@ def footprint():
                     return jsonify({"error": _mb_result["error"], "detail": _mb_result.get("detail", "")}), 503
                 beam_footprints = _mb_result["footprints"]
 
-                # 2. Auto-derive bounding box from all beam footprint boundaries (+1° padding)
+                # 2. Auto-derive bounding box from all beam footprint boundaries (+1Â° padding)
                 all_lats = []
                 all_lons = []
                 for bf in beam_footprints:
@@ -5985,6 +6315,16 @@ def footprint():
                     )
 
                 # 5. Store data in dedicated global
+                viewer_satellites = [
+                    {
+                        "id": item["id"],
+                        "name": item["name"],
+                        "lat": item["lat"],
+                        "lon": item["lon"],
+                        "alt_km": item["alt_km"],
+                    }
+                    for item in satellites
+                ]
                 us.multibeam_footprint_data = {
                     "beam_footprints": beam_footprints,
                     "cinr_grid": cinr_grid,
@@ -5997,15 +6337,7 @@ def footprint():
                         "bandwidth_mhz": multibeam_bandwidth_mhz,
                         "cinr_floor_db": cinr_floor_db,
                     },
-                    "satellites": [
-                        {
-                            "id": sat["id"],
-                            "name": sat["name"],
-                            "lat": sat["lat"],
-                            "lon": sat["lon"],
-                            "alt_km": sat["alt_km"],
-                        }
-                    ],
+                    "satellites": viewer_satellites,
                 }
 
                 # 6. Create single-timestep entry for the viewer
@@ -6013,15 +6345,7 @@ def footprint():
                     {
                         "timestamp": timestamp_iso,
                         "footprints": [],  # Multibeam uses beam_footprints instead
-                        "satellites": [
-                            {
-                                "id": sat["id"],
-                                "name": sat["name"],
-                                "lat": sat["lat"],
-                                "lon": sat["lon"],
-                                "alt_km": sat["alt_km"],
-                            }
-                        ],
+                        "satellites": viewer_satellites,
                         "multibeam": True,
                         "beam_footprints": beam_footprints,
                     }
@@ -6144,7 +6468,9 @@ def footprint():
         num_sats = len(satellites)
         us.progress.add_message(f"[Footprint] Pre-computing {num_timesteps} timesteps for {num_sats} satellites...")
         if num_sats == 0:
-            us.progress.error = f"No satellites available for {constellation_name}; cannot compute satellite footprints."
+            us.progress.error = (
+                f"No satellites available for {constellation_name}; cannot compute satellite footprints."
+            )
             us.progress.complete = True
             return redirect("/footprint?ready=1")
 
@@ -6326,7 +6652,7 @@ def footprint_poll():
                     }
                 )
         else:
-            # Fixed satellite — zero velocity triggers NED fallback
+            # Fixed satellite â€” zero velocity triggers NED fallback
             satellites.append(
                 {
                     "id": sat["id"],
@@ -6574,7 +6900,6 @@ def main():
     print(f"|  Running at: {url:<34}|")
     print("|  Press Ctrl+C to quit                           |")
     print("+-------------------------------------------------+")
-
 
     def open_browser():
         time.sleep(1.0)
