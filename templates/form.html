@@ -160,6 +160,9 @@
                         <path d="M9 15h3" />
                     </svg></span>Project Manager
             </button>
+            <button class="nav-item" data-tab="user-settings">
+                <span class="nav-icon">&#9881;</span>Settings
+            </button>
             <a class="nav-item doc-link" href="/docs/user-manual" target="_blank" rel="noopener">
                 <span class="nav-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                         stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1078,6 +1081,69 @@
                 </div>
             </div>
         </div>
+        <!-- Tab: Settings -->
+        <div class="tab-content" id="tab-user-settings">
+            <div class="content-header settings-page-header">
+                <div>
+                    <h2>Settings</h2>
+                    <div class="mode-summary">Manage your API tokens and workspace preferences</div>
+                </div>
+            </div>
+
+            <div class="user-settings-panel">
+                <div class="section-header settings-section-header">API Tokens</div>
+                <p class="settings-intro">
+                    NetSim Astra ships with shared default tokens so you can start instantly. For uninterrupted access,
+                    add your own free tokens below.
+                </p>
+                <div class="settings-note">
+                    <span class="settings-note-icon" aria-hidden="true">i</span>
+                    <span>The default tokens are shared by all NetSim Astra users and can hit their rate limit during busy periods. Set your own free tokens for guaranteed, uninterrupted access.</span>
+                </div>
+
+                <div class="user-settings-grid">
+                    <div class="user-token-card">
+                        <div class="user-token-card-header">
+                            <div>
+                                <label for="userCesiumToken">Cesium Token</label>
+                                <div class="user-token-card-subtitle">3D globe imagery &amp; terrain</div>
+                            </div>
+                            <span class="token-status-badge token-status-default" id="cesiumTokenStatusBadge">
+                                <span aria-hidden="true">•</span> Using default
+                            </span>
+                        </div>
+                        <div class="user-token-input-wrap">
+                            <input type="password" id="userCesiumToken" name="user_cesium_token" spellcheck="false" autocomplete="new-password" autocapitalize="off" placeholder="Paste your Cesium ion access token">
+                            <button type="button" class="token-visibility-btn" data-target="userCesiumToken">Show</button>
+                        </div>
+                        <a class="token-help-link" href="https://ion.cesium.com/tokens" target="_blank" rel="noopener">Get a free Cesium ion token ↗</a>
+                    </div>
+                    <div class="user-token-card">
+                        <div class="user-token-card-header">
+                            <div>
+                                <label for="userN2yoToken">N2YO API</label>
+                                <div class="user-token-card-subtitle">Live satellite TLE &amp; pass data</div>
+                            </div>
+                            <span class="token-status-badge token-status-default" id="n2yoTokenStatusBadge">
+                                <span aria-hidden="true">•</span> Using default
+                            </span>
+                        </div>
+                        <div class="user-token-input-wrap">
+                            <input type="password" id="userN2yoToken" name="user_n2yo_token" spellcheck="false" autocomplete="new-password" autocapitalize="off" placeholder="Paste your N2YO API key">
+                            <button type="button" class="token-visibility-btn" data-target="userN2yoToken">Show</button>
+                        </div>
+                        <a class="token-help-link" href="https://www.n2yo.com/api/" target="_blank" rel="noopener">Get a free N2YO API key ↗</a>
+                    </div>
+                </div>
+
+                <div class="user-settings-actions">
+                    <button type="button" id="saveUserSettingsBtn" class="settings-primary-btn">Save Settings</button>
+                    <button type="button" id="resetUserSettingsBtn" class="settings-secondary-btn">Reset to Default Tokens</button>
+                    <span class="settings-storage-note">Tokens are stored locally in your user workspace.</span>
+                    <span id="userSettingsStatus" class="user-settings-status" role="status" aria-live="polite"></span>
+                </div>
+            </div>
+        </div>
     </main>
 </div>
 <script>
@@ -1095,5 +1161,6 @@
 </script>
 <script src="{{ url_for('static', filename='js/form-manager.js') }}" defer></script>
 <script src="{{ url_for('static', filename='js/project-manager.js') }}" defer></script>
+<script src="{{ url_for('static', filename='js/user-settings.js') }}" defer></script>
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 {% endblock %}

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Form Manager - Tab switching, mode toggles, form handling
  * Extracted from templates.py
  */
@@ -1262,7 +1262,7 @@ function renderGeoSatelliteList() {
     let html = '';
     geoSatellites.forEach((sat, index) => {
         html += `
-        <div class="geo-sat-entry" data-id="${sat.id}">
+        <div class="geo-sat-entry geo-satellite-entry" data-id="${sat.id}">
             <div class="geo-sat-num">#${index + 1}</div>
             <div class="geo-sat-fields">
                 <input type="text" class="geo-sat-name" placeholder="Name" value="${sat.name}"
@@ -1285,7 +1285,7 @@ function renderGeoSatelliteList() {
 }
 
 function syncGeoSatellitesFromDom() {
-    document.querySelectorAll('.geo-sat-entry').forEach((entry) => {
+    document.querySelectorAll('#geo-satellite-list .geo-satellite-entry').forEach((entry) => {
         const id = parseInt(entry.dataset.id, 10);
         const sat = geoSatellites.find(s => s.id === id);
         if (!sat) return;
@@ -1427,7 +1427,7 @@ function renderBeamList() {
         const groupColor = FREQ_GROUP_COLORS[(beam.freq_group - 1) % FREQ_GROUP_COLORS.length];
 
         html += `
-        <div class="geo-sat-entry" data-id="${beam.id}" style="border-left: 3px solid ${groupColor};">
+        <div class="geo-sat-entry multibeam-entry" data-id="${beam.id}" style="border-left: 3px solid ${groupColor};">
             <div class="geo-sat-num">#${index + 1}</div>
             <div class="geo-sat-fields">
                 <input type="text" class="geo-sat-name" placeholder="Label" value="${beam.label}"
@@ -1499,3 +1499,4 @@ document.getElementById('add-beam-btn')?.addEventListener('click', () => {
     const nextGroup = (multibeamBeams.length % fr) + 1;
     addBeam('Beam-' + (multibeamBeams.length + 1), 0, 0, nextGroup);
 });
+

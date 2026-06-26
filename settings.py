@@ -7,7 +7,15 @@ then settings_template.py defaults.
 
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
+
+try:
+    from flask import has_request_context, session
+except Exception:  # pragma: no cover - Flask may be unavailable in CLI-only contexts.
+    has_request_context = None
+    session = None
 
 _CESIUM_ION_DEFAULT = (
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
@@ -24,6 +32,41 @@ def _clean_token(value: str) -> str:
     if value.upper().startswith("REPLACE_WITH_CESIUM_TOKEN"):
         return ""
     return value
+
+
+def _read_user_settings() -> dict:
+    """Read per-user token overrides from projects/<user_id>/UserSettings.json."""
+    if has_request_context is None or session is None or not has_request_context():
+        return {}
+
+    user = session.get("user") if isinstance(session.get("user"), dict) else {}
+    user_id = str(user.get("sub") or "").strip()
+    if not user_id:
+        return {}
+
+    projects_dir = Path(__file__).resolve().parent / "projects"
+    settings_path = (projects_dir / user_id / "UserSettings.json").resolve()
+    try:
+        settings_path.relative_to(projects_dir.resolve())
+    except ValueError:
+        return {}
+
+    try:
+        with settings_path.open(encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+    return data if isinstance(data, dict) else {}
+
+
+def _get_user_token(*keys: str) -> str:
+    settings = _read_user_settings()
+    for key in keys:
+        token = _clean_token(str(settings.get(key) or ""))
+        if token:
+            return token
+    return ""
 
 
 # Load template defaults
@@ -44,11 +87,23 @@ except Exception:
 
 
 def get_cesium_token() -> str:
-    return _clean_token(os.getenv("CESIUM_TOKEN") or _PRV_CESIUM_TOKEN or _TPL_CESIUM_TOKEN or _CESIUM_ION_DEFAULT)
+    return _clean_token(
+        _get_user_token("CESIUM_TOKEN")
+        or os.getenv("CESIUM_TOKEN")
+        or _PRV_CESIUM_TOKEN
+        or _TPL_CESIUM_TOKEN
+        or _CESIUM_ION_DEFAULT
+    )
 
 
 def get_n2yo_token() -> str:
-    return _clean_token(os.getenv("N2YO_API_KEY") or _PRV_N2YO or _TPL_N2YO or "W2GVDQ-N873EJ-SFWH4Z-5LKN")
+    return _clean_token(
+        _get_user_token("N2YO_TOKEN", "N2YO_API_KEY")
+        or os.getenv("N2YO_API_KEY")
+        or _PRV_N2YO
+        or _TPL_N2YO
+        or "W2GVDQ-N873EJ-SFWH4Z-5LKN"
+    )
 
 
 def get_live_source_selection_enabled() -> bool:
