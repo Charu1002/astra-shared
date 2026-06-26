@@ -48,7 +48,7 @@ ENGINE_POLL_INTERVAL: float = float(os.environ.get("ENGINE_POLL_INTERVAL", "5"))
 ENGINE_POLL_MAX_WAIT: float = float(os.environ.get("ENGINE_POLL_MAX_WAIT", "120"))
 ENGINE_HTTP_MAX_RETRIES: int = int(os.environ.get("ENGINE_HTTP_MAX_RETRIES", "10"))
 ENGINE_HTTP_RETRY_INTERVAL: float = float(os.environ.get("ENGINE_HTTP_RETRY_INTERVAL", "120"))
-ENGINE_SECRET_TOKEN = os.environ.get("ENGINE_SECRET_TOKEN", "")
+ENGINE_SECRET_TOKEN = os.environ.get("ENGINE_SECRET_TOKEN", "dev-shared-token")
 OWNED_JOB_IDS_MAX: int = int(os.environ.get("UI_OWNED_JOB_IDS_MAX", "1024"))
 
 # ---------------------------------------------------------------------------

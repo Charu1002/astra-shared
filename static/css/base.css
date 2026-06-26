@@ -108,6 +108,28 @@
 	--shadow-elevated: 0 18px 40px rgba(15, 23, 42, 0.9);
 }
 
+/* Page / component aliases used by access-report and other pages.
+   These provide a stable set of semantic variables pages can rely on
+   while still inheriting the primary theme tokens above. */
+:root {
+	/* Multi-color accents used by the reports */
+	--accent-cyan: var(--color-accent, #26c6da);
+	--accent-violet: #b388ff;
+	--accent-amber: #ffd740;
+	--accent-emerald: #69f0ae;
+	--accent-coral: #ff8a80;
+
+	/* Aliases for text, panels and borders used by page styles */
+	--text-primary: var(--color-text);
+	--text-muted: var(--color-text-muted);
+	--text-dim: var(--color-text-muted);
+	--bg-panel: var(--color-bg-elevated);
+	--bg-panel-strong: var(--color-bg-elevated);
+	--bg-inset: color-mix(in srgb, var(--color-bg) 30%, var(--color-bg-elevated) 70%);
+	--bg-header: var(--color-bg-elevated);
+	--border-subtle: var(--color-border-subtle);
+}
+
 /* Light theme overrides (used when html[data-theme="light"]) */
 :root[data-theme="light"] {
 	--color-bg: #f3f4f6;
@@ -141,6 +163,40 @@
 	--shadow-elevated: 0 18px 40px rgba(15, 23, 42, 0.18);
 }
 
+/* Table / small-copy alias: default uses muted text, but override in light theme
+   to a darker value for legibility */
+:root {
+	--table-text: var(--color-text-muted, #9ca3af);
+}
+
+:root[data-theme="light"] {
+	/* In light mode table cells should be darker than general muted text */
+	--table-text: #1f2937; /* dark slate for good contrast on white panels */
+}
+
+:root[data-theme="dark"] {
+	/* In dark mode table cells can use a muted/light tone */
+	--table-text: var(--color-text-muted, #8b9ab4);
+}
+
+/* Light theme aliases for page-level variables */
+:root[data-theme="light"] {
+	--accent-cyan: #2563eb;
+	--accent-violet: #7c3aed;
+	--accent-amber: #f59e0b;
+	--accent-emerald: #16a34a;
+	--accent-coral: #fb7185;
+
+	--text-primary: var(--color-text);
+	--text-muted: var(--color-text-muted);
+	--text-dim: var(--color-text-muted);
+	--bg-panel: var(--color-bg-elevated);
+	--bg-panel-strong: var(--color-bg-elevated);
+	--bg-inset: color-mix(in srgb, var(--color-bg) 30%, var(--color-bg-elevated) 70%);
+	--bg-header: var(--color-bg-elevated);
+	--border-subtle: var(--color-border-subtle);
+}
+
 /* Dark theme overrides (used when html[data-theme="dark"]) */
 :root[data-theme="dark"] {
 	/* Slightly warmer, softer background for cards and content */
@@ -160,6 +216,24 @@
 	--color-danger: #ef4444;
 	--color-success: #22c55e;
 	--shadow-elevated: 0 32px 70px rgba(0, 0, 0, 0.85);
+}
+
+/* Dark theme aliases for page-level variables */
+:root[data-theme="dark"] {
+	--accent-cyan: #00e5ff;
+	--accent-violet: #b388ff;
+	--accent-amber: #ffd740;
+	--accent-emerald: #69f0ae;
+	--accent-coral: #ff8a80;
+
+	--text-primary: var(--color-text);
+	--text-muted: var(--color-text-muted);
+	--text-dim: var(--color-text-muted);
+	--bg-panel: var(--color-bg-elevated);
+	--bg-panel-strong: var(--color-bg-elevated);
+	--bg-inset: color-mix(in srgb, var(--color-bg) 30%, var(--color-bg-elevated) 70%);
+	--bg-header: var(--color-bg-elevated);
+	--border-subtle: var(--color-border-subtle);
 }
 
 html,
