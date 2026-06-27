@@ -606,9 +606,117 @@ document.getElementById('constellation_pattern')?.addEventListener('change', (e)
     }
 });
 
-// Antenna model toggle
-document.getElementById('antenna_model').addEventListener('change', (e) => {
-    const model = e.target.value;
+window.customAntennaData = window.customAntennaData || null;
+window.customAntennaPatternId = window.customAntennaPatternId || null;
+let isUploadingCustomAntenna = false;
+
+function customAntennaCsrfHeaders(headers = {}) {
+    const token = document.querySelector('meta[name="custom-antenna-csrf-token"]')?.content;
+    return token ? {...headers, 'X-CSRF-Token': token} : headers;
+}
+
+function isCustomAntennaReady() {
+    const payload = window.customAntennaData;
+    return !!(payload && payload.enabled === true && payload.validation && payload.validation.is_valid === true);
+}
+
+function renderCustomAntennaUploadStatus(message, isError = false) {
+    const statusEl = document.getElementById('custom-upload-status');
+    if (!statusEl) return;
+    statusEl.textContent = message || '';
+    statusEl.style.color = isError ? '#d32f2f' : '#5a6478';
+}
+
+function discardCustomAntennaPattern() {
+    window.customAntennaData = null;
+    window.customAntennaPatternId = null;
+}
+
+function updateCustomModelStatusNote(model) {
+    const customModelNote = document.getElementById('custom-model-note');
+    const customModelNoteHint = customModelNote?.querySelector('.field-hint');
+    if (customModelNote) customModelNote.style.display = model === 'custom' ? '' : 'none';
+    if (customModelNoteHint && model === 'custom') {
+        customModelNoteHint.textContent = isCustomAntennaReady()
+            ? 'Custom pattern loaded and ready for simulation.'
+            : 'Load a custom .csv or .ffd pattern with a complete rectangular psi/phi grid.';
+    }
+}
+
+function clearCustomAntennaData() {
+    discardCustomAntennaPattern();
+    const input = document.getElementById('custom_pattern_file');
+    if (input) input.value = '';
+    renderCustomAntennaUploadStatus('Custom pattern cleared.');
+    updateCustomModelStatusNote(document.querySelector('[name="antenna_model"]')?.value || 'gaussian');
+}
+
+async function ensureCustomAntennaPatternId() {
+    if (window.customAntennaPatternId) return window.customAntennaPatternId;
+    if (!isCustomAntennaReady()) return null;
+    renderCustomAntennaUploadStatus('Preparing custom pattern for viewer...');
+    const response = await fetch('/api/custom_antenna/store_viewer_payload', {
+        method: 'POST',
+        headers: customAntennaCsrfHeaders({'Content-Type': 'application/json'}),
+        body: JSON.stringify({custom_antenna: window.customAntennaData})
+    });
+    const data = await response.json();
+    if (!response.ok || !data.success || !data.custom_pattern_id) {
+        const code = data?.error?.code || 'store_failed';
+        throw new Error(code);
+    }
+    window.customAntennaPatternId = data.custom_pattern_id;
+    renderCustomAntennaUploadStatus('Custom pattern loaded and ready.');
+    return window.customAntennaPatternId;
+}
+
+async function uploadCustomAntennaPattern() {
+    if (isUploadingCustomAntenna) return;
+    const input = document.getElementById('custom_pattern_file');
+    const uploadBtn = document.getElementById('custom_pattern_upload_btn');
+    const file = input?.files?.[0];
+    if (!file) {
+        renderCustomAntennaUploadStatus('Choose a .csv or .ffd pattern file first.', true);
+        return;
+    }
+    const lower = file.name.toLowerCase();
+    const endpoint = lower.endsWith('.ffd') ? '/api/custom_antenna/upload_ffd' : '/api/custom_antenna/upload_csv';
+    if (!lower.endsWith('.csv') && !lower.endsWith('.ffd')) {
+        renderCustomAntennaUploadStatus('Only .csv and .ffd pattern files are supported.', true);
+        return;
+    }
+
+    const body = new FormData();
+    body.append('pattern_file', file);
+    const freqHz = (parseFloat(document.querySelector('[name="frequency_ghz"]')?.value || '12') || 12) * 1e9;
+    body.append('frequency_hz', String(freqHz));
+    renderCustomAntennaUploadStatus('Uploading custom pattern...');
+    isUploadingCustomAntenna = true;
+    if (uploadBtn) uploadBtn.disabled = true;
+    try {
+        const response = await fetch(endpoint, {method: 'POST', headers: customAntennaCsrfHeaders(), body});
+        const data = await response.json();
+        if (!response.ok || !data.success) {
+            const err = data?.error;
+            discardCustomAntennaPattern();
+            renderCustomAntennaUploadStatus(err?.message || err?.code || 'Custom pattern upload failed.', true);
+            updateCustomModelStatusNote('custom');
+            return;
+        }
+        window.customAntennaData = data.custom_antenna;
+        window.customAntennaPatternId = data.custom_pattern_id || null;
+        const summary = data.summary || {};
+        renderCustomAntennaUploadStatus(
+            `Loaded ${summary.filename || file.name}: psi=${summary.num_psi || 0}, phi=${summary.num_phi || 0}`
+        );
+        updateCustomModelStatusNote('custom');
+    } finally {
+        isUploadingCustomAntenna = false;
+        if (uploadBtn) uploadBtn.disabled = false;
+    }
+}
+
+function updateAntennaModelFields(model) {
     // Bessel-specific field
     document.getElementById('aperture-field').style.display =
         model === 'bessel' ? '' : 'none';
@@ -626,7 +734,35 @@ document.getElementById('antenna_model').addEventListener('change', (e) => {
         model === 'phased_array' ? '' : 'none';
     document.getElementById('element-exponent-field').style.display =
         model === 'phased_array' ? '' : 'none';
+    const customUploadField = document.getElementById('custom-upload-field');
+    if (customUploadField) customUploadField.style.display = model === 'custom' ? '' : 'none';
+    updateCustomModelStatusNote(model);
+    if (model === 'custom') {
+        renderCustomAntennaUploadStatus(
+            isCustomAntennaReady() ? 'Custom pattern loaded and ready.' : 'No valid custom pattern loaded yet.'
+        );
+    }
+}
+
+// Antenna model toggle
+document.getElementById('antenna_model').addEventListener('change', (e) => {
+    updateAntennaModelFields(e.target.value);
 });
+
+document.getElementById('custom_pattern_upload_btn')?.addEventListener('click', () => {
+    uploadCustomAntennaPattern().catch(err => renderCustomAntennaUploadStatus(String(err), true));
+});
+document.getElementById('custom_pattern_file')?.addEventListener('change', () => {
+    discardCustomAntennaPattern();
+    renderCustomAntennaUploadStatus('Upload the selected custom pattern before running simulation.');
+    updateCustomModelStatusNote(document.querySelector('[name="antenna_model"]')?.value || 'gaussian');
+});
+document.getElementById('custom_pattern_clear_btn')?.addEventListener('click', clearCustomAntennaData);
+window.isCustomAntennaReady = isCustomAntennaReady;
+window.renderCustomAntennaUploadStatus = renderCustomAntennaUploadStatus;
+window.updateAntennaModelFields = updateAntennaModelFields;
+window.clearCustomAntennaData = clearCustomAntennaData;
+updateAntennaModelFields(document.getElementById('antenna_model')?.value || 'gaussian');
 
 // EIRP auto-calculation from TX Power + Max Antenna Gain
 function updateEirp() {
@@ -649,8 +785,12 @@ document.getElementById('atmospheric_mode').addEventListener('change', (e) => {
 });
 
 // Open antenna pattern viewer in new tab
-function openPatternViewer() {
+async function openPatternViewer() {
     const model = document.getElementById('antenna_model').value;
+    if (model === 'custom' && !isCustomAntennaReady()) {
+        renderCustomAntennaUploadStatus('Load a valid custom pattern before opening the viewer.', true);
+        return;
+    }
     const beamwidth = document.querySelector('[name="beamwidth_deg"]').value || '4.5';
     const apertureWl = document.querySelector('[name="aperture_radius_wl"]').value || '10';
     const freq = document.querySelector('[name="frequency_ghz"]').value || '12.0';
@@ -669,6 +809,18 @@ function openPatternViewer() {
         url += `&max_gain_dbi=${maxGain}&ln_db=${lnDb}&ellipticity_ratio=${ellipticity}`;
     } else if (model === 'phased_array') {
         url += `&num_elements_x=${numElementsX}&num_elements_y=${numElementsY}&spacing_wl=${spacingWl}&element_exponent=${elementExponent}`;
+    } else if (model === 'custom') {
+        try {
+            const patternId = await ensureCustomAntennaPatternId();
+            if (!patternId) {
+                renderCustomAntennaUploadStatus('Load a valid custom pattern before opening the viewer.', true);
+                return;
+            }
+            url += `&custom_pattern_id=${encodeURIComponent(patternId)}`;
+        } catch (err) {
+            renderCustomAntennaUploadStatus(`Failed to prepare custom pattern for viewer: ${err}`, true);
+            return;
+        }
     }
     window.open(url, '_blank');
 }
@@ -990,7 +1142,25 @@ if (runBtn) {
             }
         }
         params.set('frequency_ghz', document.querySelector('[name="frequency_ghz"]').value);
-        params.set('antenna_model', document.querySelector('[name="antenna_model"]').value);
+        const selectedAntennaModel = document.querySelector('[name="antenna_model"]').value;
+        params.set('antenna_model', selectedAntennaModel);
+        if (selectedAntennaModel === 'custom') {
+            if (!isCustomAntennaReady()) {
+                renderCustomAntennaUploadStatus('Please upload a valid custom antenna CSV or FFD file before running simulation.', true);
+                return;
+            }
+            try {
+                const patternId = await ensureCustomAntennaPatternId();
+                if (!patternId) {
+                    renderCustomAntennaUploadStatus('Please upload a valid custom antenna CSV or FFD file before running simulation.', true);
+                    return;
+                }
+                params.set('custom_pattern_id', patternId);
+            } catch (err) {
+                renderCustomAntennaUploadStatus(`Failed to prepare custom pattern for viewer: ${err}`, true);
+                return;
+            }
+        }
         params.set('num_beams', document.querySelector('[name="num_beams"]').value);
         params.set('antenna_pointing', document.querySelector('[name="antenna_pointing"]').value);
         params.set('beamwidth_deg', document.querySelector('[name="beamwidth_deg"]').value);

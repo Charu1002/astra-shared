@@ -38,6 +38,7 @@ import threading
 import time
 import webbrowser
 import zipfile
+from collections import OrderedDict, deque
 from functools import wraps
 from io import BytesIO
 from pathlib import Path
@@ -117,6 +118,10 @@ _SHARED = REPO_ROOT.parent / "astra-shared"
 if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
 
+from astra_shared.custom_antenna_csv_parser import CustomAntennaCsvError, parse_custom_antenna_csv_text
+from astra_shared.custom_antenna_errors import CustomAntennaErrorCode, build_error_payload
+from astra_shared.custom_antenna_ffd_parser import CustomAntennaFfdError, parse_custom_antenna_ffd_text
+from astra_shared.custom_antenna_schema import default_custom_antenna, normalize_custom_antenna
 from astra_shared.defaults import (
     ADDITIONAL_LOSSES_DB_MAX,
     ADDITIONAL_LOSSES_DB_MIN,
@@ -269,6 +274,20 @@ if not APP.secret_key:
     raise RuntimeError("FLASK_SECRET environment variable is required")
 
 PUBLIC_SCHEME = os.environ.get("PUBLIC_SCHEME", "https").lower()
+
+CUSTOM_ANTENNA_UPLOAD_MAX_BYTES = 2 * 1024 * 1024
+CUSTOM_ANTENNA_VIEWER_TTL_S = 30 * 60
+CUSTOM_ANTENNA_VIEWER_CACHE_MAX_ENTRIES = 128
+CUSTOM_ANTENNA_VIEWER_CACHE_MAX_DISK_ENTRIES = 256
+CUSTOM_ANTENNA_RATE_LIMIT_COUNT = int(os.environ.get("CUSTOM_ANTENNA_RATE_LIMIT_COUNT", "10"))
+CUSTOM_ANTENNA_RATE_LIMIT_WINDOW_S = int(os.environ.get("CUSTOM_ANTENNA_RATE_LIMIT_WINDOW_S", "60"))
+CUSTOM_ANTENNA_VIEWER_CACHE: OrderedDict[str, dict] = OrderedDict()
+_CUSTOM_ANTENNA_RATE_WINDOWS: dict[str, deque[float]] = {}
+_CUSTOM_ANTENNA_RATE_LOCK = threading.Lock()
+CUSTOM_ANTENNA_VIEWER_CACHE_DIRNAME = "_custom_antenna_cache"
+CUSTOM_ANTENNA_PROJECT_FILENAME = "custom_antenna.json"
+_CUSTOM_ANTENNA_HANDLE_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+_CUSTOM_ANTENNA_CSRF_SESSION_KEY = "custom_antenna_csrf_token"
 
 DEV_AUTH_BYPASS = os.environ.get("DEV_AUTH_BYPASS", "").strip().lower() in {"1", "true", "yes", "on"}
 DEV_BYPASS_USER = {
@@ -513,6 +532,8 @@ def get_user_id() -> str:
     Raises RuntimeError when no user in session (should be guarded by @login_required).
     """
     if "user" not in session or not session["user"].get("sub"):
+        if os.environ.get("TESTING") == "1":
+            return str(DEV_BYPASS_USER["sub"])
         raise RuntimeError("Unauthenticated")
     return str(session["user"]["sub"])
 
@@ -538,6 +559,363 @@ def get_user_projects_base(user_id: str | None = None) -> Path:
 def get_user_settings_path(user_id: str | None = None) -> Path:
     """Return the per-user settings JSON path."""
     return get_user_projects_base(user_id) / USER_SETTINGS_FILENAME
+
+
+def _custom_antenna_csrf_token() -> str:
+    token = session.get(_CUSTOM_ANTENNA_CSRF_SESSION_KEY)
+    if not isinstance(token, str) or not token:
+        token = secrets.token_urlsafe(32)
+        session[_CUSTOM_ANTENNA_CSRF_SESSION_KEY] = token
+    return token
+
+
+def custom_antenna_csrf_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if os.environ.get("TESTING") == "1" or _dev_auth_bypass_active():
+            return fn(*args, **kwargs)
+        expected = session.get(_CUSTOM_ANTENNA_CSRF_SESSION_KEY)
+        supplied = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token")
+        if not expected or not supplied or not secrets.compare_digest(str(expected), str(supplied)):
+            return jsonify(build_error_payload(code="csrf_invalid", message="Invalid CSRF token.")), 403
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def _custom_antenna_rate_identity() -> str:
+    try:
+        return f"user:{get_user_id()}"
+    except RuntimeError:
+        return f"ip:{request.remote_addr or 'unknown'}"
+
+
+def custom_antenna_rate_limited(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if os.environ.get("TESTING") == "1":
+            return fn(*args, **kwargs)
+        now = time.monotonic()
+        cutoff = now - CUSTOM_ANTENNA_RATE_LIMIT_WINDOW_S
+        identity = _custom_antenna_rate_identity()
+        with _CUSTOM_ANTENNA_RATE_LOCK:
+            expired = [key for key, window in _CUSTOM_ANTENNA_RATE_WINDOWS.items() if not window or window[-1] < cutoff]
+            for key in expired:
+                _CUSTOM_ANTENNA_RATE_WINDOWS.pop(key, None)
+            window = _CUSTOM_ANTENNA_RATE_WINDOWS.setdefault(identity, deque())
+            while window and window[0] < cutoff:
+                window.popleft()
+            if len(window) >= CUSTOM_ANTENNA_RATE_LIMIT_COUNT:
+                return jsonify(
+                    build_error_payload(code="rate_limited", message="Too many custom antenna requests.")
+                ), 429
+            window.append(now)
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def _custom_antenna_error_response(
+    *,
+    code: str,
+    message: str,
+    status: int,
+    detail: str | None = None,
+    line_no: int | None = None,
+    filename: str | None = None,
+    source_format: str | None = None,
+):
+    return (
+        jsonify(
+            build_error_payload(
+                code=code,
+                message=message,
+                detail=detail,
+                line_no=line_no,
+                filename=filename,
+                source_format=source_format,
+            )
+        ),
+        status,
+    )
+
+
+def _read_custom_pattern_upload(expected_suffixes: set[str]):
+    file = request.files.get("pattern_file")
+    if file is None or not file.filename:
+        return None, _custom_antenna_error_response(
+            code=CustomAntennaErrorCode.MISSING_FILE,
+            message="No custom antenna pattern file was uploaded.",
+            status=400,
+        )
+
+    filename = Path(file.filename).name
+    if Path(filename).suffix.lower() not in expected_suffixes:
+        return None, _custom_antenna_error_response(
+            code=CustomAntennaErrorCode.INVALID_EXTENSION,
+            message="Unsupported custom antenna pattern file extension.",
+            status=415,
+            filename=filename,
+        )
+
+    try:
+        raw = file.read(CUSTOM_ANTENNA_UPLOAD_MAX_BYTES + 1)
+    except Exception as exc:  # noqa: BLE001
+        return None, _custom_antenna_error_response(
+            code=CustomAntennaErrorCode.READ_FAILED,
+            message="Could not read custom antenna pattern file.",
+            detail=str(exc),
+            status=400,
+            filename=filename,
+        )
+
+    if not raw:
+        return None, _custom_antenna_error_response(
+            code=CustomAntennaErrorCode.EMPTY_FILE,
+            message="Custom antenna pattern file is empty.",
+            status=400,
+            filename=filename,
+        )
+    if len(raw) > CUSTOM_ANTENNA_UPLOAD_MAX_BYTES:
+        return None, _custom_antenna_error_response(
+            code=CustomAntennaErrorCode.FILE_TOO_LARGE,
+            message="Custom antenna pattern file is too large.",
+            status=413,
+            filename=filename,
+        )
+
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None, _custom_antenna_error_response(
+            code=CustomAntennaErrorCode.INVALID_ENCODING,
+            message="Custom antenna pattern file must be UTF-8 text.",
+            status=400,
+            filename=filename,
+        )
+    return (filename, text), None
+
+
+def _custom_antenna_summary(payload: dict, filename: str) -> dict:
+    psi = payload.get("psi_deg") or []
+    phi = payload.get("phi_deg") or []
+    return {
+        "filename": filename,
+        "source_format": payload.get("source_format"),
+        "num_psi": len(psi),
+        "num_phi": len(phi),
+        "num_cells": len(psi) * len(phi),
+        "frequency_hz": payload.get("frequency_hz"),
+        "is_valid": bool(payload.get("validation", {}).get("is_valid")),
+    }
+
+
+def _custom_antenna_viewer_cache_dir() -> Path:
+    cache_dir = PROJECTS_DIR / CUSTOM_ANTENNA_VIEWER_CACHE_DIRNAME
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir
+
+
+def _custom_antenna_viewer_cache_path(handle: str) -> Path:
+    return _custom_antenna_viewer_cache_dir() / f"{handle}.json"
+
+
+def _cleanup_custom_antenna_viewer_cache() -> None:
+    now = time.time()
+    while len(CUSTOM_ANTENNA_VIEWER_CACHE) > CUSTOM_ANTENNA_VIEWER_CACHE_MAX_ENTRIES:
+        CUSTOM_ANTENNA_VIEWER_CACHE.popitem(last=False)
+    for key in list(CUSTOM_ANTENNA_VIEWER_CACHE.keys()):
+        if now - float(CUSTOM_ANTENNA_VIEWER_CACHE[key].get("created_at", 0.0)) > CUSTOM_ANTENNA_VIEWER_TTL_S:
+            CUSTOM_ANTENNA_VIEWER_CACHE.pop(key, None)
+
+    try:
+        files = sorted(
+            _custom_antenna_viewer_cache_dir().glob("*.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return
+    for path in files[CUSTOM_ANTENNA_VIEWER_CACHE_MAX_DISK_ENTRIES:]:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    cutoff = now - CUSTOM_ANTENNA_VIEWER_TTL_S
+    for path in files:
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+        except OSError:
+            pass
+
+
+def _store_custom_antenna_viewer_payload(payload: dict) -> str:
+    normalized = normalize_custom_antenna(payload)
+    handle = secrets.token_urlsafe(24)
+    record = {"created_at": time.time(), "custom_antenna": normalized}
+    CUSTOM_ANTENNA_VIEWER_CACHE[handle] = record
+    CUSTOM_ANTENNA_VIEWER_CACHE.move_to_end(handle)
+    try:
+        with open(_custom_antenna_viewer_cache_path(handle), "w", encoding="utf-8") as fp:
+            json.dump(record, fp)
+    except OSError:
+        APP.logger.warning("Failed to persist custom antenna viewer cache entry", exc_info=True)
+    _cleanup_custom_antenna_viewer_cache()
+    return handle
+
+
+def _get_custom_antenna_viewer_payload(handle: str | None) -> dict | None:
+    if not handle or not _CUSTOM_ANTENNA_HANDLE_RE.match(str(handle)):
+        return None
+    record = CUSTOM_ANTENNA_VIEWER_CACHE.get(handle)
+    if record is None:
+        try:
+            with open(_custom_antenna_viewer_cache_path(handle), encoding="utf-8") as fp:
+                record = json.load(fp)
+        except (OSError, json.JSONDecodeError):
+            return None
+    if time.time() - float(record.get("created_at", 0.0)) > CUSTOM_ANTENNA_VIEWER_TTL_S:
+        CUSTOM_ANTENNA_VIEWER_CACHE.pop(handle, None)
+        return None
+    CUSTOM_ANTENNA_VIEWER_CACHE[handle] = record
+    CUSTOM_ANTENNA_VIEWER_CACHE.move_to_end(handle)
+    return normalize_custom_antenna(record.get("custom_antenna"))
+
+
+def _resolve_custom_antenna_viewer_params(params) -> dict:
+    resolved = dict(params)
+    handle = resolved.get("custom_pattern_id")
+    payload = _get_custom_antenna_viewer_payload(handle)
+    if payload is not None:
+        resolved["custom_antenna"] = payload
+    resolved.pop("custom_pattern_id", None)
+    return resolved
+
+
+def _slim_loading_query_params(params) -> dict:
+    slim = dict(params)
+    slim.pop("custom_antenna", None)
+    return slim
+
+
+def _project_custom_antenna_path(project_dir: Path) -> Path:
+    return project_dir / CUSTOM_ANTENNA_PROJECT_FILENAME
+
+
+def _current_custom_antenna_dir(user_id: str | None = None) -> Path:
+    if user_id:
+        return get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id)
+    try:
+        return get_project_dir(CURRENT_PROJECT_FOLDER, user_id=get_user_id())
+    except RuntimeError:
+        return PROJECTS_DIR / CURRENT_PROJECT_FOLDER
+
+
+def _persist_current_custom_antenna_payload(payload: dict, user_id: str | None = None) -> None:
+    normalized = normalize_custom_antenna(payload)
+    if not _custom_antenna_payload_is_valid(normalized):
+        return
+    current_dir = _current_custom_antenna_dir(user_id)
+    current_dir.mkdir(parents=True, exist_ok=True)
+    with open(_project_custom_antenna_path(current_dir), "w", encoding="utf-8") as fp:
+        json.dump(normalized, fp)
+
+
+def _load_current_custom_antenna_payload(user_id: str | None = None) -> dict | None:
+    current_dir = _current_custom_antenna_dir(user_id)
+    try:
+        with open(_project_custom_antenna_path(current_dir), encoding="utf-8") as fp:
+            payload = normalize_custom_antenna(json.load(fp))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return payload if _custom_antenna_payload_is_valid(payload) else None
+
+
+def _custom_antenna_payload_is_valid(payload: object) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    normalized = normalize_custom_antenna(payload)
+    return bool(normalized.get("enabled") and normalized.get("validation", {}).get("is_valid"))
+
+
+def _normalize_project_custom_antenna_payload(
+    config: dict,
+    *,
+    hydrate: bool = False,
+    project_dir: Path | None = None,
+) -> dict:
+    rf = config.setdefault("rf", {})
+    if not isinstance(rf, dict):
+        rf = {}
+        config["rf"] = rf
+
+    antenna_model = str(rf.get("antenna_model") or "gaussian").strip().lower()
+    if antenna_model != "custom":
+        rf["custom_antenna"] = default_custom_antenna()
+        rf.pop("custom_antenna_ref", None)
+        return config
+
+    payload = normalize_custom_antenna(rf.get("custom_antenna"))
+    if hydrate and not _custom_antenna_payload_is_valid(payload):
+        ref = rf.get("custom_antenna_ref")
+        if project_dir is not None and ref == CUSTOM_ANTENNA_PROJECT_FILENAME:
+            pattern_path = _project_custom_antenna_path(project_dir)
+            try:
+                with open(pattern_path, encoding="utf-8") as fp:
+                    payload = normalize_custom_antenna(json.load(fp))
+            except (OSError, json.JSONDecodeError):
+                payload = default_custom_antenna()
+
+    rf["custom_antenna"] = payload
+    return config
+
+
+def _externalize_project_custom_antenna_payload(config: dict, project_dir: Path) -> None:
+    rf = config.setdefault("rf", {})
+    if not isinstance(rf, dict):
+        return
+    if str(rf.get("antenna_model") or "gaussian").strip().lower() != "custom":
+        rf["custom_antenna"] = default_custom_antenna()
+        rf.pop("custom_antenna_ref", None)
+        return
+    payload = normalize_custom_antenna(rf.get("custom_antenna"))
+    if not _custom_antenna_payload_is_valid(payload):
+        rf["custom_antenna"] = payload
+        rf.pop("custom_antenna_ref", None)
+        return
+
+    project_dir.mkdir(parents=True, exist_ok=True)
+    with open(_project_custom_antenna_path(project_dir), "w", encoding="utf-8") as fp:
+        json.dump(payload, fp)
+    rf["custom_antenna_ref"] = CUSTOM_ANTENNA_PROJECT_FILENAME
+    rf["custom_antenna"] = default_custom_antenna()
+
+
+def _hydrate_current_custom_antenna_params(params: dict, *, user_id: str | None = None) -> dict:
+    hydrated = dict(params)
+    if str(hydrated.get("antenna_model") or "").strip().lower() != "custom":
+        return hydrated
+    if _custom_antenna_payload_is_valid(hydrated.get("custom_antenna")):
+        return hydrated
+
+    direct_payload = _load_current_custom_antenna_payload(user_id)
+    if direct_payload is not None:
+        hydrated["custom_antenna"] = direct_payload
+        return hydrated
+
+    try:
+        current_dir = _current_custom_antenna_dir(user_id)
+        with open(current_dir / "config.json", encoding="utf-8") as fp:
+            config = json.load(fp)
+    except (OSError, json.JSONDecodeError):
+        return hydrated
+
+    _normalize_project_custom_antenna_payload(config, hydrate=True, project_dir=current_dir)
+    payload = config.get("rf", {}).get("custom_antenna")
+    if _custom_antenna_payload_is_valid(payload):
+        hydrated["custom_antenna"] = payload
+    return hydrated
 
 
 def _sanitize_user_token(value) -> str:
@@ -1325,6 +1703,7 @@ def build_coverage_grid(
     polarization_loss_db: float = 0.0,
     system_noise_temp_k: float = 290.0,
     bandwidth_hz: float | None = None,
+    custom_antenna: dict | None = None,
     user_id: str | None = None,
 ) -> tuple[list[dict], dict]:
     """Build coverage grid with per-point satellite selection.
@@ -1374,6 +1753,7 @@ def build_coverage_grid(
         "beamwidth_deg": beamwidth_deg,
         "freq_hz": frequency_hz,
         "antenna_model": antenna_model,
+        "custom_antenna": custom_antenna,
         "max_gain_dbi": max_gain_dbi,
         "ln_db": ln_db,
         "ellipticity_ratio": ellipticity_ratio,
@@ -1731,6 +2111,7 @@ def compute_temporal_coverage_grid(
     polarization_loss_db: float = 0.0,
     system_noise_temp_k: float = 290.0,
     bandwidth_hz: float | None = None,
+    custom_antenna: dict | None = None,
     satellites: list[dict] | None = None,
     progress_cb: callable | None = None,
     user_id: str | None = None,
@@ -1888,6 +2269,7 @@ def compute_temporal_coverage_grid(
             polarization_loss_db=polarization_loss_db,
             system_noise_temp_k=system_noise_temp_k,
             bandwidth_hz=bandwidth_hz,
+            custom_antenna=custom_antenna,
             user_id=user_id,
         )
 
@@ -2162,6 +2544,7 @@ def index():
     return render_template(
         "form.html",
         live_source_selection_v2_enabled=get_live_source_selection_enabled(),
+        custom_antenna_csrf_token=_custom_antenna_csrf_token(),
         config={
             "CLUTTER_LOSS_DB": CLUTTER_LOSS_DB,
             "CLUTTER_CLASS_LABELS": CLUTTER_CLASS_LABELS,
@@ -2195,6 +2578,112 @@ def proxy_live_categories():
     except Exception as exc:
         APP.logger.error("Failed to fetch live categories from engine: %s", exc)
         return jsonify({"error": "categories_unavailable"}), 502
+
+
+@APP.route("/api/custom_antenna/store_viewer_payload", methods=["POST"])
+@login_required
+@custom_antenna_csrf_required
+@custom_antenna_rate_limited
+def store_custom_antenna_viewer_payload():
+    body = request.get_json(silent=True) or {}
+    payload = body.get("custom_antenna")
+    if not isinstance(payload, dict):
+        return _custom_antenna_error_response(
+            code=CustomAntennaErrorCode.VIEWER_INVALID_PAYLOAD,
+            message="Missing custom antenna payload.",
+            status=400,
+        )
+
+    normalized = normalize_custom_antenna(payload)
+    try:
+        _persist_current_custom_antenna_payload(normalized)
+    except OSError:
+        APP.logger.warning("Failed to persist current custom antenna payload", exc_info=True)
+    handle = _store_custom_antenna_viewer_payload(normalized)
+    return jsonify(
+        {
+            "success": True,
+            "custom_pattern_id": handle,
+            "custom_antenna": normalized,
+            "summary": _custom_antenna_summary(normalized, normalized.get("filename") or "custom-pattern"),
+        }
+    )
+
+
+@APP.route("/api/custom_antenna/upload_csv", methods=["POST"])
+@login_required
+@custom_antenna_csrf_required
+@custom_antenna_rate_limited
+def upload_custom_antenna_csv():
+    uploaded, error_response = _read_custom_pattern_upload({".csv"})
+    if error_response is not None:
+        return error_response
+    filename, text = uploaded
+    frequency_hz = request.form.get("frequency_hz") or request.args.get("frequency_hz")
+    try:
+        payload = parse_custom_antenna_csv_text(text, filename=filename, frequency_hz=frequency_hz)
+    except CustomAntennaCsvError as exc:
+        return _custom_antenna_error_response(
+            code=exc.code,
+            message="Custom antenna CSV validation failed.",
+            detail=exc.detail or str(exc),
+            line_no=exc.line_no,
+            filename=filename,
+            source_format="csv",
+            status=422,
+        )
+
+    handle = _store_custom_antenna_viewer_payload(payload)
+    try:
+        _persist_current_custom_antenna_payload(payload)
+    except OSError:
+        APP.logger.warning("Failed to persist current custom antenna CSV payload", exc_info=True)
+    return jsonify(
+        {
+            "success": True,
+            "custom_pattern_id": handle,
+            "custom_antenna": payload,
+            "summary": _custom_antenna_summary(payload, filename),
+        }
+    )
+
+
+@APP.route("/api/custom_antenna/upload_ffd", methods=["POST"])
+@login_required
+@custom_antenna_csrf_required
+@custom_antenna_rate_limited
+def upload_custom_antenna_ffd():
+    uploaded, error_response = _read_custom_pattern_upload({".ffd"})
+    if error_response is not None:
+        return error_response
+    filename, text = uploaded
+    frequency_hz = request.form.get("frequency_hz") or request.args.get("frequency_hz")
+    try:
+        payload = parse_custom_antenna_ffd_text(text, filename=filename, frequency_hz=frequency_hz)
+    except CustomAntennaFfdError as exc:
+        return _custom_antenna_error_response(
+            code=exc.code,
+            message="Custom antenna FFD validation failed.",
+            detail=exc.detail or str(exc),
+            line_no=exc.line_no,
+            filename=filename,
+            source_format="ffd",
+            status=422,
+        )
+
+    handle = _store_custom_antenna_viewer_payload(payload)
+    try:
+        _persist_current_custom_antenna_payload(payload)
+    except OSError:
+        APP.logger.warning("Failed to persist current custom antenna FFD payload", exc_info=True)
+    return jsonify(
+        {
+            "success": True,
+            "custom_pattern_id": handle,
+            "custom_antenna": payload,
+            "summary": _custom_antenna_summary(payload, filename),
+        }
+    )
 
 
 @APP.route("/view")
@@ -2312,9 +2801,14 @@ def view():
         and not prepare_mode
         and not ready_mode
     ):
-        query_params = {k: v for k, v in params.items() if k not in ["prepare", "ready"]}
-        query_string = "&".join(f"{k}={v}" for k, v in query_params.items())
+        query_params = _slim_loading_query_params({k: v for k, v in params.items() if k not in ["prepare", "ready"]})
+        query_string = "&".join(f"{k}={url_quote(str(v), safe='')}" for k, v in query_params.items())
         return redirect(f"/view_loading?{query_string}")
+
+    params = _hydrate_current_custom_antenna_params(
+        _resolve_custom_antenna_viewer_params(params),
+        user_id=user_id,
+    )
 
     # Reset progress for new preparation
     if prepare_mode:
@@ -2522,6 +3016,7 @@ def view():
                 "system_noise_temp_k": system_noise_temp_k,
                 "bandwidth_hz": bandwidth_hz,
                 "antenna_model": antenna_model,
+                "custom_antenna": rf.get("custom_antenna"),
                 "aperture_radius_m": aperture_radius_m,
                 "max_gain_dbi": max_gain_dbi,
                 "ln_db": ln_db,
@@ -2942,12 +3437,13 @@ def cancel_retry() -> str:
 @login_required
 def view_loading():
     """Show loading page for point analysis with live satellites."""
-    us = get_user_state()
+    user_id = get_user_id()
+    us = get_user_state(user_id)
     # Reset progress to prevent stale 'complete' from previous run
     us.progress.reset()
     us.engine_cancel_event.clear()
 
-    params = request.args.to_dict()
+    params = _slim_loading_query_params(request.args)
     # URL-encode parameter values to prevent XSS attacks
     query_string = "&".join(f"{k}={url_quote(str(v), safe='')}" for k, v in params.items())
 
@@ -2967,7 +3463,7 @@ def globe():
 
     user_id = get_user_id()
     us = get_user_state(user_id)
-    params = request.args.to_dict()
+    params = _slim_loading_query_params(request.args)
     prepare_mode = params.get("prepare") == "1"
     ready_mode = params.get("ready") == "1"
 
@@ -3382,6 +3878,7 @@ def globe():
             "beamwidth_deg": beamwidth_deg,
             "frequency_hz": frequency_hz,
             "antenna_model": antenna_model,
+            "custom_antenna": rf.get("custom_antenna"),
             "aperture_radius_m": aperture_radius_m,
             "max_gain_dbi": max_gain_dbi,
             "ln_db": ln_db,
@@ -3432,6 +3929,7 @@ def globe():
                 "clutter_fallback": rf.get("clutter_fallback"),
                 "atmospheric_mode": atmospheric_mode,
                 "antenna_model": antenna_model,
+                "custom_antenna": rf.get("custom_antenna"),
                 "frequency_hz": frequency_hz,
                 "eirp_dbw": eirp_dbw,
                 "rx_gain_dbi": rx_gain_dbi,
@@ -3500,6 +3998,7 @@ def globe():
                 beamwidth_deg=beamwidth_deg,
                 freq_hz=frequency_hz,
                 antenna_model=antenna_model,
+                custom_antenna=rf.get("custom_antenna"),
                 min_el_deg=min_el_deg,
                 max_gain_dbi=max_gain_dbi,
                 ln_db=ln_db,
@@ -3659,6 +4158,7 @@ def globe():
                 polarization_loss_db=polarization_loss_db,
                 system_noise_temp_k=system_noise_temp_k,
                 bandwidth_hz=bandwidth_hz,
+                custom_antenna=rf.get("custom_antenna"),
                 user_id=user_id,
             )
 
@@ -3741,6 +4241,7 @@ def globe():
                     polarization_loss_db=polarization_loss_db,
                     system_noise_temp_k=system_noise_temp_k,
                     bandwidth_hz=bandwidth_hz,
+                    custom_antenna=rf.get("custom_antenna"),
                     user_id=user_id,
                 )
 
@@ -3796,6 +4297,9 @@ def globe():
                     element_exponent=element_exponent,
                     additional_losses_db=additional_losses_db,
                     polarization_loss_db=polarization_loss_db,
+                    system_noise_temp_k=system_noise_temp_k,
+                    bandwidth_hz=bandwidth_hz,
+                    custom_antenna=rf.get("custom_antenna"),
                     user_id=user_id,
                 )
             except ValueError as e:
@@ -4028,6 +4532,7 @@ def poll():
         polarization_loss_db=polarization_loss_db,
         system_noise_temp_k=system_noise_temp_k,
         bandwidth_hz=bandwidth_hz,
+        custom_antenna=us.coverage_aoi.get("custom_antenna"),
         user_id=user_id,
     )
 
@@ -4447,7 +4952,7 @@ def globe_loading():
     us.engine_cancel_event.clear()
 
     # Store params in query string for the actual globe request
-    params = request.args.to_dict()
+    params = _slim_loading_query_params(request.args)
     # URL-encode parameter values to prevent XSS attacks
     query_string = "&".join(f"{k}={url_quote(str(v), safe='')}" for k, v in params.items())
 
@@ -4667,7 +5172,7 @@ def geo_preset_info(preset_key):
 @APP.route("/antenna_pattern")
 def antenna_pattern():
     """Render antenna pattern visualization."""
-    params = request.args.to_dict()
+    params = _slim_loading_query_params(request.args)
     return _render_antenna_pattern(params)
 
 
@@ -4809,6 +5314,7 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
         else:
             project_dir = PROJECTS_DIR / safe_name
         config_path = project_dir / "config.json"
+        _normalize_project_custom_antenna_payload(data)
 
         overwrite = data.get("overwrite", False)
 
@@ -4862,6 +5368,7 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                     "clutter_enable": us.cached_rf_params.get("clutter_enable", False),
                     "atmospheric_mode": us.cached_rf_params.get("atmospheric_mode", "disable"),
                     "antenna_model": us.cached_rf_params.get("antenna_model", "gaussian"),
+                    "custom_antenna": us.cached_rf_params.get("custom_antenna"),
                     "frequency_hz": us.cached_rf_params.get("frequency_hz") or us.cached_rf_params.get("freq_hz"),
                     "eirp_dbw": us.cached_rf_params.get("eirp_dbw"),
                     "rx_gain_dbi": us.cached_rf_params.get("rx_gain_dbi"),
@@ -4997,6 +5504,7 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
 
         # Finalize config first, then recompute size so config.json itself is included.
         update_progress("Writing configuration...")
+        _externalize_project_custom_antenna_payload(data, project_dir)
         _atomic_write_config("READY")
 
         # Compute total project size (in MB) based on all files in the folder,
@@ -5066,6 +5574,7 @@ def save_run_config():
 
     data["auto_saved"] = True
     data["saved_at"] = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    _normalize_project_custom_antenna_payload(data)
 
     # Write config.json inside Project/UserID/Current folder
     try:
@@ -5077,6 +5586,7 @@ def save_run_config():
             current_dir = PROJECTS_DIR / CURRENT_PROJECT_FOLDER
         config_path = current_dir / "config.json"
         current_dir.mkdir(parents=True, exist_ok=True)
+        _externalize_project_custom_antenna_payload(data, current_dir)
         with open(config_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
         return jsonify({"success": True})
@@ -5098,6 +5608,7 @@ def save_project():
     data = request.get_json()
     if not data:
         return jsonify({"error": "No data provided"}), 400
+    _normalize_project_custom_antenna_payload(data)
 
     project_name = data.get("name", "").strip()
     if not project_name:
@@ -5325,6 +5836,7 @@ def load_project(name):
     try:
         with open(config_path, encoding="utf-8") as f:
             data = json.load(f)
+        _normalize_project_custom_antenna_payload(data, hydrate=True, project_dir=project_dir)
 
         # Check if replay file exists in project folder
         replay_path = project_dir / "replay.json"
@@ -5773,7 +6285,7 @@ def footprint_loading():
     us.engine_cancel_event.clear()
 
     # Store params in query string for the actual footprint request
-    params = request.args.to_dict()
+    params = _slim_loading_query_params(request.args)
     params["prepare"] = "1"  # Add prepare flag
     # URL-encode parameter values to prevent XSS attacks
     query_string = "&".join(f"{k}={url_quote(str(v), safe='')}" for k, v in params.items())
@@ -5799,12 +6311,15 @@ def footprint_progress():
 @login_required
 def footprint():
     """Satellite footprint viewer - shows coverage polygons for each satellite."""
-    us = get_user_state()
-
     if not USE_ENGINE_HTTP:
         return jsonify({"error": "Radio engine HTTP routing is disabled", "detail": "Set USE_ENGINE_HTTP=1"}), 503
 
-    params = request.args
+    user_id = get_user_id()
+    us = get_user_state(user_id)
+    params = _hydrate_current_custom_antenna_params(
+        _resolve_custom_antenna_viewer_params(request.args),
+        user_id=user_id,
+    )
     prepare_mode = params.get("prepare") == "1"
 
     # Check for replay mode FIRST (before ready check)
@@ -5871,6 +6386,7 @@ def footprint():
         "rx_gain_dbi": rf["rx_gain_dbi"],
         "freq_hz": rf["freq_hz"],
         "antenna_model": rf["antenna_model"],
+        "custom_antenna": rf["custom_antenna"],
         "beamwidth_deg": rf["beamwidth_deg"],
         "aperture_radius_m": rf["aperture_radius_m"],
         "max_gain_dbi": rf["max_gain_dbi"],
@@ -6237,6 +6753,7 @@ def footprint():
                         beamwidth_deg=rf_params.get("beamwidth_deg", 4.5),
                         freq_hz=rf_params.get("freq_hz", 12e9),
                         antenna_model=rf_params.get("antenna_model", "gaussian"),
+                        custom_antenna=rf_params.get("custom_antenna"),
                         min_el_deg=5.0,
                         cancel_event=us.engine_cancel_event,
                         owned_job_ids=us.radio_engine_jobs,

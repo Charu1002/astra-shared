@@ -44,6 +44,7 @@ def compute_multibeam_cinr_grid(
     element_exponent: float = 1.3,
     additional_losses_db: float = 0.0,
     polarization_loss_db: float = 0.0,
+    custom_antenna=None,
     progress_callback=None,
 ) -> tuple[list[dict], dict]:
     """Compute CINR grid by delegating to the radio engine over HTTP."""
@@ -70,6 +71,7 @@ def compute_multibeam_cinr_grid(
         "polarization_loss_db": polarization_loss_db,
         "system_noise_temp_k": system_noise_temp_k,
         "bandwidth_hz": bandwidth_hz,
+        "custom_antenna": custom_antenna,
     }
 
     result = _radio_multibeam_cinr_http(
@@ -91,6 +93,7 @@ def compute_multibeam_cinr_grid(
         min_el_deg=min_el_deg,
         additional_losses_db=additional_losses_db,
         polarization_loss_db=polarization_loss_db,
+        custom_antenna=custom_antenna,
         progress_callback=progress_callback,
     )
 

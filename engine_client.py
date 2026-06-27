@@ -115,9 +115,7 @@ def get_retry_status() -> dict:
     return dict(_engine_status())
 
 
-def _interruptible_sleep(
-    seconds: float, cancel_event: threading.Event | None = None
-) -> bool:
+def _interruptible_sleep(seconds: float, cancel_event: threading.Event | None = None) -> bool:
     """Sleep for `seconds`, waking every 1s to check the cancel event.
     Returns True if cancelled, False if completed normally."""
     cancel = _job_cancel(cancel_event)
@@ -277,9 +275,7 @@ def _assert_job_owned(job_id: str, owned_job_ids: set[str] | None) -> None:
 def _post_sync(base_url: str, path: str, payload: dict, timeout: float = ENGINE_HTTP_TIMEOUT) -> dict:
     """POST JSON payload, return parsed response dict. Raises on error."""
     url = f"{base_url}{path}"
-    r = _session(base_url).post(
-        url, json=payload, timeout=timeout, headers=_engine_headers()
-    )
+    r = _session(base_url).post(url, json=payload, timeout=timeout, headers=_engine_headers())
     r.raise_for_status()
     return r.json()
 
@@ -394,7 +390,9 @@ def fetch_live_categories() -> dict:
     send the selected category ID directly to the existing TLE fetch path.
     """
     try:
-        r = _session(CONSTELLATION_ENGINE_URL).get(f"{CONSTELLATION_ENGINE_URL}/api/categories", timeout=ENGINE_HTTP_TIMEOUT)
+        r = _session(CONSTELLATION_ENGINE_URL).get(
+            f"{CONSTELLATION_ENGINE_URL}/api/categories", timeout=ENGINE_HTTP_TIMEOUT
+        )
         r.raise_for_status()
         return r.json()
     except Exception as exc:
@@ -425,16 +423,28 @@ def is_constellation_available() -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _custom_antenna_is_valid(payload: object) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    validation = payload.get("validation")
+    return isinstance(validation, dict) and validation.get("is_valid") is True
+
+
 def _rf_to_payload(rf_params: dict) -> dict:
     """
     Convert an internal rf_params dict (from parse_rf_params) into a flat
     payload dict that the radio engine endpoints accept.
     """
-    return {
+    antenna_model = str(rf_params.get("antenna_model", "gaussian")).strip().lower()
+    custom_antenna = rf_params.get("custom_antenna")
+    if antenna_model == "custom" and not _custom_antenna_is_valid(custom_antenna):
+        antenna_model = "gaussian"
+
+    payload = {
         "eirp_dbw": rf_params.get("eirp_dbw", 70.0),
         "rx_gain_dbi": rf_params.get("rx_gain_dbi", 0.0),
         "frequency_ghz": rf_params.get("freq_hz", 12e9) / 1e9,
-        "antenna_model": rf_params.get("antenna_model", "gaussian"),
+        "antenna_model": antenna_model,
         "beamwidth_deg": rf_params.get("beamwidth_deg", 4.5),
         "max_gain_dbi": rf_params.get("max_gain_dbi", 30.0),
         "ln_db": rf_params.get("ln_db", -20.0),
@@ -452,6 +462,9 @@ def _rf_to_payload(rf_params: dict) -> dict:
         "clutter_values": rf_params.get("clutter_values"),
         "clutter_fallback": rf_params.get("clutter_fallback"),
     }
+    if antenna_model == "custom":
+        payload["custom_antenna"] = custom_antenna
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -573,6 +586,8 @@ def radio_multibeam_cinr(
         rf["rx_gain_dbi"] = float(kwargs.get("rx_gain_dbi", rf["rx_gain_dbi"]))
         rf["frequency_ghz"] = float(kwargs.get("freq_hz", rf["frequency_ghz"] * 1e9)) / 1e9
         rf["antenna_model"] = str(kwargs.get("antenna_model", rf["antenna_model"]))
+        if "custom_antenna" in kwargs:
+            rf["custom_antenna"] = kwargs.get("custom_antenna")
         rf["beamwidth_deg"] = float(kwargs.get("beamwidth_deg", rf["beamwidth_deg"]))
         if system_noise_temp_k is None:
             system_noise_temp_k = kwargs.get("system_noise_temp_k", rf_params.get("system_noise_temp_k", noise_temp_k))

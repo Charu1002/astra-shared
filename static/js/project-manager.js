@@ -52,7 +52,12 @@ function collectFormData() {
         liveData.saved_tles = window.currentProjectTles;
     }
 
-    return {
+    const antennaModel = document.querySelector('[name="antenna_model"]')?.value || 'gaussian';
+    const customAntennaForSave = antennaModel === 'custom' && window.customAntennaData
+        ? window.customAntennaData
+        : undefined;
+
+    const data = {
         schema_version: 2,
         constellation: {
             mode: constMode,
@@ -102,7 +107,7 @@ function collectFormData() {
             })(),
             frequency_band: document.querySelector('[name="frequency_band"]')?.value || 'ku',
             frequency_ghz: parseFloat(document.querySelector('[name="frequency_ghz"]')?.value || 12),
-            antenna_model: document.querySelector('[name="antenna_model"]')?.value || 'gaussian',
+            antenna_model: antennaModel,
             beamwidth_deg: parseFloat(document.querySelector('[name="beamwidth_deg"]')?.value || 3),
             aperture_radius_wl: parseFloat(document.querySelector('[name="aperture_radius_wl"]')?.value || 10),
             // ITU-R S.672 parameters (ln_db and ellipticity_ratio)
@@ -165,6 +170,10 @@ function collectFormData() {
             }
         }
     };
+    if (customAntennaForSave) {
+        data.rf.custom_antenna = customAntennaForSave;
+    }
+    return data;
 }
 
 function populateForm(data) {
@@ -359,6 +368,22 @@ function populateForm(data) {
     if (rf.antenna_model !== undefined) {
         document.querySelector('[name="antenna_model"]').value = rf.antenna_model;
         document.getElementById('antenna_model').dispatchEvent(new Event('change'));
+    }
+    if (rf.antenna_model === 'custom' && rf.custom_antenna && rf.custom_antenna.enabled === true) {
+        window.customAntennaData = rf.custom_antenna;
+        window.customAntennaPatternId = null;
+        if (typeof renderCustomAntennaUploadStatus === 'function') {
+            renderCustomAntennaUploadStatus('Custom pattern loaded from project.');
+        }
+        if (typeof updateAntennaModelFields === 'function') {
+            updateAntennaModelFields('custom');
+        }
+    } else {
+        window.customAntennaData = null;
+        window.customAntennaPatternId = null;
+        if (typeof updateAntennaModelFields === 'function') {
+            updateAntennaModelFields(rf.antenna_model || 'gaussian');
+        }
     }
     if (rf.beamwidth_deg !== undefined) document.querySelector('[name="beamwidth_deg"]').value = rf.beamwidth_deg;
     if (rf.aperture_radius_wl !== undefined) document.querySelector('[name="aperture_radius_wl"]').value = rf.aperture_radius_wl;

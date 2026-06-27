@@ -1563,6 +1563,122 @@ a:hover {
     -webkit-appearance: none;
     display: none;
 }
+
+#custom-upload-field .custom-pattern-file-input {
+    max-width: 240px;
+    padding: 6px;
+    background: var(--color-bg-elevated, #070f1f);
+    background: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 88%, var(--color-bg, #050816) 12%);
+    border-color: var(--color-border-subtle, #101827);
+    border-color: color-mix(in srgb, var(--color-border-subtle, #101827) 72%, var(--color-accent, #26c6da) 28%);
+    color: var(--color-text-muted, #8b9ab4);
+    font-size: 12px;
+    cursor: pointer;
+}
+
+@supports not (color: color-mix(in srgb, #000 50%, #fff)) {
+    #custom-upload-field .custom-pattern-file-input,
+    #custom-upload-field .custom-pattern-file-input::file-selector-button,
+    .custom-pattern-btn-secondary {
+        background: #070f1f;
+        border-color: #26c6da;
+    }
+    .custom-pattern-btn-primary {
+        background: #26c6da;
+        border-color: #26c6da;
+    }
+    .custom-pattern-btn-primary:hover {
+        background: #4bd7e6;
+    }
+}
+
+#custom-upload-field .custom-pattern-file-input:hover {
+    border-color: var(--color-accent, #26c6da);
+    border-color: color-mix(in srgb, var(--color-accent, #26c6da) 52%, var(--color-border-subtle, #101827) 48%);
+    color: var(--color-text, #e5f0ff);
+}
+
+#custom-upload-field .custom-pattern-file-input::file-selector-button {
+    min-height: 28px;
+    margin-right: 10px;
+    padding: 0 12px;
+    border: 1px solid var(--color-border-subtle, #101827);
+    border: 1px solid color-mix(in srgb, var(--color-accent, #26c6da) 45%, var(--color-border-subtle, #101827) 55%);
+    border-radius: 5px;
+    background: var(--color-bg-elevated, #070f1f);
+    background: color-mix(in srgb, var(--color-accent-soft, rgba(38, 198, 218, 0.14)) 64%, var(--color-bg-elevated, #070f1f) 36%);
+    color: var(--color-text, #e5f0ff);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+#custom-upload-field .custom-pattern-file-input::file-selector-button:hover {
+    border-color: var(--color-accent, #26c6da);
+    background: var(--color-bg-elevated, #070f1f);
+    background: color-mix(in srgb, var(--color-accent, #26c6da) 22%, var(--color-bg-elevated, #070f1f) 78%);
+    color: var(--color-text, #e5f0ff);
+}
+
+.custom-pattern-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+}
+
+.custom-pattern-btn {
+    min-height: 30px;
+    padding: 7px 12px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.custom-pattern-btn:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 3px var(--color-accent-soft, rgba(38, 198, 218, 0.14));
+}
+
+.custom-pattern-btn-primary {
+    border: 1px solid var(--color-accent, #26c6da);
+    border: 1px solid color-mix(in srgb, var(--color-accent, #26c6da) 68%, var(--color-border-subtle, #101827) 32%);
+    background: var(--color-accent, #26c6da);
+    background: color-mix(in srgb, var(--color-accent, #26c6da) 82%, var(--color-bg-elevated, #070f1f) 18%);
+    color: #041018;
+}
+
+.custom-pattern-btn-primary:hover {
+    border-color: var(--color-accent, #26c6da);
+    background: var(--color-accent, #26c6da);
+    background: color-mix(in srgb, var(--color-accent, #26c6da) 92%, #ffffff 8%);
+}
+
+.custom-pattern-btn-secondary {
+    border: 1px solid var(--color-border-subtle, #101827);
+    border: 1px solid color-mix(in srgb, var(--color-accent, #26c6da) 30%, var(--color-border-subtle, #101827) 70%);
+    background: var(--color-bg-elevated, #070f1f);
+    background: color-mix(in srgb, var(--color-accent-soft, rgba(38, 198, 218, 0.14)) 60%, var(--color-bg-elevated, #070f1f) 40%);
+    color: var(--color-text, #e5f0ff);
+}
+
+.custom-pattern-btn-secondary:hover {
+    border-color: var(--color-accent, #26c6da);
+    border-color: color-mix(in srgb, var(--color-accent, #26c6da) 55%, var(--color-border-subtle, #101827) 45%);
+    background: var(--color-bg-elevated, #070f1f);
+    background: color-mix(in srgb, var(--color-accent-soft, rgba(38, 198, 218, 0.14)) 82%, var(--color-bg-elevated, #070f1f) 18%);
+    color: var(--color-accent, #26c6da);
+}
+
+.custom-pattern-btn:disabled {
+    cursor: progress;
+    opacity: 0.62;
+}
+
 /* Settings / API tokens */
 .settings-page-header {
     margin-bottom: 18px;
