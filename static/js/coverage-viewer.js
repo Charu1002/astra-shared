@@ -630,10 +630,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const resp = await fetch(fetchUrl);
             if (resp.ok) {
                 const data = await resp.json();
-                // Seed _baseLatLonGrid from timestep 0 — stored permanently, never evicted from cache
-                if (idx === 0 && data.grid && !_baseLatLonGrid) {
-                    _baseLatLonGrid = data.grid.map(pt => ({ lat: pt.lat, lon: pt.lon }));
-                }
                 // Compact response: merge RF values with the permanent lat/lon base grid
                 if (data.format === 'compact' && _baseLatLonGrid) {
                     const rxArr = data.rx;
@@ -717,6 +713,12 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             bounds: currentBounds,
             satellites: points,  // embedded "points" = timestep "satellites"
         };
+        // Seed the permanent lat/lon anchor used for compact timestep expansion.
+        // Timestep 0 arrives via embedded page data (never goes through fetchAndCacheTimestep),
+        // so this is the only place we can reliably set it.
+        if (currentGrid && currentGrid.length > 0) {
+            _baseLatLonGrid = currentGrid.map(pt => ({ lat: pt.lat, lon: pt.lon }));
+        }
     }
 
     // === MODE-SPECIFIC LOGIC ===
