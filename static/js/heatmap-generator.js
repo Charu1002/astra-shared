@@ -7,11 +7,6 @@ const HeatmapGenerator = {
     ctx: null,
     DEFAULT_RX_MIN: -130,
     DEFAULT_RX_MAX: -60,
-    // Cached grid index maps — reused when grid dimensions are unchanged between calls.
-    // Grid positions (lat/lon) are fixed across all timesteps within a single analysis run;
-    // only the RF values (rx, cinr_db, etc.) change.
-    cachedGridIndex: null,
-
     /**
      * Initialize canvas for heatmap rendering
      * @param {number} width - Canvas width in pixels
@@ -209,38 +204,14 @@ const HeatmapGenerator = {
         const receivedPowerGrid = new Float32Array(latSteps * lonSteps);
         receivedPowerGrid.fill(NaN);
 
-        // Reuse cached grid index if dimensions match (grid positions are stable across timesteps)
-        let latIndex, lonIndex;
-        let gridIndexCached = false;
-        if (this.cachedGridIndex
-            && this.cachedGridIndex.latSteps === latSteps
-            && this.cachedGridIndex.lonSteps === lonSteps) {
-            latIndex = this.cachedGridIndex.latIndex;
-            lonIndex = this.cachedGridIndex.lonIndex;
-            gridIndexCached = true;
-        } else {
-            // Sort grid points and build index mapping
-            const latValues = [...new Set(grid.map(p => p.lat))].sort((a, b) => a - b);
-            const lonValues = [...new Set(grid.map(p => p.lon))].sort((a, b) => a - b);
-
-            // Create lookup maps for fast indexing
-            latIndex = new Map(latValues.map((v, i) => [v.toFixed(6), i]));
-            lonIndex = new Map(lonValues.map((v, i) => [v.toFixed(6), i]));
-
-            this.cachedGridIndex = { latSteps, lonSteps, latIndex, lonIndex };
-        }
-
-        // Populate the 2D array
-        for (const pt of grid) {
-            const latIdx = latIndex.get(pt.lat.toFixed(6));
-            const lonIdx = lonIndex.get(pt.lon.toFixed(6));
-            if (latIdx !== undefined && lonIdx !== undefined) {
-                // Read value from specified data field, falling back to rx/rssi
-                const receivedPower = dataField && pt[dataField] !== undefined
-                    ? pt[dataField]
-                    : (pt.rssi !== undefined ? pt.rssi : (pt.rx !== undefined ? pt.rx : pt.rx_dbm));
-                receivedPowerGrid[latIdx * lonSteps + lonIdx] = receivedPower;
-            }
+        // Grid is ordered: lat varies slowly (outer index), lon varies fast (inner index).
+        // Direct integer index — no Map lookups, no toFixed string allocations.
+        for (let i = 0; i < grid.length && i < latSteps * lonSteps; i++) {
+            const pt = grid[i];
+            const receivedPower = dataField && pt[dataField] !== undefined
+                ? pt[dataField]
+                : (pt.rssi !== undefined ? pt.rssi : (pt.rx !== undefined ? pt.rx : pt.rx_dbm));
+            receivedPowerGrid[i] = receivedPower;
         }
 
         // Canvas size with supersampling
@@ -309,7 +280,7 @@ const HeatmapGenerator = {
         }
 
         const elapsed = performance.now() - startTime;
-        console.log(`[HeatmapGenerator] Generated ${canvasWidth}x${canvasHeight} canvas in ${elapsed.toFixed(1)}ms (grid index: ${gridIndexCached ? 'cached' : 'rebuilt'})`);
+        console.log(`[HeatmapGenerator] Generated ${canvasWidth}x${canvasHeight} canvas in ${elapsed.toFixed(1)}ms`);
         return this.canvas;
     },
 
@@ -357,33 +328,11 @@ const HeatmapGenerator = {
         cinrValues.fill(NaN);
         beamValues.fill(-1);
 
-        // Reuse cached grid index if dimensions match (grid positions are stable across timesteps)
-        let latIndex, lonIndex;
-        if (this.cachedGridIndex
-            && this.cachedGridIndex.latSteps === latSteps
-            && this.cachedGridIndex.lonSteps === lonSteps) {
-            latIndex = this.cachedGridIndex.latIndex;
-            lonIndex = this.cachedGridIndex.lonIndex;
-        } else {
-            // Sort and index grid points
-            const latValues = [...new Set(grid.map(p => p.lat))].sort((a, b) => a - b);
-            const lonValues = [...new Set(grid.map(p => p.lon))].sort((a, b) => a - b);
-            latIndex = new Map(latValues.map((v, i) => [v.toFixed(6), i]));
-            lonIndex = new Map(lonValues.map((v, i) => [v.toFixed(6), i]));
-
-            this.cachedGridIndex = { latSteps, lonSteps, latIndex, lonIndex };
-        }
-
-        for (const pt of grid) {
-            const latIdx = latIndex.get(pt.lat.toFixed(6));
-            const lonIdx = lonIndex.get(pt.lon.toFixed(6));
-            if (latIdx !== undefined && lonIdx !== undefined) {
-                const idx = latIdx * lonSteps + lonIdx;
-                if (idx >= 0 && idx < latSteps * lonSteps) {
-                    cinrValues[idx] = pt.cinr_db !== undefined ? pt.cinr_db : NaN;
-                    beamValues[idx] = pt.serving_beam_idx !== undefined ? pt.serving_beam_idx : -1;
-                }
-            }
+        // Grid is ordered: lat varies slowly (outer index), lon varies fast (inner index).
+        for (let i = 0; i < grid.length && i < latSteps * lonSteps; i++) {
+            const pt = grid[i];
+            cinrValues[i] = pt.cinr_db !== undefined ? pt.cinr_db : NaN;
+            beamValues[i] = pt.serving_beam_idx !== undefined ? pt.serving_beam_idx : -1;
         }
 
         // Canvas size with supersampling

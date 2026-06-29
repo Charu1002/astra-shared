@@ -11,6 +11,7 @@
     const ANIM_DEBUG = new URLSearchParams(window.location.search).get('debug') === 'animation';
 
     const METRICS_HISTORY_MAX = 500; // Ring buffer limit
+    const HEATMAP_SUPERSAMPLE = 2; // 4 = smoother but 4× slower canvas generation
 
     const debugMetrics = ANIM_DEBUG ? {
         // Fetch tracking
@@ -170,6 +171,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         infoBox: false,
         selectionIndicator: false,
         shouldAnimate: false,  // Start paused
+        requestRenderMode: true,
+        maximumRenderTimeChange: Infinity,
     });
     viewer.scene.globe.enableLighting = false;
     CesiumHelpers.fixLabelRendering(viewer);
@@ -192,6 +195,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     // Grid for click detection (2D arrays)
     let grid2D_lat = null;
     let grid2D_lon = null;
+    let grid2D_lonSteps = 0;
     let grid2D_receivedPower = null;
     let grid2D_points = null;
 
@@ -225,6 +229,14 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
 
     // Heatmap layer (ImageryLayer with interpolated canvas)
     let imageryLayer = null;
+    let _activeProvider = null;         // CanvasImageryProvider currently in use
+    let _currentLayerBounds = null;     // raw bounds {west,south,east,north} of the active layer
+
+    function _boundsEqual(b1, b2) {
+        if (!b1 || !b2) return false;
+        return b1.west === b2.west && b1.south === b2.south &&
+               b1.east === b2.east && b1.north === b2.north;
+    }
 
     // Satellite entities (billboards)
     let satEntities = {};
@@ -242,19 +254,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
 
     // Build heatmap layer from grid data using Canvas bilinear interpolation
     function updateHeatmapLayer(grid, bounds) {
-        // Remove ALL existing heatmap imagery layers first
-        if (imageryLayer) {
-            try {
-                viewer.imageryLayers.remove(imageryLayer, true); // true = destroy
-            } catch (e) {
-                console.warn('[updateHeatmapLayer] Error removing old layer:', e);
-            }
-            imageryLayer = null;
-        }
-
         if (!grid || grid.length === 0 || !bounds) return;
 
-        // Check if HeatmapGenerator is available
         if (typeof HeatmapGenerator === 'undefined') {
             console.error('[updateHeatmapLayer] HeatmapGenerator not loaded');
             return;
@@ -266,31 +267,56 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         const colorFunc = (isMultibeam && displayMode === 'cinr')
             ? (v) => HeatmapGenerator.cinrToRgba(v, cinrFloorDb)
             : (v) => HeatmapGenerator.receivedPowerToRgba(v, scaleMin, scaleMax);
-        const canvas = HeatmapGenerator.generate(grid, bounds, 4, boundary, dataField, colorFunc);
+        const canvas = HeatmapGenerator.generate(grid, bounds, HEATMAP_SUPERSAMPLE, boundary, dataField, colorFunc);
 
         if (!canvas) {
             console.warn('[updateHeatmapLayer] Failed to generate heatmap canvas');
             return;
         }
 
-        // Create imagery provider from canvas
-        try {
-            const provider = new CanvasImageryProvider({
-                canvas: canvas,
-                rectangle: Cesium.Rectangle.fromDegrees(
-                    bounds.west,
-                    bounds.south,
-                    bounds.east,
-                    bounds.north
-                ),
-            });
-
-            // Add as imagery layer (draped on terrain) with lower alpha for better terrain visibility
-            imageryLayer = viewer.imageryLayers.addImageryProvider(provider);
-            imageryLayer.alpha = 0.65;
-
-        } catch (e) {
-            console.error('[updateHeatmapLayer] Failed to create imagery layer:', e);
+        if (imageryLayer && _activeProvider && _boundsEqual(_currentLayerBounds, bounds)) {
+            // Same bounds: reuse provider — skips CanvasImageryProvider + GeographicTilingScheme construction
+            // Remove without destroying so the provider (and its pooled objects) stay alive.
+            // Cesium will call requestImage() on re-add, picking up the updated _canvas.
+            try {
+                viewer.imageryLayers.remove(imageryLayer, false);
+                _activeProvider._canvas = canvas;
+                _activeProvider._tileWidth = canvas.width;
+                _activeProvider._tileHeight = canvas.height;
+                imageryLayer = viewer.imageryLayers.addImageryProvider(_activeProvider);
+                imageryLayer.alpha = 0.65;
+                viewer.scene.requestRender();
+            } catch (e) {
+                console.error('[updateHeatmapLayer] Error updating layer in-place:', e);
+                imageryLayer = null;
+                _activeProvider = null;
+                _currentLayerBounds = null;
+            }
+        } else {
+            // First render or bounds changed: destroy old layer and create fresh provider
+            if (imageryLayer) {
+                try {
+                    viewer.imageryLayers.remove(imageryLayer, true);
+                } catch (e) {
+                    console.warn('[updateHeatmapLayer] Error removing old layer:', e);
+                }
+                imageryLayer = null;
+                _activeProvider = null;
+            }
+            try {
+                const provider = new CanvasImageryProvider({
+                    canvas,
+                    rectangle: Cesium.Rectangle.fromDegrees(bounds.west, bounds.south, bounds.east, bounds.north),
+                });
+                // Add as imagery layer (draped on terrain) with lower alpha for better terrain visibility
+                imageryLayer = viewer.imageryLayers.addImageryProvider(provider);
+                imageryLayer.alpha = 0.65;
+                _activeProvider = provider;
+                _currentLayerBounds = { west: bounds.west, south: bounds.south, east: bounds.east, north: bounds.north };
+                viewer.scene.requestRender();
+            } catch (e) {
+                console.error('[updateHeatmapLayer] Failed to create imagery layer:', e);
+            }
         }
     }
 
@@ -299,8 +325,9 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     function buildGrid2DArrays(grid, latSteps, lonSteps) {
         if (!grid || grid.length === 0) return;
 
-        // Store grid reference for click detection
+        // Store grid reference and dimensions for click detection
         grid2D_points = grid;
+        grid2D_lonSteps = lonSteps;
 
         // Build lat/lon arrays from bounds (grid is ordered, so we can calculate from bounds)
         grid2D_lat = new Float32Array(latSteps);
@@ -408,6 +435,19 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         });
     }
 
+    // Binary search in a sorted Float32Array — returns the index of the nearest value to target
+    function binarySearchNearest(arr, target) {
+        if (!arr || arr.length === 0) return 0;
+        let lo = 0, hi = arr.length - 1;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (arr[mid] < target) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo > 0 && Math.abs(arr[lo - 1] - target) < Math.abs(arr[lo] - target)) return lo - 1;
+        return lo;
+    }
+
     // Click handler for grid info
     const clickInfo = document.getElementById('click-info');
     const handler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
@@ -428,17 +468,15 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             return;
         }
 
-        let nearest = null;
-        let minDist = Infinity;
-        for (const pt of grid2D_points) {
-            const dlat = pt.lat - clickLat;
-            const dlon = pt.lon - clickLon;
-            const dist = dlat * dlat + dlon * dlon;
-            if (dist < minDist) {
-                minDist = dist;
-                nearest = pt;
-            }
-        }
+        // O(log N) binary search on pre-sorted lat/lon Float32Arrays
+        const latIdx = binarySearchNearest(grid2D_lat, clickLat);
+        const lonIdx = binarySearchNearest(grid2D_lon, clickLon);
+        const nearest = grid2D_lonSteps > 0
+            ? (grid2D_points[latIdx * grid2D_lonSteps + lonIdx] || null)
+            : null;
+        const dlat = nearest ? nearest.lat - clickLat : Infinity;
+        const dlon = nearest ? nearest.lon - clickLon : Infinity;
+        const minDist = dlat * dlat + dlon * dlon;
 
         if (!nearest || minDist >= 0.5) {
             clickInfo.style.display = 'none';
@@ -733,6 +771,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 return;
             }
             isFetching = true;
+            let scheduledRaf = false;
 
             try {
                 await ensureTimestepsCached(index, Math.min(index + 1, numTimesteps - 1));
@@ -746,23 +785,31 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                     buildGrid2DArrays(currentGrid, latSteps, lonSteps);
 
                     const renderT0 = ANIM_DEBUG ? performance.now() : 0;
-                    updateHeatmapLayer(currentGrid, currentBounds);
-                    if (ANIM_DEBUG) {
-                        debugMetrics.lastRenderMs = performance.now() - renderT0;
-                    }
+                    scheduledRaf = true;
+                    requestAnimationFrame(() => {
+                        updateHeatmapLayer(currentGrid, currentBounds);
+                        if (ANIM_DEBUG) {
+                            debugMetrics.lastRenderMs = performance.now() - renderT0;
+                        }
 
-                    // Update satellites from timestep data (synchronized with heatmap)
-                    if (ts.satellites && ts.satellites.length > 0) {
-                        updateAllSatellites(ts.satellites, null);
-                    }
+                        // Update satellites from timestep data (synchronized with heatmap)
+                        if (ts.satellites && ts.satellites.length > 0) {
+                            updateAllSatellites(ts.satellites, null);
+                        }
 
-                    if (ANIM_DEBUG) {
-                        debugMetrics.displayedCount++;
-                    }
+                        if (ANIM_DEBUG) {
+                            debugMetrics.displayedCount++;
+                        }
+                        lastDisplayedIndex = index;
+                        isFetching = false;
+                    });
                 }
             } finally {
-                lastDisplayedIndex = index;
-                isFetching = false;
+                // Only release lock here if no RAF was scheduled (error path or no grid data)
+                if (!scheduledRaf) {
+                    lastDisplayedIndex = index;
+                    isFetching = false;
+                }
             }
         }
 
