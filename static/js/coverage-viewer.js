@@ -244,7 +244,11 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     // Timestep caching for playback
     const timestepCache = {};           // {index: timestepData}
     const pendingFetches = new Set();   // Track in-flight fetches
-    const MAX_CACHED_TIMESTEPS = 100;   // LRU limit for memory management
+    // Dynamic LRU cap: target ≤25% of device memory, max 200 MB, assuming ~8 MB/timestep.
+    // navigator.deviceMemory is in GB (Chrome/Edge); fallback 4 GB on unsupported browsers.
+    const _estMbPerTimestep = 8;
+    const _targetMb = Math.min(200, (navigator.deviceMemory || 4) * 1024 * 0.25);
+    const MAX_CACHED_TIMESTEPS = Math.max(20, Math.floor(_targetMb / _estMbPerTimestep));
 
     // NOTE: Satellite trajectory interpolation has been disabled to keep satellites
     // synchronized with heatmap updates. Both now update at discrete timestep boundaries.
