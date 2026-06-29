@@ -86,6 +86,32 @@ def _slim_grid(grid: list[dict]) -> list[dict]:
     return [{k: v for k, v in pt.items() if k in _BROWSER_GRID_FIELDS} for pt in grid]
 
 
+def _compact_grid_arrays(grid: list[dict]) -> dict:
+    """Extract only time-varying RF values for compact timestep format.
+
+    Returns a dict with 'rx' list and optional 'cinr_db' list.
+    ~10-30x smaller than _slim_grid for large grids.
+    """
+    rx: list = []
+    cinr_db: list = []
+    has_cinr = False
+    for pt in grid:
+        v = pt.get("rx")
+        if v is None:
+            v = pt.get("rssi")
+        if v is None:
+            v = pt.get("rx_dbm")
+        rx.append(v)
+        c = pt.get("cinr_db")
+        if c is not None:
+            has_cinr = True
+        cinr_db.append(c)
+    result: dict = {"rx": rx}
+    if has_cinr:
+        result["cinr_db"] = cinr_db
+    return result
+
+
 def _slim_aoi(aoi: dict | None) -> dict:
     """Extract only the fields the browser reads from the AOI config."""
     if not aoi:

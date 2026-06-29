@@ -7,6 +7,59 @@ const HeatmapGenerator = {
     ctx: null,
     DEFAULT_RX_MIN: -130,
     DEFAULT_RX_MAX: -60,
+
+    // Web Worker for off-thread pixel loop. Lazy-initialized on first generate() call.
+    // undefined = not yet initialized; null = unavailable on this browser.
+    _worker: undefined,
+    _workerBusy: false,
+
+    _getWorker() {
+        if (this._worker === undefined) {
+            try {
+                this._worker = typeof Worker !== 'undefined'
+                    ? new Worker('/static/js/heatmap-worker.js')
+                    : null;
+                if (this._worker) {
+                    this._worker.onerror = (e) => {
+                        console.warn('[HeatmapGenerator] Worker error:', e.message);
+                        this._worker = null;
+                    };
+                }
+            } catch (e) {
+                console.warn('[HeatmapGenerator] Worker unavailable:', e.message);
+                this._worker = null;
+            }
+        }
+        return this._worker;
+    },
+
+    _renderInWorker(receivedPowerGrid, latSteps, lonSteps, supersample, workerOpts) {
+        const worker = this._getWorker();
+        return new Promise((resolve, reject) => {
+            const onMsg = ({ data }) => {
+                worker.removeEventListener('message', onMsg);
+                worker.removeEventListener('error', onErr);
+                this._workerBusy = false;
+                resolve(data);
+            };
+            const onErr = (e) => {
+                worker.removeEventListener('message', onMsg);
+                worker.removeEventListener('error', onErr);
+                this._workerBusy = false;
+                reject(e);
+            };
+            worker.addEventListener('message', onMsg);
+            worker.addEventListener('error', onErr);
+            this._workerBusy = true;
+            // Always clone before transfer — receivedPowerGrid may be a cached typed array
+            const toSend = receivedPowerGrid.slice();
+            worker.postMessage(
+                { receivedPowerGrid: toSend, latSteps, lonSteps, supersample, ...workerOpts },
+                [toSend.buffer]
+            );
+        });
+    },
+
     /**
      * Initialize canvas for heatmap rendering
      * @param {number} width - Canvas width in pixels
@@ -282,6 +335,47 @@ const HeatmapGenerator = {
         const elapsed = performance.now() - startTime;
         console.log(`[HeatmapGenerator] Generated ${canvasWidth}x${canvasHeight} canvas in ${elapsed.toFixed(1)}ms`);
         return this.canvas;
+    },
+
+    /**
+     * Async variant of generate() — runs the pixel loop in a Web Worker when available,
+     * falling back to the synchronous implementation on older browsers.
+     * Returns a Promise<HTMLCanvasElement|null>.
+     *
+     * Use this for playback / timestep rendering where jank is most noticeable.
+     * A custom colorFunc is not supported via worker path (falls back to sync).
+     */
+    // workerOpts: { mode: 'rx'|'cinr', scaleMin, scaleMax, cinrFloorDb }
+    // Required to use the worker path — carries color params that can't cross thread boundaries as functions.
+    async generateAsync(grid, bounds, supersample = 4, boundary = null, dataField = null, colorFunc = null, workerOpts = null) {
+        const latSteps = bounds.latSteps || Math.ceil(Math.sqrt(grid.length));
+        const lonSteps = bounds.lonSteps || latSteps;
+
+        if (workerOpts && !this._workerBusy && this._getWorker()) {
+            const receivedPowerGrid = new Float32Array(latSteps * lonSteps);
+            receivedPowerGrid.fill(NaN);
+            for (let i = 0; i < grid.length && i < latSteps * lonSteps; i++) {
+                const pt = grid[i];
+                receivedPowerGrid[i] = dataField && pt[dataField] !== undefined
+                    ? pt[dataField]
+                    : (pt.rssi !== undefined ? pt.rssi : (pt.rx !== undefined ? pt.rx : pt.rx_dbm));
+            }
+            try {
+                const { pixels, width, height } = await this._renderInWorker(
+                    receivedPowerGrid, latSteps, lonSteps, supersample, workerOpts
+                );
+                this.init(width, height);
+                const imageData = this.ctx.createImageData(width, height);
+                imageData.data.set(pixels);
+                this.ctx.putImageData(imageData, 0, 0);
+                if (boundary) this.applyBoundaryMask(boundary, bounds);
+                return this.canvas;
+            } catch (e) {
+                console.warn('[HeatmapGenerator] Worker render failed, falling back:', e.message);
+            }
+        }
+        // Synchronous fallback (also used when workerOpts is null or worker unavailable)
+        return this.generate(grid, bounds, supersample, boundary, dataField, colorFunc);
     },
 
     /**

@@ -78,6 +78,7 @@ from server_common import (
     _get_constellation_name,
     _load_last_run_config,
     _render_n2yo_error_page,
+    _compact_grid_arrays,
     _slim_aoi,
     _slim_grid,
     _write_all_footprints_csv,
@@ -4588,10 +4589,15 @@ def poll():
 @APP.route("/timestep/<int:index>")
 @login_required
 def get_timestep(index: int):
-    """Return a specific pre-computed timestep by index (for synthetic + coverage playback)."""
+    """Return a specific pre-computed timestep by index (for synthetic + coverage playback).
+
+    Use ?compact=1 for timestep > 0 to get a lightweight response with only RF value
+    arrays instead of full grid objects (~10-30x smaller payload).
+    """
     us = get_user_state()
 
     want_timing = request.args.get("timing") == "1"
+    want_compact = request.args.get("compact") == "1"
     t0 = time.perf_counter() if want_timing else None
 
     if not us.precomputed_timesteps:
@@ -4601,17 +4607,32 @@ def get_timestep(index: int):
         return jsonify({"error": f"Index {index} out of range (0-{len(us.precomputed_timesteps) - 1})"}), 400
 
     ts = us.precomputed_timesteps[index]
-    grid = _slim_grid(ts.get("grid", []))
-    result = {
-        "index": index,
-        "time_iso": ts.get("time_iso"),
-        "grid": grid,
-        "bounds": ts.get("bounds", {}),
-        "satellites": ts.get("satellites", []),
-    }
-    if want_timing:
-        result["_server_time_ms"] = round((time.perf_counter() - t0) * 1000, 2)
-        result["_grid_points"] = len(grid)
+
+    if want_compact and index > 0:
+        # Compact format: only RF value arrays — lat/lon positions are unchanged from timestep 0
+        arrays = _compact_grid_arrays(ts.get("grid", []))
+        result = {
+            "format": "compact",
+            "index": index,
+            "time_iso": ts.get("time_iso"),
+            "bounds": ts.get("bounds", {}),
+            "satellites": ts.get("satellites", []),
+            **arrays,
+        }
+        if want_timing:
+            result["_server_time_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+    else:
+        grid = _slim_grid(ts.get("grid", []))
+        result = {
+            "index": index,
+            "time_iso": ts.get("time_iso"),
+            "grid": grid,
+            "bounds": ts.get("bounds", {}),
+            "satellites": ts.get("satellites", []),
+        }
+        if want_timing:
+            result["_server_time_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+            result["_grid_points"] = len(grid)
     return fast_json_response(result)
 
 

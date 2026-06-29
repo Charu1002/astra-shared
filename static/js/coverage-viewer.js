@@ -256,23 +256,23 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     // - satPositionProperties, trajectoriesLoaded, useInterpolatedSatellites
     // - initializeTrajectories(), createInterpolatedSatellites()
 
-    // Build heatmap layer from grid data using Canvas bilinear interpolation
-    function updateHeatmapLayer(grid, bounds) {
-        if (!grid || grid.length === 0 || !bounds) return;
-
-        if (typeof HeatmapGenerator === 'undefined') {
-            console.error('[updateHeatmapLayer] HeatmapGenerator not loaded');
-            return;
-        }
-
-        // Generate canvas with bilinear-interpolated heatmap using ALL grid points
-        // Pass boundary for masking (pixels outside boundary will be transparent)
-        const dataField = (isMultibeam && displayMode === 'cinr') ? 'cinr_db' : null;
-        const colorFunc = (isMultibeam && displayMode === 'cinr')
-            ? (v) => HeatmapGenerator.cinrToRgba(v, cinrFloorDb)
-            : (v) => HeatmapGenerator.receivedPowerToRgba(v, scaleMin, scaleMax);
-        const canvas = HeatmapGenerator.generate(grid, bounds, HEATMAP_SUPERSAMPLE, boundary, dataField, colorFunc);
-
+    // Build heatmap layer from grid data using Canvas bilinear interpolation.
+    // Pass a pre-built `prebuiltCanvas` to skip regeneration (used by async animation path).
+    function updateHeatmapLayer(grid, bounds, prebuiltCanvas = null) {
+        const canvas = prebuiltCanvas || (() => {
+            if (!grid || grid.length === 0 || !bounds) return null;
+            if (typeof HeatmapGenerator === 'undefined') {
+                console.error('[updateHeatmapLayer] HeatmapGenerator not loaded');
+                return null;
+            }
+            // Generate canvas with bilinear-interpolated heatmap using ALL grid points
+            // Pass boundary for masking (pixels outside boundary will be transparent)
+            const dataField = (isMultibeam && displayMode === 'cinr') ? 'cinr_db' : null;
+            const colorFunc = (isMultibeam && displayMode === 'cinr')
+                ? (v) => HeatmapGenerator.cinrToRgba(v, cinrFloorDb)
+                : (v) => HeatmapGenerator.receivedPowerToRgba(v, scaleMin, scaleMax);
+            return HeatmapGenerator.generate(grid, bounds, HEATMAP_SUPERSAMPLE, boundary, dataField, colorFunc);
+        })();
         if (!canvas) {
             console.warn('[updateHeatmapLayer] Failed to generate heatmap canvas');
             return;
@@ -322,6 +322,28 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 console.error('[updateHeatmapLayer] Failed to create imagery layer:', e);
             }
         }
+    }
+
+    // Accept an already-rendered canvas and commit it to the Cesium imagery layer.
+    // Used by the async animation path to avoid re-running the pixel loop on the main thread.
+    function updateHeatmapLayerWithCanvas(canvas, bounds) {
+        if (!canvas) return;
+        if (imageryLayer && _activeProvider && _boundsEqual(_currentLayerBounds, bounds)) {
+            try {
+                viewer.imageryLayers.remove(imageryLayer, false);
+                _activeProvider._canvas = canvas;
+                _activeProvider._tileWidth = canvas.width;
+                _activeProvider._tileHeight = canvas.height;
+                imageryLayer = viewer.imageryLayers.addImageryProvider(_activeProvider);
+                imageryLayer.alpha = 0.65;
+                viewer.scene.requestRender();
+                return;
+            } catch (e) {
+                // fall through to rebuild
+            }
+        }
+        // Bounds changed or no existing layer — build fresh with the pre-rendered canvas
+        updateHeatmapLayer([], bounds, canvas);
     }
 
     // Build 2D arrays for click detection - O(n) optimized version
@@ -596,11 +618,25 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             debugMetrics.maxInFlight = pendingFetches.size;
         }
         try {
-            const fetchUrl = ANIM_DEBUG ? `/timestep/${idx}?timing=1` : `/timestep/${idx}`;
+            const compactParam = idx > 0 ? '&compact=1' : '';
+            const fetchUrl = ANIM_DEBUG
+                ? `/timestep/${idx}?timing=1${compactParam}`
+                : `/timestep/${idx}${idx > 0 ? '?compact=1' : ''}`;
             const t0 = ANIM_DEBUG ? performance.now() : 0;
             const resp = await fetch(fetchUrl);
             if (resp.ok) {
                 const data = await resp.json();
+                // Compact response: expand back to grid using coordinates from timestep 0
+                if (data.format === 'compact' && timestepCache[0] && timestepCache[0].grid) {
+                    const baseGrid = timestepCache[0].grid;
+                    const rxArr = data.rx;
+                    const cinrArr = data.cinr_db;
+                    data.grid = baseGrid.map((pt, i) => {
+                        const expanded = { lat: pt.lat, lon: pt.lon, rx: rxArr[i] };
+                        if (cinrArr) expanded.cinr_db = cinrArr[i];
+                        return expanded;
+                    });
+                }
                 timestepCache[idx] = data;
                 maybePruneCache();
                 if (ANIM_DEBUG) {
@@ -789,9 +825,30 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                     buildGrid2DArrays(currentGrid, latSteps, lonSteps);
 
                     const renderT0 = ANIM_DEBUG ? performance.now() : 0;
+                    // Pre-render pixel loop off the main thread while we still have async context,
+                    // then commit the resulting canvas inside the RAF to keep GPU work on the frame boundary.
+                    const isCinr = isMultibeam && displayMode === 'cinr';
+                    const dataField = isCinr ? 'cinr_db' : null;
+                    // colorFunc: sync fallback only (worker path uses workerOpts instead)
+                    const colorFunc = isCinr
+                        ? (v) => HeatmapGenerator.cinrToRgba(v, cinrFloorDb)
+                        : (v) => HeatmapGenerator.receivedPowerToRgba(v, scaleMin, scaleMax);
+                    const workerOpts = {
+                        mode: isCinr ? 'cinr' : 'rx',
+                        scaleMin,
+                        scaleMax,
+                        cinrFloorDb,
+                    };
+                    const prerenderedCanvas = await HeatmapGenerator.generateAsync(
+                        currentGrid, currentBounds, HEATMAP_SUPERSAMPLE, boundary, dataField, colorFunc, workerOpts
+                    );
                     scheduledRaf = true;
                     requestAnimationFrame(() => {
-                        updateHeatmapLayer(currentGrid, currentBounds);
+                        if (prerenderedCanvas) {
+                            updateHeatmapLayerWithCanvas(prerenderedCanvas, currentBounds);
+                        } else {
+                            updateHeatmapLayer(currentGrid, currentBounds);
+                        }
                         if (ANIM_DEBUG) {
                             debugMetrics.lastRenderMs = performance.now() - renderT0;
                         }
