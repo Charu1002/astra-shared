@@ -817,47 +817,24 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             }
         }
 
-        // Background prefetcher: fetch all remaining timesteps in batches after initial render
-        function startBackgroundPrefetch() {
-            const BATCH_SIZE = 4;  // concurrent fetches per batch
-            let nextIdx = 1;       // timestep 0 already cached from initial payload
+        // Sliding-window prefetcher: keep the next PREFETCH_AHEAD timesteps cached ahead of
+        // the current playback position. Replaces the old eager full-prefetch which saturated
+        // CPU and consumed ~800 MB heap. Now caps at ~PREFETCH_AHEAD * payloadSize (~40 MB).
+        const PREFETCH_AHEAD = 5;
 
-            function prefetchBatch() {
-                if (nextIdx >= numTimesteps) {
-                    if (ANIM_DEBUG && !debugMetrics.prefetchDone) {
-                        debugMetrics.prefetchDone = true;
-                        debugLog('PREFETCH', `Complete: ${Object.keys(timestepCache).length}/${numTimesteps} cached`);
-                    }
-                    return;
-                }
-
-                const promises = [];
-                for (let i = 0; i < BATCH_SIZE && nextIdx < numTimesteps; i++, nextIdx++) {
-                    if (!timestepCache[nextIdx] && !pendingFetches.has(nextIdx)) {
-                        promises.push(fetchAndCacheTimestep(nextIdx));
-                    }
-                }
-
-                if (promises.length > 0) {
-                    Promise.all(promises).then(() => {
-                        if (window.requestIdleCallback) {
-                            requestIdleCallback(prefetchBatch);
-                        } else {
-                            setTimeout(prefetchBatch, 100);
-                        }
-                    });
-                } else {
-                    // All were already cached/pending, skip ahead
-                    if (window.requestIdleCallback) {
-                        requestIdleCallback(prefetchBatch);
-                    } else {
-                        setTimeout(prefetchBatch, 50);
-                    }
+        function prefetchWindow(currentIdx) {
+            const limit = Math.min(currentIdx + PREFETCH_AHEAD, numTimesteps - 1);
+            for (let i = currentIdx + 1; i <= limit; i++) {
+                if (!timestepCache[i] && !pendingFetches.has(i)) {
+                    fetchAndCacheTimestep(i); // fire-and-forget
                 }
             }
-
-            // Start after a short delay to let initial render complete
-            setTimeout(prefetchBatch, 500);
+            if (ANIM_DEBUG && !debugMetrics.prefetchDone) {
+                if (Object.keys(timestepCache).length >= numTimesteps) {
+                    debugMetrics.prefetchDone = true;
+                    debugLog('PREFETCH', `Window complete: ${Object.keys(timestepCache).length}/${numTimesteps} cached`);
+                }
+            }
         }
 
         // Initialize playback with discrete satellite updates (synchronized with heatmap)
@@ -916,6 +893,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                     }
                     fetchAndDisplayTimestep(currentIndex);
                 }
+                // Always advance the prefetch window, even if this tick didn't change the display index
+                prefetchWindow(currentIndex);
             });
 
             // Timeline scrubbing prefetch
@@ -935,8 +914,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             // and pre-seeded in timestepCache[0]. Just mark it as displayed.
             lastDisplayedIndex = 0;
 
-            // Start background prefetch of all remaining timesteps
-            startBackgroundPrefetch();
+            // Seed the initial lookahead window (timesteps 1–PREFETCH_AHEAD)
+            prefetchWindow(0);
         })();
 
     } else {
