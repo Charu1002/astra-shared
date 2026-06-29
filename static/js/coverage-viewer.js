@@ -244,6 +244,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     // Timestep caching for playback
     const timestepCache = {};           // {index: timestepData}
     const pendingFetches = new Map();   // idx → Promise — stores in-flight fetches so callers can await them
+    let _baseLatLonGrid = null;         // lat/lon positions from timestep 0; set once, never evicted
     // Dynamic LRU cap: target ≤25% of device memory, max 200 MB, assuming ~8 MB/timestep.
     // navigator.deviceMemory is in GB (Chrome/Edge); fallback 4 GB on unsupported browsers.
     const _estMbPerTimestep = 8;
@@ -589,7 +590,9 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     function maybePruneCache() {
         const keys = Object.keys(timestepCache).map(Number).sort((a, b) => a - b);
         if (keys.length > MAX_CACHED_TIMESTEPS) {
-            const toRemove = keys.slice(0, keys.length - MAX_CACHED_TIMESTEPS);
+            // Never evict index 0 — it is the lat/lon anchor for all compact timestep expansions
+            const evictable = keys.filter(k => k !== 0);
+            const toRemove = evictable.slice(0, keys.length - MAX_CACHED_TIMESTEPS);
             toRemove.forEach(k => delete timestepCache[k]);
         }
     }
@@ -627,12 +630,15 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const resp = await fetch(fetchUrl);
             if (resp.ok) {
                 const data = await resp.json();
-                // Compact response: expand back to grid using coordinates from timestep 0
-                if (data.format === 'compact' && timestepCache[0] && timestepCache[0].grid) {
-                    const baseGrid = timestepCache[0].grid;
+                // Seed _baseLatLonGrid from timestep 0 — stored permanently, never evicted from cache
+                if (idx === 0 && data.grid && !_baseLatLonGrid) {
+                    _baseLatLonGrid = data.grid.map(pt => ({ lat: pt.lat, lon: pt.lon }));
+                }
+                // Compact response: merge RF values with the permanent lat/lon base grid
+                if (data.format === 'compact' && _baseLatLonGrid) {
                     const rxArr = data.rx;
                     const cinrArr = data.cinr_db;
-                    data.grid = baseGrid.map((pt, i) => {
+                    data.grid = _baseLatLonGrid.map((pt, i) => {
                         const expanded = { lat: pt.lat, lon: pt.lon, rx: rxArr[i] };
                         if (cinrArr) expanded.cinr_db = cinrArr[i];
                         return expanded;
@@ -873,9 +879,10 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 }
             } finally {
                 // Only release lock here if no RAF was scheduled (error path or no grid data).
-                // Don't advance lastDisplayedIndex if ts was unavailable — the next tick must retry.
+                // Only advance lastDisplayedIndex if data was actually usable — otherwise the
+                // next tick must retry (e.g. compact expansion failed because base grid missing).
                 if (!scheduledRaf) {
-                    if (timestepCache[index]) {
+                    if (timestepCache[index] && timestepCache[index].grid) {
                         lastDisplayedIndex = index;
                     }
                     isFetching = false;
