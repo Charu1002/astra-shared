@@ -243,7 +243,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
 
     // Timestep caching for playback
     const timestepCache = {};           // {index: timestepData}
-    const pendingFetches = new Set();   // Track in-flight fetches
+    const pendingFetches = new Map();   // idx → Promise — stores in-flight fetches so callers can await them
     // Dynamic LRU cap: target ≤25% of device memory, max 200 MB, assuming ~8 MB/timestep.
     // navigator.deviceMemory is in GB (Chrome/Edge); fallback 4 GB on unsupported browsers.
     const _estMbPerTimestep = 8;
@@ -602,8 +602,9 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             if (ANIM_DEBUG) debugMetrics.cacheHits++;
             return timestepCache[idx];
         }
+        // Return the in-progress promise so callers can await the same fetch — not stale undefined
         if (pendingFetches.has(idx)) {
-            return timestepCache[idx];
+            return pendingFetches.get(idx);
         }
         if (ANIM_DEBUG) {
             debugMetrics.cacheMisses++;
@@ -613,10 +614,10 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             }
             debugMetrics.fetchedIndices.add(idx);
         }
-        pendingFetches.add(idx);
-        if (ANIM_DEBUG && pendingFetches.size > debugMetrics.maxInFlight) {
-            debugMetrics.maxInFlight = pendingFetches.size;
+        if (ANIM_DEBUG && pendingFetches.size + 1 > debugMetrics.maxInFlight) {
+            debugMetrics.maxInFlight = pendingFetches.size + 1;
         }
+        const fetchPromise = (async () => {
         try {
             const compactParam = idx > 0 ? '&compact=1' : '';
             const fetchUrl = ANIM_DEBUG
@@ -661,6 +662,9 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             pendingFetches.delete(idx);
         }
         return timestepCache[idx];
+        })(); // end fetchPromise IIFE
+        pendingFetches.set(idx, fetchPromise);
+        return fetchPromise;
     }
 
     /**
@@ -668,10 +672,12 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
      */
     async function ensureTimestepsCached(idx0, idx1) {
         const promises = [];
-        if (!timestepCache[idx0] && !pendingFetches.has(idx0)) {
+        // fetchAndCacheTimestep now returns the in-progress promise when already pending,
+        // so we don't need the !pendingFetches.has() guard here — dedup is handled inside.
+        if (!timestepCache[idx0]) {
             promises.push(fetchAndCacheTimestep(idx0));
         }
-        if (idx1 !== idx0 && !timestepCache[idx1] && !pendingFetches.has(idx1)) {
+        if (idx1 !== idx0 && !timestepCache[idx1]) {
             promises.push(fetchAndCacheTimestep(idx1));
         }
         // Prefetch next timestep (fire and forget)
@@ -866,9 +872,12 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                     });
                 }
             } finally {
-                // Only release lock here if no RAF was scheduled (error path or no grid data)
+                // Only release lock here if no RAF was scheduled (error path or no grid data).
+                // Don't advance lastDisplayedIndex if ts was unavailable — the next tick must retry.
                 if (!scheduledRaf) {
-                    lastDisplayedIndex = index;
+                    if (timestepCache[index]) {
+                        lastDisplayedIndex = index;
+                    }
                     isFetching = false;
                 }
             }
