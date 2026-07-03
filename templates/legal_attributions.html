@@ -1,0 +1,150 @@
+{% extends "base.html" %}
+
+{% block title %}NetSim Astra - {{ title }}{% endblock %}
+
+{% block head %}
+<style>
+    body {
+        min-height: 100vh;
+        margin: 0;
+        background: var(--color-bg, #f3f4f6);
+        color: var(--color-text, #111827);
+        font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    .legal-page {
+        width: min(980px, calc(100% - 40px));
+        margin: 0 auto;
+        padding: 42px 0 56px;
+    }
+
+    .legal-header {
+        margin-bottom: 26px;
+        padding-bottom: 18px;
+        border-bottom: 1px solid var(--color-border-subtle, #e5e7eb);
+    }
+
+    .legal-header h1 {
+        margin: 0 0 8px;
+        color: var(--color-text, #111827);
+        font-size: 30px;
+        line-height: 1.15;
+    }
+
+    .legal-header p {
+        max-width: 760px;
+        margin: 0;
+        color: var(--color-text-muted, #6b7280);
+        font-size: 14px;
+        line-height: 1.55;
+    }
+
+    .legal-actions {
+        margin-top: 16px;
+    }
+
+    .legal-actions a {
+        color: var(--color-accent, #2563eb);
+        font-size: 13px;
+        font-weight: 700;
+        text-decoration: none;
+    }
+
+    .legal-actions a:hover {
+        text-decoration: underline;
+    }
+
+    .legal-section {
+        margin-bottom: 18px;
+        padding: 22px 24px;
+        border: 1px solid var(--color-border-subtle, #e5e7eb);
+        border-radius: 8px;
+        background: var(--color-bg-elevated, #ffffff);
+        box-shadow: 0 12px 28px rgba(15, 23, 42, 0.08);
+    }
+
+    .legal-section h2 {
+        margin: 0 0 12px;
+        color: var(--color-text, #111827);
+        font-size: 18px;
+        line-height: 1.25;
+    }
+
+    .legal-section p {
+        margin: 0 0 14px;
+        color: var(--color-text-muted, #6b7280);
+        font-size: 13px;
+        line-height: 1.6;
+    }
+
+    .legal-section p:last-child {
+        margin-bottom: 0;
+    }
+
+    .legal-section a {
+        color: var(--color-accent, #2563eb);
+        font-weight: 700;
+        text-decoration: none;
+        overflow-wrap: anywhere;
+    }
+
+    .legal-section a:hover {
+        text-decoration: underline;
+    }
+
+    .legal-table-wrap {
+        overflow-x: auto;
+        margin: 14px 0 18px;
+    }
+
+    .legal-component-table {
+        width: min(620px, 100%);
+        border-collapse: collapse;
+        color: var(--color-text-muted, #6b7280);
+        font-size: 13px;
+        line-height: 1.45;
+    }
+
+    .legal-component-table th,
+    .legal-component-table td {
+        padding: 8px 12px;
+        border-bottom: 1px solid color-mix(in srgb, var(--color-border-subtle, #e5e7eb) 72%, transparent);
+        text-align: left;
+        vertical-align: top;
+    }
+
+    .legal-component-table th {
+        color: var(--color-text, #111827);
+        font-weight: 800;
+        background: color-mix(in srgb, var(--color-accent-soft, rgba(37, 99, 235, 0.12)) 46%, transparent);
+    }
+
+    .legal-component-table td:first-child {
+        width: 190px;
+        color: var(--color-text, #111827);
+        font-weight: 700;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<main class="legal-page">
+    <header class="legal-header">
+        <h1>{{ title }}</h1>
+        <p>
+            NetSim Astra uses third-party data, services, models, and open-source components.
+            This page presents the user-facing attribution notices in a readable format.
+        </p>
+        <div class="legal-actions">
+            <a href="{{ raw_text_url }}" target="_blank" rel="noopener">Open raw attribution text</a>
+        </div>
+    </header>
+
+    {% for section in attribution_sections %}
+    <section class="legal-section">
+        <h2>{{ section.title }}</h2>
+        <div class="legal-section-body">{{ section.body_html }}</div>
+    </section>
+    {% endfor %}
+</main>
+{% endblock %}

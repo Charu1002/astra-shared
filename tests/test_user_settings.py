@@ -20,6 +20,11 @@ def test_user_settings_tab_is_rendered_above_documentation():
     assert template.index('data-tab="user-settings"') < template.index("/docs/user-manual")
     assert 'id="userCesiumToken"' in template
     assert 'id="userN2yoToken"' in template
+    assert 'id="settingsStorageNote"' in template
+    assert "Using default application tokens." in template
+    assert "Legal / Third-Party Notices" in template
+    assert 'href="/docs/license"' not in template
+    assert 'href="/docs/third-party-attributions"' in template
     assert 'id="userCesiumToken" name="user_cesium_token" spellcheck="false" autocomplete="new-password"' in template
     assert 'id="userN2yoToken" name="user_n2yo_token" spellcheck="false" autocomplete="new-password"' in template
 
@@ -141,8 +146,12 @@ def test_user_settings_api_rejects_invalid_tokens_without_saving(monkeypatch):
     assert not path.exists()
 
 
-def test_token_format_validation_messages_are_specific():
-    assert satellite_planner._validate_cesium_token_format("not-a-jwt")
+def test_token_format_validation_messages_are_user_friendly():
+    assert (
+        satellite_planner._validate_cesium_token_format("not-a-jwt")
+        == "Invalid Cesium token. Please enter a valid Cesium ion access token."
+    )
+    assert "JWT" not in satellite_planner._validate_cesium_token_format("not-a-jwt")
     assert satellite_planner._validate_n2yo_token_format("bad-n2yo-key")
     assert satellite_planner._validate_n2yo_token_format("2HQPKE-K6Q4WP-JRRDUS-5LOY") is None
 

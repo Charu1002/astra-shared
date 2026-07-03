@@ -2,7 +2,7 @@
 """
 satellite_planner.py
 
-NetSim Astra â€” Satellite Planning & RF Coverage Studio
+NetSim Astra  Satellite Planning & RF Coverage Studio
 
 Combines functionality from:
 - orbit_web_ui.py (Synthetic + Point Analysis)
@@ -25,6 +25,7 @@ import base64
 import concurrent.futures as _cf
 import csv
 import datetime as _dt
+import html
 import json
 import logging
 import math
@@ -57,6 +58,7 @@ from authlib.integrations.flask_client import OAuth
 from flask import (
     Flask,
     Response,
+    abort,
     jsonify,
     redirect,
     render_template,
@@ -67,6 +69,7 @@ from flask import (
     url_for,
 )
 from flask_compress import Compress
+from markupsafe import Markup
 
 from server_common import (
     _BROWSER_GRID_FIELDS,
@@ -110,6 +113,7 @@ USER_MANUAL_DIR = next(
     ),
     REPO_ROOT.parent / "astra-docs" / "user",
 )
+LEGAL_DOCS_DIR = USER_MANUAL_DIR / "legal"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -933,19 +937,22 @@ def _decode_base64url_json(segment: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+CESIUM_TOKEN_INVALID_MESSAGE = "Invalid Cesium token. Please enter a valid Cesium ion access token."
+
+
 def _validate_cesium_token_format(token: str) -> str | None:
     parts = token.split(".")
     if len(parts) != 3 or any(not part for part in parts):
-        return "Cesium token should look like a Cesium ion JWT with three dot-separated parts."
+        return CESIUM_TOKEN_INVALID_MESSAGE
     try:
         header = _decode_base64url_json(parts[0])
         payload = _decode_base64url_json(parts[1])
     except Exception:
-        return "Cesium token is not a valid base64url JWT payload."
+        return CESIUM_TOKEN_INVALID_MESSAGE
     if header.get("typ") != "JWT":
-        return "Cesium token header is not marked as a JWT."
+        return CESIUM_TOKEN_INVALID_MESSAGE
     if not payload.get("id") and not payload.get("jti"):
-        return "Cesium token payload is missing expected ion token fields."
+        return CESIUM_TOKEN_INVALID_MESSAGE
     return None
 
 
@@ -971,21 +978,18 @@ def _validate_cesium_token_online(token: str) -> str | None:
         return f"Could not validate Cesium token online: {exc}"
 
     if response.status_code in {401, 403}:
-        return "Cesium rejected this token. Check that it is an active Cesium ion access token."
+        return CESIUM_TOKEN_INVALID_MESSAGE
     if response.status_code == 404:
-        return (
-            "Cesium token was accepted by format checks, but the default Cesium World Terrain asset endpoint "
-            "was not available for this token. Check that the token can access Cesium ion asset 1."
-        )
+        return CESIUM_TOKEN_INVALID_MESSAGE
     if response.status_code >= 400:
-        return f"Cesium validation failed with HTTP {response.status_code}."
+        return CESIUM_TOKEN_INVALID_MESSAGE
 
     try:
         payload = response.json()
     except ValueError:
-        return "Cesium validation did not return JSON."
+        return CESIUM_TOKEN_INVALID_MESSAGE
     if not isinstance(payload, dict) or not payload.get("url"):
-        return "Cesium validation response did not include an asset endpoint URL."
+        return CESIUM_TOKEN_INVALID_MESSAGE
     return None
 
 
@@ -1517,6 +1521,154 @@ def _repair_geo_satellite_names_for_multibeam(
             item["name"] = f"GEO-{index + 1}"
         repaired.append(item)
     return repaired
+
+
+def _boolish(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in {"1", "true", "yes", "on", "enable", "enabled"}
+
+
+def _legal_doc_filename(*candidates: str) -> str:
+    """Resolve legal document filenames case-insensitively for Windows/dev parity."""
+    if not LEGAL_DOCS_DIR.exists():
+        return candidates[0]
+    by_lower = {path.name.lower(): path.name for path in LEGAL_DOCS_DIR.iterdir() if path.is_file()}
+    for candidate in candidates:
+        resolved = by_lower.get(candidate.lower())
+        if resolved:
+            return resolved
+    return candidates[0]
+
+
+def _parse_legal_attribution_sections(text: str) -> list[dict[str, object]]:
+    sections: list[dict[str, str | Markup]] = []
+    current_title: str | None = None
+    current_lines: list[str] = []
+    title_re = re.compile(r"^\d+\.\s+(.+)$")
+
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip()
+        match = title_re.match(line)
+        if match:
+            if current_title is not None:
+                body = "\n".join(current_lines).strip()
+                sections.append({"title": current_title, "body": body, "body_html": _legal_body_to_html(body)})
+            current_title = match.group(1).strip()
+            current_lines = []
+            continue
+        if current_title is not None and set(line.strip()) == {"="}:
+            continue
+        if current_title is None:
+            if line.strip():
+                current_title = "Third-party notices"
+                current_lines = [line]
+            continue
+        current_lines.append(line)
+
+    if current_title is not None:
+        body = "\n".join(current_lines).strip()
+        sections.append({"title": current_title, "body": body, "body_html": _legal_body_to_html(body)})
+    return sections
+
+
+def _linkify_legal_text(text: str) -> str:
+    escaped = html.escape(text, quote=True)
+    url_re = re.compile(r"https?://[^\s<]+")
+
+    def repl(match: re.Match[str]) -> str:
+        url = match.group(0)
+        trailing = ""
+        while url and url[-1] in ".,);":
+            trailing = url[-1] + trailing
+            url = url[:-1]
+        return f'<a href="{url}" target="_blank" rel="noopener">{url}</a>{trailing}'
+
+    return url_re.sub(repl, escaped)
+
+
+def _paragraphs_to_html(text: str) -> str:
+    chunks = [chunk for chunk in re.split(r"\n\s*\n", text.strip()) if chunk.strip()]
+    return "".join(f"<p>{_linkify_legal_text(chunk).replace(chr(10), '<br>')}</p>" for chunk in chunks)
+
+
+def _component_table_to_html(lines: list[str]) -> str:
+    rows: list[tuple[str, str]] = []
+    for line in lines:
+        if not line.strip() or set(line.strip()) == {"-"} or line.strip().lower().startswith("component"):
+            continue
+        match = re.match(r"^\s*(\S+)\s{2,}(.+?)\s*$", line)
+        if match:
+            rows.append((match.group(1), match.group(2)))
+    if not rows:
+        return ""
+
+    row_html = "".join(
+        f"<tr><td>{html.escape(component, quote=True)}</td><td>{html.escape(licence, quote=True)}</td></tr>"
+        for component, licence in rows
+    )
+    return (
+        '<div class="legal-table-wrap">'
+        '<table class="legal-component-table">'
+        "<thead><tr><th>Component</th><th>Licence</th></tr></thead>"
+        f"<tbody>{row_html}</tbody>"
+        "</table>"
+        "</div>"
+    )
+
+
+def _legal_body_to_html(body: str) -> Markup:
+    lines = body.splitlines()
+    table_start = None
+    for idx, line in enumerate(lines):
+        if re.match(r"^\s*Component\s+Licen[cs]e\s*$", line):
+            table_start = idx
+            break
+
+    if table_start is None:
+        return Markup(_paragraphs_to_html(body))
+
+    table_end = table_start
+    while table_end < len(lines) and lines[table_end].strip():
+        table_end += 1
+
+    before = "\n".join(lines[:table_start]).strip()
+    table_lines = lines[table_start:table_end]
+    after = "\n".join(lines[table_end:]).strip()
+    html_parts = [
+        _paragraphs_to_html(before) if before else "",
+        _component_table_to_html(table_lines),
+        _paragraphs_to_html(after) if after else "",
+    ]
+    return Markup("".join(html_parts))
+
+
+def _normalize_orbital_provider(value: object) -> str | None:
+    provider = str(value or "").strip().lower()
+    if provider in {"celestrak", "n2yo"}:
+        return provider
+    return None
+
+
+def _build_attribution_context(config: dict | None = None, const_mode: str | None = None) -> dict:
+    """Build viewer credit flags from the simulation state."""
+    config = config or {}
+    mode = str(const_mode or config.get("const_mode") or config.get("constMode") or "").strip().lower()
+    clutter_enabled = (
+        _boolish(config.get("clutter_enable"))
+        or _boolish(config.get("clutter_enabled"))
+        or str(config.get("clutter_mode", "")).strip().lower() == "enable"
+    )
+    provider = _normalize_orbital_provider(config.get("tle_source") or config.get("orbital_provider"))
+    live_data_enabled = mode in {"live", "geo"} and provider is not None
+    return {
+        "show_cesium_credit": True,
+        "clutter_enabled": clutter_enabled,
+        "live_data_enabled": live_data_enabled,
+        "orbital_provider": provider if live_data_enabled else None,
+    }
 
 
 def propagate_satellite_positions(
@@ -2431,23 +2583,25 @@ def _render_antenna_pattern(params: dict) -> str:
     wavelength_m = c / freq_hz
     aperture_m = aperture_wl * wavelength_m
 
+    radio_payload = {
+        "antenna_model": model,
+        "beamwidth_deg": beamwidth,
+        "aperture_radius_m": aperture_m,
+        "frequency_ghz": freq_ghz,
+        "max_gain_dbi": max_gain_dbi,
+        "ln_db": ln_db,
+        "ellipticity_ratio": ellipticity_ratio,
+        "phi_deg": phi_deg,
+        "num_elements_x": num_elements_x,
+        "num_elements_y": num_elements_y,
+        "spacing_wl": spacing_wl,
+        "element_exponent": element_exponent,
+    }
+    if model == "custom":
+        radio_payload["custom_antenna"] = params.get("custom_antenna")
+
     # Fetch pattern data from radio engine
-    _ap_result = _radio_antenna_pattern(
-        {
-            "antenna_model": model,
-            "beamwidth_deg": beamwidth,
-            "aperture_radius_m": aperture_m,
-            "frequency_ghz": freq_ghz,
-            "max_gain_dbi": max_gain_dbi,
-            "ln_db": ln_db,
-            "ellipticity_ratio": ellipticity_ratio,
-            "phi_deg": phi_deg,
-            "num_elements_x": num_elements_x,
-            "num_elements_y": num_elements_y,
-            "spacing_wl": spacing_wl,
-            "element_exponent": element_exponent,
-        }
-    )
+    _ap_result = _radio_antenna_pattern(radio_payload)
     if "error" in _ap_result:
         return f"""<html><body style="background:#0a0f1a;color:#e8f0ff;padding:40px;font-family:Arial;">
             <h3 style='color:#ff6b6b;'>Radio engine unavailable</h3>
@@ -2464,6 +2618,8 @@ def _render_antenna_pattern(params: dict) -> str:
         model_display = "Bessel (TR 38.811)"
     elif model == "phased_array":
         model_display = "Phased Array (URA)"
+    elif model == "custom":
+        model_display = "Custom Pattern"
     else:
         model_display = "Gaussian"
 
@@ -2474,6 +2630,8 @@ def _render_antenna_pattern(params: dict) -> str:
         param_info = f"Model: {model_display} | Beamwidth: {beamwidth} deg | Aperture: {aperture_wl} Î» | Frequency: {freq_ghz} GHz"
     elif model == "phased_array":
         param_info = f"Model: {model_display} | Elements: {num_elements_x}Ã—{num_elements_y} | Spacing: {spacing_wl}Î» | Ï†={phi_deg}Â°"
+    elif model == "custom":
+        param_info = f"Model: {model_display}"
     else:
         param_info = f"Model: {model_display} | Beamwidth: {beamwidth} deg"
 
@@ -2782,6 +2940,7 @@ def view():
             freq_ghz=freq_ghz,
             g_over_t_db_per_k=g_over_t_db_per_k,
             duration_h=max(len(point_timesteps) * step_s / 3600.0, step_s / 3600.0),
+            attribution_context=_build_attribution_context(us.cached_rf_params, "replay"),
         )
 
     # Check for SGP4
@@ -3414,6 +3573,14 @@ def view():
         g_over_t_db_per_k=g_over_t_db_per_k,
         duration_h=duration_h,
         config=js_config,
+        attribution_context=_build_attribution_context(
+            {
+                "clutter_enable": point_clutter_enable,
+                "tle_source": locals().get("tle_source")
+                or ("celestrak" if const_mode == "geo" and geo_source == "live" else None),
+            },
+            const_mode,
+        ),
     )
 
 
@@ -3524,6 +3691,7 @@ def globe():
             duration_h=0,
             country_name="Recorded Session",
             state_name="",
+            attribution_context=_build_attribution_context(us.cached_rf_params, "replay"),
         )
 
     # If neither prepare nor ready, redirect to loading page
@@ -3560,6 +3728,8 @@ def globe():
         alt_km = info.alt_km
         refresh_sec = info.refresh_sec
         const_mode = info.const_mode
+        clutter_enable = _boolish(us.coverage_aoi.get("clutter_enable")) if us.coverage_aoi else False
+        attribution_tle_source = us.coverage_aoi.get("tle_source") if us.coverage_aoi else None
         # Get duration_h from COVERAGE_AOI for live session tracking
         duration_h = us.coverage_aoi.get("duration_h", 1.0) if us.coverage_aoi else 1.0
     else:
@@ -3663,6 +3833,7 @@ def globe():
         category_id = 52  # Default to Starlink
         constellation_name = "Starlink"
         tle_source = "celestrak"
+        attribution_tle_source = None
         max_sats = 100
         fixed_sat = None  # Will be set for fixed satellite mode
 
@@ -3692,6 +3863,7 @@ def globe():
             # Live mode: fetch TLEs and build constellation
             category_id = _get_int(params, "live_constellation", 52)
             tle_source = _get_str(params, "tle_source", "celestrak")
+            attribution_tle_source = tle_source
             max_sats = _get_int(params, "max_sats", 100, min_val=10, max_val=500)
             constellation_name = _get_constellation_name(category_id)
             us.progress.add_message(f"Mode: Live {constellation_name} satellites (via {tle_source.title()})")
@@ -3764,6 +3936,7 @@ def globe():
             elif geo_source == "live":
                 geo_category_id = _get_int(params, "geo_category", 100)
                 max_geo_sats = _get_int(params, "max_geo_sats", 50, min_val=1, max_val=200)
+                attribution_tle_source = "celestrak"
                 us.progress.add_message(f"Fetching live GEO TLEs (category {geo_category_id})...")
                 # Use live constellation builder for coverage
                 geo_live_sats = build_live_coverage_constellation(
@@ -3893,7 +4066,7 @@ def globe():
             "state": state,
             "duration_h": duration_h,
             "step_s": step_s,
-            "tle_source": tle_source,
+            "tle_source": attribution_tle_source,
             "max_sats": max_sats,
             # ITU-R P.618 atmospheric loss parameters
             "atmospheric_mode": atmospheric_mode,
@@ -4115,6 +4288,13 @@ def globe():
                 state_name=state_name,
                 multibeam=True,
                 cinr_floor_db=cinr_floor_db,
+                attribution_context=_build_attribution_context(
+                    {
+                        "clutter_enable": clutter_enable,
+                        "tle_source": attribution_tle_source,
+                    },
+                    const_mode,
+                ),
             )
 
         # Initial satellite positions and grid
@@ -4383,6 +4563,13 @@ def globe():
         state_name=state_name,
         multibeam=is_multibeam,
         cinr_floor_db=cached_cinr_floor,
+        attribution_context=_build_attribution_context(
+            {
+                "clutter_enable": clutter_enable,
+                "tle_source": attribution_tle_source,
+            },
+            const_mode,
+        ),
     )
 
 
@@ -5173,6 +5360,10 @@ def geo_preset_info(preset_key):
 def antenna_pattern():
     """Render antenna pattern visualization."""
     params = _slim_loading_query_params(request.args)
+    params = _resolve_custom_antenna_viewer_params(params)
+    hydrate_params = dict(params)
+    hydrate_params["antenna_model"] = hydrate_params.get("model", hydrate_params.get("antenna_model"))
+    params = _hydrate_current_custom_antenna_params(hydrate_params)
     return _render_antenna_pattern(params)
 
 
@@ -6116,6 +6307,48 @@ def serve_user_manual():
     return send_from_directory(str(USER_MANUAL_DIR), "User-Manual.pdf")
 
 
+@APP.route("/docs/license")
+def serve_netsim_license():
+    """Serve the NetSim license PDF when available."""
+    filename = _legal_doc_filename("netsim-license.pdf", "NetSim-License.pdf", "License.pdf")
+    if not (LEGAL_DOCS_DIR / filename).exists():
+        abort(404)
+    return send_from_directory(str(LEGAL_DOCS_DIR), filename)
+
+
+@APP.route("/docs/third-party-attributions")
+def serve_third_party_attributions():
+    """Serve a styled third-party attribution page."""
+    filename = _legal_doc_filename("attribution.txt", "Attributions.txt", "third-party-attributions.txt")
+    if not (LEGAL_DOCS_DIR / filename).exists():
+        abort(404)
+    text = (LEGAL_DOCS_DIR / filename).read_text(encoding="utf-8")
+    return render_template(
+        "legal_attributions.html",
+        title="Third-Party Attributions",
+        attribution_sections=_parse_legal_attribution_sections(text),
+        raw_text_url="/docs/third-party-attributions.txt",
+    )
+
+
+@APP.route("/docs/third-party-attributions.txt")
+def serve_third_party_attributions_text():
+    """Serve complete third-party attribution notices as raw text."""
+    filename = _legal_doc_filename("attribution.txt", "Attributions.txt", "third-party-attributions.txt")
+    if not (LEGAL_DOCS_DIR / filename).exists():
+        abort(404)
+    return send_from_directory(str(LEGAL_DOCS_DIR), filename, mimetype="text/plain")
+
+
+@APP.route("/docs/credits")
+def serve_credits():
+    """Serve concise product-facing credits."""
+    filename = _legal_doc_filename("credits.txt", "Credits.txt")
+    if not (LEGAL_DOCS_DIR / filename).exists():
+        abort(404)
+    return send_from_directory(str(LEGAL_DOCS_DIR), filename, mimetype="text/plain")
+
+
 @APP.route("/load_replay/<name>", methods=["POST"])
 @login_required
 def load_replay(name):
@@ -6342,6 +6575,7 @@ def footprint():
             num_timesteps=len(us.precomputed_footprints),
             rx_power_threshold_dbm=us.footprint_rx_power_threshold,
             epoch_iso=epoch_iso,
+            attribution_context=_build_attribution_context(us.footprint_rf_params, "replay"),
         )
 
     # Check for ready mode (data already prepared)
@@ -6362,6 +6596,7 @@ def footprint():
             num_timesteps=len(us.precomputed_footprints),
             rx_power_threshold_dbm=us.footprint_rx_power_threshold,
             multibeam=is_multibeam,
+            attribution_context=_build_attribution_context(config, us.cached_rf_params.get("const_mode", "synthetic")),
         )
 
     # Check for prepare mode
@@ -6400,6 +6635,7 @@ def footprint():
         "polarization_loss_db": rf["polarization_loss_db"],
         "system_noise_temp_k": rf["system_noise_temp_k"],
         "bandwidth_hz": rf["bandwidth_hz"],
+        "clutter_enable": rf["clutter_enable"],
     }
 
     # Footprint specific
@@ -6567,6 +6803,7 @@ def footprint():
             "constellation_name": constellation_name,
             "refresh_sec": int(params.get("polling_interval_s", 5)),
             "duration_h": recording_duration_h,
+            "tle_source": tle_source,
             "footprint_include_cn_columns": footprint_include_cn_columns,
         }
 
@@ -6578,6 +6815,7 @@ def footprint():
         # Shared state for modes that propagate orbits (synthetic, GEO live)
         const_data = {"timesteps": []}
         sat_data = None
+        attribution_tle_source = None
 
         if const_mode == "fixed":
             # Fixed satellite
@@ -6637,6 +6875,7 @@ def footprint():
                     geo_sats = []  # Skip manual satellite building below
                     constellation_name = f"GEO Live ({len(sat_data)} sats)"
                     us.constellation_epoch = _dt.datetime.now(_dt.timezone.utc)
+                    attribution_tle_source = "celestrak"
                 except Exception as e:
                     us.progress.error = f"Failed to fetch GEO TLEs: {e}"
                     us.progress.complete = True
@@ -6879,6 +7118,7 @@ def footprint():
                     "duration_h": duration_h,
                     "step_s": step_s,
                     "multibeam": True,
+                    "tle_source": attribution_tle_source,
                 }
 
                 us.progress.add_message(f"[Footprint] Multibeam complete - {len(beam_footprints)} beam footprints")
@@ -7083,6 +7323,7 @@ def footprint():
             "refresh_sec": 5,
             "duration_h": duration_h,
             "step_s": step_s,
+            "tle_source": attribution_tle_source,
             "footprint_include_cn_columns": footprint_include_cn_columns,
         }
 

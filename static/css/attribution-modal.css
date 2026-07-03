@@ -1,0 +1,150 @@
+.attribution-button {
+    display: inline;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: #26c6da;
+    font: inherit;
+    font-size: inherit;
+    font-weight: inherit;
+    line-height: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+.attribution-button:hover,
+.attribution-button:focus-visible {
+    color: #00acc1;
+    outline: none;
+}
+
+.cesium-style-credit-link {
+    position: fixed;
+    left: 540px;
+    bottom: 3px;
+    z-index: 20;
+    color: #ffffff;
+    font-family: Arial, sans-serif;
+    font-size: 10px;
+    line-height: 12px;
+    text-decoration: underline;
+    text-shadow: 0 0 2px #000000, 0 0 4px #000000;
+}
+
+.cesium-style-credit-link:hover,
+.cesium-style-credit-link:focus-visible {
+    color: #ffffff;
+    text-decoration: underline;
+}
+
+.cesium-widget-credits .cesium-style-credit-link {
+    position: static;
+    left: auto;
+    bottom: auto;
+    z-index: auto;
+    display: inline;
+    margin-left: 6px;
+    color: #ffffff;
+    font-family: Arial, sans-serif;
+    font-size: 10px;
+    line-height: inherit;
+    vertical-align: baseline;
+    text-decoration: underline;
+    text-shadow: 0 0 2px #000000;
+}
+
+.footprint-credit-link {
+    position: fixed;
+    left: 8px;
+    bottom: 8px;
+    z-index: 50;
+    color: #ffffff;
+    font-family: Arial, sans-serif;
+    font-size: 10px;
+    line-height: 12px;
+    text-decoration: underline;
+    text-shadow: 0 0 2px #000000, 0 0 4px #000000;
+}
+
+.footprint-credit-link-with-timeline {
+    left: 180px;
+    bottom: 42px;
+}
+
+.footprint-credit-link:hover,
+.footprint-credit-link:focus-visible {
+    color: #ffffff;
+    text-decoration: underline;
+}
+
+.attribution-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(0, 0, 0, 0.42);
+}
+
+.attribution-modal-backdrop.is-open {
+    display: flex;
+}
+
+.attribution-modal {
+    width: min(470px, calc(100vw - 48px));
+    max-height: min(72vh, 520px);
+    overflow: auto;
+    border-radius: 4px;
+    background: rgba(38, 43, 48, 0.96);
+    color: #ffffff;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
+}
+
+.attribution-modal-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 18px 20px 6px;
+}
+
+.attribution-modal-title {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 400;
+    line-height: 1.25;
+}
+
+.attribution-modal-close {
+    flex: 0 0 auto;
+    width: 18px;
+    height: 18px;
+    border: 0;
+    background: transparent;
+    color: #ffffff;
+    font-size: 22px;
+    font-weight: 700;
+    line-height: 18px;
+    cursor: pointer;
+}
+
+.attribution-modal-close:hover,
+.attribution-modal-close:focus-visible {
+    color: #26c6da;
+    outline: none;
+}
+
+.attribution-modal-body {
+    margin: 0;
+    padding: 4px 24px 20px 38px;
+    font-size: 13px;
+    line-height: 1.55;
+}
+
+.attribution-credit-item {
+    padding-left: 2px;
+    margin: 2px 0;
+}

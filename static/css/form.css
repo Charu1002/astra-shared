@@ -1828,6 +1828,21 @@ a:hover {
     gap: 14px;
     margin-top: 22px;
 }
+.legal-notices-panel {
+    margin-top: 22px;
+}
+.legal-notices-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+}
+.legal-notice-link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    text-decoration: none;
+}
 .settings-primary-btn,
 .settings-secondary-btn {
     min-height: 40px;
@@ -1836,6 +1851,7 @@ a:hover {
     font-size: 13px;
     font-weight: 800;
     cursor: pointer;
+    transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
 }
 .settings-primary-btn {
     border: 1px solid #3f6fe5;
@@ -1843,10 +1859,25 @@ a:hover {
     color: #ffffff;
     box-shadow: 0 14px 26px rgba(52, 104, 223, 0.25);
 }
+.settings-primary-btn:hover,
+.settings-primary-btn:focus-visible {
+    transform: translateY(-1px);
+    background: linear-gradient(180deg, #5c8bff 0%, #3f72ea 100%);
+    box-shadow: 0 18px 32px rgba(52, 104, 223, 0.34);
+    outline: none;
+}
 .settings-secondary-btn {
     background: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 88%, var(--color-accent-soft, rgba(38, 198, 218, 0.14)) 12%);
     color: var(--color-text, #e5f0ff);
     border: 1px solid color-mix(in srgb, var(--color-accent, #26c6da) 18%, var(--color-border-subtle, #101827));
+}
+.settings-secondary-btn:hover,
+.settings-secondary-btn:focus-visible {
+    transform: translateY(-1px);
+    border-color: color-mix(in srgb, var(--color-accent, #26c6da) 44%, var(--color-border-subtle, #101827));
+    background: color-mix(in srgb, var(--color-bg-elevated, #070f1f) 78%, var(--color-accent-soft, rgba(38, 198, 218, 0.14)) 22%);
+    box-shadow: 0 12px 22px rgba(15, 23, 42, 0.14);
+    outline: none;
 }
 .user-settings-status.success {
     color: #66bb6a;

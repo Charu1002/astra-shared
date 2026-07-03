@@ -7,10 +7,17 @@
 <script>window.CESIUM_BASE_URL="{{ cesium_base_url }}";</script>
 <link rel="stylesheet" href="{{ cesium_base_url }}Widgets/widgets.css">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/footprint.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/attribution-modal.css') }}">
 {% endblock %}
 
 {% block content %}
 <div id="cesiumContainer"></div>
+<button type="button"
+        class="attribution-button footprint-credit-link{% if const_mode != 'live' %} footprint-credit-link-with-timeline{% endif %}"
+        data-attribution-button
+        data-attribution-placement="fixed">
+    Credits
+</button>
 
 <div id="info">
     <div class="metrics">{{ constellation_name }} Footprints{% if multibeam %} - Multibeam{% endif %}</div>
@@ -61,6 +68,7 @@
 </div>
 {% endif %}
 
+{% set attr = attribution_context|default({}) %}
 <div id="footprint-config"
      data-config='{{ config|tojson }}'
      data-const-mode="{{ const_mode }}"
@@ -71,6 +79,9 @@
      data-rx-threshold="{{ rx_power_threshold_dbm }}"
      data-epoch-iso="{{ epoch_iso or '' }}"
      data-multibeam="{{ 'true' if multibeam else 'false' }}"
+     data-clutter-enabled="{{ 'true' if attr.get('clutter_enabled') else 'false' }}"
+     data-live-data-enabled="{{ 'true' if attr.get('live_data_enabled') else 'false' }}"
+     data-orbital-provider="{{ attr.get('orbital_provider') or '' }}"
      style="display:none;"></div>
 {% endblock %}
 
@@ -80,6 +91,7 @@
 {% if multibeam %}
 <script src="{{ url_for('static', filename='js/heatmap-generator.js') }}"></script>
 {% endif %}
+<script src="{{ url_for('static', filename='js/attribution-modal.js') }}"></script>
 <script src="{{ url_for('static', filename='js/footprint-viewer.js') }}"></script>
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 {% endblock %}

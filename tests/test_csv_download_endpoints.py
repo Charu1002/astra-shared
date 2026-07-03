@@ -50,10 +50,13 @@ def production_client(tmp_path):
     original_base = sp.BASE_DIR
     original_repo = sp.REPO_ROOT
     original_manual_dir = sp.USER_MANUAL_DIR
+    original_legal_dir = sp.LEGAL_DOCS_DIR
 
     sp.BASE_DIR = tmp_path
     sp.REPO_ROOT = tmp_path
     sp.USER_MANUAL_DIR = tmp_path
+    sp.LEGAL_DOCS_DIR = tmp_path / "legal"
+    sp.LEGAL_DOCS_DIR.mkdir()
     sp.APP.config["TESTING"] = True
     sp._USER_STATES.pop(USER_ID, None)
 
@@ -65,6 +68,7 @@ def production_client(tmp_path):
     sp.BASE_DIR = original_base
     sp.REPO_ROOT = original_repo
     sp.USER_MANUAL_DIR = original_manual_dir
+    sp.LEGAL_DOCS_DIR = original_legal_dir
 
 
 class TestCSVEndpoints:
@@ -162,3 +166,58 @@ class TestUserManual:
 
         resp = client.get("/docs/user-manual")
         assert "pdf" in resp.content_type.lower()
+
+
+class TestLegalDocs:
+    """Test legal documentation endpoints on satellite_planner.py."""
+
+    def test_license_endpoint_serves_pdf_when_present(self, production_client):
+        client, tmp_path = production_client
+        (tmp_path / "legal" / "netsim-license.pdf").write_bytes(b"%PDF-1.4 fake license")
+
+        resp = client.get("/docs/license")
+
+        assert resp.status_code == 200
+        assert "pdf" in resp.content_type.lower()
+
+    def test_license_endpoint_404_when_missing(self, production_client):
+        client, _tmp_path = production_client
+
+        resp = client.get("/docs/license")
+
+        assert resp.status_code == 404
+
+    def test_third_party_attributions_endpoint_supports_current_filename(self, production_client):
+        client, tmp_path = production_client
+        (tmp_path / "legal" / "Attributions.txt").write_text(
+            "1. Example\n==========\n\nReference: https://example.com/",
+            encoding="utf-8",
+        )
+
+        resp = client.get("/docs/third-party-attributions")
+
+        assert resp.status_code == 200
+        body = resp.get_data(as_text=True)
+        assert "Example" in body
+        assert '<a href="https://example.com/"' in body
+        assert "text/html" in resp.content_type
+
+    def test_third_party_attributions_raw_text_endpoint_supports_current_filename(self, production_client):
+        client, tmp_path = production_client
+        (tmp_path / "legal" / "Attributions.txt").write_text("Third-party notices", encoding="utf-8")
+
+        resp = client.get("/docs/third-party-attributions.txt")
+
+        assert resp.status_code == 200
+        assert resp.get_data(as_text=True) == "Third-party notices"
+        assert "text/plain" in resp.content_type
+
+    def test_credits_endpoint_supports_current_filename(self, production_client):
+        client, tmp_path = production_client
+        (tmp_path / "legal" / "Credits.txt").write_text("Short credits", encoding="utf-8")
+
+        resp = client.get("/docs/credits")
+
+        assert resp.status_code == 200
+        assert resp.get_data(as_text=True) == "Short credits"
+        assert "text/plain" in resp.content_type

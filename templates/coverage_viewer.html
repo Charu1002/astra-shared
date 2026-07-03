@@ -6,10 +6,12 @@
 <script>window.CESIUM_BASE_URL="{{ cesium_base_url }}";</script>
 <link rel="stylesheet" href="{{ cesium_base_url }}Widgets/widgets.css">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/coverage.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/attribution-modal.css') }}">
 {% endblock %}
 
 {% block content %}
 <div id="cesiumContainer"></div>
+<button type="button" class="attribution-button cesium-style-credit-link" data-attribution-button>Credits</button>
 
 <div id="info">
     <div class="metrics">{{ constellation_name }} Coverage{% if multibeam %} - CINR{% endif %}</div>
@@ -97,6 +99,7 @@
 </div>
 {% endif %}
 
+{% set attr = attribution_context|default({}) %}
 <div id="coverage-config"
      data-config='{{ config|tojson }}'
      data-const-mode="{{ const_mode }}"
@@ -104,6 +107,9 @@
      data-refresh-sec="{{ refresh_sec }}"
      data-duration-h="{{ duration_h }}"
      data-multibeam="{{ 'true' if multibeam else 'false' }}"
+     data-clutter-enabled="{{ 'true' if attr.get('clutter_enabled') else 'false' }}"
+     data-live-data-enabled="{{ 'true' if attr.get('live_data_enabled') else 'false' }}"
+     data-orbital-provider="{{ attr.get('orbital_provider') or '' }}"
      style="display:none;"></div>
 {% endblock %}
 
@@ -111,6 +117,7 @@
 <script src="{{ cesium_base_url }}Cesium.js"></script>
 <script src="{{ url_for('static', filename='js/cesium-helpers.js') }}"></script>
 <script src="{{ url_for('static', filename='js/heatmap-generator.js') }}"></script>
+<script src="{{ url_for('static', filename='js/attribution-modal.js') }}"></script>
 <script src="{{ url_for('static', filename='js/coverage-viewer.js') }}"></script>
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 {% endblock %}

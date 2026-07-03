@@ -177,6 +177,13 @@ function collectFormData() {
 }
 
 function populateForm(data) {
+    if (typeof window.clearGeoSatellites === 'function') {
+        window.clearGeoSatellites();
+    }
+    if (typeof window.clearBeams === 'function') {
+        window.clearBeams();
+    }
+
     // Constellation mode
     const constMode = data.constellation?.mode || 'synthetic';
     const constRadio = document.querySelector(`input[name="const_mode"][value="${constMode}"]`);
@@ -971,6 +978,28 @@ function resetFormToDefaults() {
             el.value = el.defaultValue;
         }
     });
+
+    if (typeof window.clearGeoSatellites === 'function') {
+        window.clearGeoSatellites();
+    } else {
+        const geoJson = document.getElementById('geo_satellites_json');
+        if (geoJson) geoJson.value = '[]';
+        const geoList = document.getElementById('geo-satellite-list');
+        if (geoList) geoList.innerHTML = '<div class="geo-sat-empty">No satellites defined. Click "+ Add Satellite" to add one.</div>';
+    }
+
+    if (typeof window.clearBeams === 'function') {
+        window.clearBeams();
+    } else {
+        const beamJson = document.getElementById('multibeam_json');
+        if (beamJson) beamJson.value = '[]';
+        const beamList = document.getElementById('multibeam-list');
+        if (beamList) beamList.innerHTML = '<div class="geo-sat-empty">No beams defined. Click "+ Add Beam" to add one.</div>';
+    }
+
+    if (typeof window.clearCustomAntennaData === 'function') {
+        window.clearCustomAntennaData();
+    }
 
     // Trigger change events for dependent UI updates
     const antennaModel = document.getElementById('antenna_model');

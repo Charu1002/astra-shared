@@ -752,7 +752,7 @@
                     <div class="readonly-value">Nadir</div>
                     <input type="hidden" name="antenna_pointing" value="Nadir">
                 </div>
-                <div class="field">
+                <div class="field" id="beamwidth-field">
                     <label>3 dB Beamwidth (deg)</label>
                     <input type="number" name="beamwidth_deg" value="4.5" min="0.1" max="45" step="0.1">
                 </div>
@@ -1108,13 +1108,9 @@
             <div class="user-settings-panel">
                 <div class="section-header settings-section-header">API Tokens</div>
                 <p class="settings-intro">
-                    NetSim Astra ships with shared default tokens so you can start instantly. For uninterrupted access,
-                    add your own free tokens below.
+                    Default API tokens are shared across all NetSim Astra users and may reach rate limits during busy periods. Add your own free API tokens for guaranteed, uninterrupted access. 
                 </p>
-                <div class="settings-note">
-                    <span class="settings-note-icon" aria-hidden="true">i</span>
-                    <span>The default tokens are shared by all NetSim Astra users and can hit their rate limit during busy periods. Set your own free tokens for guaranteed, uninterrupted access.</span>
-                </div>
+                
 
                 <div class="user-settings-grid">
                     <div class="user-token-card">
@@ -1154,8 +1150,23 @@
                 <div class="user-settings-actions">
                     <button type="button" id="saveUserSettingsBtn" class="settings-primary-btn">Save Settings</button>
                     <button type="button" id="resetUserSettingsBtn" class="settings-secondary-btn">Reset to Default Tokens</button>
-                    <span class="settings-storage-note">Tokens are stored locally in your user workspace.</span>
+                    <span class="settings-storage-note" id="settingsStorageNote">Using default application tokens.</span>
                     <span id="userSettingsStatus" class="user-settings-status" role="status" aria-live="polite"></span>
+                </div>
+            </div>
+
+            <div class="user-settings-panel legal-notices-panel">
+                <div class="section-header settings-section-header">Legal / Third-Party Notices</div>
+                <p class="settings-intro">
+                    View NetSim Astra third-party attribution documents.
+                </p>
+                <div class="legal-notices-actions">
+                    <a class="settings-secondary-btn legal-notice-link"
+                       href="/docs/third-party-attributions"
+                       target="_blank"
+                       rel="noopener">
+                        View Third-Party Attributions
+                    </a>
                 </div>
             </div>
         </div>

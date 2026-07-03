@@ -8,12 +8,24 @@
     const saveBtn = document.getElementById('saveUserSettingsBtn');
     const resetBtn = document.getElementById('resetUserSettingsBtn');
     const statusEl = document.getElementById('userSettingsStatus');
+    const storageNoteEl = document.getElementById('settingsStorageNote');
     const cesiumBadge = document.getElementById('cesiumTokenStatusBadge');
     const n2yoBadge = document.getElementById('n2yoTokenStatusBadge');
     const tabButton = document.querySelector('.nav-item[data-tab="user-settings"]');
     let loaded = false;
 
     if (!cesiumInput || !n2yoInput || !saveBtn || !resetBtn) return;
+
+    function hasUserToken(effective = {}) {
+        return Boolean(effective.using_user_cesium_token || effective.using_user_n2yo_token);
+    }
+
+    function updateStorageNote(effective = {}) {
+        if (!storageNoteEl) return;
+        storageNoteEl.textContent = hasUserToken(effective)
+            ? 'User tokens are stored locally in your workspace.'
+            : 'Using default application tokens.';
+    }
 
     function setStatus(message, kind = '') {
         if (!statusEl) return;
@@ -34,6 +46,12 @@
     function updateBadges(effective = {}) {
         setTokenBadge(cesiumBadge, Boolean(effective.using_user_cesium_token || cesiumInput.value.trim()));
         setTokenBadge(n2yoBadge, Boolean(effective.using_user_n2yo_token || n2yoInput.value.trim()));
+    }
+
+    function formatErrorField(key) {
+        if (key === 'CESIUM_TOKEN') return 'Cesium token';
+        if (key === 'N2YO_TOKEN') return 'N2YO API key';
+        return key;
     }
 
     function applyLoadedSettings(settings) {
@@ -62,8 +80,9 @@
             }
             applyLoadedSettings(data.settings);
             updateBadges(data.effective);
+            updateStorageNote(data.effective);
             loaded = true;
-            setStatus(data.effective?.using_user_cesium_token || data.effective?.using_user_n2yo_token ? 'Saved tokens are active.' : '');
+            setStatus(hasUserToken(data.effective) ? 'Saved tokens are active.' : '');
         } catch (err) {
             setStatus(err.message || 'Failed to load settings', 'error');
         }
@@ -85,7 +104,7 @@
             if (!response.ok || !data.success) {
                 if (data.errors && typeof data.errors === 'object') {
                     const details = Object.entries(data.errors)
-                        .map(([key, message]) => `${key}: ${message}`)
+                        .map(([key, message]) => `${formatErrorField(key)}: ${message}`)
                         .join(' ');
                     throw new Error(details || data.error || 'Failed to save settings');
                 }
@@ -93,6 +112,7 @@
             }
             loaded = true;
             updateBadges(data.effective);
+            updateStorageNote(data.effective);
             setStatus('Settings saved.', 'success');
         } catch (err) {
             setStatus(err.message || 'Failed to save settings', 'error');
@@ -115,6 +135,7 @@
             await loadUserSettings(true);
             loaded = true;
             updateBadges({});
+            updateStorageNote({});
             setStatus('Saved tokens reset.', 'success');
         } catch (err) {
             setStatus(err.message || 'Failed to reset settings', 'error');

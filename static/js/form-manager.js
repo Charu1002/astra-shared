@@ -717,6 +717,8 @@ async function uploadCustomAntennaPattern() {
 }
 
 function updateAntennaModelFields(model) {
+    const beamwidthField = document.getElementById('beamwidth-field');
+    if (beamwidthField) beamwidthField.style.display = model === 'custom' ? 'none' : '';
     // Bessel-specific field
     document.getElementById('aperture-field').style.display =
         model === 'bessel' ? '' : 'none';
