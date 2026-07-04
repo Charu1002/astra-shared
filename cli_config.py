@@ -222,6 +222,57 @@ def validate_config(config: dict) -> list[str]:
             errors.append(f"rf.bandwidth_hz must be a number > 0 Hz (got {type(bandwidth_hz).__name__})")
         elif not math.isfinite(bandwidth_hz) or bandwidth_hz <= 0:
             errors.append(f"rf.bandwidth_hz must be > 0 Hz (got {bandwidth_hz!r})")
+    modulation = rf.get("modulation", "QPSK")
+    valid_modulations = {"BPSK", "QPSK", "OQPSK", "8PSK", "16QAM", "64QAM"}
+    if str(modulation).upper() not in valid_modulations:
+        errors.append(f"rf.modulation must be one of: {', '.join(sorted(valid_modulations))} (got {modulation!r})")
+
+    data_rate_bps = rf.get("data_rate_bps")
+    if data_rate_bps not in (None, "", "null"):
+        if not isinstance(data_rate_bps, (int, float)):
+            errors.append(f"rf.data_rate_bps must be a number > 0 or null (got {type(data_rate_bps).__name__})")
+        elif not math.isfinite(data_rate_bps) or data_rate_bps <= 0:
+            errors.append(f"rf.data_rate_bps must be > 0 bps (got {data_rate_bps!r})")
+
+    code_rate = rf.get("code_rate", 1.0)
+    if code_rate not in (None, "", "null"):
+        if not isinstance(code_rate, (int, float)):
+            errors.append(f"rf.code_rate must be a number between 0.1 and 1.0 (got {type(code_rate).__name__})")
+        elif not math.isfinite(code_rate) or code_rate < 0.1 or code_rate > 1.0:
+            errors.append(f"rf.code_rate must be between 0.1 and 1.0 (got {code_rate!r})")
+
+    compute_pfd = rf.get("compute_pfd", True)
+    if not isinstance(compute_pfd, bool):
+        errors.append(f"rf.compute_pfd must be boolean (got {type(compute_pfd).__name__})")
+
+    pfd_limit_band = rf.get("pfd_limit_band")
+    if pfd_limit_band in ("", "none", "null"):
+        pfd_limit_band = None
+    valid_pfd_bands = {None, "C-4GHz", "K-18GHz", "custom"}
+    if pfd_limit_band not in valid_pfd_bands:
+        errors.append(f"rf.pfd_limit_band must be one of: none, C-4GHz, K-18GHz, custom (got {pfd_limit_band!r})")
+
+    pfd_ref_bw_hz = rf.get("pfd_ref_bw_hz", 1.0e6)
+    if pfd_ref_bw_hz not in (None, "", "null"):
+        if not isinstance(pfd_ref_bw_hz, (int, float)):
+            errors.append(f"rf.pfd_ref_bw_hz must be a number > 0 Hz (got {type(pfd_ref_bw_hz).__name__})")
+        elif not math.isfinite(pfd_ref_bw_hz) or pfd_ref_bw_hz <= 0:
+            errors.append(f"rf.pfd_ref_bw_hz must be > 0 Hz (got {pfd_ref_bw_hz!r})")
+
+    pfd_l0 = rf.get("pfd_l0_dbw_m2")
+    pfd_l25 = rf.get("pfd_l25_dbw_m2")
+    if pfd_limit_band == "custom":
+        if pfd_l0 in (None, "", "null"):
+            errors.append("rf.pfd_l0_dbw_m2 is required when rf.pfd_limit_band is 'custom'")
+        if pfd_l25 in (None, "", "null"):
+            errors.append("rf.pfd_l25_dbw_m2 is required when rf.pfd_limit_band is 'custom'")
+    for key, value in (("pfd_l0_dbw_m2", pfd_l0), ("pfd_l25_dbw_m2", pfd_l25)):
+        if value in (None, "", "null"):
+            continue
+        if not isinstance(value, (int, float)):
+            errors.append(f"rf.{key} must be a number (got {type(value).__name__})")
+        elif not math.isfinite(value):
+            errors.append(f"rf.{key} must be finite (got {value})")
 
     clutter_vals = rf.get("clutter_values")
     if clutter_vals is not None:

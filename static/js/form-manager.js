@@ -199,6 +199,17 @@ document.addEventListener('click', (event) => {
     }
 });
 
+document.addEventListener('DOMContentLoaded', () => {
+    const dataRateInput = document.querySelector('[name="data_rate_bps"]');
+    if (dataRateInput) {
+        dataRateInput.addEventListener('input', updateDigitalLinkVisibility);
+        updateDigitalLinkVisibility();
+    }
+    document.getElementById('compute_pfd')?.addEventListener('change', updatePfdVisibility);
+    document.getElementById('pfd_limit_band')?.addEventListener('change', updatePfdVisibility);
+    updatePfdVisibility();
+});
+
 // Tab switching (sidebar navigation)
 document.querySelectorAll('.nav-item[data-tab]').forEach(nav => {
     nav.addEventListener('click', () => {
@@ -375,6 +386,179 @@ function validateCnReceiverInputs() {
     }
 
     return true;
+}
+
+function parseDigitalLinkParams() {
+    const dataRateInput = document.querySelector('[name="data_rate_bps"]');
+    const modulationInput = document.querySelector('[name="modulation"]');
+    const codeRateInput = document.querySelector('[name="code_rate"]');
+
+    const dataRateRaw = dataRateInput?.value?.trim() || '';
+    const dataRateBps = dataRateRaw === '' ? null : Number(dataRateRaw);
+
+    if (dataRateBps !== null && (!Number.isFinite(dataRateBps) || dataRateBps <= 0)) {
+        if (dataRateInput) {
+            dataRateInput.setCustomValidity('Data bit rate must be greater than 0 bps.');
+            dataRateInput.reportValidity();
+            dataRateInput.focus();
+        }
+        return null;
+    }
+    if (dataRateInput) dataRateInput.setCustomValidity('');
+
+    const codeRateRaw = codeRateInput?.value?.trim() || '';
+    const codeRate = codeRateRaw === '' ? 1.0 : Number(codeRateRaw);
+
+    if (!Number.isFinite(codeRate) || codeRate < 0.1 || codeRate > 1.0) {
+        if (codeRateInput) {
+            codeRateInput.setCustomValidity('FEC code rate must be between 0.1 and 1.0.');
+            codeRateInput.reportValidity();
+            codeRateInput.focus();
+        }
+        return null;
+    }
+    if (codeRateInput) codeRateInput.setCustomValidity('');
+
+    return {
+        modulation: modulationInput?.value || 'QPSK',
+        data_rate_bps: dataRateBps,
+        code_rate: codeRate,
+    };
+}
+
+function updateDigitalLinkVisibility() {
+    const dataRateRaw = document.querySelector('[name="data_rate_bps"]')?.value?.trim() || '';
+    const show = dataRateRaw !== '';
+
+    document.querySelectorAll('.digital-link-dependent').forEach(field => {
+        field.style.display = show ? '' : 'none';
+        field.querySelectorAll('input, select').forEach(input => {
+            input.disabled = !show;
+        });
+    });
+}
+
+const PFD_LIMIT_PRESETS = {
+    'C-4GHz': { refBwHz: 4000, l0: -152, l25: -142 },
+    'K-18GHz': { refBwHz: 1000000, l0: -115, l25: -105 },
+};
+
+function updatePfdVisibility() {
+    const computeSelect = document.getElementById('compute_pfd');
+    const bandSelect = document.getElementById('pfd_limit_band');
+    const refInput = document.getElementById('pfd_ref_bw_hz');
+    const l0Input = document.getElementById('pfd_l0_dbw_m2');
+    const l25Input = document.getElementById('pfd_l25_dbw_m2');
+    const computeEnabled = (computeSelect?.value || 'true') !== 'false';
+    const band = bandSelect?.value || 'none';
+    const isCustom = computeEnabled && band === 'custom';
+    const showLimits = computeEnabled && band !== 'none';
+    const preset = PFD_LIMIT_PRESETS[band];
+
+    document.querySelectorAll('#pfd_limit_band, #pfd_ref_bw_hz, #pfd_l0_dbw_m2, #pfd_l25_dbw_m2').forEach(input => {
+        input.disabled = !computeEnabled;
+    });
+
+    if (refInput) {
+        if (preset) {
+            refInput.value = String(preset.refBwHz);
+            refInput.readOnly = true;
+            refInput.classList.add('readonly-input');
+        } else {
+            refInput.readOnly = false;
+            refInput.classList.remove('readonly-input');
+            if (!refInput.value) refInput.value = '1000000';
+        }
+    }
+
+    document.querySelectorAll('.pfd-limit-value').forEach(field => {
+        field.style.display = showLimits ? '' : 'none';
+    });
+
+    if (l0Input && l25Input) {
+        if (preset) {
+            l0Input.value = String(preset.l0);
+            l25Input.value = String(preset.l25);
+            l0Input.readOnly = true;
+            l25Input.readOnly = true;
+            l0Input.classList.add('readonly-input');
+            l25Input.classList.add('readonly-input');
+        } else {
+            l0Input.readOnly = false;
+            l25Input.readOnly = false;
+            l0Input.classList.remove('readonly-input');
+            l25Input.classList.remove('readonly-input');
+            if (!isCustom) {
+                l0Input.value = '';
+                l25Input.value = '';
+            }
+        }
+    }
+}
+
+function parsePfdParams() {
+    updatePfdVisibility();
+
+    const computeSelect = document.getElementById('compute_pfd');
+    const bandSelect = document.getElementById('pfd_limit_band');
+    const refInput = document.getElementById('pfd_ref_bw_hz');
+    const l0Input = document.getElementById('pfd_l0_dbw_m2');
+    const l25Input = document.getElementById('pfd_l25_dbw_m2');
+
+    const computePfd = (computeSelect?.value || 'true') !== 'false';
+    const rawBand = bandSelect?.value || 'none';
+    const pfdLimitBand = rawBand === 'none' ? null : rawBand;
+    const refRaw = refInput?.value?.trim() || '';
+    const refBwHz = refRaw === '' ? 1000000 : Number(refRaw);
+
+    [refInput, l0Input, l25Input].forEach(input => input?.setCustomValidity(''));
+
+    if (computePfd && (!Number.isFinite(refBwHz) || refBwHz <= 0)) {
+        if (refInput) {
+            refInput.setCustomValidity('Reference bandwidth must be greater than 0 Hz.');
+            refInput.reportValidity();
+            refInput.focus();
+        }
+        return null;
+    }
+
+    let pfdL0 = null;
+    let pfdL25 = null;
+    const preset = PFD_LIMIT_PRESETS[rawBand];
+    if (computePfd && preset) {
+        pfdL0 = preset.l0;
+        pfdL25 = preset.l25;
+    } else if (computePfd && pfdLimitBand === 'custom') {
+        const l0Raw = l0Input?.value?.trim() || '';
+        const l25Raw = l25Input?.value?.trim() || '';
+        pfdL0 = l0Raw === '' ? NaN : Number(l0Raw);
+        pfdL25 = l25Raw === '' ? NaN : Number(l25Raw);
+
+        if (!Number.isFinite(pfdL0)) {
+            if (l0Input) {
+                l0Input.setCustomValidity('Custom L0 limit is required.');
+                l0Input.reportValidity();
+                l0Input.focus();
+            }
+            return null;
+        }
+        if (!Number.isFinite(pfdL25)) {
+            if (l25Input) {
+                l25Input.setCustomValidity('Custom L25 limit is required.');
+                l25Input.reportValidity();
+                l25Input.focus();
+            }
+            return null;
+        }
+    }
+
+    return {
+        compute_pfd: computePfd,
+        pfd_limit_band: pfdLimitBand,
+        pfd_ref_bw_hz: refBwHz,
+        pfd_l0_dbw_m2: pfdL0,
+        pfd_l25_dbw_m2: pfdL25,
+    };
 }
 
 function updateCnReceiverVisibility() {
@@ -1141,6 +1325,26 @@ if (runBtn) {
             const bandwidthMhz = parseFloat(document.querySelector('[name="bandwidth_mhz"]')?.value || '10');
             if (Number.isFinite(bandwidthMhz) && bandwidthMhz > 0) {
                 params.set('bandwidth_hz', String(bandwidthMhz * 1e6));
+            }
+            const digitalLink = parseDigitalLinkParams();
+            if (!digitalLink) return;
+
+            params.set('modulation', digitalLink.modulation);
+            if (digitalLink.data_rate_bps !== null) {
+                params.set('data_rate_bps', String(digitalLink.data_rate_bps));
+            }
+            params.set('code_rate', String(digitalLink.code_rate));
+
+            const pfdParams = parsePfdParams();
+            if (!pfdParams) return;
+            params.set('compute_pfd', String(pfdParams.compute_pfd));
+            params.set('pfd_limit_band', pfdParams.pfd_limit_band || 'none');
+            params.set('pfd_ref_bw_hz', String(pfdParams.pfd_ref_bw_hz));
+            if (pfdParams.pfd_l0_dbw_m2 !== null) {
+                params.set('pfd_l0_dbw_m2', String(pfdParams.pfd_l0_dbw_m2));
+            }
+            if (pfdParams.pfd_l25_dbw_m2 !== null) {
+                params.set('pfd_l25_dbw_m2', String(pfdParams.pfd_l25_dbw_m2));
             }
         }
         params.set('frequency_ghz', document.querySelector('[name="frequency_ghz"]').value);

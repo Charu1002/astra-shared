@@ -2,6 +2,7 @@
 
 import sys
 from pathlib import Path
+import csv
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -81,7 +82,13 @@ class TestMultibeamCinrOutputDir:
         lines = out_path.read_text(encoding="utf-8").strip().split("\n")
         assert len(lines) == 2  # header + 1 data row
         assert "cn0_db_hz,cn_db,g_over_t_db_per_k" in lines[0]
-        assert lines[1].strip().endswith("-85.00,92.500,17.100,-24.600")
+        with out_path.open(newline="", encoding="utf-8") as f:
+            row = next(csv.DictReader(f))
+
+        assert row["received_power_dbm"] == "-85.00"
+        assert row["cn0_db_hz"] == "92.500"
+        assert row["cn_db"] == "17.100"
+        assert row["g_over_t_db_per_k"] == "-24.600"
 
     def test_output_dir_redirects_write(self, tmp_path):
         default_dir = tmp_path / "default"
@@ -192,7 +199,13 @@ class TestCoverageGridCsv:
         )
         lines = out_path.read_text(encoding="utf-8").strip().split("\n")
         assert "received_power_dbm,cn0_db_hz,cn_db,g_over_t_db_per_k" in lines[0]
-        assert lines[1].strip().endswith("-88.25,91.200,,-24.600")
+        with out_path.open(newline="", encoding="utf-8") as f:
+            row = next(csv.DictReader(f))
+
+        assert row["received_power_dbm"] == "-88.25"
+        assert row["cn0_db_hz"] == "91.200"
+        assert row["cn_db"] == ""
+        assert row["g_over_t_db_per_k"] == "-24.600"
 
 
 class TestMultibeamCinrCnBlankSentinel:

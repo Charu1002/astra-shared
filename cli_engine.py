@@ -584,7 +584,19 @@ def compute_footprint_timestep(
 
     # Footprint computation excludes clutter/atmospheric
     fp_rf = {
-        k: v for k, v in rf_params.items() if k not in ("clutter_enable", "atmospheric_mode", "availability_percent")
+        k: v
+        for k, v in rf_params.items()
+        if k
+        not in (
+            "clutter_enable",
+            "atmospheric_mode",
+            "availability_percent",
+            "compute_pfd",
+            "pfd_limit_band",
+            "pfd_ref_bw_hz",
+            "pfd_l0_dbw_m2",
+            "pfd_l25_dbw_m2",
+        )
     }
 
     _fp_result = _radio_footprint_http(positions, fp_rf, threshold_dbm, sim_time.isoformat())

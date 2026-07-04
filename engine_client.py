@@ -461,6 +461,14 @@ def _rf_to_payload(rf_params: dict) -> dict:
         "clutter_enable": rf_params.get("clutter_enable", False),
         "clutter_values": rf_params.get("clutter_values"),
         "clutter_fallback": rf_params.get("clutter_fallback"),
+        "modulation": rf_params.get("modulation", "QPSK"),
+        "data_rate_bps": rf_params.get("data_rate_bps"),
+        "code_rate": rf_params.get("code_rate", 1.0),
+        "compute_pfd": rf_params.get("compute_pfd", True),
+        "pfd_limit_band": rf_params.get("pfd_limit_band"),
+        "pfd_ref_bw_hz": rf_params.get("pfd_ref_bw_hz", 1.0e6),
+        "pfd_l0_dbw_m2": rf_params.get("pfd_l0_dbw_m2"),
+        "pfd_l25_dbw_m2": rf_params.get("pfd_l25_dbw_m2"),
     }
     if antenna_model == "custom":
         payload["custom_antenna"] = custom_antenna

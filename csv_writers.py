@@ -11,10 +11,11 @@ Extracted from satellite_planner.py.
 from __future__ import annotations
 
 import csv
+import math
 import os
 from pathlib import Path
 
-# Single source of truth for footprint CSV column headers. 
+# Single source of truth for footprint CSV column headers.
 FOOTPRINT_CSV_COLUMNS = [
     "timestamp",
     "sat_id",
@@ -34,6 +35,87 @@ FOOTPRINT_CN_COLUMNS = [
     "cn_db",
     "g_over_t_db_per_k",
 ]
+
+DIGITAL_LINK_COLUMNS = [
+    "modulation",
+    "eb_n0_db",
+    "ber",
+    "ber_coded_approx",
+    "symbol_rate_baud",
+]
+
+PFD_COLUMNS = [
+    "pfd_limit_band",
+    "pfd_ref_bw_hz",
+    "pfd_dbw_m2",
+    "pfd_atm_dbw_m2",
+    "pfd_ref_dbw_m2",
+    "pfd_limit_dbw_m2",
+    "pfd_margin_db",
+]
+
+MULTIBEAM_PFD_COLUMNS = [
+    "serving_beam_pfd_dbw_m2",
+    "per_beam_pfd_dbw_m2",
+]
+
+
+def _format_optional_number(value, fmt: str) -> str:
+    if value is None or value == "":
+        return ""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if not math.isfinite(number):
+        return ""
+    return format(number, fmt)
+
+
+def _append_digital_link_cells(row: list, data: dict) -> None:
+    ber_coded = data.get("ber_coded")
+    if ber_coded is None:
+        ber_coded = data.get("ber_coded_approx")
+    modulation = data.get("modulation")
+    row.extend(
+        [
+            "" if modulation is None else str(modulation),
+            _format_optional_number(data.get("eb_n0_db"), ".3f"),
+            _format_optional_number(data.get("ber"), ".6e"),
+            _format_optional_number(ber_coded, ".6e"),
+            _format_optional_number(data.get("symbol_rate_baud"), ".3f"),
+        ]
+    )
+
+
+def _format_optional_number_list(values, fmt: str) -> str:
+    if values is None or values == "":
+        return ""
+    if not isinstance(values, (list, tuple)):
+        return _format_optional_number(values, fmt)
+    return ";".join(_format_optional_number(value, fmt) for value in values)
+
+
+def _append_pfd_cells(row: list, data: dict, include_multibeam: bool = False) -> None:
+    band = data.get("pfd_limit_band")
+    row.extend(
+        [
+            "" if band is None else str(band),
+            _format_optional_number(data.get("pfd_ref_bw_hz"), ".3f"),
+            _format_optional_number(data.get("pfd_dbw_m2"), ".3f"),
+            _format_optional_number(data.get("pfd_atm_dbw_m2"), ".3f"),
+            _format_optional_number(data.get("pfd_ref_dbw_m2"), ".3f"),
+            _format_optional_number(data.get("pfd_limit_dbw_m2"), ".3f"),
+            _format_optional_number(data.get("pfd_margin_db"), ".3f"),
+        ]
+    )
+    if include_multibeam:
+        row.extend(
+            [
+                _format_optional_number(data.get("serving_beam_pfd_dbw_m2"), ".3f"),
+                _format_optional_number_list(data.get("per_beam_pfd_dbw_m2"), ".3f"),
+            ]
+        )
 
 
 def _footprint_headers(include_cn_columns: bool = False) -> list[str]:
@@ -111,6 +193,8 @@ def write_coverage_grid_csv(
     ]
     if include_doppler:
         headers.append("doppler_hz")
+    headers.extend(DIGITAL_LINK_COLUMNS)
+    headers.extend(PFD_COLUMNS)
 
     final_path = Path(out_path)
     if output_dir is not None:
@@ -162,6 +246,8 @@ def write_coverage_grid_csv(
                 ]
                 if include_doppler:
                     row.append(f"{pt.get('doppler_hz', 0):.2f}")
+                _append_digital_link_cells(row, pt)
+                _append_pfd_cells(row, pt)
                 writer.writerow(row)
 
     if append:
@@ -289,6 +375,9 @@ def write_multibeam_cinr_csv(
         "cn_db",
         "g_over_t_db_per_k",
     ]
+    headers.extend(DIGITAL_LINK_COLUMNS)
+    headers.extend(PFD_COLUMNS)
+    headers.extend(MULTIBEAM_PFD_COLUMNS)
 
     final_path = Path(out_path)
     if output_dir is not None:
@@ -308,33 +397,34 @@ def write_multibeam_cinr_csv(
             cn0_db_hz = pt.get("cn0_db_hz")
             cn_db = pt.get("cn_db")
             g_over_t = pt.get("g_over_t_db_per_k")
-            writer.writerow(
-                [
-                    timestamp_iso,
-                    f"{pt.get('lat', 0):.6f}",
-                    f"{pt.get('lon', 0):.6f}",
-                    f"{sat_lat:.6f}",
-                    f"{sat_lon:.6f}",
-                    f"{sat_alt:.2f}",
-                    pt.get("serving_beam", ""),
-                    pt.get("serving_freq_group", 0),
-                    f"{pt.get('distance_km', 0):.2f}",
-                    f"{pt.get('elevation_deg', 0):.2f}",
-                    f"{pt.get('azimuth_deg', 0):.2f}",
-                    f"{pt.get('off_axis_deg', 0):.2f}",
-                    f"{pt.get('fspl', 0):.2f}",
-                    f"{pt.get('pattern_db', 0):.2f}",
-                    f"{pt.get('clutter', 0):.2f}",
-                    f"{pt.get('c_dbm', 0):.2f}",
-                    f"{pt.get('i_dbm', 0):.2f}",
-                    f"{pt.get('n_dbm', 0):.2f}",
-                    f"{pt.get('cinr_db', 0):.2f}",
-                    f"{rx_dbm:.2f}",
-                    f"{cn0_db_hz:.3f}" if cn0_db_hz is not None else "",
-                    f"{cn_db:.3f}" if cn_db is not None else "",
-                    f"{g_over_t:.3f}" if g_over_t is not None else "",
-                ]
-            )
+            row = [
+                timestamp_iso,
+                f"{pt.get('lat', 0):.6f}",
+                f"{pt.get('lon', 0):.6f}",
+                f"{sat_lat:.6f}",
+                f"{sat_lon:.6f}",
+                f"{sat_alt:.2f}",
+                pt.get("serving_beam", ""),
+                pt.get("serving_freq_group", 0),
+                f"{pt.get('distance_km', 0):.2f}",
+                f"{pt.get('elevation_deg', 0):.2f}",
+                f"{pt.get('azimuth_deg', 0):.2f}",
+                f"{pt.get('off_axis_deg', 0):.2f}",
+                f"{pt.get('fspl', 0):.2f}",
+                f"{pt.get('pattern_db', 0):.2f}",
+                f"{pt.get('clutter', 0):.2f}",
+                f"{pt.get('c_dbm', 0):.2f}",
+                f"{pt.get('i_dbm', 0):.2f}",
+                f"{pt.get('n_dbm', 0):.2f}",
+                f"{pt.get('cinr_db', 0):.2f}",
+                f"{rx_dbm:.2f}",
+                f"{cn0_db_hz:.3f}" if cn0_db_hz is not None else "",
+                f"{cn_db:.3f}" if cn_db is not None else "",
+                f"{g_over_t:.3f}" if g_over_t is not None else "",
+            ]
+            _append_digital_link_cells(row, pt)
+            _append_pfd_cells(row, pt, include_multibeam=True)
+            writer.writerow(row)
 
 
 def write_multibeam_footprint_csv(

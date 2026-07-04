@@ -729,6 +729,70 @@
                 </div>
             </div>
 
+            <div class="section-header">Digital Link</div>
+            <div class="form-grid form-grid-3">
+                <div class="field">
+                    <label>Data Bit Rate (bps)</label>
+                    <input type="number" name="data_rate_bps" value="" min="0.000001" step="any"
+                        placeholder="Optional">
+                </div>
+
+                <div class="field digital-link-dependent" style="display: none;">
+                    <label>Modulation</label>
+                    <select name="modulation">
+                        <option value="QPSK" selected>QPSK</option>
+                        <option value="BPSK">BPSK</option>
+                        <option value="OQPSK">OQPSK</option>
+                        <option value="8PSK">8PSK</option>
+                        <option value="16QAM">16QAM</option>
+                        <option value="64QAM">64QAM</option>
+                    </select>
+                </div>
+
+                <div class="field digital-link-dependent" style="display: none;">
+                    <label>FEC Code Rate</label>
+                    <input type="number" name="code_rate" value="1.0" min="0.1" max="1.0" step="any">
+                </div>
+            </div>
+
+            <div class="section-header">Flux Density</div>
+            <div class="form-grid form-grid-3">
+                <div class="field">
+                    <label>Compute PFD</label>
+                    <select name="compute_pfd" id="compute_pfd">
+                        <option value="true" selected>Enable</option>
+                        <option value="false">Disable</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label>PFD Limit Band</label>
+                    <select name="pfd_limit_band" id="pfd_limit_band">
+                        <option value="none" selected>None</option>
+                        <option value="C-4GHz">C-band 3.7-4.2 GHz</option>
+                        <option value="K-18GHz">K-band 17.7-19.7 GHz</option>
+                        <option value="custom">Custom</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label>Reference Bandwidth (Hz)</label>
+                    <input type="number" name="pfd_ref_bw_hz" id="pfd_ref_bw_hz" value="1000000"
+                        min="0.000001" step="any">
+                    <div class="field-hint">Presets lock this value to their Bref.</div>
+                </div>
+                <div class="field pfd-limit-value" style="display: none;">
+                    <label>L0 Limit (dBW/m²)</label>
+                    <input type="number" name="pfd_l0_dbw_m2" id="pfd_l0_dbw_m2" value="" step="any">
+                </div>
+                <div class="field pfd-limit-value" style="display: none;">
+                    <label>L25 Limit (dBW/m²)</label>
+                    <input type="number" name="pfd_l25_dbw_m2" id="pfd_l25_dbw_m2" value="" step="any">
+                </div>
+                <div class="field">
+                    <label>&nbsp;</label>
+                    <div class="field-hint">Spectral PFD assumes flat PSD across Bem. If bandwidth is blank, Bem = Bref.</div>
+                </div>
+            </div>
+
             <!-- Section 4: Antenna Pattern -->
             <div class="section-header">Antenna Pattern</div>
             <div class="form-grid form-grid-3">
