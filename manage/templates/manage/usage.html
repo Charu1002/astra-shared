@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <title>NetSim Astra — Usage Logs</title>
+  <link rel="stylesheet" href="/static/manage/manage.css">
+</head>
+<body>
+
+<!-- ── Header ──────────────────────────────────────────────────────────────── -->
+<header class="header">
+  <div class="header-title">
+    <span class="logo-dot"></span>
+    NetSim Astra &mdash; Usage Logs
+  </div>
+  <div class="user-strip">
+    <a href="/manage" class="btn-logout">&larr; Dashboard</a>
+    <span>Logged in as <span class="username">{{ session.user.username }}</span> (deploy-admin)</span>
+    <a href="/manage/logout" class="btn-logout">Logout</a>
+  </div>
+</header>
+
+<!-- ── Main content ────────────────────────────────────────────────────────── -->
+<main class="page page-wide">
+
+  <div class="logs-controls">
+    <label class="logs-option">
+      Range:
+      <select id="range-select">
+        <option value="today" selected>Today</option>
+        <option value="7d">Last 7 days</option>
+        <option value="30d">Last 30 days</option>
+        <option value="3m">Last 3 months</option>
+      </select>
+    </label>
+    <button id="btn-refresh" class="btn btn-secondary btn-sm">
+      <span class="btn-label">Refresh</span>
+    </button>
+    <a id="btn-download" class="btn btn-secondary btn-sm" href="#" download>Download CSV</a>
+    <span id="usage-updated" class="logs-updated">&mdash;</span>
+  </div>
+
+  <div id="usage-error" class="banner critical"></div>
+
+  <!-- Summary strip -->
+  <div id="usage-summary" class="usage-summary"></div>
+
+  <!-- Runs table -->
+  <div class="card card-table">
+    <table class="log-table" id="usage-table">
+      <thead>
+        <tr>
+          <th class="col-date">Time</th>
+          <th class="col-hash">Run ID</th>
+          <th class="col-author">User</th>
+          <th>Constellation</th>
+          <th>Analysis</th>
+          <th title="Configured satellite count / cap (not resolved runtime count)">#Sats (cfg)</th>
+          <th>#Planes</th>
+          <th>Freq (GHz)</th>
+          <th>EIRP (dBW)</th>
+          <th>BW (MHz)</th>
+          <th>Rx Gain (dBi)</th>
+          <th>Details</th>
+        </tr>
+      </thead>
+      <tbody id="usage-tbody">
+        <tr><td colspan="12"><span class="log-loading-inline">Loading usage log&hellip;</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p id="usage-note" class="usage-note"></p>
+
+</main>
+
+<script src="/static/manage/usage.js"></script>
+</body>
+</html>
