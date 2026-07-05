@@ -17,6 +17,8 @@ Secrets: MANAGE_SECRET, MANAGE_KC_CLIENT_ID, MANAGE_KC_CLIENT_SECRET env vars
 from __future__ import annotations
 
 import base64
+import csv
+import io
 import json
 import logging
 import os
@@ -24,11 +26,12 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from urllib.parse import urlencode
@@ -36,11 +39,13 @@ from urllib.parse import urlencode
 from authlib.integrations.flask_client import OAuth
 from flask import (
     Flask,
+    Response,
     jsonify,
     redirect,
     render_template,
     request,
     session,
+    stream_with_context,
     url_for,
 )
 from flask_compress import Compress
@@ -150,6 +155,23 @@ _ALL_REPO_PATHS: list[Path] = [r["path"] for r in EXTRA_REPOS] + [REPO_PATH]
 LOCK_FILE = BASE_DIR / "deploy.lock"
 LAST_GOOD_FILE = BASE_DIR / "last_good.json"
 AUDIT_LOG_FILE = BASE_DIR / "manage_audit.log"
+
+# ── Usage log (written by the UI app; read-only here) ──────────────────────────
+# Single source of truth shared with the writer (astra-ui-app/usage_log.py):
+# <repo_path>/logs/usage, overridable only by the shared USAGE_LOG_DIR env var.
+USAGE_LOG_DIR = Path(os.environ.get("USAGE_LOG_DIR", "").strip() or (REPO_PATH / "logs" / "usage"))
+USAGE_ACTIVE = USAGE_LOG_DIR / "usage_log.csv"
+USAGE_PREV = USAGE_LOG_DIR / "usage_log.1.csv"
+USAGE_HEADER_V1 = [
+    "time", "run_id", "user_name", "constellation_type", "analysis_mode",
+    "num_satellites_configured", "num_planes", "freq_ghz", "eirp_dbw",
+    "bandwidth_mhz", "rx_gain_dbi", "details",
+]
+# Reader registry: on-disk header -> version tag. Newest version = last entry.
+USAGE_KNOWN_HEADERS = {tuple(USAGE_HEADER_V1): ("v1", USAGE_HEADER_V1)}
+USAGE_NEWEST_HEADER = USAGE_HEADER_V1  # header used to normalize mixed-version exports
+USAGE_ROW_CAP = 5000                   # max rows returned for on-screen display
+USAGE_RANGES = ("today", "7d", "30d", "3m")
 
 GIT_EXE = os.environ.get("GIT_EXE", "git")
 
@@ -1132,6 +1154,180 @@ def api_service_logs():
             }
         )
     return jsonify({"lines": n, "services": results})
+
+
+# ── Usage log viewer ───────────────────────────────────────────────────────────
+
+def _usage_cutoff(range_key: str) -> datetime:
+    """Range cutoff in Manage Server LOCAL time (users are IST); rows stored UTC."""
+    now = datetime.now().astimezone()
+    if range_key == "7d":
+        return now - timedelta(days=7)
+    if range_key == "30d":
+        return now - timedelta(days=30)
+    if range_key == "3m":
+        return now - timedelta(days=90)
+    # "today" (and default): local midnight -> now
+    return now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _usage_parse_time(s):
+    """Parse a stored ISO-UTC timestamp to an aware datetime, or None."""
+    if not s:
+        return None
+    t = s.strip()
+    try:
+        if t.endswith("Z"):
+            return datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        dt = datetime.fromisoformat(t)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def _usage_snapshot():
+    """Copy live log files to a temp dir so we never hold them open while the UI
+    app rotates (Windows lock safety). Returns (tempdir, [(path, is_active), ...])
+    ordered OLDEST-first (prev, then active)."""
+    tmp = tempfile.mkdtemp(prefix="usage_snap_")
+    files = []
+    for src, name, is_active in ((USAGE_PREV, "prev.csv", False),
+                                 (USAGE_ACTIVE, "active.csv", True)):
+        if src.exists():
+            dst = Path(tmp) / name
+            try:
+                shutil.copy2(src, dst)
+                files.append((dst, is_active))
+            except OSError as exc:
+                log.warning("usage snapshot copy failed for %s: %s", src, exc)
+    return tmp, files
+
+
+def _usage_resolve_header(header_row):
+    """Return (version, header_list, index_map) or (None, None, None) if unknown."""
+    entry = USAGE_KNOWN_HEADERS.get(tuple(header_row) if header_row else ())
+    if not entry:
+        return None, None, None
+    version, header = entry
+    return version, header, {name: i for i, name in enumerate(header)}
+
+
+def _usage_iter_inrange(files, cutoff):
+    """Yield in-range rows (normalized to USAGE_NEWEST_HEADER dicts), oldest-first.
+    Header-versioned per file; malformed rows dropped (the active file's torn final
+    row silently, others logged as corruption)."""
+    for path, is_active in files:
+        try:
+            with open(path, "r", encoding="utf-8", newline="") as f:
+                reader = csv.reader(f)
+                version, hdr, idx = _usage_resolve_header(next(reader, None))
+                if version is None:
+                    log.warning("unsupported usage-log schema in %s; skipping file", path.name)
+                    continue
+                ncols, ti = len(hdr), idx["time"]
+                pending, have = None, False
+                for cur in reader:
+                    if have:
+                        yield from _usage_row_if_inrange(pending, ncols, ti, idx, cutoff, False, path.name)
+                    pending, have = cur, True
+                if have:  # last physical row of the ACTIVE file may be a mid-write torn row
+                    yield from _usage_row_if_inrange(pending, ncols, ti, idx, cutoff, is_active, path.name)
+        except OSError as exc:
+            log.warning("usage scan failed for %s: %s", path, exc)
+
+
+def _usage_row_if_inrange(row, ncols, ti, idx, cutoff, is_last, fname):
+    t = _usage_parse_time(row[ti]) if len(row) > ti else None
+    if len(row) != ncols or t is None:
+        if not is_last:
+            log.warning("dropping malformed usage row in %s", fname)
+        return
+    if t < cutoff:
+        return
+    yield {col: (row[idx[col]] if col in idx and idx[col] < len(row) else "")
+           for col in USAGE_NEWEST_HEADER}
+
+
+def _usage_collect(files, cutoff, cap):
+    """Consume in-range rows: full-range total + summary, newest-`cap` for display."""
+    from collections import Counter, deque
+    display = deque(maxlen=cap)
+    total = 0
+    by_analysis, by_constellation, users = Counter(), Counter(), set()
+    for d in _usage_iter_inrange(files, cutoff):
+        total += 1
+        display.append(d)
+        users.add(d.get("user_name", ""))
+        if d.get("analysis_mode"):
+            by_analysis[d["analysis_mode"]] += 1
+        if d.get("constellation_type"):
+            by_constellation[d["constellation_type"]] += 1
+    rows = list(display)
+    rows.reverse()  # newest-first for the table
+    summary = {
+        "total_runs": total,
+        "unique_users": len(users),
+        "by_analysis_mode": dict(by_analysis),
+        "by_constellation_type": dict(by_constellation),
+    }
+    return rows, total, summary
+
+
+def _usage_stream_csv(tmp, files, cutoff):
+    """Stream the full filtered range as CSV, normalized to one header. Cleans up
+    the snapshot when exhausted."""
+    try:
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(USAGE_NEWEST_HEADER)
+        yield buf.getvalue()
+        buf.seek(0); buf.truncate(0)
+        for d in _usage_iter_inrange(files, cutoff):
+            w.writerow([d.get(c, "") for c in USAGE_NEWEST_HEADER])
+            yield buf.getvalue()
+            buf.seek(0); buf.truncate(0)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@APP.route("/manage/usage")
+@admin_required
+def manage_usage():
+    return render_template("manage/usage.html", csrf_token=_csrf_token())
+
+
+@APP.route("/manage/api/usage")
+@admin_required
+def api_usage():
+    range_key = request.args.get("range", "today")
+    if range_key not in USAGE_RANGES:
+        range_key = "today"
+    cutoff = _usage_cutoff(range_key)
+    tmp, files = _usage_snapshot()
+
+    if request.args.get("download") == "csv":
+        gen = _usage_stream_csv(tmp, files, cutoff)  # generator cleans up tmp
+        return Response(
+            stream_with_context(gen),
+            mimetype="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="usage_{range_key}.csv"'},
+        )
+
+    try:
+        rows, total, summary = _usage_collect(files, cutoff, USAGE_ROW_CAP)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    return jsonify({
+        "range": range_key,
+        "tz": datetime.now().astimezone().tzname() or "local",
+        "columns": USAGE_NEWEST_HEADER,
+        "rows": rows,
+        "total": total,
+        "truncated": total > len(rows),
+        "cap": USAGE_ROW_CAP,
+        "summary": summary,
+    })
 
 
 @APP.route("/manage/api/pull", methods=["POST"])

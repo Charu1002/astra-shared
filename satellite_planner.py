@@ -166,6 +166,7 @@ from config_ui import (
     WORLDCOVER_DIR,
 )
 from csv_writers import write_coverage_grid_csv
+import usage_log
 from engine_client import bind_engine_cancel_event, get_retry_status
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
@@ -5571,6 +5572,16 @@ def save_run_config():
     data = request.get_json()
     if not data:
         return jsonify({"error": "No data provided"}), 400
+
+    # Usage logging (best-effort, gated on explicit marker so autosave/manual-save/
+    # replay reuse of this endpoint cannot overcount as runs). pop() keeps the
+    # marker out of the saved config.json.
+    if data.pop("usage_event", None) == "run_simulation":
+        try:
+            uname = (session.get("user") or {}).get("preferred_username") or "unknown"
+            usage_log.log_run(uname, data)
+        except Exception:
+            pass
 
     data["auto_saved"] = True
     data["saved_at"] = _dt.datetime.now(_dt.timezone.utc).isoformat()

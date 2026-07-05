@@ -1312,7 +1312,8 @@ function openViewerWithConfig(route, params) {
             fetch('/save_run_config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(configData)
+                // usage_event marks this as a real Run Simulation for usage logging (run path only)
+                body: JSON.stringify({ ...configData, usage_event: 'run_simulation' })
             })
                 .then(r => r.json())
                 .then(data => {
