@@ -217,6 +217,18 @@ COVERAGE_COLUMNS = [
     "cn_db",
     "g_over_t_db_per_k",
     "doppler_hz",
+    "modulation",
+    "eb_n0_db",
+    "ber",
+    "ber_coded_approx",
+    "symbol_rate_baud",
+    "pfd_limit_band",
+    "pfd_ref_bw_hz",
+    "pfd_dbw_m2",
+    "pfd_atm_dbw_m2",
+    "pfd_ref_dbw_m2",
+    "pfd_limit_dbw_m2",
+    "pfd_margin_db",
 ]
 
 POINT_COLUMNS = [
@@ -614,6 +626,20 @@ MULTIBEAM_CINR_COLUMNS = [
     "cn0_db_hz",
     "cn_db",
     "g_over_t_db_per_k",
+    "modulation",
+    "eb_n0_db",
+    "ber",
+    "ber_coded_approx",
+    "symbol_rate_baud",
+    "pfd_limit_band",
+    "pfd_ref_bw_hz",
+    "pfd_dbw_m2",
+    "pfd_atm_dbw_m2",
+    "pfd_ref_dbw_m2",
+    "pfd_limit_dbw_m2",
+    "pfd_margin_db",
+    "serving_beam_pfd_dbw_m2",
+    "per_beam_pfd_dbw_m2",
 ]
 
 

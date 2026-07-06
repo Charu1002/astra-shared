@@ -1856,6 +1856,14 @@ def build_coverage_grid(
     polarization_loss_db: float = 0.0,
     system_noise_temp_k: float = 290.0,
     bandwidth_hz: float | None = None,
+    modulation: str = "QPSK",
+    data_rate_bps: float | None = None,
+    code_rate: float = 1.0,
+    compute_pfd: bool = True,
+    pfd_limit_band: str | None = None,
+    pfd_ref_bw_hz: float | None = 1.0e6,
+    pfd_l0_dbw_m2: float | None = None,
+    pfd_l25_dbw_m2: float | None = None,
     custom_antenna: dict | None = None,
     user_id: str | None = None,
 ) -> tuple[list[dict], dict]:
@@ -1919,6 +1927,14 @@ def build_coverage_grid(
         "polarization_loss_db": polarization_loss_db,
         "system_noise_temp_k": system_noise_temp_k,
         "bandwidth_hz": bandwidth_hz,
+        "modulation": modulation,
+        "data_rate_bps": data_rate_bps,
+        "code_rate": code_rate,
+        "compute_pfd": compute_pfd,
+        "pfd_limit_band": pfd_limit_band,
+        "pfd_ref_bw_hz": pfd_ref_bw_hz,
+        "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
+        "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
         "clutter_enable": clutter_enable,
         "clutter_values": clutter_values,
         "clutter_fallback": clutter_fallback,
@@ -2264,6 +2280,14 @@ def compute_temporal_coverage_grid(
     polarization_loss_db: float = 0.0,
     system_noise_temp_k: float = 290.0,
     bandwidth_hz: float | None = None,
+    modulation: str = "QPSK",
+    data_rate_bps: float | None = None,
+    code_rate: float = 1.0,
+    compute_pfd: bool = True,
+    pfd_limit_band: str | None = None,
+    pfd_ref_bw_hz: float | None = 1.0e6,
+    pfd_l0_dbw_m2: float | None = None,
+    pfd_l25_dbw_m2: float | None = None,
     custom_antenna: dict | None = None,
     satellites: list[dict] | None = None,
     progress_cb: callable | None = None,
@@ -2422,6 +2446,14 @@ def compute_temporal_coverage_grid(
             polarization_loss_db=polarization_loss_db,
             system_noise_temp_k=system_noise_temp_k,
             bandwidth_hz=bandwidth_hz,
+            modulation=modulation,
+            data_rate_bps=data_rate_bps,
+            code_rate=code_rate,
+            compute_pfd=compute_pfd,
+            pfd_limit_band=pfd_limit_band,
+            pfd_ref_bw_hz=pfd_ref_bw_hz,
+            pfd_l0_dbw_m2=pfd_l0_dbw_m2,
+            pfd_l25_dbw_m2=pfd_l25_dbw_m2,
             custom_antenna=custom_antenna,
             user_id=user_id,
         )
@@ -2999,6 +3031,14 @@ def view():
     bandwidth_hz = rf["bandwidth_hz"]
     atmospheric_mode = rf.get("atmospheric_mode", "disable")
     availability_percent = rf.get("availability_percent", 99.0)
+    modulation = rf["modulation"]
+    data_rate_bps = rf["data_rate_bps"]
+    code_rate = rf["code_rate"]
+    compute_pfd = rf["compute_pfd"]
+    pfd_limit_band = rf["pfd_limit_band"]
+    pfd_ref_bw_hz = rf["pfd_ref_bw_hz"]
+    pfd_l0_dbw_m2 = rf["pfd_l0_dbw_m2"]
+    pfd_l25_dbw_m2 = rf["pfd_l25_dbw_m2"]
 
     # Ground point parameters
     point_lat = _get_float(params, "lat", 12.9716)
@@ -3175,6 +3215,14 @@ def view():
                 "polarization_loss_db": polarization_loss_db,
                 "system_noise_temp_k": system_noise_temp_k,
                 "bandwidth_hz": bandwidth_hz,
+                "modulation": modulation,
+                "data_rate_bps": data_rate_bps,
+                "code_rate": code_rate,
+                "compute_pfd": compute_pfd,
+                "pfd_limit_band": pfd_limit_band,
+                "pfd_ref_bw_hz": pfd_ref_bw_hz,
+                "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
+                "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
                 "antenna_model": antenna_model,
                 "custom_antenna": rf.get("custom_antenna"),
                 "aperture_radius_m": aperture_radius_m,
@@ -3823,6 +3871,14 @@ def globe():
         polarization_loss_db = rf["polarization_loss_db"]
         system_noise_temp_k = rf["system_noise_temp_k"]
         bandwidth_hz = rf["bandwidth_hz"]
+        modulation = rf["modulation"]
+        data_rate_bps = rf["data_rate_bps"]
+        code_rate = rf["code_rate"]
+        compute_pfd = rf["compute_pfd"]
+        pfd_limit_band = rf["pfd_limit_band"]
+        pfd_ref_bw_hz = rf["pfd_ref_bw_hz"]
+        pfd_l0_dbw_m2 = rf["pfd_l0_dbw_m2"]
+        pfd_l25_dbw_m2 = rf["pfd_l25_dbw_m2"]
         # Disable atmospheric calculations for live mode (too slow for real-time polling)
         if const_mode == "live":
             atmospheric_mode = "disable"
@@ -4086,6 +4142,14 @@ def globe():
             "polarization_loss_db": polarization_loss_db,
             "system_noise_temp_k": system_noise_temp_k,
             "bandwidth_hz": bandwidth_hz,
+            "modulation": modulation,
+            "data_rate_bps": data_rate_bps,
+            "code_rate": code_rate,
+            "compute_pfd": compute_pfd,
+            "pfd_limit_band": pfd_limit_band,
+            "pfd_ref_bw_hz": pfd_ref_bw_hz,
+            "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
+            "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
         }
         us.sim_start_time = _dt.datetime.now(_dt.timezone.utc)
 
@@ -4112,6 +4176,14 @@ def globe():
                 "polarization_loss_db": polarization_loss_db,
                 "system_noise_temp_k": system_noise_temp_k,
                 "bandwidth_hz": bandwidth_hz,
+                "modulation": modulation,
+                "data_rate_bps": data_rate_bps,
+                "code_rate": code_rate,
+                "compute_pfd": compute_pfd,
+                "pfd_limit_band": pfd_limit_band,
+                "pfd_ref_bw_hz": pfd_ref_bw_hz,
+                "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
+                "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
             }
             us.progress.add_message(f"Live session started (duration: {duration_h}h)")
         else:
@@ -4162,6 +4234,9 @@ def globe():
                 bandwidth_mhz=multibeam_bandwidth_mhz,
                 system_noise_temp_k=system_noise_temp_k,
                 bandwidth_hz=bandwidth_hz,
+                modulation=modulation,
+                data_rate_bps=data_rate_bps,
+                code_rate=code_rate,
                 center_lat=center_lat,
                 center_lon=center_lon,
                 span_km=span_km if not coverage_bbox else None,
@@ -4199,6 +4274,9 @@ def globe():
                     bandwidth_mhz=multibeam_bandwidth_mhz,
                     system_noise_temp_k=system_noise_temp_k,
                     bandwidth_hz=bandwidth_hz,
+                    modulation=modulation,
+                    data_rate_bps=data_rate_bps,
+                    code_rate=code_rate,
                     center_lat=center_lat,
                     center_lon=center_lon,
                     span_km=span_km if not coverage_bbox else None,
@@ -4339,6 +4417,14 @@ def globe():
                 polarization_loss_db=polarization_loss_db,
                 system_noise_temp_k=system_noise_temp_k,
                 bandwidth_hz=bandwidth_hz,
+                modulation=modulation,
+                data_rate_bps=data_rate_bps,
+                code_rate=code_rate,
+                compute_pfd=compute_pfd,
+                pfd_limit_band=pfd_limit_band,
+                pfd_ref_bw_hz=pfd_ref_bw_hz,
+                pfd_l0_dbw_m2=pfd_l0_dbw_m2,
+                pfd_l25_dbw_m2=pfd_l25_dbw_m2,
                 custom_antenna=rf.get("custom_antenna"),
                 user_id=user_id,
             )
@@ -4422,6 +4508,14 @@ def globe():
                     polarization_loss_db=polarization_loss_db,
                     system_noise_temp_k=system_noise_temp_k,
                     bandwidth_hz=bandwidth_hz,
+                    modulation=modulation,
+                    data_rate_bps=data_rate_bps,
+                    code_rate=code_rate,
+                    compute_pfd=compute_pfd,
+                    pfd_limit_band=pfd_limit_band,
+                    pfd_ref_bw_hz=pfd_ref_bw_hz,
+                    pfd_l0_dbw_m2=pfd_l0_dbw_m2,
+                    pfd_l25_dbw_m2=pfd_l25_dbw_m2,
                     custom_antenna=rf.get("custom_antenna"),
                     user_id=user_id,
                 )
@@ -4480,6 +4574,14 @@ def globe():
                     polarization_loss_db=polarization_loss_db,
                     system_noise_temp_k=system_noise_temp_k,
                     bandwidth_hz=bandwidth_hz,
+                    modulation=modulation,
+                    data_rate_bps=data_rate_bps,
+                    code_rate=code_rate,
+                    compute_pfd=compute_pfd,
+                    pfd_limit_band=pfd_limit_band,
+                    pfd_ref_bw_hz=pfd_ref_bw_hz,
+                    pfd_l0_dbw_m2=pfd_l0_dbw_m2,
+                    pfd_l25_dbw_m2=pfd_l25_dbw_m2,
                     custom_antenna=rf.get("custom_antenna"),
                     user_id=user_id,
                 )
@@ -4643,6 +4745,20 @@ def poll():
         bandwidth_hz = us.coverage_aoi.get("bandwidth_hz")
         if bandwidth_hz is not None:
             bandwidth_hz = float(bandwidth_hz)
+        modulation = us.coverage_aoi.get("modulation", "QPSK")
+        data_rate_bps = us.coverage_aoi.get("data_rate_bps")
+        code_rate = float(us.coverage_aoi.get("code_rate", 1.0))
+        compute_pfd = bool(us.coverage_aoi.get("compute_pfd", True))
+        pfd_limit_band = us.coverage_aoi.get("pfd_limit_band")
+        pfd_ref_bw_hz = us.coverage_aoi.get("pfd_ref_bw_hz", 1.0e6)
+        if pfd_ref_bw_hz is not None:
+            pfd_ref_bw_hz = float(pfd_ref_bw_hz)
+        pfd_l0_dbw_m2 = us.coverage_aoi.get("pfd_l0_dbw_m2")
+        if pfd_l0_dbw_m2 is not None:
+            pfd_l0_dbw_m2 = float(pfd_l0_dbw_m2)
+        pfd_l25_dbw_m2 = us.coverage_aoi.get("pfd_l25_dbw_m2")
+        if pfd_l25_dbw_m2 is not None:
+            pfd_l25_dbw_m2 = float(pfd_l25_dbw_m2)
     except Exception as e:
         print(f"[Poll] Error parsing AOI: {e}")
         return jsonify({"points": [], "grid": [], "bounds": {}})
@@ -4720,6 +4836,14 @@ def poll():
         polarization_loss_db=polarization_loss_db,
         system_noise_temp_k=system_noise_temp_k,
         bandwidth_hz=bandwidth_hz,
+        modulation=modulation,
+        data_rate_bps=data_rate_bps,
+        code_rate=code_rate,
+        compute_pfd=compute_pfd,
+        pfd_limit_band=pfd_limit_band,
+        pfd_ref_bw_hz=pfd_ref_bw_hz,
+        pfd_l0_dbw_m2=pfd_l0_dbw_m2,
+        pfd_l25_dbw_m2=pfd_l25_dbw_m2,
         custom_antenna=us.coverage_aoi.get("custom_antenna"),
         user_id=user_id,
     )
@@ -5569,6 +5693,14 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                     "polarization_loss_db": us.cached_rf_params.get("polarization_loss_db"),
                     "system_noise_temp_k": us.cached_rf_params.get("system_noise_temp_k"),
                     "bandwidth_hz": us.cached_rf_params.get("bandwidth_hz"),
+                    "modulation": us.cached_rf_params.get("modulation", "QPSK"),
+                    "data_rate_bps": us.cached_rf_params.get("data_rate_bps"),
+                    "code_rate": us.cached_rf_params.get("code_rate", 1.0),
+                    "compute_pfd": us.cached_rf_params.get("compute_pfd", True),
+                    "pfd_limit_band": us.cached_rf_params.get("pfd_limit_band"),
+                    "pfd_ref_bw_hz": us.cached_rf_params.get("pfd_ref_bw_hz"),
+                    "pfd_l0_dbw_m2": us.cached_rf_params.get("pfd_l0_dbw_m2"),
+                    "pfd_l25_dbw_m2": us.cached_rf_params.get("pfd_l25_dbw_m2"),
                 },
             }
             try:
@@ -6647,6 +6779,14 @@ def footprint():
         "system_noise_temp_k": rf["system_noise_temp_k"],
         "bandwidth_hz": rf["bandwidth_hz"],
         "clutter_enable": rf["clutter_enable"],
+        "modulation": rf["modulation"],
+        "data_rate_bps": rf["data_rate_bps"],
+        "code_rate": rf["code_rate"],
+        "compute_pfd": rf["compute_pfd"],
+        "pfd_limit_band": rf["pfd_limit_band"],
+        "pfd_ref_bw_hz": rf["pfd_ref_bw_hz"],
+        "pfd_l0_dbw_m2": rf["pfd_l0_dbw_m2"],
+        "pfd_l25_dbw_m2": rf["pfd_l25_dbw_m2"],
     }
 
     # Footprint specific
@@ -6996,6 +7136,9 @@ def footprint():
                         bandwidth_mhz=multibeam_bandwidth_mhz,
                         system_noise_temp_k=rf_params.get("system_noise_temp_k", 290.0),
                         bandwidth_hz=rf_params.get("bandwidth_hz"),
+                        modulation=rf_params.get("modulation", "QPSK"),
+                        data_rate_bps=rf_params.get("data_rate_bps"),
+                        code_rate=rf_params.get("code_rate", 1.0),
                         bbox=bbox,
                         step_km=25.0,
                         eirp_dbw=rf_params.get("eirp_dbw", 70.0),
@@ -7031,6 +7174,9 @@ def footprint():
                             bandwidth_mhz=multibeam_bandwidth_mhz,
                             system_noise_temp_k=rf_params.get("system_noise_temp_k", 290.0),
                             bandwidth_hz=rf_params.get("bandwidth_hz"),
+                            modulation=rf_params.get("modulation", "QPSK"),
+                            data_rate_bps=rf_params.get("data_rate_bps"),
+                            code_rate=rf_params.get("code_rate", 1.0),
                             bbox=bbox,
                             step_km=25.0,
                             eirp_dbw=rf_params.get("eirp_dbw", 70.0),

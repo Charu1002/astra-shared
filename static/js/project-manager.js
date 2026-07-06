@@ -132,7 +132,33 @@ function collectFormData() {
             availability_percent: parseFloat(document.querySelector('[name="availability_percent"]')?.value || 99.0),
             // Additional losses
             additional_losses_db: parseFloat(document.querySelector('[name="additional_losses_db"]')?.value) || 2.0,
-            polarization_loss_db: parseFloat(document.querySelector('[name="polarization_loss_db"]')?.value) || 0.0
+            polarization_loss_db: parseFloat(document.querySelector('[name="polarization_loss_db"]')?.value) || 0.0,
+            modulation: document.querySelector('[name="modulation"]')?.value || 'QPSK',
+            data_rate_bps: (() => {
+                const raw = document.querySelector('[name="data_rate_bps"]')?.value?.trim() || '';
+                return raw === '' ? null : parseFloat(raw);
+            })(),
+            code_rate: (() => {
+                const raw = document.querySelector('[name="code_rate"]')?.value?.trim() || '';
+                return raw === '' ? 1.0 : parseFloat(raw);
+            })(),
+            compute_pfd: (document.querySelector('[name="compute_pfd"]')?.value || 'true') !== 'false',
+            pfd_limit_band: (() => {
+                const raw = document.querySelector('[name="pfd_limit_band"]')?.value || 'none';
+                return raw === 'none' ? null : raw;
+            })(),
+            pfd_ref_bw_hz: (() => {
+                const raw = document.querySelector('[name="pfd_ref_bw_hz"]')?.value?.trim() || '';
+                return raw === '' ? 1.0e6 : parseFloat(raw);
+            })(),
+            pfd_l0_dbw_m2: (() => {
+                const raw = document.querySelector('[name="pfd_l0_dbw_m2"]')?.value?.trim() || '';
+                return raw === '' ? null : parseFloat(raw);
+            })(),
+            pfd_l25_dbw_m2: (() => {
+                const raw = document.querySelector('[name="pfd_l25_dbw_m2"]')?.value?.trim() || '';
+                return raw === '' ? null : parseFloat(raw);
+            })(),
         },
         analysis: {
             mode: analysisMode,
@@ -346,6 +372,49 @@ function populateForm(data) {
     }
     if (rf.max_gain_dbi !== undefined) {
         document.querySelector('[name="max_gain_dbi"]').value = rf.max_gain_dbi;
+    }
+
+    if (rf.modulation !== undefined) {
+    const modulationInput = document.querySelector('[name="modulation"]');
+    if (modulationInput) modulationInput.value = rf.modulation || 'QPSK';
+    }
+
+    if (rf.data_rate_bps !== undefined) {
+        const dataRateInput = document.querySelector('[name="data_rate_bps"]');
+        if (dataRateInput) dataRateInput.value = rf.data_rate_bps == null ? '' : rf.data_rate_bps;
+    }
+
+    if (rf.code_rate !== undefined) {
+        const codeRateInput = document.querySelector('[name="code_rate"]');
+        if (codeRateInput) codeRateInput.value = rf.code_rate == null ? '1.0' : rf.code_rate;
+    }
+
+    if (typeof updateDigitalLinkVisibility === 'function') {
+        updateDigitalLinkVisibility();
+    }
+
+    if (rf.compute_pfd !== undefined) {
+        const computePfdInput = document.querySelector('[name="compute_pfd"]');
+        if (computePfdInput) computePfdInput.value = rf.compute_pfd === false ? 'false' : 'true';
+    }
+    if (rf.pfd_limit_band !== undefined) {
+        const bandInput = document.querySelector('[name="pfd_limit_band"]');
+        if (bandInput) bandInput.value = rf.pfd_limit_band || 'none';
+    }
+    if (rf.pfd_ref_bw_hz !== undefined) {
+        const refInput = document.querySelector('[name="pfd_ref_bw_hz"]');
+        if (refInput) refInput.value = rf.pfd_ref_bw_hz == null ? '1000000' : rf.pfd_ref_bw_hz;
+    }
+    if (rf.pfd_l0_dbw_m2 !== undefined) {
+        const l0Input = document.querySelector('[name="pfd_l0_dbw_m2"]');
+        if (l0Input) l0Input.value = rf.pfd_l0_dbw_m2 == null ? '' : rf.pfd_l0_dbw_m2;
+    }
+    if (rf.pfd_l25_dbw_m2 !== undefined) {
+        const l25Input = document.querySelector('[name="pfd_l25_dbw_m2"]');
+        if (l25Input) l25Input.value = rf.pfd_l25_dbw_m2 == null ? '' : rf.pfd_l25_dbw_m2;
+    }
+    if (typeof updatePfdVisibility === 'function') {
+        updatePfdVisibility();
     }
     // Backward compatibility: if only eirp_dbw is present (old format), derive tx_power
     if (rf.eirp_dbw !== undefined && rf.tx_power_dbw === undefined) {

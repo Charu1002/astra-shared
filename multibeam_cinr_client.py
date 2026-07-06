@@ -45,6 +45,14 @@ def compute_multibeam_cinr_grid(
     additional_losses_db: float = 0.0,
     polarization_loss_db: float = 0.0,
     custom_antenna=None,
+    modulation: str = "QPSK",
+    data_rate_bps: float | None = None,
+    code_rate: float = 1.0,
+    compute_pfd: bool = True,
+    pfd_limit_band: str | None = None,
+    pfd_ref_bw_hz: float | None = 1.0e6,
+    pfd_l0_dbw_m2: float | None = None,
+    pfd_l25_dbw_m2: float | None = None,
     progress_callback=None,
 ) -> tuple[list[dict], dict]:
     """Compute CINR grid by delegating to the radio engine over HTTP."""
@@ -72,6 +80,14 @@ def compute_multibeam_cinr_grid(
         "system_noise_temp_k": system_noise_temp_k,
         "bandwidth_hz": bandwidth_hz,
         "custom_antenna": custom_antenna,
+        "modulation": modulation,
+        "data_rate_bps": data_rate_bps,
+        "code_rate": code_rate,
+        "compute_pfd": compute_pfd,
+        "pfd_limit_band": pfd_limit_band,
+        "pfd_ref_bw_hz": pfd_ref_bw_hz,
+        "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
+        "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
     }
 
     result = _radio_multibeam_cinr_http(
@@ -94,6 +110,9 @@ def compute_multibeam_cinr_grid(
         additional_losses_db=additional_losses_db,
         polarization_loss_db=polarization_loss_db,
         custom_antenna=custom_antenna,
+        modulation=rf_params.get("modulation", "QPSK"),
+        data_rate_bps=rf_params.get("data_rate_bps"),
+        code_rate=rf_params.get("code_rate", 1.0),
         progress_callback=progress_callback,
     )
 
