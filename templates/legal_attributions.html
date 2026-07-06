@@ -145,6 +145,10 @@
         <h2>{{ section.title }}</h2>
         <div class="legal-section-body">{{ section.body_html }}</div>
     </section>
-    {% endfor %}
+{% endfor %}
 </main>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 {% endblock %}
