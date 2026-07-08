@@ -74,6 +74,88 @@
         if (arr.length > METRICS_HISTORY_MAX) arr.shift();
     }
 
+    function hasFiniteNumber(value) {
+        return value !== null && value !== undefined && Number.isFinite(Number(value));
+    }
+
+    function escapeHtml(value) {
+        return String(value)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function formatFixed(value, digits, suffix) {
+        return hasFiniteNumber(value) ? `${Number(value).toFixed(digits)}${suffix || ''}` : 'N/A';
+    }
+
+    function formatSci(value) {
+        return hasFiniteNumber(value) ? Number(value).toExponential(3) : 'N/A';
+    }
+
+    function formatRate(value, unit) {
+        if (!hasFiniteNumber(value)) return 'N/A';
+        const absValue = Math.abs(Number(value));
+        if (absValue >= 1e9) return `${(Number(value) / 1e9).toFixed(3)} G${unit}`;
+        if (absValue >= 1e6) return `${(Number(value) / 1e6).toFixed(3)} M${unit}`;
+        if (absValue >= 1e3) return `${(Number(value) / 1e3).toFixed(3)} k${unit}`;
+        return `${Number(value).toFixed(3)} ${unit}`;
+    }
+
+    function addTextMetric(lines, label, value) {
+        if (value !== null && value !== undefined && value !== '') {
+            lines.push(`<div class="coords">${label}: ${escapeHtml(value)}</div>`);
+        }
+    }
+
+    function addNumberMetric(lines, label, value, digits, suffix) {
+        if (value !== null && value !== undefined) {
+            lines.push(`<div class="coords">${label}: ${formatFixed(value, digits, suffix)}</div>`);
+        }
+    }
+
+    function addDigitalLinkMetrics(lines, point) {
+        addTextMetric(lines, 'Modulation', point.modulation);
+        addNumberMetric(lines, 'Code Rate', point.code_rate, 3, '');
+        if (point.data_rate_bps !== null && point.data_rate_bps !== undefined) {
+            lines.push(`<div class="coords">Data Rate: ${formatRate(point.data_rate_bps, 'bps')}</div>`);
+        }
+        if (point.symbol_rate_baud !== null && point.symbol_rate_baud !== undefined) {
+            lines.push(`<div class="coords">Symbol Rate: ${formatRate(point.symbol_rate_baud, 'baud')}</div>`);
+        }
+        addNumberMetric(lines, 'Eb/N0', point.eb_n0_db, 1, ' dB');
+        if (point.ber !== null && point.ber !== undefined) {
+            lines.push(`<div class="coords">BER: ${formatSci(point.ber)}</div>`);
+        }
+        const codedBer = point.ber_coded !== undefined ? point.ber_coded : point.ber_coded_approx;
+        if (codedBer !== null && codedBer !== undefined) {
+            lines.push(`<div class="coords">Coded BER: ${formatSci(codedBer)}</div>`);
+        }
+    }
+
+    function addPfdMetrics(lines, point) {
+        const pfdLimitBand = point.pfd_limit_band;
+        if (pfdLimitBand !== 'none') {
+            addTextMetric(lines, 'PFD Limit Band', pfdLimitBand);
+        }
+        if (point.pfd_ref_bw_hz !== null && point.pfd_ref_bw_hz !== undefined) {
+            lines.push(`<div class="coords">PFD Ref BW: ${formatRate(point.pfd_ref_bw_hz, 'Hz')}</div>`);
+        }
+        addNumberMetric(lines, 'PFD', point.pfd_dbw_m2, 3, ' dBW/m\u00B2');
+        addNumberMetric(lines, 'Atmospheric PFD', point.pfd_atm_dbw_m2, 3, ' dBW/m\u00B2');
+        addNumberMetric(lines, 'Spectral PFD', point.pfd_ref_dbw_m2, 3, ' dBW/m\u00B2');
+        if (point.pfd_limit_dbw_m2 !== null && point.pfd_limit_dbw_m2 !== undefined) {
+            lines.push(`<div class="coords">PFD Limit: ${formatFixed(point.pfd_limit_dbw_m2, 3, ' dBW/m\u00B2')}</div>`);
+        } else if (point.pfd_dbw_m2 !== null && point.pfd_dbw_m2 !== undefined) {
+            lines.push('<div class="coords">PFD Limit: No limit selected</div>');
+        }
+        if (point.pfd_margin_db !== null && point.pfd_margin_db !== undefined) {
+            lines.push(`<div class="coords">PFD Margin: ${formatFixed(point.pfd_margin_db, 3, ' dB')}</div>`);
+        }
+    }
+
     function createDebugOverlay() {
         const overlay = document.createElement('div');
         overlay.id = 'anim-debug-overlay';
@@ -262,10 +344,18 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
 
         // Generate canvas with bilinear-interpolated heatmap using ALL grid points
         // Pass boundary for masking (pixels outside boundary will be transparent)
-        const dataField = (isMultibeam && displayMode === 'cinr') ? 'cinr_db' : null;
-        const colorFunc = (isMultibeam && displayMode === 'cinr')
-            ? (v) => HeatmapGenerator.cinrToRgba(v, cinrFloorDb)
-            : (v) => HeatmapGenerator.receivedPowerToRgba(v, scaleMin, scaleMax);
+        let dataField = null;
+        let colorFunc = (v) => HeatmapGenerator.receivedPowerToRgba(v, scaleMin, scaleMax);
+        if (displayMode === 'cinr') {
+            dataField = 'cinr_db';
+            colorFunc = (v) => HeatmapGenerator.cinrToRgba(v, cinrFloorDb);
+        } else if (displayMode === 'pfd') {
+            dataField = 'pfd_dbw_m2';
+            colorFunc = (v) => HeatmapGenerator.pfdToRgba(v);
+        } else if (displayMode === 'pfd_margin') {
+            dataField = 'pfd_margin_db';
+            colorFunc = (v) => HeatmapGenerator.pfdMarginToRgba(v);
+        }
         const canvas = HeatmapGenerator.generate(grid, bounds, 4, boundary, dataField, colorFunc);
 
         if (!canvas) {
@@ -333,6 +423,63 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     function getSatColor(idx) {
         const colors = ['#ff6384', '#36a2eb', '#cc65fe', '#ffce56', '#2ecc71', '#e74c3c', '#9b59b6', '#1abc9c'];
         return colors[idx % colors.length];
+    }
+
+    function updateLegendForDisplayMode() {
+        const legendBar = document.getElementById('legend-bar');
+        const legendLabel = document.getElementById('legend-label');
+        const legendRange = document.getElementById('legend-range');
+        const scaleControls = document.getElementById('scale-controls');
+
+        if (displayMode === 'cinr') {
+            if (legendBar) legendBar.style.background = 'linear-gradient(to right, #0000ff, #00ffff, #00ff00, #ffff00, #ff0000)';
+            if (legendLabel) legendLabel.textContent = 'CINR (dB)';
+            if (legendRange) legendRange.textContent = `${cinrFloorDb} dB (blue) to 30 dB (red)`;
+            if (scaleControls) scaleControls.style.display = 'none';
+        } else if (displayMode === 'pfd') {
+            if (legendBar) legendBar.style.background = 'linear-gradient(to right, #ff0000, #ffff00, #00ff00)';
+            if (legendLabel) legendLabel.textContent = 'PFD (dBW/m\u00B2)';
+            if (legendRange) legendRange.textContent = '-150 dBW/m\u00B2 (low) to -80 dBW/m\u00B2 (high)';
+            if (scaleControls) scaleControls.style.display = 'none';
+        } else if (displayMode === 'pfd_margin') {
+            if (legendBar) legendBar.style.background = 'linear-gradient(to right, #dc2828, #ffaa00, #ffeb50, #28b45a)';
+            if (legendLabel) legendLabel.textContent = 'PFD Margin (dB)';
+            if (legendRange) legendRange.textContent = '< 0 dB exceeded, 0-3 low, 3-10 moderate, > 10 good';
+            if (scaleControls) scaleControls.style.display = 'none';
+        } else {
+            if (legendBar) legendBar.style.background = 'linear-gradient(to right, #ff0000, #ffff00, #00ff00)';
+            if (legendLabel) legendLabel.textContent = 'Rx (dBm)';
+            if (legendRange) legendRange.textContent = `${scaleMin} dBm (red) to ${scaleMax} dBm (green)`;
+            if (scaleControls) scaleControls.style.display = '';
+        }
+    }
+
+    function createDisplayModeToggle() {
+        const toggleDiv = document.createElement('div');
+        toggleDiv.id = 'coverage-display-toggle';
+        toggleDiv.className = constMode === 'live'
+            ? 'coverage-display-toggle coverage-display-toggle--live'
+            : 'coverage-display-toggle';
+        const cinrOption = isMultibeam
+            ? '<label><input type="radio" name="display_mode" value="cinr" checked> <span>CINR (dB)</span></label>'
+            : '';
+        const rxChecked = isMultibeam ? '' : ' checked';
+        toggleDiv.innerHTML = `
+            ${cinrOption}
+            <label><input type="radio" name="display_mode" value="rx"${rxChecked}> <span>Rx Power (dBm)</span></label>
+            <label><input type="radio" name="display_mode" value="pfd"> <span>PFD (dBW/m\u00B2)</span></label>
+            <label><input type="radio" name="display_mode" value="pfd_margin"> <span>PFD Margin (dB)</span></label>
+        `;
+        document.body.appendChild(toggleDiv);
+
+        toggleDiv.querySelectorAll('input[name="display_mode"]').forEach(radio => {
+            radio.addEventListener('change', function() {
+                displayMode = this.value;
+                updateHeatmapLayer(currentGrid, currentBounds);
+                updateLegendForDisplayMode();
+            });
+        });
+        updateLegendForDisplayMode();
     }
 
     // Get satellite styling parameters based on altitude (GEO vs LEO/MEO)
@@ -478,6 +625,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const cnValMb = nearest.cn_db;
             const hasCnMb = cnValMb !== null && cnValMb !== undefined && !isNaN(cnValMb);
             lines.push(`<div class="coords">C/N: ${hasCnMb ? cnValMb.toFixed(1) + ' dB' : 'N/A'}</div>`);
+            addDigitalLinkMetrics(lines, nearest);
         } else {
             // Standard coverage click info
             const title = isSingleSat ? 'Satellite Link Analysis' : 'Best Satellite Link Analysis';
@@ -491,6 +639,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const cnVal = nearest.cn_db;
             const hasCn = cnVal !== null && cnVal !== undefined && !isNaN(cnVal);
             lines.push(`<div class="coords">C/N: ${hasCn ? cnVal.toFixed(1) + ' dB' : 'N/A'}</div>`);
+            addDigitalLinkMetrics(lines, nearest);
         }
 
         // Optional metrics - only show if defined
@@ -516,6 +665,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         if (nearest.polarization_loss_db > 0) {
             lines.push(`<div class="coords">Polarization Loss: ${nearest.polarization_loss_db.toFixed(1)} dB</div>`);
         }
+        addPfdMetrics(lines, nearest);
 
         clickInfo.innerHTML = lines.join('');
         clickInfo.style.display = 'block';
@@ -617,6 +767,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     buildGrid2DArrays(currentGrid, latSteps, lonSteps);
     updateHeatmapLayer(currentGrid, currentBounds);
     updateAllSatellites(points, null);
+    createDisplayModeToggle();
 
     // Seed timestep cache with embedded payload data to avoid redundant /timestep/0 fetch.
     // The initial payload contains identical data to what /timestep/0 would return.
@@ -671,39 +822,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 });
             });
         }
-
-        // CINR / Rx Power toggle (styled via coverage.css #cinr-toggle)
-        const toggleDiv = document.createElement('div');
-        toggleDiv.id = 'cinr-toggle';
-        toggleDiv.innerHTML = `
-            <label><input type="radio" name="display_mode" value="cinr" checked> <span>CINR (dB)</span></label>
-            <label><input type="radio" name="display_mode" value="rx"> <span>Rx Power (dBm)</span></label>
-        `;
-        document.body.appendChild(toggleDiv);
-
-        toggleDiv.querySelectorAll('input[name="display_mode"]').forEach(radio => {
-            radio.addEventListener('change', function() {
-                displayMode = this.value;
-                updateHeatmapLayer(currentGrid, currentBounds);
-
-                // Update legend
-                const legendBar = document.getElementById('legend-bar');
-                const legendLabel = document.getElementById('legend-label');
-                const legendRange = document.getElementById('legend-range');
-                const scaleControls = document.getElementById('scale-controls');
-                if (displayMode === 'cinr') {
-                    if (legendBar) legendBar.style.background = 'linear-gradient(to right, #0000ff, #00ffff, #00ff00, #ffff00, #ff0000)';
-                    if (legendLabel) legendLabel.textContent = 'CINR (dB)';
-                    if (legendRange) legendRange.textContent = `${cinrFloorDb} dB (blue) to 30 dB (red)`;
-                    if (scaleControls) scaleControls.style.display = 'none';
-                } else {
-                    if (legendBar) legendBar.style.background = 'linear-gradient(to right, #ff0000, #ffff00, #00ff00)';
-                    if (legendLabel) legendLabel.textContent = 'Rx (dBm)';
-                    if (legendRange) legendRange.textContent = `${scaleMin} dBm (red) to ${scaleMax} dBm (green)`;
-                    if (scaleControls) scaleControls.style.display = '';
-                }
-            });
-        });
 
     } else if (constMode === 'fixed') {
         // ==================== FIXED SATELLITE MODE (STATIC) ====================
@@ -1086,7 +1204,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         updateHeatmapLayer(currentGrid, currentBounds);
 
         const legendRange = document.getElementById('legend-range');
-        if (legendRange && displayMode !== 'cinr') {
+        if (legendRange && displayMode === 'rx') {
             legendRange.textContent = `${scaleMin} dBm (red) to ${scaleMax} dBm (green)`;
         }
     }

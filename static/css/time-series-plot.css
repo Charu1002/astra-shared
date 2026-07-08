@@ -1,0 +1,58 @@
+.rx-power-line {
+    fill: none;
+    stroke: var(--accent-emerald);
+    stroke-width: 1.8;
+}
+
+.rx-power-line-point {
+    fill: var(--accent-emerald);
+    opacity: 0.72;
+}
+
+.cn-line {
+    fill: none;
+    stroke: var(--accent-violet);
+    stroke-width: 1.8;
+}
+
+.cn-line-point {
+    fill: var(--accent-violet);
+    opacity: 0.72;
+}
+
+.pfd-mask-chart-container {
+    margin-top: 16px;
+}
+
+.pfd-line {
+    fill: none;
+    stroke: var(--accent-blue);
+    stroke-width: 1.8;
+}
+
+.pfd-ref-line {
+    fill: none;
+    stroke: var(--accent-emerald);
+    stroke-width: 1.8;
+}
+
+.pfd-limit-line {
+    fill: none;
+    stroke: var(--accent-coral);
+    stroke-width: 1.8;
+    stroke-dasharray: 6 4;
+}
+
+.pfd-exceeded-band {
+    fill: rgba(255, 107, 129, 0.18);
+}
+
+.pfd-point {
+    fill: var(--accent-emerald);
+    opacity: 0.72;
+}
+
+.pfd-point-exceeded {
+    fill: var(--accent-coral);
+    opacity: 0.9;
+}

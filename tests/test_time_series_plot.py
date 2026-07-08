@@ -1,0 +1,62 @@
+import pandas as pd
+
+from time_series_plot import build_cn_time_series_data, build_metric_time_series_data
+
+
+def test_build_received_power_time_series_data():
+    df = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(["2026-01-01T00:00:00Z", "2026-01-01T00:00:10Z"], utc=True),
+            "sat_id": ["SAT-1", "SAT-1"],
+            "received_power_dbm": ["-111.3", "-109.8"],
+        }
+    )
+
+    series = build_metric_time_series_data(
+        df,
+        column="received_power_dbm",
+        title="Received Power Time Series",
+        y_label="dBm",
+        unavailable_message="missing",
+    )
+
+    assert series["available"] is True
+    assert series["points"][0]["value"] == -111.3
+    assert series["points"][1]["time_frac"] == 1.0
+
+
+def test_build_cn_time_series_data_prefers_cn_db():
+    df = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(["2026-01-01T00:00:00Z", "2026-01-01T00:00:10Z"], utc=True),
+            "sat_id": ["SAT-1", "SAT-1"],
+            "cn0_db_hz": [62.5, 63.0],
+            "cn_db": [-7.5, -7.0],
+        }
+    )
+
+    series = build_cn_time_series_data(df)
+
+    assert series["available"] is True
+    assert series["title"] == "C/N Time Series"
+    assert series["y_label"] == "dB"
+    assert series["points"][0]["value"] == -7.5
+
+
+def test_build_cn_time_series_data_falls_back_to_cn0():
+    df = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(["2026-01-01T00:00:00Z"], utc=True),
+            "sat_id": ["SAT-1"],
+            "cn0_db_hz": [62.5],
+            "cn_db": [None],
+        }
+    )
+
+    series = build_cn_time_series_data(df)
+
+    assert series["available"] is True
+    assert series["title"] == "C/N0 Time Series"
+    assert series["y_label"] == "dB-Hz"
+    assert series["points"][0]["value"] == 62.5
+    assert "C/N was not available" in series["message"]

@@ -236,8 +236,9 @@ html, body {
     50% { opacity: 0.3; }
 }
 
-/* CINR/Rx toggle panel */
+/* Coverage metric toggle panel */
 
+#coverage-display-toggle,
 #cinr-toggle {
     position: absolute;
     top: 56px;
@@ -256,6 +257,11 @@ html, body {
     gap: 14px;
 }
 
+#coverage-display-toggle.coverage-display-toggle--live {
+    top: 170px;
+}
+
+#coverage-display-toggle label,
 #cinr-toggle label {
     cursor: pointer;
     display: flex;
@@ -265,6 +271,7 @@ html, body {
     font-size: 11px;
 }
 
+#coverage-display-toggle input[type="radio"]:checked + span,
 #cinr-toggle input[type="radio"]:checked + span {
     color: var(--color-text, #e5f0ff);
 }

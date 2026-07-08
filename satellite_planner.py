@@ -5368,6 +5368,41 @@ def access_report():
     return render_template("access_report.html", **context)
 
 
+@APP.route("/time_series_plot")
+@login_required
+def time_series_plot():
+    """Time Series Plot page from point_analysis.csv."""
+    us = get_user_state()
+    from access_report import find_output_csv
+    from time_series_plot import build_time_series_context
+
+    out_dir = None
+    try:
+        out_dir = resolve_output_dir()
+    except Exception:
+        out_dir = None
+
+    candidates: list[Path] = []
+    if out_dir is not None:
+        candidates.append(out_dir)
+    if us.active_project_name:
+        try:
+            active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
+
+            if out_dir is None or Path(active_dir) != Path(out_dir):
+                candidates.append(active_dir)
+        except RuntimeError:
+            pass
+    candidates.append(BASE_DIR)
+
+    csv_path = find_output_csv("point_analysis.csv", candidates)
+    if csv_path is None:
+        return ("Point analysis not found. Run a simulation first.", 404)
+
+    context = build_time_series_context(csv_path, BASE_DIR)
+    return render_template("time_series_plot.html", **context)
+
+
 @APP.route("/coverage_log")
 @login_required
 def coverage_log():
