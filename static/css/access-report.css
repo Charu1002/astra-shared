@@ -2,6 +2,7 @@
 
 :root {
     --accent-cyan: #00e5ff;
+    --accent-blue: #2962ff;
     --accent-violet: #b388ff;
     --accent-amber: #ffd740;
     --accent-emerald: #69f0ae;
@@ -71,6 +72,10 @@ h2 {
 
 .accent-section-coral {
     border-left: 3px solid var(--accent-coral);
+}
+
+.accent-section-amber {
+    border-left: 3px solid var(--accent-amber);
 }
 
 .metadata-section {

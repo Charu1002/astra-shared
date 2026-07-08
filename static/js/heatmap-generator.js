@@ -101,6 +101,47 @@ const HeatmapGenerator = {
     },
 
     /**
+     * Convert PFD value to RGBA color.
+     * Red (low) -> Yellow -> Green (high). Gray for missing values.
+     * @param {number} pfdDbwM2 - PFD in dBW/m^2
+     * @returns {object} {r, g, b, a} values 0-255
+     */
+    pfdToRgba(pfdDbwM2) {
+        if (pfdDbwM2 === null || pfdDbwM2 === undefined || isNaN(pfdDbwM2) || pfdDbwM2 <= -900) {
+            return { r: 128, g: 128, b: 128, a: 128 };
+        }
+
+        const minPfd = -150;
+        const maxPfd = -80;
+        const t = Math.max(0, Math.min(1, (pfdDbwM2 - minPfd) / (maxPfd - minPfd)));
+
+        return this.receivedPowerToRgba(t * 100, 0, 100);
+    },
+
+    /**
+     * Convert PFD margin to RGBA color.
+     * Negative margin is red; larger positive margin is green.
+     * @param {number} marginDb - PFD margin in dB
+     * @returns {object} {r, g, b, a} values 0-255
+     */
+    pfdMarginToRgba(marginDb) {
+        if (marginDb === null || marginDb === undefined || isNaN(marginDb) || marginDb <= -900) {
+            return { r: 128, g: 128, b: 128, a: 128 };
+        }
+
+        if (marginDb < 0) {
+            return { r: 220, g: 40, b: 40, a: 190 };
+        }
+        if (marginDb < 3) {
+            return { r: 255, g: 170, b: 0, a: 180 };
+        }
+        if (marginDb < 10) {
+            return { r: 255, g: 235, b: 80, a: 170 };
+        }
+        return { r: 40, g: 180, b: 90, a: 170 };
+    },
+
+    /**
      * Bilinear interpolation between four corner values
      * @param {number} q11 - Value at (0,0) - bottom-left
      * @param {number} q21 - Value at (1,0) - bottom-right
@@ -235,9 +276,14 @@ const HeatmapGenerator = {
             const latIdx = latIndex.get(pt.lat.toFixed(6));
             const lonIdx = lonIndex.get(pt.lon.toFixed(6));
             if (latIdx !== undefined && lonIdx !== undefined) {
-                // Read value from specified data field, falling back to rx/rssi
-                const receivedPower = dataField && pt[dataField] !== undefined
-                    ? pt[dataField]
+                // Named metrics must not fall back to Rx; missing metric data is no coverage.
+                const fieldValue = dataField ? pt[dataField] : undefined;
+                const receivedPower = dataField
+                    ? (
+                        fieldValue !== undefined && fieldValue !== null && !isNaN(fieldValue)
+                            ? fieldValue
+                            : -999
+                    )
                     : (pt.rssi !== undefined ? pt.rssi : (pt.rx !== undefined ? pt.rx : pt.rx_dbm));
                 receivedPowerGrid[latIdx * lonSteps + lonIdx] = receivedPower;
             }

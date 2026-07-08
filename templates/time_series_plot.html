@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+
+{% block title %}NetSim Astra - Time Series Plot{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/access-report.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/time-series-plot.css') }}">
+{% endblock %}
+
+{% block content %}
+<div class="report-container">
+    <h1>Time Series Plot</h1>
+
+    {% if error %}
+    <div class="error-banner">{{ error }}</div>
+    {% else %}
+
+    {# --- RF Time Series --- #}
+    <section class="report-section accent-section">
+        <h2>Received Power</h2>
+        {% if received_power_series.available %}
+        <div id="receivedPowerChart" class="chart-container"></div>
+        {% else %}
+        <p class="section-note">{{ received_power_series.message }}</p>
+        {% endif %}
+    </section>
+
+    <section class="report-section accent-section-violet">
+        <h2>C/N</h2>
+        {% if cn_series.available %}
+        {% if cn_series.message %}
+        <p class="section-note">{{ cn_series.message }}</p>
+        {% endif %}
+        <div id="cnChart" class="chart-container"></div>
+        {% else %}
+        <p class="section-note">{{ cn_series.message }}</p>
+        {% endif %}
+    </section>
+
+    {# --- PFD Analysis --- #}
+    <section class="report-section accent-section-amber">
+        <h2>PFD Analysis</h2>
+        {% if pfd_analysis.available %}
+        {% if pfd_analysis.message %}
+        <p class="section-note">{{ pfd_analysis.message }}</p>
+        {% endif %}
+        <div id="pfdTimeSeriesChart" class="chart-container"></div>
+        <div id="pfdMaskChart" class="chart-container pfd-mask-chart-container"></div>
+        {% else %}
+        <p class="section-note">{{ pfd_analysis.message }}</p>
+        {% endif %}
+    </section>
+
+    {% endif %}
+</div>
+
+{% if not error %}
+<div id="time-series-data"
+     data-received-power-series='{{ received_power_series|tojson }}'
+     data-cn-series='{{ cn_series|tojson }}'
+     data-pfd-analysis='{{ pfd_analysis|tojson }}'
+     style="display:none;"></div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/theme.js') }}"></script>
+{% if not error %}
+<script src="{{ url_for('static', filename='js/time-series-plot.js') }}"></script>
+{% endif %}
+{% endblock %}
