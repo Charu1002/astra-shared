@@ -1216,25 +1216,7 @@ function saveProject(name, overwrite = false) {
 
 // =============== Event Handlers ===============
 
-// New project button
-document.getElementById('newProjectBtn').addEventListener('click', (e) => {
-    e.stopPropagation();
-    document.getElementById('saveInputWrapper').classList.remove('show');
-    document.getElementById('projectDropdown').classList.remove('show');
-    newProject();
-});
-
-// Keyboard shortcut: Ctrl+Shift+N for New Project
-document.addEventListener('keydown', (e) => {
-    if (e.ctrlKey && e.shiftKey && e.key === 'N') {
-        e.preventDefault();
-        newProject();
-    }
-});
-
-// Save button - show input
-document.getElementById('saveProjectBtn').addEventListener('click', (e) => {
-    e.stopPropagation();
+function openSaveProjectInput() {
     const wrapper = document.getElementById('saveInputWrapper');
     const dropdown = document.getElementById('projectDropdown');
     dropdown.classList.remove('show');
@@ -1246,6 +1228,116 @@ document.getElementById('saveProjectBtn').addEventListener('click', (e) => {
     if (wrapper.classList.contains('show')) {
         document.getElementById('projectNameInput').focus();
     }
+}
+
+function generateDefaultProjectName() {
+    const existingNames = new Set(
+        projectList
+            .map(project => (project.name || '').trim().toLowerCase())
+            .filter(Boolean)
+    );
+
+    let index = 1;
+    let candidate = `Project ${index}`;
+    while (existingNames.has(candidate.toLowerCase())) {
+        index += 1;
+        candidate = `Project ${index}`;
+    }
+
+    return candidate;
+}
+
+function saveProjectFromShortcut() {
+    const wrapper = document.getElementById('saveInputWrapper');
+    const projectNameInput = document.getElementById('projectNameInput');
+
+    if (wrapper?.classList.contains('show')) {
+        if (!projectNameInput?.value.trim()) {
+            projectNameInput.value = generateDefaultProjectName();
+        }
+        projectNameInput?.focus();
+        projectNameInput?.select();
+        return;
+    }
+
+    if (currentProjectName) {
+        saveProject(currentProjectName);
+        return;
+    }
+
+    if (projectNameInput) {
+        projectNameInput.value = generateDefaultProjectName();
+    }
+    openSaveProjectInput();
+}
+
+function runSimulationFromShortcut() {
+    document.getElementById('runSimBtn')?.click();
+}
+
+// New project button
+document.getElementById('newProjectBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    document.getElementById('saveInputWrapper').classList.remove('show');
+    document.getElementById('projectDropdown').classList.remove('show');
+    newProject();
+});
+
+// Keyboard shortcut: Ctrl+Alt+N for New Project
+window.addEventListener('keydown', (e) => {
+    const isNewProjectShortcut =
+        e.ctrlKey &&
+        e.altKey &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        (e.key.toLowerCase() === 'n' || e.code === 'KeyN');
+
+    if (isNewProjectShortcut) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        newProject();
+    }
+}, true);
+
+// Keyboard shortcut: Ctrl+S for Save Project
+window.addEventListener('keydown', (e) => {
+    const isSaveShortcut =
+        e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        (e.key.toLowerCase() === 's' || e.code === 'KeyS');
+
+    if (isSaveShortcut) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        saveProjectFromShortcut();
+    }
+}, true);
+
+// Keyboard shortcut: Ctrl+R for Run Simulation
+window.addEventListener('keydown', (e) => {
+    const isRunShortcut =
+        e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        (e.key.toLowerCase() === 'r' || e.code === 'KeyR');
+
+    if (isRunShortcut) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        runSimulationFromShortcut();
+    }
+}, true);
+
+// Save button - show input
+document.getElementById('saveProjectBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    openSaveProjectInput();
 });
 
 // Save confirm button
