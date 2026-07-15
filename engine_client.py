@@ -184,34 +184,34 @@ LIVE_CATEGORY_GROUPS: list[dict] = [
     {
         "label": "LEO Broadband",
         "options": [
-            {"id": 52, "name": "Starlink", "provider_group": "starlink"},
-            {"id": 53, "name": "OneWeb", "provider_group": "oneweb"},
-            {"id": 15, "name": "Iridium", "provider_group": "iridium-NEXT"},
+            {"id": 52, "name": "Starlink"},
+            {"id": 53, "name": "OneWeb"},
+            {"id": 15, "name": "Iridium"},
         ],
     },
     {
         "label": "GNSS",
         "options": [
-            {"id": 20, "name": "GPS", "provider_group": "gps-ops"},
-            {"id": 21, "name": "GLONASS", "provider_group": "glo-ops"},
-            {"id": 22, "name": "Galileo", "provider_group": "galileo"},
+            {"id": 20, "name": "GPS"},
+            {"id": 21, "name": "GLONASS"},
+            {"id": 22, "name": "Galileo"},
         ],
     },
     {
         "label": "GEO Comsat",
         "options": [
-            {"id": 100, "name": "GEO (All Active)", "provider_group": "geo"},
-            {"id": 101, "name": "Intelsat", "provider_group": "intelsat"},
-            {"id": 102, "name": "SES", "provider_group": "ses"},
-            {"id": 103, "name": "Eutelsat", "provider_group": "eutelsat"},
-            {"id": 104, "name": "Telesat", "provider_group": "telesat"},
+            {"id": 100, "name": "GEO (All Active)"},
+            {"id": 101, "name": "Intelsat"},
+            {"id": 102, "name": "SES"},
+            {"id": 103, "name": "Eutelsat"},
+            {"id": 104, "name": "Telesat"},
         ],
     },
     {
         "label": "Other",
         "options": [
-            {"id": 3, "name": "Weather", "provider_group": "weather"},
-            {"id": 18, "name": "Amateur", "provider_group": "amateur"},
+            {"id": 3, "name": "Weather"},
+            {"id": 18, "name": "Amateur"},
         ],
     },
 ]
@@ -401,6 +401,55 @@ def fetch_live_categories() -> dict:
             exc,
         )
         return {"groups": LIVE_CATEGORY_GROUPS}
+
+
+def _engine_json_response(method: str, path: str, *, payload: dict | None = None) -> dict:
+    url = f"{CONSTELLATION_ENGINE_URL}{path}"
+    sess = _session(CONSTELLATION_ENGINE_URL)
+    if method.upper() == "GET":
+        response = sess.get(url, timeout=ENGINE_HTTP_TIMEOUT, headers=_engine_headers())
+    else:
+        response = sess.post(url, json=payload or {}, timeout=ENGINE_HTTP_TIMEOUT, headers=_engine_headers())
+    try:
+        data = response.json()
+    except Exception:
+        data = {"error": response.text[:500]}
+    if not response.ok:
+        message = data.get("error", {}).get("message") if isinstance(data.get("error"), dict) else data.get("error")
+        raise RuntimeError(message or f"Constellation engine HTTP {response.status_code}")
+    return data
+
+
+def live_tles_validate(tle_text: str, source: str = "tle_list", metadata: dict | None = None) -> dict:
+    return _engine_json_response(
+        "POST",
+        "/api/live-tles/validate",
+        payload={"tle_text": tle_text, "source": source, "metadata": metadata or {}},
+    )
+
+
+def live_tles_resolve(tokens: list[str]) -> dict:
+    return _engine_json_response("POST", "/api/live-tles/resolve", payload={"tokens": tokens})
+
+
+def live_tles_confirm(resolution_id: str, choices: list[dict]) -> dict:
+    return _engine_json_response(
+        "POST",
+        "/api/live-tles/confirm",
+        payload={"resolution_id": resolution_id, "choices": choices},
+    )
+
+
+def live_tles_restore_from_saved(saved_tles: dict, live_source: str) -> dict:
+    return _engine_json_response(
+        "POST",
+        "/api/live-tles/restore-from-saved",
+        payload={"saved_tles": saved_tles, "live_source": live_source},
+    )
+
+
+def live_tles_payload(payload_id: str) -> dict:
+    return _engine_json_response("GET", f"/api/live-tles/payload/{payload_id}")
 
 
 # ---------------------------------------------------------------------------

@@ -243,14 +243,16 @@ def _setup_live(
     saved_tles = c_params.get("saved_tles")
     preloaded_tles = None
     if saved_tles and saved_tles.get("satellites"):
-        preloaded_tles = saved_tles["satellites"][:max_sats]
-        captured_at_str = saved_tles.get("captured_at", "")
-        if captured_at_str:
+        saved_source = saved_tles.get("source") or c_params.get("live_source") or c_params.get("source")
+        exact_saved_set = saved_source in {"tle_list", "ids_names"}
+        preloaded_tles = list(saved_tles["satellites"]) if exact_saved_set else saved_tles["satellites"][:max_sats]
+        epoch_str = saved_tles.get("scenario_epoch")
+        if epoch_str:
             try:
-                epoch = _dt.datetime.fromisoformat(captured_at_str.replace("Z", "+00:00"))
+                epoch = _dt.datetime.fromisoformat(str(epoch_str).replace("Z", "+00:00"))
             except (ValueError, TypeError):
                 pass
-        log(f"Using {len(preloaded_tles)} saved TLEs (captured {captured_at_str})")
+        log(f"Using {len(preloaded_tles)} saved TLEs (epoch {epoch_str})")
 
     def _fetch_live(ep: _dt.datetime) -> dict:
         result = _constellation_live_build_http(

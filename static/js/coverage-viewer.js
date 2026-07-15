@@ -704,7 +704,12 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             debugMetrics.maxInFlight = pendingFetches.size;
         }
         try {
-            const fetchUrl = ANIM_DEBUG ? `/timestep/${idx}?timing=1` : `/timestep/${idx}`;
+            const runId = new URLSearchParams(window.location.search).get('run_id');
+            const qs = new URLSearchParams();
+            if (ANIM_DEBUG) qs.set('timing', '1');
+            if (runId) qs.set('run_id', runId);
+            const query = qs.toString();
+            const fetchUrl = `/timestep/${idx}${query ? '?' + query : ''}`;
             const t0 = ANIM_DEBUG ? performance.now() : 0;
             const resp = await fetch(fetchUrl);
             if (resp.ok) {
@@ -1031,7 +1036,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         // Stop recording function (global)
         window.stopRecording = async function() {
             try {
-                await fetch('/stop_recording', { method: 'POST' });
+                const runId = new URLSearchParams(window.location.search).get('run_id');
+                await fetch('/stop_recording' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''), { method: 'POST' });
                 sessionActive = false;
                 showStopped(elapsedTimeEl.textContent);
             } catch (e) {
@@ -1041,7 +1047,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
 
         // Open coverage log function (global)
         window.openCoverageLog = function() {
-            window.location.href = '/coverage_log';
+            const runId = new URLSearchParams(window.location.search).get('run_id');
+            window.location.href = '/coverage_log' + (runId ? '?run_id=' + encodeURIComponent(runId) : '');
         };
 
         function showStopped(finalTime) {
@@ -1057,7 +1064,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const pollT0 = ANIM_DEBUG ? performance.now() : 0;
 
             try {
-                const resp = await fetch('/poll');
+                const runId = new URLSearchParams(window.location.search).get('run_id');
+                const resp = await fetch('/poll' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''));
                 const pollData = await resp.json();
 
                 if (pollData.grid && pollData.grid.length > 0) {
@@ -1146,7 +1154,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     // Fetch session TLEs and send back to form page for saving with project
     async function captureSessionTles() {
         try {
-            const resp = await fetch('/get_session_tles');
+            const runId = new URLSearchParams(window.location.search).get('run_id');
+            const resp = await fetch('/get_session_tles' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''));
             if (!resp.ok) return;
 
             const data = await resp.json();

@@ -20,8 +20,12 @@ def test_user_settings_tab_is_rendered_above_documentation():
     assert template.index('data-tab="user-settings"') < template.index("/docs/user-manual")
     assert 'id="userCesiumToken"' in template
     assert 'id="userN2yoToken"' in template
-    assert 'id="settingsStorageNote"' in template
+    assert 'id="settingsStorageNote"' not in template
+    assert 'id="userSettingsStatus"' in template
     assert "Using default application tokens." in template
+    assert 'id="resetCesiumTokenBtn"' in template
+    assert 'id="resetN2yoTokenBtn"' in template
+    assert 'id="resetUserSettingsBtn"' not in template
     assert "Legal / Third-Party Notices" in template
     assert 'href="/docs/license"' not in template
     assert 'href="/docs/third-party-attributions"' in template
@@ -50,6 +54,7 @@ def test_user_settings_api_saves_loads_and_resets_tokens(monkeypatch):
         )
         assert response.status_code == 200
         assert response.get_json()["success"] is True
+        assert response.get_json()["message"] == "Cesium and N2YO tokens are saved in your workspace."
 
         assert path.exists()
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -58,8 +63,9 @@ def test_user_settings_api_saves_loads_and_resets_tokens(monkeypatch):
         loaded = client.get("/api/user-settings")
         assert loaded.status_code == 200
         body = loaded.get_json()
-        assert body["settings"]["CESIUM_TOKEN"] == ""
-        assert body["settings"]["N2YO_TOKEN"] == ""
+        assert body["settings"]["CESIUM_TOKEN"] == valid_cesium
+        assert body["settings"]["N2YO_TOKEN"] == valid_n2yo
+        assert body["message"] == "Cesium and N2YO tokens are saved in your workspace."
         assert body["effective"]["using_user_cesium_token"] is True
         assert body["effective"]["using_user_n2yo_token"] is True
 
@@ -73,6 +79,45 @@ def test_user_settings_api_saves_loads_and_resets_tokens(monkeypatch):
         reset = client.delete("/api/user-settings")
         assert reset.status_code == 200
         assert reset.get_json()["success"] is True
+        assert not path.exists()
+
+
+def test_user_settings_api_resets_tokens_individually(monkeypatch):
+    user_id = "user-settings-single-reset-test"
+    monkeypatch.setattr(satellite_planner, "_validate_user_tokens", lambda cesium, n2yo: {})
+    path = get_user_settings_path(user_id)
+    if path.exists():
+        path.unlink()
+
+    valid_cesium = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJqdGkiOiJiN2E5M2E5NS02ODdmLTRmNWEtOGM4ZS02YzNhNmY0M2ZhMWMiLCJpZCI6MzU5NjQ1LCJpYXQiOjE3NjI5NDM0NjN9."
+        "JdlFA1qVXDSWl_k9m9BzItqWOpMsCLqalK4gv9iX6-Q"
+    )
+    valid_n2yo = "2HQPKE-K6Q4WP-JRRDUS-5LOY"
+
+    with APP.test_client() as client:
+        _login(client, user_id)
+        saved = client.post("/api/user-settings", json={"CESIUM_TOKEN": valid_cesium, "N2YO_TOKEN": valid_n2yo})
+        assert saved.status_code == 200
+
+        reset_cesium = client.delete("/api/user-settings/cesium")
+        body = reset_cesium.get_json()
+        assert reset_cesium.status_code == 200
+        assert body["message"] == "Cesium token reset to default. N2YO custom token is still active."
+        assert body["settings"]["CESIUM_TOKEN"] == ""
+        assert body["settings"]["N2YO_TOKEN"] == valid_n2yo
+        assert json.loads(path.read_text(encoding="utf-8")) == {"N2YO_TOKEN": valid_n2yo}
+
+        reset_cesium_again = client.delete("/api/user-settings/cesium")
+        assert reset_cesium_again.status_code == 200
+        assert reset_cesium_again.get_json()["message"] == "Cesium is already using the default token."
+
+        reset_n2yo = client.delete("/api/user-settings/n2yo")
+        body = reset_n2yo.get_json()
+        assert reset_n2yo.status_code == 200
+        assert body["message"] == "N2YO token reset to default. Using default application tokens."
+        assert body["settings"] == {"CESIUM_TOKEN": "", "N2YO_TOKEN": ""}
         assert not path.exists()
 
 
@@ -93,6 +138,48 @@ def test_user_settings_refresh_shows_blank_token_fields_with_default_n2yo(monkey
     assert body["settings"]["N2YO_TOKEN"] == ""
     assert body["effective"]["using_user_cesium_token"] is False
     assert body["effective"]["using_user_n2yo_token"] is False
+
+
+def test_user_settings_js_keeps_saved_user_tokens_visible_as_password_fields():
+    script = (Path(APP.root_path) / "static" / "js" / "user-settings.js").read_text(encoding="utf-8")
+
+    assert "cesiumInput.value = cesiumValue;" in script
+    assert "n2yoInput.value = n2yoValue;" in script
+    assert "setTokenInputsPasswordMode();" in script
+    assert "Keep saved user tokens visible in password form" in script
+    assert "formatTokenStateMessage" in script
+    assert "Cesium token is saved in your workspace. N2YO is using the default token." in script
+    assert "N2YO token is saved in your workspace. Cesium is using the default token." in script
+    assert "User tokens are stored locally in your workspace." not in script
+
+
+def test_user_settings_js_badges_use_backend_effective_state_only():
+    script = (Path(APP.root_path) / "static" / "js" / "user-settings.js").read_text(encoding="utf-8")
+
+    assert "currentEffective" in script
+    assert "Boolean(currentEffective.using_user_cesium_token)" in script
+    assert "Boolean(currentEffective.using_user_n2yo_token)" in script
+    assert "using_user_cesium_token || cesiumInput.value.trim()" not in script
+    assert "using_user_n2yo_token || n2yoInput.value.trim()" not in script
+
+
+def test_user_settings_js_uses_token_specific_reset_buttons():
+    script = (Path(APP.root_path) / "static" / "js" / "user-settings.js").read_text(encoding="utf-8")
+
+    assert "resetCesiumTokenBtn" in script
+    assert "resetN2yoTokenBtn" in script
+    assert "fetch(`/api/user-settings/${tokenName}`, { method: 'DELETE' })" in script
+    assert "resetCesiumBtn.addEventListener('click', () => resetTokenSetting('cesium', resetCesiumBtn));" in script
+    assert "resetN2yoBtn.addEventListener('click', () => resetTokenSetting('n2yo', resetN2yoBtn));" in script
+
+
+def test_user_settings_js_keeps_normal_status_messages_neutral():
+    script = (Path(APP.root_path) / "static" / "js" / "user-settings.js").read_text(encoding="utf-8")
+
+    assert "setStatus(data.message || formatTokenStateMessage(data.effective), 'success')" not in script
+    assert "setStatus(data.message || 'Token reset to default.', 'success')" not in script
+    assert "setStatus(err.message || 'Failed to save settings', 'error')" in script
+    assert "setStatus(err.message || 'Failed to reset token setting', 'error')" in script
 
 
 def test_coverage_viewer_uses_request_time_cesium_token(monkeypatch):
@@ -144,6 +231,47 @@ def test_user_settings_api_rejects_invalid_tokens_without_saving(monkeypatch):
     assert body["success"] is False
     assert "CESIUM_TOKEN" in body["errors"]
     assert not path.exists()
+
+
+def test_user_settings_api_saves_valid_token_when_other_token_is_invalid(monkeypatch):
+    user_id = "user-settings-partial-save"
+    path = get_user_settings_path(user_id)
+    if path.exists():
+        path.unlink()
+
+    valid_cesium = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJqdGkiOiJiN2E5M2E5NS02ODdmLTRmNWEtOGM4ZS02YzNhNmY0M2ZhMWMiLCJpZCI6MzU5NjQ1LCJpYXQiOjE3NjI5NDM0NjN9."
+        "JdlFA1qVXDSWl_k9m9BzItqWOpMsCLqalK4gv9iX6-Q"
+    )
+
+    monkeypatch.setattr(
+        satellite_planner,
+        "_validate_user_tokens",
+        lambda cesium, n2yo: {"N2YO_TOKEN": "Invalid API Key."},
+    )
+
+    with APP.test_client() as client:
+        _login(client, user_id)
+        response = client.post(
+            "/api/user-settings",
+            json={"CESIUM_TOKEN": valid_cesium, "N2YO_TOKEN": "BAD-N2YO-KEY"},
+        )
+
+    body = response.get_json()
+    assert response.status_code == 200
+    assert body["success"] is True
+    assert body["partial_success"] is True
+    assert body["errors"] == {"N2YO_TOKEN": "Invalid API Key."}
+    assert body["settings"]["CESIUM_TOKEN"] == valid_cesium
+    assert body["settings"]["N2YO_TOKEN"] == ""
+    assert body["effective"]["using_user_cesium_token"] is True
+    assert body["effective"]["using_user_n2yo_token"] is False
+    assert body["message"] == (
+        "Cesium token is saved in your workspace. N2YO is using the default token. "
+        "N2YO API key was rejected: Invalid API Key."
+    )
+    assert json.loads(path.read_text(encoding="utf-8")) == {"CESIUM_TOKEN": valid_cesium}
 
 
 def test_token_format_validation_messages_are_user_friendly():

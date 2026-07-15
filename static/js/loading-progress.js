@@ -8,6 +8,7 @@ const LoadingProgress = {
     progressEndpoint: null,
     lastMsgCount: 0,
     _retryCancelling: false,
+    completedRunId: '',
 
     /**
      * Initialize the loading progress handler.
@@ -20,6 +21,7 @@ const LoadingProgress = {
         this.progressEndpoint = config.progressEndpoint;
         this.lastMsgCount = 0;
         this._retryCancelling = false;
+        this.completedRunId = '';
 
         // Wire up the cancel button
         const btn = document.getElementById('btn-cancel-retry');
@@ -96,10 +98,19 @@ const LoadingProgress = {
             .then(r => r.json())
             .then(data => {
                 if (data.ready) {
-                    window.location.href = this.targetUrl + '&ready=1';
+                    if (data.run_id) this.completedRunId = data.run_id;
+                    window.location.href = this.readyUrl();
                 }
             })
             .catch((err) => console.error('[Loading] startPreparation error:', err));
+    },
+
+    readyUrl() {
+        let url = this.targetUrl + '&ready=1';
+        if (this.completedRunId && !url.includes('run_id=')) {
+            url += '&run_id=' + encodeURIComponent(this.completedRunId);
+        }
+        return url;
     },
 
     /**
@@ -121,7 +132,7 @@ const LoadingProgress = {
                     document.getElementById('error').style.display = 'block';
                     document.getElementById('spinner').style.display = 'none';
                 } else if (data.complete) {
-                    window.location.href = this.targetUrl + '&ready=1';
+                    window.location.href = this.readyUrl();
                 } else {
                     setTimeout(() => this.updateProgress(), 300);
                 }

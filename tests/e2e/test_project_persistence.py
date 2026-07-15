@@ -206,7 +206,7 @@ class TestProjectPersistence:
         page.click("button[data-tab='constellation']")
 
         # Switch to live mode
-        page.click("label.mode-option:has-text('Use Live Satellites')")
+        page.click("label.mode-option:has-text('TLE-Based Satellites')")
         expect(page.locator("input[name='const_mode'][value='live']")).to_be_checked()
 
         # Configure live constellation

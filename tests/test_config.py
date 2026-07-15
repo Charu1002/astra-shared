@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+sys.path.insert(0, str(Path(__file__).parent.parent.parent / "astra-constellation-engine"))
 
 from astra_shared.defaults import (
     CLUTTER_FALLBACK_DB,
@@ -73,6 +74,7 @@ class TestWorldCoverConfig(unittest.TestCase):
         """CLUTTER_FALLBACK_DB should be non-negative."""
         self.assertIsInstance(CLUTTER_FALLBACK_DB, (int, float))
         self.assertGreaterEqual(CLUTTER_FALLBACK_DB, 0.0)
+        self.assertEqual(CLUTTER_FALLBACK_DB, 0.0)
 
 
 class TestConstellationConfig(unittest.TestCase):
@@ -97,6 +99,27 @@ class TestConstellationConfig(unittest.TestCase):
         """get_constellation_name should return fallback for unknown ID."""
         result = get_constellation_name(999)
         self.assertIn("999", result)
+
+    def test_live_category_registry_has_v4_thirteen_categories(self):
+        """CelesTrak/UI live registry should expose the v4 13-category set."""
+        expected_ids = {52, 53, 15, 20, 21, 22, 100, 101, 102, 103, 104, 3, 18}
+
+        self.assertEqual(set(CONSTELLATION_NAMES), expected_ids)
+        self.assertEqual(len(CONSTELLATION_NAMES), 13)
+        self.assertEqual(CONSTELLATION_NAMES[100], "GEO (All Active)")
+        self.assertEqual(CONSTELLATION_NAMES[104], "Telesat")
+
+    def test_n2yo_registry_marks_operator_geo_categories_unsupported(self):
+        """N2YO can list v4 IDs, but operator-specific GEO runs must be blocked."""
+        import n2yo_api
+
+        expected_ids = {52, 53, 15, 20, 21, 22, 100, 101, 102, 103, 104, 3, 18}
+
+        self.assertEqual(set(n2yo_api.CATEGORIES.values()), expected_ids)
+        self.assertEqual(len(n2yo_api.CATEGORIES), 13)
+        self.assertEqual(n2yo_api.CATEGORIES["geo"], 100)
+        self.assertEqual(n2yo_api.CATEGORIES["telesat"], 104)
+        self.assertEqual(n2yo_api.N2YO_UNSUPPORTED_OPERATOR_GEO_CATEGORIES, {101, 102, 103, 104})
 
 
 class TestCountryPresets(unittest.TestCase):

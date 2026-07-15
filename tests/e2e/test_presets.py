@@ -103,7 +103,7 @@ class TestModeToggles:
         expect(page.locator("#live-fields")).to_be_hidden()
 
         # Switch to live
-        page.click("label.mode-option:has-text('Use Live Satellites')")
+        page.click("label.mode-option:has-text('TLE-Based Satellites')")
         expect(page.locator("input[name='const_mode'][value='live']")).to_be_checked()
         expect(page.locator("#synthetic-fields")).to_be_hidden()
         expect(page.locator("#live-fields")).to_be_visible()

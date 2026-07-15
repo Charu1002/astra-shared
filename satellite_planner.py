@@ -122,6 +122,7 @@ _SHARED = REPO_ROOT.parent / "astra-shared"
 if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
 
+from astra_shared import live_source_store
 from astra_shared.custom_antenna_csv_parser import CustomAntennaCsvError, parse_custom_antenna_csv_text
 from astra_shared.custom_antenna_errors import CustomAntennaErrorCode, build_error_payload
 from astra_shared.custom_antenna_ffd_parser import CustomAntennaFfdError, parse_custom_antenna_ffd_text
@@ -151,6 +152,7 @@ from astra_shared.geo_math import (
     teme_vel_to_ecef as _teme_vel_to_ecef,
 )
 
+import usage_log
 from cli_config import normalize_config, validate_config
 from config_ui import (
     DEFAULT_COVERAGE_DURATION_H,
@@ -170,7 +172,6 @@ from config_ui import (
     WORLDCOVER_DIR,
 )
 from csv_writers import write_coverage_grid_csv
-import usage_log
 from engine_client import bind_engine_cancel_event, get_retry_status
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
@@ -272,6 +273,24 @@ APP = Flask(__name__, template_folder="templates", static_folder="static")
 
 APP.config["COMPRESS_MIN_SIZE"] = 500  # Don't compress tiny responses
 Compress(APP)
+live_source_store.init_schema()
+
+
+def _start_live_source_sweeper() -> None:
+    def _loop() -> None:
+        while True:
+            try:
+                live_source_store.sweep_expired()
+            except Exception:
+                APP.logger.exception("live source store sweep failed")
+            time.sleep(300)
+
+    thread = threading.Thread(target=_loop, name="live-source-store-sweeper", daemon=True)
+    thread.start()
+
+
+# The constellation engine owns shared-store sweeping. Running a second sweeper
+# in the UI creates avoidable SQLite writer contention during live polling.
 
 # MUST be set in environment (service + console must match)
 APP.secret_key = os.environ.get("FLASK_SECRET")
@@ -1118,6 +1137,19 @@ def resolve_output_dir(project_name: str | None = None) -> Path | None:
     return ensure_project_folder(CURRENT_PROJECT_FOLDER, user_id=user_id)
 
 
+def resolve_run_output_dir(run_id: str | None = None) -> Path | None:
+    """Return a per-run output folder when a new live-source run_id is present."""
+    out_dir = resolve_output_dir()
+    if out_dir is None or not run_id:
+        return out_dir
+    safe_run_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id))[:64]
+    if not safe_run_id:
+        return out_dir
+    run_dir = out_dir / "runs" / safe_run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return run_dir
+
+
 def _remove_stale_last_run_config_from_current() -> None:
     """Remove LastRunConfig.json from the user's Current folder.
 
@@ -1324,7 +1356,7 @@ def build_live_coverage_constellation(
     # Use preloaded TLEs if provided (from saved project)
     if preloaded_tles:
         us.progress.add_message(f"Using {len(preloaded_tles)} saved TLEs from project file...")
-        tles = preloaded_tles[:max_sats]
+        tles = list(preloaded_tles)
         us.saved_project_tles = None
     else:
         using_fresh_tles = True
@@ -1350,7 +1382,9 @@ def build_live_coverage_constellation(
     if using_fresh_tles:
         us.session_tles = {
             "captured_at": _dt.datetime.now(_dt.timezone.utc).isoformat().replace("+00:00", "Z"),
-            "source": tle_source,
+            "provider": tle_source,
+            "source": "category",
+            "tle_source": tle_source,
             "category_id": category_id,
             "satellites": tles[:max_sats],  # Store only the TLEs we're using
         }
@@ -1608,6 +1642,10 @@ def _component_table_to_html(lines: list[str]) -> str:
 
     row_html = "".join(
         f"<tr><td>{html.escape(component, quote=True)}</td><td>{html.escape(licence, quote=True)}</td></tr>"
+        "<tr>"
+        f"<td>{html.escape(component, quote=True)}</td>"
+        f"<td>{html.escape(licence, quote=True)}</td>"
+        "</tr>"
         for component, licence in rows
     )
     return (
@@ -2771,6 +2809,327 @@ def proxy_live_categories():
         return jsonify({"error": "categories_unavailable"}), 502
 
 
+def _proxy_engine_json(fn, *args, **kwargs):
+    try:
+        return jsonify(fn(*args, **kwargs))
+    except RuntimeError as exc:
+        return jsonify({"success": False, "error": {"code": "engine_error", "message": str(exc)}}), 502
+    except Exception as exc:
+        APP.logger.exception("Live TLE proxy failed")
+        return jsonify({"success": False, "error": {"code": "proxy_error", "message": str(exc)}}), 500
+
+
+@APP.post("/api/live-tles/validate")
+@login_required
+def proxy_live_tles_validate():
+    from engine_client import live_tles_validate
+
+    body = request.get_json(silent=True) or {}
+    return _proxy_engine_json(
+        live_tles_validate,
+        str(body.get("tle_text") or ""),
+        source=str(body.get("source") or "tle_list"),
+        metadata=body.get("metadata") if isinstance(body.get("metadata"), dict) else None,
+    )
+
+
+@APP.post("/api/live-tles/resolve")
+@login_required
+def proxy_live_tles_resolve():
+    from engine_client import live_tles_resolve
+
+    body = request.get_json(silent=True) or {}
+    tokens = body.get("tokens") if isinstance(body.get("tokens"), list) else []
+    return _proxy_engine_json(live_tles_resolve, [str(token) for token in tokens])
+
+
+@APP.post("/api/live-tles/confirm")
+@login_required
+def proxy_live_tles_confirm():
+    from engine_client import live_tles_confirm
+
+    body = request.get_json(silent=True) or {}
+    choices = body.get("choices") if isinstance(body.get("choices"), list) else []
+    return _proxy_engine_json(live_tles_confirm, str(body.get("resolution_id") or ""), choices)
+
+
+@APP.get("/api/live-tles/payload/<payload_id>")
+@login_required
+def proxy_live_tles_payload(payload_id: str):
+    from engine_client import live_tles_payload
+
+    return _proxy_engine_json(live_tles_payload, payload_id)
+
+
+@APP.post("/api/live-tles/restore-from-saved")
+@login_required
+def proxy_live_tles_restore_from_saved():
+    from engine_client import live_tles_restore_from_saved
+
+    body = request.get_json(silent=True) or {}
+    saved_tles = body.get("saved_tles") if isinstance(body.get("saved_tles"), dict) else {}
+    return _proxy_engine_json(live_tles_restore_from_saved, saved_tles, str(body.get("live_source") or ""))
+
+
+def _parse_live_epoch(value: str | None) -> _dt.datetime | None:
+    if not value:
+        return None
+    try:
+        return _dt.datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(_dt.timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _resolve_scenario_epoch(
+    params: dict,
+    payload: dict | None = None,
+    saved_tles: dict | None = None,
+    is_saved_replay: bool = False,
+) -> _dt.datetime:
+    saved_candidates = (saved_tles or {}).get("scenario_epoch") if is_saved_replay else None
+    for value in (
+        params.get("scenario_epoch"),
+        saved_candidates,
+        (payload or {}).get("scenario_epoch"),
+        params.get("epoch"),
+    ):
+        parsed = _parse_live_epoch(value)
+        if parsed is not None:
+            return parsed
+    APP.logger.warning("scenario_epoch fallback used")
+    return _dt.datetime.now(_dt.timezone.utc)
+
+
+def _load_new_live_payload(params: dict) -> dict | None:
+    live_source = str(params.get("live_source") or "category")
+    payload_id = str(params.get("payload_id") or "")
+    if live_source not in {"tle_list", "ids_names"}:
+        return None
+    if not get_live_source_selection_enabled():
+        raise RuntimeError("This project uses a source mode that requires LIVE_SOURCE_SELECTION_V2.")
+    if not payload_id:
+        raise RuntimeError("Missing live TLE payload. Validate or restore the satellite set before running.")
+    from engine_client import live_tles_payload
+
+    data = live_tles_payload(payload_id)
+    payload = data.get("payload") if isinstance(data, dict) else None
+    if not isinstance(payload, dict) or not payload.get("satellites"):
+        raise RuntimeError("TLE payload was not found or is empty.")
+    return payload
+
+
+def _dt_to_z(value: _dt.datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=_dt.timezone.utc)
+    return value.astimezone(_dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_run_dt(value) -> _dt.datetime | None:
+    return _parse_live_epoch(value)
+
+
+def _clean_tle_records(records: list[dict] | None) -> list[dict]:
+    cleaned: list[dict] = []
+    for item in records or []:
+        if not isinstance(item, dict):
+            continue
+        row = {k: item.get(k) for k in ("norad_id", "satname", "line1", "line2") if k in item}
+        if row.get("line1") and row.get("line2"):
+            cleaned.append(row)
+    return cleaned
+
+
+def _build_satrecs_from_tles(tles: list[dict]) -> list[dict]:
+    if not HAS_SGP4:
+        return []
+    satellites: list[dict] = []
+    for tle in tles or []:
+        try:
+            satrec = Satrec.twoline2rv(tle["line1"], tle["line2"], WGS72)
+        except Exception:
+            continue
+        satname = str(tle.get("satname") or tle.get("norad_id") or "SAT")
+        norad_id = tle.get("norad_id")
+        satellites.append(
+            {
+                "id": satname,
+                "name": satname,
+                "satnum": norad_id,
+                "norad_id": norad_id,
+                "satrec": satrec,
+                "base_raan_deg": 0.0,
+            }
+        )
+    return satellites
+
+
+def _satellite_identity(sat: dict, fallback: str = "Unknown") -> tuple[str, str]:
+    sat_id = (
+        sat.get("id") or sat.get("satname") or sat.get("name") or sat.get("norad_id") or sat.get("satnum") or fallback
+    )
+    sat_name = (
+        sat.get("name") or sat.get("satname") or sat.get("id") or sat.get("norad_id") or sat.get("satnum") or sat_id
+    )
+    return str(sat_id), str(sat_name)
+
+
+def _jsonable(value):
+    if isinstance(value, _dt.datetime):
+        return _dt_to_z(value)
+    if isinstance(value, tuple):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, list):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _jsonable(v) for k, v in value.items()}
+    return value
+
+
+def _new_live_run_enabled(params: dict) -> bool:
+    return params.get("const_mode") == "live" and str(params.get("live_source") or "category") in {
+        "tle_list",
+        "ids_names",
+    }
+
+
+def _new_live_run_record(params: dict, payload: dict, us: UserState, analysis_mode: str) -> dict:
+    return {
+        "kind": "live_source_selection_v2",
+        "analysis_mode": analysis_mode,
+        "user_id": get_user_id(),
+        "live_source": str(params.get("live_source") or payload.get("source") or ""),
+        "payload_id": str(params.get("payload_id") or payload.get("_payload_id") or ""),
+        "provider": payload.get("provider"),
+        "scenario_epoch": _dt_to_z(us.constellation_epoch),
+        "using_saved_epoch": bool(us.using_saved_epoch),
+        "sim_start_time": _dt_to_z(us.sim_start_time),
+        "satellites": _clean_tle_records(payload.get("satellites")),
+        "coverage_aoi": _jsonable(us.coverage_aoi),
+        "point_analysis": {
+            "session_active": us.point_analysis_session_active,
+            "session_start": _dt_to_z(us.point_analysis_session_start),
+            "session_duration": us.point_analysis_session_duration,
+            "ground": _jsonable(us.point_analysis_ground),
+            "rf_params": _jsonable(us.point_analysis_rf_params),
+            "timesteps": _jsonable(us.live_point_analysis_timesteps),
+        },
+        "coverage": {
+            "session_active": us.live_session_active,
+            "session_start": _dt_to_z(us.live_session_start),
+            "session_duration": us.live_session_duration,
+            "timesteps": _jsonable(us.live_session_timesteps),
+        },
+        "footprint": {
+            "session_active": us.footprint_session_active,
+            "session_start": _dt_to_z(us.footprint_session_start),
+            "session_duration": us.footprint_session_duration,
+            "timesteps": _jsonable(us.live_footprint_timesteps),
+            "precomputed_footprints": _jsonable(us.precomputed_footprints),
+            "rf_params": _jsonable(us.footprint_rf_params),
+            "rx_power_threshold": us.footprint_rx_power_threshold,
+            "polling_interval": us.cached_footprint_polling_interval,
+            "replay_epoch": _dt_to_z(us.footprint_replay_epoch),
+        },
+        "cached_rf_params": _jsonable(us.cached_rf_params),
+        "session_tles": _jsonable(us.session_tles),
+    }
+
+
+def _store_new_live_run(params: dict, payload: dict | None, us: UserState, analysis_mode: str) -> str | None:
+    if not payload or not _new_live_run_enabled(params):
+        return None
+    run = _new_live_run_record(params, payload, us, analysis_mode)
+    run_id = live_source_store.store_run(run)
+    payload_id = run.get("payload_id")
+    if payload_id:
+        live_source_store.mark_payload_consumed(payload_id, run_id)
+    return run_id
+
+
+def _update_new_live_run(
+    run_id: str | None, params: dict, payload: dict | None, us: UserState, analysis_mode: str
+) -> None:
+    if not run_id or not payload:
+        return
+    try:
+        live_source_store.update_run(run_id, _new_live_run_record(params, payload, us, analysis_mode))
+    except Exception as exc:
+        APP.logger.warning("live run update skipped for %s: %s", run_id, exc)
+
+
+def _run_params_payload(run: dict | None) -> tuple[dict, dict] | tuple[None, None]:
+    if not run:
+        return None, None
+    params = {
+        "const_mode": "live",
+        "live_source": run.get("live_source"),
+        "payload_id": run.get("payload_id"),
+    }
+    payload = {
+        "source": run.get("live_source"),
+        "provider": run.get("provider"),
+        "_payload_id": run.get("payload_id"),
+        "satellites": run.get("satellites") or [],
+    }
+    return params, payload
+
+
+def _restore_new_live_run_from_request(
+    us: UserState, expected_analysis: str | None = None
+) -> tuple[str | None, dict | None]:
+    run_id = str(request.args.get("run_id") or "")
+    if not run_id:
+        return None, None
+    try:
+        run = live_source_store.retrieve_run(run_id)
+    except Exception as exc:
+        APP.logger.warning("live run restore skipped for %s: %s", run_id, exc)
+        return run_id, None
+    if not run or run.get("kind") != "live_source_selection_v2":
+        return run_id, None
+    if expected_analysis and run.get("analysis_mode") != expected_analysis:
+        return run_id, None
+
+    us.constellation_sats = _build_satrecs_from_tles(run.get("satellites") or [])
+    us.constellation_epoch = _parse_run_dt(run.get("scenario_epoch"))
+    us.using_saved_epoch = bool(run.get("using_saved_epoch"))
+    us.sim_start_time = _parse_run_dt(run.get("sim_start_time"))
+    us.coverage_aoi = run.get("coverage_aoi")
+    us.cached_rf_params = run.get("cached_rf_params") or {}
+    us.session_tles = run.get("session_tles")
+
+    point = run.get("point_analysis") or {}
+    us.point_analysis_session_active = bool(point.get("session_active"))
+    us.point_analysis_session_start = _parse_run_dt(point.get("session_start"))
+    us.point_analysis_session_duration = float(point.get("session_duration") or 0.0)
+    ground = point.get("ground")
+    us.point_analysis_ground = tuple(ground) if isinstance(ground, list) else ground
+    us.point_analysis_rf_params = point.get("rf_params") or {}
+    us.live_point_analysis_timesteps = point.get("timesteps") or []
+
+    coverage = run.get("coverage") or {}
+    us.live_session_active = bool(coverage.get("session_active"))
+    us.live_session_start = _parse_run_dt(coverage.get("session_start"))
+    us.live_session_duration = float(coverage.get("session_duration") or 0.0)
+    us.live_session_timesteps = coverage.get("timesteps") or []
+
+    footprint = run.get("footprint") or {}
+    us.footprint_session_active = bool(footprint.get("session_active"))
+    us.footprint_session_start = _parse_run_dt(footprint.get("session_start"))
+    us.footprint_session_duration = float(footprint.get("session_duration") or 0.0)
+    us.live_footprint_timesteps = footprint.get("timesteps") or []
+    us.precomputed_footprints = footprint.get("precomputed_footprints") or []
+    us.footprint_rf_params = footprint.get("rf_params") or {}
+    us.footprint_rx_power_threshold = float(footprint.get("rx_power_threshold") or us.footprint_rx_power_threshold)
+    us.cached_footprint_polling_interval = int(
+        footprint.get("polling_interval") or us.cached_footprint_polling_interval
+    )
+    us.footprint_replay_epoch = _parse_run_dt(footprint.get("replay_epoch"))
+    return run_id, run
+
+
 @APP.route("/api/custom_antenna/store_viewer_payload", methods=["POST"])
 @login_required
 @custom_antenna_csrf_required
@@ -2885,6 +3244,7 @@ def view():
     us = get_user_state(user_id)
 
     params = request.args.to_dict()
+    _restore_new_live_run_from_request(us, "point")
 
     if params.get("replay_mode") == "1":
         point_timesteps = us.precomputed_point_analysis_timesteps
@@ -3060,6 +3420,7 @@ def view():
     # Check if we can use cached data (skip computation in ready mode)
     use_cached_data = ready_mode and us.progress.prepared_view_data is not None
     sat_data = None
+    new_live_payload = None
 
     # Build constellation based on mode
     if const_mode == "live":
@@ -3067,6 +3428,18 @@ def view():
         category_id = _get_int(params, "live_constellation", 52)
         tle_source = _get_str(params, "tle_source", "celestrak")
         max_sats = _get_int(params, "max_sats", 100, min_val=10, max_val=500)
+        live_source = str(params.get("live_source") or "category")
+        if live_source in {"tle_list", "ids_names"}:
+            try:
+                new_live_payload = _load_new_live_payload(params)
+                max_sats = len(new_live_payload.get("satellites", []))
+                tle_source = new_live_payload.get("provider") or "user_tle"
+            except Exception as e:
+                if prepare_mode:
+                    us.progress.error = str(e)
+                    us.progress.complete = True
+                    return jsonify({"ready": False, "error": str(e)})
+                return f"<html><body><h3 style='color:red;'>{html.escape(str(e))}</h3></body></html>", 400
         constellation_name = _get_constellation_name(category_id)
 
         # Use cached data if available
@@ -3081,9 +3454,9 @@ def view():
             inc_deg = cached["inc_deg"]
             num_planes = cached["num_planes"]
             sats_per_plane = cached["sats_per_plane"]
-            # For live mode, re-propagate to current time (positions may be stale)
-            # CONSTELLATION_SATS was populated during prepare phase
-            sat_data = propagate_satellite_positions(_dt.datetime.now(_dt.timezone.utc), user_id=user_id)
+            # Keep the ready-page first frame on the same simulation timestamp
+            # prepared during Run. Polling will advance from that same epoch.
+            sat_data = cached["sat_data"]
         else:
             # Fetch live satellites with progress updates
             if prepare_mode:
@@ -3092,7 +3465,7 @@ def view():
             # Fetch TLEs and store in CONSTELLATION_SATS for polling
             # (reuses coverage constellation infrastructure)
             # Check if using saved TLEs from project
-            use_saved_tles = params.get("use_saved_tles") == "1" and us.saved_project_tles
+            use_saved_tles = params.get("use_saved_tles") == "1" and us.saved_project_tles and new_live_payload is None
             if use_saved_tles:
                 saved_category_id = us.saved_project_tles.get("category_id")
                 saved_tle_source = us.saved_project_tles.get("tle_source")
@@ -3113,14 +3486,13 @@ def view():
             # Parse saved epoch for reproducibility
             saved_epoch = None
             preloaded_tles = None
-            if use_saved_tles:
+            if new_live_payload is not None:
+                preloaded_tles = new_live_payload.get("satellites")
+                saved_epoch = _resolve_scenario_epoch(params, new_live_payload)
+                constellation_name = "User TLEs" if live_source == "tle_list" else "Selected satellites"
+            elif use_saved_tles:
                 preloaded_tles = us.saved_project_tles.get("satellites")
-                captured_at_str = us.saved_project_tles.get("captured_at")
-                if captured_at_str:
-                    try:
-                        saved_epoch = _dt.datetime.fromisoformat(captured_at_str.replace("Z", "+00:00"))
-                    except (ValueError, TypeError):
-                        pass  # Use current time if parsing fails
+                saved_epoch = _resolve_scenario_epoch(params, saved_tles=us.saved_project_tles, is_saved_replay=True)
 
             try:
                 satellites = build_live_coverage_constellation(
@@ -3521,6 +3893,7 @@ def view():
 
     # Prepare mode: finish only after CSV/logging is done, then return JSON for loading page.
     if prepare_mode:
+        run_id = _store_new_live_run(params, new_live_payload, us, "point")
         if const_mode == "live":
             us.progress.prepared_view_data = {
                 "period": period,
@@ -3536,7 +3909,10 @@ def view():
             }
         us.progress.complete = True
         us.progress.add_message("Ready! Loading visualization...")
-        return jsonify({"ready": True})
+        response = {"ready": True}
+        if run_id:
+            response["run_id"] = run_id
+        return jsonify(response)
 
     # Cesium paths - use the /cesium/ route which serves from CESIUM_LOCAL
     cesium_base_url = "/cesium/"
@@ -3680,6 +4056,7 @@ def globe():
     user_id = get_user_id()
     us = get_user_state(user_id)
     params = _slim_loading_query_params(request.args)
+    _restore_new_live_run_from_request(us, "coverage")
     prepare_mode = params.get("prepare") == "1"
     ready_mode = params.get("ready") == "1"
 
@@ -3893,6 +4270,7 @@ def globe():
         attribution_tle_source = None
         max_sats = 100
         fixed_sat = None  # Will be set for fixed satellite mode
+        new_live_payload = None
 
         if const_mode == "fixed":
             # Fixed satellite mode: single satellite at specified position (for deterministic testing)
@@ -3922,11 +4300,26 @@ def globe():
             tle_source = _get_str(params, "tle_source", "celestrak")
             attribution_tle_source = tle_source
             max_sats = _get_int(params, "max_sats", 100, min_val=10, max_val=500)
+            live_source = str(params.get("live_source") or "category")
+            if live_source in {"tle_list", "ids_names"}:
+                try:
+                    new_live_payload = _load_new_live_payload(params)
+                    max_sats = len(new_live_payload.get("satellites", []))
+                    tle_source = new_live_payload.get("provider") or "user_tle"
+                    attribution_tle_source = "celestrak" if live_source == "ids_names" else None
+                except Exception as e:
+                    us.progress.error = str(e)
+                    us.progress.complete = True
+                    return jsonify({"ready": False, "error": str(e)})
             constellation_name = _get_constellation_name(category_id)
+            if live_source == "tle_list":
+                constellation_name = "User TLEs"
+            elif live_source == "ids_names":
+                constellation_name = "Selected satellites"
             us.progress.add_message(f"Mode: Live {constellation_name} satellites (via {tle_source.title()})")
 
             # Check if using saved TLEs from project
-            use_saved_tles = params.get("use_saved_tles") == "1" and us.saved_project_tles
+            use_saved_tles = params.get("use_saved_tles") == "1" and us.saved_project_tles and new_live_payload is None
             if use_saved_tles:
                 saved_category_id = us.saved_project_tles.get("category_id")
                 saved_tle_source = us.saved_project_tles.get("tle_source")
@@ -3947,14 +4340,12 @@ def globe():
             # Parse saved epoch for reproducibility
             saved_epoch = None
             preloaded_tles = None
-            if use_saved_tles:
+            if new_live_payload is not None:
+                preloaded_tles = new_live_payload.get("satellites")
+                saved_epoch = _resolve_scenario_epoch(params, new_live_payload)
+            elif use_saved_tles:
                 preloaded_tles = us.saved_project_tles.get("satellites")
-                captured_at_str = us.saved_project_tles.get("captured_at")
-                if captured_at_str:
-                    try:
-                        saved_epoch = _dt.datetime.fromisoformat(captured_at_str.replace("Z", "+00:00"))
-                    except (ValueError, TypeError):
-                        pass  # Use current time if parsing fails
+                saved_epoch = _resolve_scenario_epoch(params, saved_tles=us.saved_project_tles, is_saved_replay=True)
 
             # Build satellite constellation from TLEs
             live_sats = build_live_coverage_constellation(
@@ -4632,11 +5023,15 @@ def globe():
 
         # If in prepare mode, cache payload and return JSON
         if prepare_mode:
+            run_id = _store_new_live_run(params, new_live_payload, us, "coverage")
             us.progress.prepared_payload = payload
             us.progress.prepared_boundary = boundary
             us.progress.complete = True
             us.progress.add_message("Ready! Loading visualization...")
-            return jsonify({"ready": True})
+            response = {"ready": True}
+            if run_id:
+                response["run_id"] = run_id
+            return jsonify(response)
 
     # Get display names for overlay
     country_name = COUNTRY_DISPLAY_NAMES.get(country, "") if country else ""
@@ -4683,6 +5078,7 @@ def poll():
 
     user_id = get_user_id()
     us = get_user_state(user_id)
+    run_id, run = _restore_new_live_run_from_request(us, "coverage")
     if not us.coverage_aoi or not us.sim_start_time:
         return jsonify({"points": [], "grid": [], "bounds": {}})
 
@@ -4855,7 +5251,7 @@ def poll():
         sim_time_iso = sim_time.strftime("%Y-%m-%dT%H:%M:%SZ")
         timestep = {"time_iso": sim_time_iso, "grid": grid}
         try:
-            out_dir = resolve_output_dir()
+            out_dir = resolve_run_output_dir(run_id)
             write_coverage_grid_csv(
                 [timestep], BASE_DIR / "coverage_grid.csv", append=True, include_doppler=True, output_dir=out_dir
             )
@@ -4883,6 +5279,10 @@ def poll():
             }
         )
 
+    params_payload = _run_params_payload(run)
+    if params_payload[0] is not None:
+        _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "coverage")
+
     return jsonify(
         {
             "points": all_sats,
@@ -4902,6 +5302,7 @@ def poll():
 def get_timestep(index: int):
     """Return a specific pre-computed timestep by index (for synthetic + coverage playback)."""
     us = get_user_state()
+    _restore_new_live_run_from_request(us, "coverage")
 
     want_timing = request.args.get("timing") == "1"
     t0 = time.perf_counter() if want_timing else None
@@ -4999,6 +5400,7 @@ def reset_timesteps():
 def stop_recording():
     """Stop live coverage recording session."""
     us = get_user_state()
+    run_id, run = _restore_new_live_run_from_request(us, "coverage")
 
     elapsed_seconds = 0.0
     if us.live_session_start:
@@ -5016,6 +5418,10 @@ def stop_recording():
 
     if was_active:
         print(f"[Stop] Live session stopped manually after {elapsed_seconds:.1f}s")
+
+    params_payload = _run_params_payload(run)
+    if params_payload[0] is not None:
+        _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "coverage")
 
     return jsonify(
         {
@@ -5043,6 +5449,7 @@ def view_poll():
     """
     user_id = get_user_id()
     us = get_user_state(user_id)
+    run_id, run = _restore_new_live_run_from_request(us, "point")
 
     if not us.constellation_sats:
         return jsonify({"satellites": [], "time_iso": "", "session_active": False})
@@ -5076,7 +5483,7 @@ def view_poll():
     if us.point_analysis_session_active and us.point_analysis_ground and us.point_analysis_rf_params:
         try:
             time_iso = now.isoformat().replace("+00:00", "Z")
-            out_dir = resolve_output_dir()
+            out_dir = resolve_run_output_dir(run_id)
             out_path = (out_dir / "point_analysis.csv") if out_dir is not None else (BASE_DIR / "point_analysis.csv")
             point_result = write_point_analysis_live_csv(
                 satellites=positions,
@@ -5102,6 +5509,10 @@ def view_poll():
             write_error = f"Cannot write to CSV (file may be open in another application): {e}"
             print(f"[ViewPoll] Write error, session stopped: {e}")
 
+    params_payload = _run_params_payload(run)
+    if params_payload[0] is not None:
+        _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "point")
+
     return jsonify(
         {
             "satellites": positions,
@@ -5121,6 +5532,7 @@ def view_poll():
 def stop_point_analysis():
     """Stop live point analysis recording session."""
     us = get_user_state()
+    run_id, run = _restore_new_live_run_from_request(us, "point")
 
     elapsed_seconds = 0.0
     if us.point_analysis_session_start:
@@ -5137,6 +5549,10 @@ def stop_point_analysis():
 
     if was_active:
         print(f"[StopPointAnalysis] Session stopped manually after {elapsed_seconds:.1f}s")
+
+    params_payload = _run_params_payload(run)
+    if params_payload[0] is not None:
+        _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "point")
 
     return jsonify(
         {
@@ -5228,6 +5644,7 @@ def get_session_tles():
     TLEs for saving with the project.
     """
     us = get_user_state()
+    _restore_new_live_run_from_request(us)
     if us.session_tles is None:
         return jsonify({"success": False, "error": "No session TLEs available"}), 404
 
@@ -5282,10 +5699,11 @@ def globe_loading():
 def rf_log():
     """Open point analysis CSV. Check project folder first, fall back to BASE_DIR."""
     us = get_user_state()
+    run_id = request.args.get("run_id")
     # Determine preferred output directory (active project or user's Current folder)
     out_dir = None
     try:
-        out_dir = resolve_output_dir()
+        out_dir = resolve_run_output_dir(run_id)
     except Exception:
         out_dir = None
 
@@ -5326,9 +5744,10 @@ def access_report():
     us = get_user_state()
     from access_report import build_report_context, find_output_csv
 
+    run_id = request.args.get("run_id")
     out_dir = None
     try:
-        out_dir = resolve_output_dir()
+        out_dir = resolve_run_output_dir(run_id)
     except Exception:
         out_dir = None
 
@@ -5376,9 +5795,10 @@ def time_series_plot():
     from access_report import find_output_csv
     from time_series_plot import build_time_series_context
 
+    run_id = request.args.get("run_id")
     out_dir = None
     try:
-        out_dir = resolve_output_dir()
+        out_dir = resolve_run_output_dir(run_id)
     except Exception:
         out_dir = None
 
@@ -5408,10 +5828,11 @@ def time_series_plot():
 def coverage_log():
     """Open coverage predictions CSV. Check project folder first, fall back to BASE_DIR."""
     us = get_user_state()
+    run_id = request.args.get("run_id")
     # Use same candidate lookup as rf_log
     out_dir = None
     try:
-        out_dir = resolve_output_dir()
+        out_dir = resolve_run_output_dir(run_id)
     except Exception:
         out_dir = None
 
@@ -6377,6 +6798,53 @@ def clear_current():
         return jsonify({"error": f"Failed to clear Current folder: {str(e)}"}), 500
 
 
+def _format_user_token_state_message(using_cesium: bool, using_n2yo: bool) -> str:
+    if using_cesium and using_n2yo:
+        return "Cesium and N2YO tokens are saved in your workspace."
+    if using_cesium:
+        return "Cesium token is saved in your workspace. N2YO is using the default token."
+    if using_n2yo:
+        return "N2YO token is saved in your workspace. Cesium is using the default token."
+    return "Using default application tokens."
+
+
+def _format_user_token_save_message(
+    using_cesium: bool,
+    using_n2yo: bool,
+    validation_errors: dict[str, str] | None = None,
+    saved_tokens: set[str] | None = None,
+) -> str:
+    errors = validation_errors or {}
+    saved = saved_tokens or set()
+    parts: list[str] = []
+
+    if "CESIUM_TOKEN" in saved and "N2YO_TOKEN" in saved:
+        parts.append("Cesium and N2YO tokens are saved in your workspace.")
+    elif "CESIUM_TOKEN" in saved:
+        parts.append(
+            "Cesium token is saved in your workspace."
+            if using_n2yo
+            else "Cesium token is saved in your workspace. N2YO is using the default token."
+        )
+    elif "N2YO_TOKEN" in saved:
+        parts.append(
+            "N2YO token is saved in your workspace."
+            if using_cesium
+            else "N2YO token is saved in your workspace. Cesium is using the default token."
+        )
+    elif not errors:
+        parts.append(_format_user_token_state_message(using_cesium, using_n2yo))
+
+    if "CESIUM_TOKEN" in errors:
+        parts.append(f"Cesium token was rejected: {errors['CESIUM_TOKEN']}")
+    if "N2YO_TOKEN" in errors:
+        parts.append(f"N2YO API key was rejected: {errors['N2YO_TOKEN']}")
+
+    return " ".join(part for part in parts if part).strip() or _format_user_token_state_message(
+        using_cesium, using_n2yo
+    )
+
+
 @APP.route("/api/user-settings", methods=["GET"])
 @login_required
 def get_user_settings():
@@ -6387,20 +6855,23 @@ def get_user_settings():
         return jsonify({"error": "Unauthenticated"}), 401
 
     settings_data = _load_user_settings(user_id)
+    saved_cesium_token = str(settings_data.get("CESIUM_TOKEN") or "").strip()
+    saved_n2yo_token = str(settings_data.get("N2YO_TOKEN") or settings_data.get("N2YO_API_KEY") or "").strip()
+    using_cesium = bool(saved_cesium_token)
+    using_n2yo = bool(saved_n2yo_token)
     return jsonify(
         {
             "success": True,
+            "message": _format_user_token_state_message(using_cesium, using_n2yo),
             "settings": {
-                "CESIUM_TOKEN": "",
-                "N2YO_TOKEN": "",
+                "CESIUM_TOKEN": saved_cesium_token,
+                "N2YO_TOKEN": saved_n2yo_token,
             },
             "effective": {
                 "has_cesium_token": bool(get_cesium_token()),
                 "has_n2yo_token": bool(get_n2yo_token()),
-                "using_user_cesium_token": bool(str(settings_data.get("CESIUM_TOKEN") or "").strip()),
-                "using_user_n2yo_token": bool(
-                    str(settings_data.get("N2YO_TOKEN") or settings_data.get("N2YO_API_KEY") or "").strip()
-                ),
+                "using_user_cesium_token": using_cesium,
+                "using_user_n2yo_token": using_n2yo,
             },
         }
     )
@@ -6422,41 +6893,51 @@ def save_user_settings():
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
 
-    validation_errors = _validate_user_tokens(cesium_token, n2yo_token)
-    if validation_errors:
-        return jsonify(
-            {
-                "success": False,
-                "error": "Token validation failed. Invalid tokens were not saved, so existing defaults/fallbacks remain active.",
-                "errors": validation_errors,
-            }
-        ), 400
-
     settings_data: dict[str, str] = _load_user_settings(user_id)
-    if cesium_token:
+    validation_errors = _validate_user_tokens(cesium_token, n2yo_token)
+    saved_tokens: set[str] = set()
+
+    if cesium_token and "CESIUM_TOKEN" not in validation_errors:
         settings_data["CESIUM_TOKEN"] = cesium_token
-    if n2yo_token:
+        saved_tokens.add("CESIUM_TOKEN")
+    if n2yo_token and "N2YO_TOKEN" not in validation_errors:
         settings_data["N2YO_TOKEN"] = n2yo_token
+        settings_data.pop("N2YO_API_KEY", None)
+        saved_tokens.add("N2YO_TOKEN")
 
-    try:
-        _write_user_settings(settings_data, user_id)
-        _refresh_runtime_tokens()
-    except OSError as exc:
-        logging.exception("Failed to save user settings")
-        return jsonify({"success": False, "error": f"Failed to save user settings: {exc}"}), 500
+    if saved_tokens:
+        try:
+            _write_user_settings(settings_data, user_id)
+            _refresh_runtime_tokens()
+        except OSError as exc:
+            logging.exception("Failed to save user settings")
+            return jsonify({"success": False, "error": f"Failed to save user settings: {exc}"}), 500
 
-    return jsonify(
-        {
-            "success": True,
-            "message": "User settings saved",
-            "effective": {
-                "has_cesium_token": bool(CESIUM_TOKEN),
-                "has_n2yo_token": bool(N2YO_KEY),
-                "using_user_cesium_token": bool(settings_data.get("CESIUM_TOKEN")),
-                "using_user_n2yo_token": bool(settings_data.get("N2YO_TOKEN") or settings_data.get("N2YO_API_KEY")),
-            },
-        }
-    )
+    using_cesium = bool(settings_data.get("CESIUM_TOKEN"))
+    using_n2yo = bool(settings_data.get("N2YO_TOKEN") or settings_data.get("N2YO_API_KEY"))
+    response_body = {
+        "success": not validation_errors or bool(saved_tokens),
+        "partial_success": bool(validation_errors and saved_tokens),
+        "message": _format_user_token_save_message(using_cesium, using_n2yo, validation_errors, saved_tokens),
+        "settings": {
+            "CESIUM_TOKEN": str(settings_data.get("CESIUM_TOKEN") or "").strip(),
+            "N2YO_TOKEN": str(settings_data.get("N2YO_TOKEN") or settings_data.get("N2YO_API_KEY") or "").strip(),
+        },
+        "effective": {
+            "has_cesium_token": bool(get_cesium_token()),
+            "has_n2yo_token": bool(get_n2yo_token()),
+            "using_user_cesium_token": using_cesium,
+            "using_user_n2yo_token": using_n2yo,
+        },
+    }
+    if validation_errors:
+        response_body["errors"] = validation_errors
+        if not saved_tokens:
+            response_body["error"] = (
+                "Token validation failed. Invalid tokens were not saved, so existing defaults/fallbacks remain active."
+            )
+
+    return jsonify(response_body), 200 if response_body["success"] else 400
 
 
 @APP.route("/api/user-settings", methods=["DELETE"])
@@ -6476,7 +6957,83 @@ def reset_user_settings():
         logging.exception("Failed to reset user settings")
         return jsonify({"success": False, "error": f"Failed to reset user settings: {exc}"}), 500
 
-    return jsonify({"success": True, "message": "User settings reset"})
+    return jsonify({"success": True, "message": "Using default application tokens."})
+
+
+@APP.route("/api/user-settings/<token_name>", methods=["DELETE"])
+@login_required
+def reset_user_setting_token(token_name: str):
+    """Remove one per-user token override."""
+    try:
+        user_id = get_user_id()
+    except RuntimeError:
+        return jsonify({"error": "Unauthenticated"}), 401
+
+    token_key = str(token_name or "").strip().lower()
+    if token_key not in {"cesium", "n2yo"}:
+        return jsonify({"success": False, "error": "Unknown token setting."}), 400
+
+    settings_data: dict[str, str] = _load_user_settings(user_id)
+    had_cesium = bool(str(settings_data.get("CESIUM_TOKEN") or "").strip())
+    had_n2yo = bool(str(settings_data.get("N2YO_TOKEN") or settings_data.get("N2YO_API_KEY") or "").strip())
+
+    if token_key == "cesium":
+        settings_data.pop("CESIUM_TOKEN", None)
+    else:
+        settings_data.pop("N2YO_TOKEN", None)
+        settings_data.pop("N2YO_API_KEY", None)
+
+    has_remaining = bool(
+        settings_data.get("CESIUM_TOKEN") or settings_data.get("N2YO_TOKEN") or settings_data.get("N2YO_API_KEY")
+    )
+
+    try:
+        path = get_user_settings_path(user_id)
+        if has_remaining:
+            _write_user_settings(settings_data, user_id)
+        elif path.exists():
+            path.unlink()
+        _refresh_runtime_tokens()
+    except OSError as exc:
+        logging.exception("Failed to reset user token setting")
+        return jsonify({"success": False, "error": f"Failed to reset token setting: {exc}"}), 500
+
+    settings_data = _load_user_settings(user_id)
+    saved_cesium_token = str(settings_data.get("CESIUM_TOKEN") or "").strip()
+    saved_n2yo_token = str(settings_data.get("N2YO_TOKEN") or settings_data.get("N2YO_API_KEY") or "").strip()
+    using_cesium = bool(saved_cesium_token)
+    using_n2yo = bool(saved_n2yo_token)
+
+    if token_key == "cesium":
+        if not had_cesium:
+            message = "Cesium is already using the default token."
+        elif using_n2yo:
+            message = "Cesium token reset to default. N2YO custom token is still active."
+        else:
+            message = "Cesium token reset to default. Using default application tokens."
+    elif not had_n2yo:
+        message = "N2YO is already using the default token."
+    elif using_cesium:
+        message = "N2YO token reset to default. Cesium custom token is still active."
+    else:
+        message = "N2YO token reset to default. Using default application tokens."
+
+    return jsonify(
+        {
+            "success": True,
+            "message": message,
+            "settings": {
+                "CESIUM_TOKEN": saved_cesium_token,
+                "N2YO_TOKEN": saved_n2yo_token,
+            },
+            "effective": {
+                "has_cesium_token": bool(get_cesium_token()),
+                "has_n2yo_token": bool(get_n2yo_token()),
+                "using_user_cesium_token": using_cesium,
+                "using_user_n2yo_token": using_n2yo,
+            },
+        }
+    )
 
 
 @APP.route("/docs/user-manual")
@@ -6731,6 +7288,7 @@ def footprint():
         _resolve_custom_antenna_viewer_params(request.args),
         user_id=user_id,
     )
+    _restore_new_live_run_from_request(us, "footprint")
     prepare_mode = params.get("prepare") == "1"
 
     # Check for replay mode FIRST (before ready check)
@@ -6835,6 +7393,7 @@ def footprint():
         us.progress.add_message(f"[Footprint] {msg}")
 
     # Build constellation based on mode
+    new_live_payload = None
     if const_mode == "live":
         # Live mode
         us.progress.add_message("[Footprint] Fetching live satellite TLEs...")
@@ -6843,9 +7402,19 @@ def footprint():
         max_sats = int(params.get("max_sats", 100))
         tle_source = params.get("tle_source", "celestrak")
         recording_duration_h = float(params.get("live_recording_duration_h", 0.5))
+        live_source = str(params.get("live_source") or "category")
+        if live_source in {"tle_list", "ids_names"}:
+            try:
+                new_live_payload = _load_new_live_payload(params)
+                max_sats = len(new_live_payload.get("satellites", []))
+                tle_source = new_live_payload.get("provider") or "user_tle"
+            except Exception as e:
+                us.progress.error = str(e)
+                us.progress.complete = True
+                return redirect("/footprint?ready=1")
 
         # Check for saved TLEs
-        use_saved_tles = params.get("use_saved_tles") == "1" and us.saved_project_tles
+        use_saved_tles = params.get("use_saved_tles") == "1" and us.saved_project_tles and new_live_payload is None
         if use_saved_tles:
             saved_category_id = us.saved_project_tles.get("category_id")
             saved_tle_source = us.saved_project_tles.get("tle_source")
@@ -6862,12 +7431,17 @@ def footprint():
                     tle_source,
                 )
                 use_saved_tles = False
-        if use_saved_tles and us.saved_project_tles:
-            tles = us.saved_project_tles.get("satellites", [])[:max_sats]
-            captured_at = us.saved_project_tles.get("captured_at")
-            if captured_at:
-                us.constellation_epoch = _dt.datetime.fromisoformat(captured_at.replace("Z", "+00:00"))
-                us.using_saved_epoch = True
+        if new_live_payload is not None:
+            tles = list(new_live_payload.get("satellites", []))
+            us.constellation_epoch = _resolve_scenario_epoch(params, new_live_payload)
+            us.using_saved_epoch = True
+            constellation_name = "User TLEs" if live_source == "tle_list" else "Selected satellites"
+        elif use_saved_tles and us.saved_project_tles:
+            tles = list(us.saved_project_tles.get("satellites", []))
+            us.constellation_epoch = _resolve_scenario_epoch(
+                params, saved_tles=us.saved_project_tles, is_saved_replay=True
+            )
+            us.using_saved_epoch = True
             constellation_name = f"Saved TLEs ({len(tles)} sats)"
         else:
             # Fetch TLEs via CONST engine
@@ -7524,7 +8098,11 @@ def footprint():
     us.progress.add_message(f"[Footprint] Complete - {num_ts} timesteps, {num_sats} satellites ready")
     us.progress.complete = True
 
-    return redirect("/footprint?ready=1")
+    run_id = _store_new_live_run(params, new_live_payload, us, "footprint")
+    ready_url = "/footprint?ready=1"
+    if run_id:
+        ready_url += f"&run_id={url_quote(run_id, safe='')}"
+    return redirect(ready_url)
 
 
 @APP.route("/footprint_poll")
@@ -7532,6 +8110,7 @@ def footprint():
 def footprint_poll():
     """Poll endpoint for live footprint updates."""
     us = get_user_state()
+    run_id, run = _restore_new_live_run_from_request(us, "footprint")
 
     if not USE_ENGINE_HTTP:
         return jsonify({"error": "Radio engine HTTP routing is disabled", "detail": "Set USE_ENGINE_HTTP=1"}), 503
@@ -7580,6 +8159,7 @@ def footprint_poll():
 
     satellites = []
     for sat in us.constellation_sats:
+        sat_id, sat_name = _satellite_identity(sat)
         satrec = sat.get("satrec")
         if satrec:
             jd, fr = jday(now.year, now.month, now.day, now.hour, now.minute, now.second + now.microsecond / 1e6)
@@ -7591,8 +8171,8 @@ def footprint_poll():
                 lat, lon, alt_m = _ecef_to_geodetic(r_ecef[0] * 1000, r_ecef[1] * 1000, r_ecef[2] * 1000)
                 satellites.append(
                     {
-                        "id": sat["id"],
-                        "name": sat["name"],
+                        "id": sat_id,
+                        "name": sat_name,
                         "lat": lat,
                         "lon": lon,
                         "alt_km": alt_m / 1000,
@@ -7605,11 +8185,11 @@ def footprint_poll():
             # Fixed satellite â€” zero velocity triggers NED fallback
             satellites.append(
                 {
-                    "id": sat["id"],
-                    "name": sat["name"],
-                    "lat": sat["lat"],
-                    "lon": sat["lon"],
-                    "alt_km": sat["alt_km"],
+                    "id": sat_id,
+                    "name": sat_name,
+                    "lat": sat.get("lat", 0.0),
+                    "lon": sat.get("lon", 0.0),
+                    "alt_km": sat.get("alt_km", 0.0),
                     "vel_x": 0.0,
                     "vel_y": 0.0,
                     "vel_z": 0.0,
@@ -7637,7 +8217,7 @@ def footprint_poll():
         footprints,
         timestamp_iso,
         mode="a",
-        output_dir=resolve_output_dir(),
+        output_dir=resolve_run_output_dir(run_id),
         include_cn_columns=include_cn_columns,
     )
 
@@ -7665,6 +8245,10 @@ def footprint_poll():
             }
         )
 
+    params_payload = _run_params_payload(run)
+    if params_payload[0] is not None:
+        _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "footprint")
+
     return jsonify(
         {
             "session_active": us.footprint_session_active,
@@ -7682,6 +8266,7 @@ def footprint_poll():
 def footprint_timestep(index: int):
     """Return pre-computed footprint data for a specific timestep."""
     us = get_user_state()
+    _restore_new_live_run_from_request(us, "footprint")
     want_timing = request.args.get("timing") == "1"
     t0 = time.perf_counter() if want_timing else None
 
@@ -7737,6 +8322,7 @@ def footprint_timestep(index: int):
 def stop_footprint_recording():
     """Stop live footprint recording session."""
     us = get_user_state()
+    run_id, run = _restore_new_live_run_from_request(us, "footprint")
 
     elapsed_seconds = 0.0
     if us.footprint_session_start:
@@ -7755,6 +8341,10 @@ def stop_footprint_recording():
     if was_active:
         print(f"[StopFootprint] Live footprint session stopped after {elapsed_seconds:.1f}s")
 
+    params_payload = _run_params_payload(run)
+    if params_payload[0] is not None:
+        _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "footprint")
+
     return jsonify(
         {
             "stopped": True,
@@ -7771,10 +8361,11 @@ def stop_footprint_recording():
 def footprint_log():
     """Open the footprint CSV file in default application."""
     us = get_user_state()
+    run_id = request.args.get("run_id")
     # Serve footprint CSV as downloadable attachment from user's Current/project folder or fallback
     out_dir = None
     try:
-        out_dir = resolve_output_dir()
+        out_dir = resolve_run_output_dir(run_id)
     except Exception:
         out_dir = None
 

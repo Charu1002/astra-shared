@@ -8,6 +8,7 @@ All tests use synthetic constellations (no network) and tmp_path for output.
 from __future__ import annotations
 
 import csv
+import datetime as _dt
 import json
 import math
 import sys
@@ -20,6 +21,11 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from cli_config import load_config, validate_config
+
+ISS_L1 = "1 25544U 98067A   24168.55834491  .00016717  00000+0  30443-3 0  9998"
+ISS_L2 = "2 25544  51.6416  16.4891 0005051 113.7533  12.0918 15.49515343457566"
+HST_L1 = "1 20580U 90037B   24167.87008102  .00000100  00000+0  00000+0 0  9999"
+HST_L2 = "2 20580  28.4691 108.8805 0002692 330.8029 153.5436  1.00272286124845"
 
 
 # Expected CSV column lists (source of truth: csv_writers.py and orbit_propagation.py)
@@ -994,6 +1000,103 @@ class TestCliGuiConfigCompat:
         normalize_config(cfg)
 
         assert cfg["constellation"]["geo"]["source"] == "celestrak"
+
+    @pytest.mark.parametrize("source", ["tle_list", "ids_names"])
+    def test_cli_saved_exact_tle_sets_use_scenario_epoch_and_ignore_max_sats(self, monkeypatch, source):
+        """Saved TLE List/NORAD sets are exact and must not be sliced by max_sats."""
+        from cli_engine import _setup_live
+
+        captured = {}
+
+        def _fake_live_build(**kwargs):
+            captured.update(kwargs)
+            return {
+                "sat_payload": [
+                    {"id": "ISS", "name": "ISS", "positions": []},
+                    {"id": "HST", "name": "HST", "positions": []},
+                ],
+                "start_iso": kwargs["epoch_iso"],
+                "period_s": 5400.0,
+            }
+
+        monkeypatch.setattr("cli_engine._constellation_live_build_http", _fake_live_build)
+        logs = []
+        c_params = {
+            "constellation": 52,
+            "max_sats": 1,
+            "tle_source": "celestrak",
+            "live_source": source,
+            "duration_h": 0.1,
+            "step_s": 60,
+            "saved_tles": {
+                "source": source,
+                "captured_at": "2026-07-09T00:00:00Z",
+                "scenario_epoch": "2026-07-09T05:42:30Z",
+                "satellites": [
+                    {"norad_id": 25544, "satname": "ISS", "line1": ISS_L1, "line2": ISS_L2},
+                    {"norad_id": 20580, "satname": "HST", "line1": HST_L1, "line2": HST_L2},
+                ],
+            },
+        }
+
+        state = _setup_live(
+            {"analysis": {"mode": "point"}, "constellation": {"mode": "live", "live": c_params}},
+            c_params,
+            _dt.datetime(2026, 7, 9, 0, 0, tzinfo=_dt.timezone.utc),
+            "point",
+            logs.append,
+        )
+
+        assert len(state.sat_payload) == 2
+        assert captured["epoch_iso"].startswith("2026-07-09T05:42:30")
+        assert any("Using 2 saved TLEs" in message for message in logs)
+
+    def test_cli_saved_category_tles_never_use_captured_at_as_epoch(self, monkeypatch):
+        """Saved category TLEs without scenario_epoch must use the resolved config epoch."""
+        from cli_engine import _setup_live
+
+        captured = {}
+
+        def _fake_live_build(**kwargs):
+            captured.update(kwargs)
+            return {
+                "sat_payload": [{"id": "ISS", "name": "ISS", "positions": []}],
+                "start_iso": kwargs["epoch_iso"],
+                "period_s": 5400.0,
+            }
+
+        monkeypatch.setattr("cli_engine._constellation_live_build_http", _fake_live_build)
+        logs = []
+        c_params = {
+            "constellation": 52,
+            "max_sats": 1,
+            "tle_source": "celestrak",
+            "source": "category",
+            "duration_h": 0.1,
+            "step_s": 60,
+            "saved_tles": {
+                "source": "category",
+                "captured_at": "2026-07-09T00:00:00Z",
+                "satellites": [
+                    {"norad_id": 25544, "satname": "ISS", "line1": ISS_L1, "line2": ISS_L2},
+                    {"norad_id": 20580, "satname": "HST", "line1": HST_L1, "line2": HST_L2},
+                ],
+            },
+        }
+        resolved_epoch = _dt.datetime(2026, 7, 9, 5, 42, 30, tzinfo=_dt.timezone.utc)
+
+        state = _setup_live(
+            {"analysis": {"mode": "point"}, "constellation": {"mode": "live", "live": c_params}},
+            c_params,
+            resolved_epoch,
+            "point",
+            logs.append,
+        )
+
+        assert len(state.sat_payload) == 1
+        assert captured["epoch_iso"].startswith("2026-07-09T05:42:30")
+        assert "2026-07-09T00:00:00" not in captured["epoch_iso"]
+        assert any("Using 1 saved TLEs" in message for message in logs)
 
     def test_normalize_idempotent(self):
         """Calling normalize_config twice produces the same result."""

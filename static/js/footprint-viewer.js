@@ -674,7 +674,12 @@ function loadTimestep(index) {
         }
     }
 
-    const fetchUrl = ANIM_DEBUG ? `/footprint_timestep/${index}?timing=1` : `/footprint_timestep/${index}`;
+    const runId = new URLSearchParams(window.location.search).get('run_id');
+    const qs = new URLSearchParams();
+    if (ANIM_DEBUG) qs.set('timing', '1');
+    if (runId) qs.set('run_id', runId);
+    const query = qs.toString();
+    const fetchUrl = `/footprint_timestep/${index}${query ? '?' + query : ''}`;
     const t0 = ANIM_DEBUG ? performance.now() : 0;
 
     fetch(fetchUrl)
@@ -743,7 +748,8 @@ function startLivePolling() {
 // Fetch session TLEs and send back to form page for saving with project
 async function captureSessionTles() {
     try {
-        const resp = await fetch('/get_session_tles');
+        const runId = new URLSearchParams(window.location.search).get('run_id');
+        const resp = await fetch('/get_session_tles' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''));
         if (!resp.ok) return;
 
         const data = await resp.json();
@@ -774,7 +780,8 @@ function pollFootprints() {
 
     const pollT0 = ANIM_DEBUG ? performance.now() : 0;
 
-    fetch('/footprint_poll')
+    const runId = new URLSearchParams(window.location.search).get('run_id');
+    fetch('/footprint_poll' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''))
         .then(r => r.json())
         .then(data => {
             if (ANIM_DEBUG) {
@@ -846,7 +853,8 @@ function showStoppedPanel(elapsedSec) {
 // ============================================================================
 
 function stopRecording() {
-    fetch('/stop_footprint_recording', { method: 'POST' })
+    const runId = new URLSearchParams(window.location.search).get('run_id');
+    fetch('/stop_footprint_recording' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''), { method: 'POST' })
         .then(r => r.json())
         .then(() => {
             sessionActive = false;
@@ -869,7 +877,8 @@ function parseTimeString(timeStr) {
 }
 
 function openFootprintLog() {
-    window.location.href = '/footprint_log';
+    const runId = new URLSearchParams(window.location.search).get('run_id');
+    window.location.href = '/footprint_log' + (runId ? '?run_id=' + encodeURIComponent(runId) : '');
 }
 
 // Expose to global scope for HTML onclick

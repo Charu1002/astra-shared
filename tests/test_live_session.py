@@ -13,9 +13,14 @@ and reads/writes state via ``sp.get_user_state(USER_ID)``.
 
 import datetime as dt
 import json
+import sqlite3
+import uuid
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from astra_shared import live_source_store
+from flask import session
 
 # Import the Flask app for testing
 import satellite_planner as sp
@@ -23,6 +28,8 @@ from progress_state import UserState
 
 # Authenticated subject used by every test client below.
 USER_ID = "test-user"
+ISS_L1 = "1 25544U 98067A   24168.55834491  .00016717  00000+0  30443-3 0  9998"
+ISS_L2 = "2 25544  51.6416  16.4891 0005051 113.7533  12.0918 15.49515343457566"
 
 
 def _make_client():
@@ -420,3 +427,301 @@ class TestPointAnalysisViewPollCnMetrics:
         assert metrics["cn0_db_hz"]["mean"] == pytest.approx(92.5)
         assert metrics["cn_db"] is None
         assert metrics["g_over_t_db_per_k"]["mean"] == pytest.approx(-24.6)
+
+
+class TestNewLiveRunState:
+    @pytest.fixture
+    def client(self, monkeypatch):
+        data_dir = Path(sp.BASE_DIR) / ".pytest-tmp" / f"ui-live-run-{uuid.uuid4().hex}"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("ASTRA_DATA_DIR", str(data_dir))
+        live_source_store.init_schema()
+        with _make_client() as client:
+            yield client
+
+    def test_store_new_live_run_marks_payload_consumed(self, client):
+        payload = {
+            "source": "tle_list",
+            "provider": "user_tle",
+            "satellites": [{"norad_id": 25544, "satname": "ISS", "line1": "1 X", "line2": "2 X"}],
+        }
+        payload_id = live_source_store.store_payload("tle_list", payload)
+        us = sp.get_user_state(USER_ID)
+        us.constellation_epoch = dt.datetime(2026, 6, 12, 10, 0, tzinfo=dt.timezone.utc)
+        us.using_saved_epoch = True
+        us.sim_start_time = dt.datetime(2026, 6, 12, 10, 1, tzinfo=dt.timezone.utc)
+        us.session_tles = {"source": "tle_list", "satellites": payload["satellites"]}
+
+        with sp.APP.test_request_context(f"/view?const_mode=live&live_source=tle_list&payload_id={payload_id}"):
+            session["user"] = {"sub": USER_ID}
+            run_id = sp._store_new_live_run(
+                {"const_mode": "live", "live_source": "tle_list", "payload_id": payload_id},
+                {**payload, "_payload_id": payload_id},
+                us,
+                "point",
+            )
+
+        assert run_id
+        assert live_source_store.retrieve_run(run_id)["payload_id"] == payload_id
+        assert live_source_store.retrieve_payload(payload_id) is None
+        assert live_source_store.retrieve_payload(payload_id, include_consumed=True) is not None
+
+    def test_restore_new_live_run_rebuilds_user_state(self, client):
+        run = {
+            "kind": "live_source_selection_v2",
+            "analysis_mode": "point",
+            "live_source": "tle_list",
+            "payload_id": "payload-1",
+            "provider": "user_tle",
+            "scenario_epoch": "2026-06-12T10:00:00Z",
+            "using_saved_epoch": True,
+            "sim_start_time": "2026-06-12T10:01:00Z",
+            "satellites": [{"norad_id": 25544, "satname": "ISS", "line1": "1 X", "line2": "2 X"}],
+            "point_analysis": {"session_active": True, "session_start": "2026-06-12T10:01:00Z", "session_duration": 30},
+            "coverage": {},
+            "footprint": {},
+            "cached_rf_params": {"frequency_hz": 12e9},
+            "session_tles": {"source": "tle_list", "satellites": []},
+        }
+        run_id = live_source_store.store_run(run)
+        us = sp.get_user_state(USER_ID)
+        us.constellation_epoch = None
+
+        with sp.APP.test_request_context(f"/view_poll?run_id={run_id}"):
+            restored_id, restored = sp._restore_new_live_run_from_request(us, "point")
+
+        assert restored_id == run_id
+        assert restored["payload_id"] == "payload-1"
+        assert us.constellation_epoch == dt.datetime(2026, 6, 12, 10, 0, tzinfo=dt.timezone.utc)
+        assert us.point_analysis_session_active is True
+
+    def test_saved_replay_epoch_uses_scenario_epoch_not_captured_at(self):
+        epoch = sp._resolve_scenario_epoch(
+            {},
+            saved_tles={
+                "captured_at": "2026-06-12T09:59:00Z",
+                "scenario_epoch": "2026-06-12T10:00:00Z",
+            },
+            is_saved_replay=True,
+        )
+
+        assert epoch == dt.datetime(2026, 6, 12, 10, 0, tzinfo=dt.timezone.utc)
+
+    def test_retrieve_run_does_not_touch_fresh_expiry(self, client):
+        run_id = live_source_store.store_run(
+            {
+                "kind": "live_source_selection_v2",
+                "analysis_mode": "point",
+                "live_source": "tle_list",
+                "payload_id": "payload-1",
+                "satellites": [],
+            }
+        )
+
+        db_path = live_source_store.get_db_path()
+        with sqlite3.connect(str(db_path)) as conn:
+            before = conn.execute("SELECT expires_at FROM live_runs WHERE run_id = ?", (run_id,)).fetchone()[0]
+
+        assert live_source_store.retrieve_run(run_id) is not None
+
+        with sqlite3.connect(str(db_path)) as conn:
+            after = conn.execute("SELECT expires_at FROM live_runs WHERE run_id = ?", (run_id,)).fetchone()[0]
+
+        assert after == before
+
+    def test_retrieve_run_touches_expiry_without_exceeding_24h_hard_cap(self, client, monkeypatch):
+        start = dt.datetime(2026, 7, 9, 0, 0, tzinfo=dt.timezone.utc)
+        monkeypatch.setattr(live_source_store, "utc_now", lambda: start)
+        run_id = live_source_store.store_run(
+            {
+                "kind": "live_source_selection_v2",
+                "analysis_mode": "point",
+                "live_source": "tle_list",
+                "payload_id": "payload-1",
+                "satellites": [],
+            }
+        )
+
+        monkeypatch.setattr(live_source_store, "utc_now", lambda: start + dt.timedelta(minutes=10))
+        assert live_source_store.retrieve_run(run_id) is not None
+
+        db_path = live_source_store.get_db_path()
+        with sqlite3.connect(str(db_path)) as conn:
+            row = conn.execute(
+                "SELECT expires_at, hard_expires_at FROM live_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+
+        assert row[0] == "2026-07-09T00:40:00Z"
+        assert row[1] == "2026-07-10T00:00:00Z"
+
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "UPDATE live_runs SET expires_at = ? WHERE run_id = ?",
+                ("2026-07-09T23:55:00Z", run_id),
+            )
+
+        monkeypatch.setattr(live_source_store, "utc_now", lambda: start + dt.timedelta(hours=23, minutes=40))
+        assert live_source_store.retrieve_run(run_id) is not None
+
+        with sqlite3.connect(str(db_path)) as conn:
+            final_expiry = conn.execute("SELECT expires_at FROM live_runs WHERE run_id = ?", (run_id,)).fetchone()[0]
+
+        assert final_expiry == "2026-07-10T00:00:00Z"
+
+    @pytest.mark.parametrize(
+        ("live_source", "provider"),
+        [
+            ("tle_list", "user_tle"),
+            ("ids_names", "celestrak"),
+        ],
+    )
+    def test_new_live_run_restores_across_isolated_clients_without_user_state(
+        self, client, monkeypatch, live_source, provider
+    ):
+        payload = {
+            "source": live_source,
+            "provider": provider,
+            "satellites": [{"norad_id": 25544, "satname": "ISS", "line1": ISS_L1, "line2": ISS_L2}],
+        }
+        payload_id = live_source_store.store_payload(live_source, payload)
+        session_start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=1)
+        tab_a_state = sp.get_user_state(USER_ID)
+        tab_a_state.constellation_epoch = dt.datetime(2026, 7, 9, 5, 42, 30, tzinfo=dt.timezone.utc)
+        tab_a_state.using_saved_epoch = True
+        tab_a_state.sim_start_time = session_start
+        tab_a_state.point_analysis_session_active = True
+        tab_a_state.point_analysis_session_start = session_start
+        tab_a_state.point_analysis_session_duration = 1800.0
+        tab_a_state.point_analysis_ground = (12.9716, 77.5946)
+        tab_a_state.point_analysis_rf_params = {"min_el_deg": 10, "freq_hz": 12e9}
+        tab_a_state.session_tles = {"source": live_source, "provider": provider, "satellites": payload["satellites"]}
+
+        with sp.APP.test_request_context(f"/view?const_mode=live&live_source={live_source}&payload_id={payload_id}"):
+            session["user"] = {"sub": USER_ID}
+            run_id = sp._store_new_live_run(
+                {"const_mode": "live", "live_source": live_source, "payload_id": payload_id},
+                {**payload, "_payload_id": payload_id},
+                tab_a_state,
+                "point",
+            )
+
+        assert run_id
+
+        tab_b_client = sp.APP.test_client()
+        with tab_b_client.session_transaction() as tab_b_session:
+            tab_b_session["user"] = {"sub": USER_ID}
+
+        tab_b_state = UserState()
+        assert tab_b_state.constellation_epoch is None
+        assert tab_b_state.constellation_sats == []
+
+        class GuardedUserStates(dict):
+            def __getitem__(self, key):
+                raise AssertionError("_USER_STATES must not be read during run_id restore")
+
+            def get(self, key, default=None):
+                raise AssertionError("_USER_STATES must not be read during run_id restore")
+
+            def __contains__(self, key):
+                raise AssertionError("_USER_STATES must not be read during run_id restore")
+
+            def setdefault(self, key, default=None):
+                raise AssertionError("_USER_STATES must not be mutated during run_id restore")
+
+        monkeypatch.setattr(sp, "_USER_STATES", GuardedUserStates())
+        monkeypatch.setattr(sp, "get_user_state", lambda user_id=None: tab_b_state)
+
+        response = tab_b_client.get(f"/view_poll?run_id={run_id}")
+        data = json.loads(response.data)
+
+        assert response.status_code == 200
+        assert len(data["satellites"]) == 1
+        assert tab_b_state.constellation_epoch == dt.datetime(2026, 7, 9, 5, 42, 30, tzinfo=dt.timezone.utc)
+        assert tab_b_state.point_analysis_session_active is True
+        assert tab_b_state.point_analysis_ground == (12.9716, 77.5946)
+        assert tab_b_state.point_analysis_rf_params["freq_hz"] == 12e9
+        assert tab_b_state.session_tles["source"] == live_source
+        assert len(tab_b_state.constellation_sats) == 1
+        assert tab_b_state.constellation_sats[0]["norad_id"] == 25544
+
+    @pytest.mark.parametrize(
+        ("endpoint", "analysis_mode", "state_key"),
+        [
+            ("/stop_point_analysis", "point", "point_analysis"),
+            ("/stop_recording", "coverage", "coverage"),
+            ("/stop_footprint_recording", "footprint", "footprint"),
+        ],
+    )
+    def test_stop_endpoint_updates_requested_live_run(self, client, endpoint, analysis_mode, state_key):
+        session_start = "2026-07-09T05:42:31Z"
+        run = {
+            "kind": "live_source_selection_v2",
+            "analysis_mode": analysis_mode,
+            "live_source": "tle_list",
+            "payload_id": "payload-1",
+            "provider": "user_tle",
+            "scenario_epoch": "2026-07-09T05:42:30Z",
+            "using_saved_epoch": True,
+            "sim_start_time": session_start,
+            "satellites": [{"norad_id": 25544, "satname": "ISS", "line1": ISS_L1, "line2": ISS_L2}],
+            "coverage_aoi": {},
+            "point_analysis": {
+                "session_active": analysis_mode == "point",
+                "session_start": session_start,
+                "session_duration": 1800,
+            },
+            "coverage": {
+                "session_active": analysis_mode == "coverage",
+                "session_start": session_start,
+                "session_duration": 1800,
+            },
+            "footprint": {
+                "session_active": analysis_mode == "footprint",
+                "session_start": session_start,
+                "session_duration": 1800,
+                "rf_params": {},
+                "rx_power_threshold": -110,
+            },
+            "cached_rf_params": {},
+            "session_tles": {"source": "tle_list", "provider": "user_tle", "satellites": []},
+        }
+        run_id = live_source_store.store_run(run)
+
+        sp._USER_STATES.pop(USER_ID, None)
+        response = client.post(f"{endpoint}?run_id={run_id}")
+
+        assert response.status_code == 200
+        updated = live_source_store.retrieve_run(run_id)
+        assert updated[state_key]["session_active"] is False
+
+    def test_resolve_run_output_dir_scopes_new_live_logs(self, client, tmp_path, monkeypatch):
+        monkeypatch.setattr(sp, "resolve_output_dir", lambda: tmp_path)
+
+        run_dir = sp.resolve_run_output_dir("abc-123")
+
+        assert run_dir == tmp_path / "runs" / "abc-123"
+        assert run_dir.exists()
+        assert sp.resolve_run_output_dir(None) == tmp_path
+
+    def test_footprint_poll_uses_safe_satellite_name_fallback(self, client, monkeypatch):
+        us = sp.get_user_state(USER_ID)
+        us.footprint_session_active = True
+        us.footprint_session_start = dt.datetime.now(dt.timezone.utc)
+        us.footprint_session_duration = 1800.0
+        us.constellation_sats = [{"id": "SAT-A", "lat": 12.0, "lon": 77.0, "alt_km": 550.0}]
+        us.footprint_rf_params = {}
+        us.footprint_rx_power_threshold = -110.0
+        us.cached_rf_params = {}
+
+        monkeypatch.setattr(sp, "USE_ENGINE_HTTP", True)
+        monkeypatch.setattr(sp, "_radio_footprint_http", lambda *args, **kwargs: {"footprints": []})
+        monkeypatch.setattr(sp, "_write_footprint_csv", lambda *args, **kwargs: None)
+        monkeypatch.setattr(sp, "resolve_run_output_dir", lambda run_id=None: None)
+
+        response = client.get("/footprint_poll")
+
+        assert response.status_code == 200
+        data = response.get_json()
+        assert data["satellites"][0]["id"] == "SAT-A"
+        assert data["satellites"][0]["name"] == "SAT-A"

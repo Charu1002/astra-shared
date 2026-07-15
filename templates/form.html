@@ -27,11 +27,11 @@
             <span class="project-name" id="projectDisplayName">Unsaved</span>
             <span class="project-unsaved" id="projectUnsavedIndicator"></span>
             <div class="project-icons">
-                <button type="button" class="project-icon-btn new-btn" id="newProjectBtn" title="New project (Ctrl+Alt+N)">
+                <button type="button" class="project-icon-btn new-btn" id="newProjectBtn" title="New project (Ctrl+Shift+N)">
                     <svg viewBox="0 0 24 24"><path d="M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 14h-3v3h-2v-3H8v-2h3v-3h2v3h3v2zm-3-7V3.5L18.5 9H13z"/></svg>
                     <span class="project-icon-label">New</span>
                 </button>
-                <button type="button" class="project-icon-btn save-btn" id="saveProjectBtn" title="Save project (Ctrl+S)">
+                <button type="button" class="project-icon-btn save-btn" id="saveProjectBtn" title="Save project">
                     <svg viewBox="0 0 24 24"><path d="M17 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V7l-4-4zm-5 16c-1.66 0-3-1.34-3-3s1.34-3 3-3 3 1.34 3 3-1.34 3-3 3zm3-10H5V5h10v4z"/></svg>
                     <span class="project-icon-label">Save</span>
                 </button>
@@ -179,7 +179,7 @@
         </div>
 
         <div class="sidebar-footer">
-            <button type="button" id="runSimBtn" title="Run simulation (Ctrl+R)">Run Simulation</button>
+            <button type="button" id="runSimBtn">Run Simulation</button>
         </div>
     </aside>
 
@@ -320,8 +320,8 @@
                 </label>
                 <label class="mode-option">
                     <input type="radio" name="const_mode" value="live">
-                    <div class="mode-title">Use Live Satellites (LEO/MEO)</div>
-                    <div class="mode-desc">Track live satellite categories via Celestrak or N2YO</div>
+                    <div class="mode-title">TLE-Based Satellites (LEO/MEO)</div>
+                    <div class="mode-desc">Select satellites from constellation catalog groups, NORAD IDs, or your own TLE records</div>
                 </label>
                 <label class="mode-option">
                     <input type="radio" name="const_mode" value="fixed">
@@ -413,6 +413,19 @@
             <!-- Live Satellite Fields -->
             <div id="live-fields" class="conditional-fields">
                 <div class="section-header">Live Constellation</div>
+                {% if live_source_selection_v2_enabled %}
+                <div class="form-grid form-grid-1">
+                    <div class="field">
+                        <label>Satellite Source</label>
+                        <select name="live_source" id="live_source_select">
+                            <option value="category" selected>Constellation Group</option>
+                            <option value="tle_list">TLE List</option>
+                            <option value="ids_names">NORAD IDs / Names</option>
+                        </select>
+                    </div>
+                </div>
+                {% endif %}
+                <div id="live-category-fields">
                 <div class="form-grid form-grid-2">
                     <div class="field">
                         <label>Constellation</label>
@@ -464,6 +477,48 @@
                         <input type="number" name="max_sats" value="100" min="10" max="500">
                     </div>
                 </div>
+                </div>
+                {% if live_source_selection_v2_enabled %}
+                <div id="live-tle-list-fields" style="display: none;">
+                    <div class="section-header" style="margin-top: 16px;">TLE List</div>
+                    <div class="live-source-input-grid live-source-input-grid-tle">
+                        <div class="field live-source-text-field">
+                            <label>Paste TLE Records</label>
+                            <textarea name="live_tle_text" id="live_tle_text" rows="8" spellcheck="false"
+                                placeholder="ISS (ZARYA)&#10;1 25544U 98067A ...&#10;2 25544 ..."></textarea>
+                        </div>
+                        <div class="field live-source-file-field">
+                            <label>TLE File</label>
+                            <input type="file" id="live_tle_file" accept=".tle,.txt,text/plain">
+                        </div>
+                        <div class="field live-source-action-field">
+                            <label>&nbsp;</label>
+                            <button type="button" id="validate_tle_list_btn" class="live-source-validate-btn">
+                                Validate TLEs
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                <div id="live-ids-names-fields" style="display: none;">
+                    <div class="section-header" style="margin-top: 16px;">NORAD IDs / Names</div>
+                    <div class="live-source-input-grid live-source-input-grid-ids">
+                        <div class="field live-source-text-field">
+                            <label>IDs or Satellite Names</label>
+                            <textarea name="live_ids_names_text" id="live_ids_names_text" rows="6" spellcheck="false"
+                                placeholder="25544&#10;ISS (ZARYA)&#10;STARLINK-1007"></textarea>
+                        </div>
+                        <div class="field live-source-action-field">
+                            <label>&nbsp;</label>
+                            <button type="button" id="validate_ids_names_btn" class="live-source-validate-btn">
+                                Validate IDs
+                            </button>
+                            <div class="live-source-provider-note">Validated using CelesTrak TLE data</div>
+                        </div>
+                    </div>
+                </div>
+                <div id="live-tle-status" class="tle-status" style="display: none;"></div>
+                <div id="live-ambiguity-panel" class="tle-options" style="display: none;"></div>
+                {% endif %}
                 <div class="section-header" style="margin-top: 16px;">API Settings</div>
                 <div style="font-size: 10px; color: #5a6478; margin-bottom: 8px;">
                     Controls how often to fetch real-time satellite positions.
@@ -680,7 +735,6 @@
                     <select name="frequency_band" id="frequency_band">
                         <option value="L">L-band (1-2 GHz)</option>
                         <option value="S">S-band (2-4 GHz)</option>
-                        <option value="C">C-band (4-8 GHz)</option>
                         <option value="X">X-band (8-12 GHz)</option>
                         <option value="Ku" selected>Ku-band (12-18 GHz)</option>
                         <option value="K">K-band (18-27 GHz)</option>
@@ -733,16 +787,9 @@
             <div class="section-header">Digital Link</div>
             <div class="form-grid form-grid-3">
                 <div class="field">
-                    <label>Digital Link Analysis</label>
-                    <select name="compute_mcs" id="compute_mcs">
-                        <option value="false" selected>Disable</option>
-                        <option value="true">Enable</option>
-                    </select>
-                </div>
-
-                <div class="field digital-link-dependent" style="display: none;">
                     <label>Data Bit Rate (bps)</label>
-                    <input type="number" name="data_rate_bps" value="1000000" min="0.000001" step="any">
+                    <input type="number" name="data_rate_bps" value="" min="0.000001" step="any"
+                        placeholder="Optional">
                 </div>
 
                 <div class="field digital-link-dependent" style="display: none;">
@@ -759,20 +806,7 @@
 
                 <div class="field digital-link-dependent" style="display: none;">
                     <label>FEC Code Rate</label>
-                    <select name="code_rate">
-                        <option value="1" selected>1 (No Coding)</option>
-                        <option value="0.25">1/4</option>
-                        <option value="0.3333333333333333">1/3</option>
-                        <option value="0.4">2/5</option>
-                        <option value="0.5">1/2</option>
-                        <option value="0.6">3/5</option>
-                        <option value="0.6666666666666666">2/3</option>
-                        <option value="0.75">3/4</option>
-                        <option value="0.8">4/5</option>
-                        <option value="0.8333333333333334">5/6</option>
-                        <option value="0.8888888888888888">8/9</option>
-                        <option value="0.9">9/10</option>
-                    </select>
+                    <input type="number" name="code_rate" value="1.0" min="0.1" max="1.0" step="any">
                 </div>
             </div>
 
@@ -781,22 +815,24 @@
                 <div class="field">
                     <label>Compute PFD</label>
                     <select name="compute_pfd" id="compute_pfd">
-                        <option value="false" selected>Disable</option>
-                        <option value="true">Enable</option>
+                        <option value="true" selected>Enable</option>
+                        <option value="false">Disable</option>
                     </select>
                 </div>
-                <div class="field pfd-dependent">
-                    <label>PFD Regulatory Mask</label>
+                <div class="field">
+                    <label>PFD Limit Band</label>
                     <select name="pfd_limit_band" id="pfd_limit_band">
-                        <option value="auto" selected>Auto</option>
+                        <option value="none" selected>None</option>
+                        <option value="C-4GHz">C-band 3.7-4.2 GHz</option>
+                        <option value="K-18GHz">K-band 17.7-19.7 GHz</option>
                         <option value="custom">Custom</option>
                     </select>
                 </div>
-                <div class="field pfd-dependent">
-                    <label>Reference Bandwidth (MHz)</label>
-                    <input type="number" name="pfd_ref_bw_hz" id="pfd_ref_bw_hz" value="1"
+                <div class="field">
+                    <label>Reference Bandwidth (Hz)</label>
+                    <input type="number" name="pfd_ref_bw_hz" id="pfd_ref_bw_hz" value="1000000"
                         min="0.000001" step="any">
-                    <div class="field-hint" id="pfd_mask_hint">Auto uses Frequency (GHz) when a regulatory mask matches.</div>
+                    <div class="field-hint">Presets lock this value to their Bref.</div>
                 </div>
                 <div class="field pfd-limit-value" style="display: none;">
                     <label>L0 Limit (dBW/m²)</label>
@@ -806,7 +842,7 @@
                     <label>L25 Limit (dBW/m²)</label>
                     <input type="number" name="pfd_l25_dbw_m2" id="pfd_l25_dbw_m2" value="" step="any">
                 </div>
-                <div class="field pfd-dependent">
+                <div class="field">
                     <label>&nbsp;</label>
                     <div class="field-hint">Spectral PFD assumes flat PSD across Bem. If bandwidth is blank, Bem = Bref.</div>
                 </div>
@@ -932,7 +968,7 @@
                         <tfoot>
                             <tr>
                                 <td>Fallback (unknown class)</td>
-                                <td><input type="number" id="clutter_fallback" name="clutter_fallback" value="3.0"
+                                <td><input type="number" id="clutter_fallback" name="clutter_fallback" value="{{ config.CLUTTER_FALLBACK_DB }}"
                                         min="{{ config.RF_LOSS_LIMITS.clutter_loss_db.min }}"
                                         max="{{ config.RF_LOSS_LIMITS.clutter_loss_db.max }}" step="0.1"></td>
                             </tr>
@@ -1232,9 +1268,9 @@
 
                 <div class="user-settings-actions">
                     <button type="button" id="saveUserSettingsBtn" class="settings-primary-btn">Save Settings</button>
-                    <button type="button" id="resetUserSettingsBtn" class="settings-secondary-btn">Reset to Default Tokens</button>
-                    <span class="settings-storage-note" id="settingsStorageNote">Using default application tokens.</span>
-                    <span id="userSettingsStatus" class="user-settings-status" role="status" aria-live="polite"></span>
+                    <button type="button" id="resetCesiumTokenBtn" class="settings-secondary-btn">Reset Cesium to Default</button>
+                    <button type="button" id="resetN2yoTokenBtn" class="settings-secondary-btn">Reset N2YO to Default</button>
+                    <span id="userSettingsStatus" class="user-settings-status settings-storage-note" role="status" aria-live="polite">Using default application tokens.</span>
                 </div>
             </div>
 
