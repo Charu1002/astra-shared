@@ -176,7 +176,7 @@ function collectFormData() {
                 return Number.isFinite(parsed) && parsed > 0 ? parsed : 10;
             })(),
             frequency_band: document.querySelector('[name="frequency_band"]')?.value || 'ku',
-            frequency_ghz: parseFloat(document.querySelector('[name="frequency_ghz"]')?.value || 12),
+            frequency_ghz: parseFloat(document.querySelector('[name="frequency_ghz"]')?.value || 17.7),
             antenna_model: antennaModel,
             beamwidth_deg: parseFloat(document.querySelector('[name="beamwidth_deg"]')?.value || 3),
             aperture_radius_wl: parseFloat(document.querySelector('[name="aperture_radius_wl"]')?.value || 10),
