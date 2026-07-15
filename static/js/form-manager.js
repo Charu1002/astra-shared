@@ -1755,7 +1755,7 @@ async function uploadCustomAntennaPattern() {
 
     const body = new FormData();
     body.append('pattern_file', file);
-    const freqHz = (parseFloat(document.querySelector('[name="frequency_ghz"]')?.value || '12') || 12) * 1e9;
+    const freqHz = (parseFloat(document.querySelector('[name="frequency_ghz"]')?.value || '17.7') || 17.7) * 1e9;
     body.append('frequency_hz', String(freqHz));
     renderCustomAntennaUploadStatus('Uploading custom pattern...');
     isUploadingCustomAntenna = true;
@@ -1862,7 +1862,7 @@ async function openPatternViewer() {
     }
     const beamwidth = document.querySelector('[name="beamwidth_deg"]').value || '4.5';
     const apertureWl = document.querySelector('[name="aperture_radius_wl"]').value || '10';
-    const freq = document.querySelector('[name="frequency_ghz"]').value || '12.0';
+    const freq = document.querySelector('[name="frequency_ghz"]').value || '17.7';
     // ITU-R S.672 parameters
     const maxGain = document.querySelector('[name="max_gain_dbi"]')?.value || '30';
     const lnDb = document.querySelector('[name="ln_db"]')?.value || '-20';
