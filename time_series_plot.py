@@ -224,8 +224,19 @@ def _pfd_limit_values(df: pd.DataFrame, config: dict) -> tuple[float | None, flo
     band = band or rf.get("pfd_limit_band")
 
     presets = {
+        "S-2496MHz": (-144.0, -131.0),
         "C-4GHz": (-152.0, -142.0),
+        "C-6700MHz": (-137.0, -127.0),
+        "C-6825MHz-4k": (-154.0, -144.0),
+        "C-6825MHz-1M": (-134.0, -124.0),
+        "XKu-11GHz-4k": (-150.0, -140.0),
+        "XKu-11GHz-1M": (-126.0, -116.0),
         "K-18GHz": (-115.0, -105.0),
+        "K-23GHz": (-115.0, -105.0),
+        "K-24GHz": (-115.0, -105.0),
+        "K-26GHz": (-115.0, -105.0),
+        "QV-40GHz": (-115.0, -105.0),
+        "QV-40500MHz-NGSO": (-115.0, -105.0),
     }
     if band in presets:
         return presets[band]

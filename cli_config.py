@@ -235,11 +235,29 @@ def validate_config(config: dict) -> list[str]:
             errors.append(f"rf.data_rate_bps must be > 0 bps (got {data_rate_bps!r})")
 
     code_rate = rf.get("code_rate", 1.0)
+    valid_code_rates = (
+        1.0 / 4.0,
+        1.0 / 3.0,
+        2.0 / 5.0,
+        1.0 / 2.0,
+        3.0 / 5.0,
+        2.0 / 3.0,
+        3.0 / 4.0,
+        4.0 / 5.0,
+        5.0 / 6.0,
+        8.0 / 9.0,
+        9.0 / 10.0,
+        1.0,
+    )
+    valid_code_rate_labels = "1/4, 1/3, 2/5, 1/2, 3/5, 2/3, 3/4, 4/5, 5/6, 8/9, 9/10, 1"
     if code_rate not in (None, "", "null"):
         if not isinstance(code_rate, (int, float)):
-            errors.append(f"rf.code_rate must be a number between 0.1 and 1.0 (got {type(code_rate).__name__})")
-        elif not math.isfinite(code_rate) or code_rate < 0.1 or code_rate > 1.0:
-            errors.append(f"rf.code_rate must be between 0.1 and 1.0 (got {code_rate!r})")
+            errors.append(f"rf.code_rate must be one of: {valid_code_rate_labels} (got {type(code_rate).__name__})")
+        elif not math.isfinite(code_rate) or not any(
+            math.isclose(code_rate, allowed, rel_tol=0.0, abs_tol=1.0e-9)
+            for allowed in valid_code_rates
+        ):
+            errors.append(f"rf.code_rate must be one of: {valid_code_rate_labels} (got {code_rate!r})")
 
     compute_pfd = rf.get("compute_pfd", True)
     if not isinstance(compute_pfd, bool):
@@ -248,9 +266,26 @@ def validate_config(config: dict) -> list[str]:
     pfd_limit_band = rf.get("pfd_limit_band")
     if pfd_limit_band in ("", "none", "null"):
         pfd_limit_band = None
-    valid_pfd_bands = {None, "C-4GHz", "K-18GHz", "custom"}
+    valid_pfd_bands = {
+        None,
+        "S-2496MHz",
+        "C-4GHz",
+        "C-6700MHz",
+        "C-6825MHz-4k",
+        "C-6825MHz-1M",
+        "XKu-11GHz-4k",
+        "XKu-11GHz-1M",
+        "K-18GHz",
+        "K-23GHz",
+        "K-24GHz",
+        "K-26GHz",
+        "QV-40GHz",
+        "QV-40500MHz-NGSO",
+        "custom",
+    }
     if pfd_limit_band not in valid_pfd_bands:
-        errors.append(f"rf.pfd_limit_band must be one of: none, C-4GHz, K-18GHz, custom (got {pfd_limit_band!r})")
+        allowed = ", ".join(str(b) for b in sorted(valid_pfd_bands - {None}))
+        errors.append(f"rf.pfd_limit_band must be one of: none, {allowed} (got {pfd_limit_band!r})")
 
     pfd_ref_bw_hz = rf.get("pfd_ref_bw_hz", 1.0e6)
     if pfd_ref_bw_hz not in (None, "", "null"):
@@ -261,7 +296,7 @@ def validate_config(config: dict) -> list[str]:
 
     pfd_l0 = rf.get("pfd_l0_dbw_m2")
     pfd_l25 = rf.get("pfd_l25_dbw_m2")
-    if pfd_limit_band == "custom":
+    if compute_pfd and pfd_limit_band == "custom":
         if pfd_l0 in (None, "", "null"):
             errors.append("rf.pfd_l0_dbw_m2 is required when rf.pfd_limit_band is 'custom'")
         if pfd_l25 in (None, "", "null"):
