@@ -113,7 +113,7 @@ class TestCoverageModeDifferences:
         page.click("button[data-tab='constellation']")
 
         # Switch to live mode
-        page.click("label.mode-option:has-text('Use Live Satellites')")
+        page.click("label.mode-option:has-text('TLE-Based Satellites')")
 
         # Navigate to Analysis tab and select Coverage Prediction
         page.click("button[data-tab='analysis']")

@@ -32,6 +32,7 @@ const PointAnalysis = {
             console.error('Failed to parse point analysis config:', e);
             return;
         }
+        this.updateRunScopedLinks();
 
         // Set Cesium token
         if (this.config.cesiumToken) {
@@ -95,6 +96,22 @@ const PointAnalysis = {
         if (this.config.constMode === 'live' && this.config.satelliteRx) {
             this.satelliteRx = { ...this.config.satelliteRx };
         }
+    },
+
+    updateRunScopedLinks() {
+        const runId = new URLSearchParams(window.location.search).get('run_id');
+        if (!runId) return;
+        const links = [
+            ['pointLogLink', '/rf_log?project=current'],
+            ['accessReportHref', '/access_report'],
+            ['timeSeriesHref', '/time_series_plot'],
+        ];
+        links.forEach(([id, href]) => {
+            const link = document.getElementById(id);
+            if (!link) return;
+            const separator = href.includes('?') ? '&' : '?';
+            link.href = href + separator + 'run_id=' + encodeURIComponent(runId);
+        });
     },
 
     /**
@@ -496,7 +513,8 @@ const PointAnalysis = {
      */
     async captureSessionTles() {
         try {
-            const resp = await fetch('/get_session_tles');
+            const runId = new URLSearchParams(window.location.search).get('run_id');
+            const resp = await fetch('/get_session_tles' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''));
             if (!resp.ok) return;
 
             const data = await resp.json();
@@ -586,7 +604,8 @@ const PointAnalysis = {
      */
     stopRecording() {
         if (!this.sessionActive) return;
-        fetch('/stop_point_analysis', { method: 'POST' })
+        const runId = new URLSearchParams(window.location.search).get('run_id');
+        fetch('/stop_point_analysis' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''), { method: 'POST' })
             .then(r => r.json())
             .then(data => {
                 this.sessionActive = false;
@@ -602,7 +621,10 @@ const PointAnalysis = {
     pollPositions() {
         if (!this.sessionActive) return;
 
-        fetch('/view_poll?_=' + Date.now())
+        const params = new URLSearchParams(window.location.search);
+        const runId = params.get('run_id');
+        const pollUrl = '/view_poll?_=' + Date.now() + (runId ? '&run_id=' + encodeURIComponent(runId) : '');
+        fetch(pollUrl)
             .then(r => r.json())
             .then(data => {
                 if (this.DEBUG_SATELLITES) {

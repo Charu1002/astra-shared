@@ -31,6 +31,65 @@ function setEpochInputToCurrent(force = false) {
 // Form Data Collection/Population
 // =====================================================================
 
+function getLiveSourceInputText(liveSource) {
+    if (liveSource === 'tle_list') {
+        return document.getElementById('live_tle_text')?.value || '';
+    }
+    if (liveSource === 'ids_names') {
+        return document.getElementById('live_ids_names_text')?.value || '';
+    }
+    return '';
+}
+
+function reconstructLiveSourceInputText(savedTles, liveSource) {
+    if (typeof savedTles?.input_text === 'string' && savedTles.input_text.trim()) {
+        return savedTles.input_text;
+    }
+    const satellites = Array.isArray(savedTles?.satellites) ? savedTles.satellites : [];
+    if (liveSource === 'ids_names') {
+        return satellites
+            .map(sat => sat?.norad_id ?? sat?.sat_id ?? '')
+            .filter(value => value !== '')
+            .join('\n');
+    }
+    if (liveSource === 'tle_list') {
+        return satellites
+            .map(sat => [sat?.satname || sat?.name || '', sat?.line1 || '', sat?.line2 || ''].filter(Boolean).join('\n'))
+            .filter(Boolean)
+            .join('\n');
+    }
+    return '';
+}
+
+function restoreLiveSourceInput(savedTles, liveSource) {
+    const inputText = reconstructLiveSourceInputText(savedTles, liveSource);
+    if (!inputText) return;
+    const textareaId = liveSource === 'ids_names' ? 'live_ids_names_text' : liveSource === 'tle_list' ? 'live_tle_text' : '';
+    const textarea = textareaId ? document.getElementById(textareaId) : null;
+    if (textarea) {
+        textarea.value = inputText;
+    }
+}
+
+function handleUnavailableLiveSourceV2(live) {
+    const liveSourceSelect = document.getElementById('live_source_select');
+    if (!liveSourceSelect && ['tle_list', 'ids_names'].includes(live.source)) {
+        window.currentProjectTles = live.saved_tles || null;
+        const runButton = document.getElementById('runSimBtn');
+        if (runButton) {
+            runButton.disabled = true;
+            runButton.dataset.disabledReason = 'live_source_selection_v2_disabled';
+        }
+        const warningEl = document.getElementById('tle-warning');
+        if (warningEl) {
+            warningEl.textContent = 'This project uses a source mode that requires LIVE_SOURCE_SELECTION_V2. Contact your administrator to enable it.';
+            warningEl.style.display = '';
+        }
+        return true;
+    }
+    return false;
+}
+
 function collectFormData() {
     const epochInput = document.querySelector('[name="epoch"]');
     const epochValue = epochInput?.value?.trim();
@@ -38,8 +97,9 @@ function collectFormData() {
     const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value || 'coverage';
 
     // Build live section with optional saved TLEs
+    const liveSource = document.getElementById('live_source_select')?.value || 'category';
     const liveData = {
-        source: 'category',
+        source: liveSource,
         constellation: parseInt(document.querySelector('[name="live_constellation"]')?.value || 52),
         tle_source: document.querySelector('[name="tle_source"]')?.value || 'celestrak',
         max_sats: parseInt(document.querySelector('[name="max_sats"]')?.value || 200),
@@ -49,7 +109,17 @@ function collectFormData() {
     // Include saved TLEs if checkbox is checked and TLEs are available
     const saveTlesCheckbox = document.getElementById('save_tles_checkbox');
     if (constMode === 'live' && saveTlesCheckbox?.checked && window.currentProjectTles) {
-        liveData.saved_tles = window.currentProjectTles;
+        liveData.saved_tles = {
+            source: liveSource,
+            provider: window.currentProjectTles.provider || window.currentProjectTles.tle_source || (liveSource === 'ids_names' ? 'celestrak' : 'user_tle'),
+            captured_at: window.currentProjectTles.captured_at || new Date().toISOString(),
+            scenario_epoch: window.currentProjectTles.scenario_epoch || epochValue || getCurrentEpochIsoString(),
+            satellites: window.currentProjectTles.satellites || [],
+            validation_summary: window.currentProjectTles.validation_summary || {},
+            ambiguity_decisions: window.currentProjectTles.ambiguity_decisions || [],
+            input_text: getLiveSourceInputText(liveSource),
+            input_key: window.currentProjectTles.input_key || ''
+        };
     }
 
     const antennaModel = document.querySelector('[name="antenna_model"]')?.value || 'gaussian';
@@ -126,7 +196,11 @@ function collectFormData() {
                 inputs.forEach(inp => { vals[inp.dataset.classId] = parseFloat(inp.value) || 0; });
                 return vals;
             })(),
-            clutter_fallback: parseFloat(document.getElementById('clutter_fallback')?.value) || 3.0,
+            clutter_fallback: (() => {
+                const raw = document.getElementById('clutter_fallback')?.value;
+                const value = parseFloat(raw);
+                return Number.isFinite(value) ? value : 0.0;
+            })(),
             // ITU-R P.618 atmospheric parameters
             atmospheric_mode: document.querySelector('[name="atmospheric_mode"]')?.value || 'disable',
             availability_percent: parseFloat(document.querySelector('[name="availability_percent"]')?.value || 99.0),
@@ -135,10 +209,8 @@ function collectFormData() {
             polarization_loss_db: parseFloat(document.querySelector('[name="polarization_loss_db"]')?.value) || 0.0,
             modulation: document.querySelector('[name="modulation"]')?.value || 'QPSK',
             data_rate_bps: (() => {
-                const computeMcs = (document.querySelector('[name="compute_mcs"]')?.value || 'false') === 'true';
-                if (!computeMcs) return null;
                 const raw = document.querySelector('[name="data_rate_bps"]')?.value?.trim() || '';
-                return raw === '' ? 1000000 : parseFloat(raw);
+                return raw === '' ? null : parseFloat(raw);
             })(),
             code_rate: (() => {
                 const raw = document.querySelector('[name="code_rate"]')?.value?.trim() || '';
@@ -146,18 +218,12 @@ function collectFormData() {
             })(),
             compute_pfd: (document.querySelector('[name="compute_pfd"]')?.value || 'true') !== 'false',
             pfd_limit_band: (() => {
-                if (typeof updatePfdVisibility === 'function') {
-                    updatePfdVisibility();
-                }
                 const raw = document.querySelector('[name="pfd_limit_band"]')?.value || 'none';
-                if (typeof resolvePfdLimitBandSelection === 'function') {
-                    return resolvePfdLimitBandSelection(raw).band;
-                }
                 return raw === 'none' ? null : raw;
             })(),
             pfd_ref_bw_hz: (() => {
                 const raw = document.querySelector('[name="pfd_ref_bw_hz"]')?.value?.trim() || '';
-                return (raw === '' ? 1.0 : parseFloat(raw)) * 1.0e6;
+                return raw === '' ? 1.0e6 : parseFloat(raw);
             })(),
             pfd_l0_dbw_m2: (() => {
                 const raw = document.querySelector('[name="pfd_l0_dbw_m2"]')?.value?.trim() || '';
@@ -248,6 +314,12 @@ function populateForm(data) {
     // Live params
     const live = data.constellation?.live || {};
     if (live.source === undefined) live.source = 'category';
+    const liveSourceSelect = document.getElementById('live_source_select');
+    handleUnavailableLiveSourceV2(live);
+    if (liveSourceSelect) {
+        liveSourceSelect.value = ['category', 'tle_list', 'ids_names'].includes(live.source) ? live.source : 'category';
+        liveSourceSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    }
     if (live.constellation !== undefined) {
         const liveSelect = document.querySelector('[name="live_constellation"]');
         if (liveSelect) {
@@ -266,7 +338,11 @@ function populateForm(data) {
 
     // Handle saved TLEs
     if (live.saved_tles && live.saved_tles.satellites && live.saved_tles.satellites.length > 0) {
-        window.currentProjectTles = live.saved_tles;
+        window.currentProjectTles = {...live.saved_tles, source: live.saved_tles.source || live.source || 'category'};
+        restoreLiveSourceInput(window.currentProjectTles, window.currentProjectTles.source);
+        if (typeof setCurrentProjectTlesForSource === 'function' && ['tle_list', 'ids_names'].includes(window.currentProjectTles.source)) {
+            setCurrentProjectTlesForSource(window.currentProjectTles.source, window.currentProjectTles);
+        }
         updateTleStatusDisplay(live.saved_tles);
     } else {
         window.currentProjectTles = null;
@@ -388,21 +464,13 @@ function populateForm(data) {
     }
 
     if (rf.data_rate_bps !== undefined) {
-        const computeMcsInput = document.querySelector('[name="compute_mcs"]');
-        if (computeMcsInput) computeMcsInput.value = rf.data_rate_bps == null ? 'false' : 'true';
         const dataRateInput = document.querySelector('[name="data_rate_bps"]');
-        if (dataRateInput) dataRateInput.value = rf.data_rate_bps == null ? '1000000' : rf.data_rate_bps;
+        if (dataRateInput) dataRateInput.value = rf.data_rate_bps == null ? '' : rf.data_rate_bps;
     }
 
     if (rf.code_rate !== undefined) {
         const codeRateInput = document.querySelector('[name="code_rate"]');
-        if (codeRateInput) {
-            const savedRate = rf.code_rate == null ? 1.0 : Number(rf.code_rate);
-            const matchingOption = Array.from(codeRateInput.options).find(option => (
-                Math.abs(Number(option.value) - savedRate) < 1.0e-9
-            ));
-            codeRateInput.value = matchingOption ? matchingOption.value : '1';
-        }
+        if (codeRateInput) codeRateInput.value = rf.code_rate == null ? '1.0' : rf.code_rate;
     }
 
     if (typeof updateDigitalLinkVisibility === 'function') {
@@ -415,13 +483,11 @@ function populateForm(data) {
     }
     if (rf.pfd_limit_band !== undefined) {
         const bandInput = document.querySelector('[name="pfd_limit_band"]');
-        if (bandInput) {
-            bandInput.value = rf.pfd_limit_band === 'custom' || !rf.pfd_limit_band ? 'custom' : 'auto';
-        }
+        if (bandInput) bandInput.value = rf.pfd_limit_band || 'none';
     }
     if (rf.pfd_ref_bw_hz !== undefined) {
         const refInput = document.querySelector('[name="pfd_ref_bw_hz"]');
-        if (refInput) refInput.value = rf.pfd_ref_bw_hz == null ? '1' : rf.pfd_ref_bw_hz / 1.0e6;
+        if (refInput) refInput.value = rf.pfd_ref_bw_hz == null ? '1000000' : rf.pfd_ref_bw_hz;
     }
     if (rf.pfd_l0_dbw_m2 !== undefined) {
         const l0Input = document.querySelector('[name="pfd_l0_dbw_m2"]');
@@ -1234,7 +1300,25 @@ function saveProject(name, overwrite = false) {
 
 // =============== Event Handlers ===============
 
-function openSaveProjectInput() {
+// New project button
+document.getElementById('newProjectBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    document.getElementById('saveInputWrapper').classList.remove('show');
+    document.getElementById('projectDropdown').classList.remove('show');
+    newProject();
+});
+
+// Keyboard shortcut: Ctrl+Shift+N for New Project
+document.addEventListener('keydown', (e) => {
+    if (e.ctrlKey && e.shiftKey && e.key === 'N') {
+        e.preventDefault();
+        newProject();
+    }
+});
+
+// Save button - show input
+document.getElementById('saveProjectBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
     const wrapper = document.getElementById('saveInputWrapper');
     const dropdown = document.getElementById('projectDropdown');
     dropdown.classList.remove('show');
@@ -1246,116 +1330,6 @@ function openSaveProjectInput() {
     if (wrapper.classList.contains('show')) {
         document.getElementById('projectNameInput').focus();
     }
-}
-
-function generateDefaultProjectName() {
-    const existingNames = new Set(
-        projectList
-            .map(project => (project.name || '').trim().toLowerCase())
-            .filter(Boolean)
-    );
-
-    let index = 1;
-    let candidate = `Project ${index}`;
-    while (existingNames.has(candidate.toLowerCase())) {
-        index += 1;
-        candidate = `Project ${index}`;
-    }
-
-    return candidate;
-}
-
-function saveProjectFromShortcut() {
-    const wrapper = document.getElementById('saveInputWrapper');
-    const projectNameInput = document.getElementById('projectNameInput');
-
-    if (wrapper?.classList.contains('show')) {
-        if (!projectNameInput?.value.trim()) {
-            projectNameInput.value = generateDefaultProjectName();
-        }
-        projectNameInput?.focus();
-        projectNameInput?.select();
-        return;
-    }
-
-    if (currentProjectName) {
-        saveProject(currentProjectName);
-        return;
-    }
-
-    if (projectNameInput) {
-        projectNameInput.value = generateDefaultProjectName();
-    }
-    openSaveProjectInput();
-}
-
-function runSimulationFromShortcut() {
-    document.getElementById('runSimBtn')?.click();
-}
-
-// New project button
-document.getElementById('newProjectBtn').addEventListener('click', (e) => {
-    e.stopPropagation();
-    document.getElementById('saveInputWrapper').classList.remove('show');
-    document.getElementById('projectDropdown').classList.remove('show');
-    newProject();
-});
-
-// Keyboard shortcut: Ctrl+Alt+N for New Project
-window.addEventListener('keydown', (e) => {
-    const isNewProjectShortcut =
-        e.ctrlKey &&
-        e.altKey &&
-        !e.shiftKey &&
-        !e.metaKey &&
-        (e.key.toLowerCase() === 'n' || e.code === 'KeyN');
-
-    if (isNewProjectShortcut) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        newProject();
-    }
-}, true);
-
-// Keyboard shortcut: Ctrl+S for Save Project
-window.addEventListener('keydown', (e) => {
-    const isSaveShortcut =
-        e.ctrlKey &&
-        !e.altKey &&
-        !e.shiftKey &&
-        !e.metaKey &&
-        (e.key.toLowerCase() === 's' || e.code === 'KeyS');
-
-    if (isSaveShortcut) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        saveProjectFromShortcut();
-    }
-}, true);
-
-// Keyboard shortcut: Ctrl+R for Run Simulation
-window.addEventListener('keydown', (e) => {
-    const isRunShortcut =
-        e.ctrlKey &&
-        !e.altKey &&
-        !e.shiftKey &&
-        !e.metaKey &&
-        (e.key.toLowerCase() === 'r' || e.code === 'KeyR');
-
-    if (isRunShortcut) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        runSimulationFromShortcut();
-    }
-}, true);
-
-// Save button - show input
-document.getElementById('saveProjectBtn').addEventListener('click', (e) => {
-    e.stopPropagation();
-    openSaveProjectInput();
 });
 
 // Save confirm button
@@ -2322,7 +2296,7 @@ function updateTleStatusDisplay(savedTles) {
 
     // Update status display
     const count = savedTles.satellites?.length || 0;
-    statusEl.innerHTML = `<span class="tle-count">${count} saved TLEs</span> from ${savedTles.source || 'API'} (captured ${ageStr})`;
+    statusEl.textContent = `${count} saved TLEs from ${savedTles.provider || savedTles.tle_source || savedTles.source || 'API'} (captured ${ageStr})`;
     statusEl.style.display = '';
 
     // Show options (use saved vs fetch fresh)
@@ -2529,7 +2503,8 @@ window.storeFetchedTles = function(tles, source) {
     const categoryRaw = document.querySelector('[name="live_constellation"]')?.value;
     window.currentProjectTles = {
         captured_at: new Date().toISOString(),
-        source: source,
+        provider: source,
+        source: 'category',
         tle_source: source,
         category_id: categoryRaw ? parseInt(categoryRaw, 10) : null,
         satellites: tles
@@ -2545,6 +2520,11 @@ window.shouldUseSavedTles = function() {
     const useSavedRadio = document.getElementById('use_saved_tles');
     if (!useSavedRadio?.checked || !window.currentProjectTles?.satellites?.length) {
         return false;
+    }
+
+    const liveSource = document.getElementById('live_source_select')?.value || 'category';
+    if (liveSource === 'tle_list' || liveSource === 'ids_names') {
+        return window.currentProjectTles.source === liveSource;
     }
 
     const selectedCategory = parseInt(document.querySelector('[name="live_constellation"]')?.value || '', 10);
@@ -2581,8 +2561,8 @@ window.getSavedTles = function() {
 
 /**
  * Get saved TLEs with metadata (including captured_at timestamp)
- * Used for TLE reproducibility - the captured_at timestamp is used
- * as the simulation epoch to ensure identical satellite positions.
+ * Used for TLE reproducibility metadata. Propagation uses scenario_epoch
+ * or the resolved scenario epoch, never captured_at.
  * @returns {Object|null} {satellites: Array, captured_at: string} or null
  */
 window.getSavedTlesWithMetadata = function() {

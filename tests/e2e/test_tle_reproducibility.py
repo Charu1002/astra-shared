@@ -113,7 +113,7 @@ class TestTLEReproducibilityPointAnalysis:
 
         # Navigate to constellation tab and select Live mode
         page.click("button[data-tab='constellation']")
-        page.click("label.mode-option:has-text('Use Live Satellites')")
+        page.click("label.mode-option:has-text('TLE-Based Satellites')")
         expect(page.locator("input[name='const_mode'][value='live']")).to_be_checked()
 
         # Wait for live fields to become visible
@@ -285,7 +285,7 @@ class TestTLEReproducibilityCoverage:
 
         # Navigate to constellation tab and select Live mode
         page.click("button[data-tab='constellation']")
-        page.click("label.mode-option:has-text('Use Live Satellites')")
+        page.click("label.mode-option:has-text('TLE-Based Satellites')")
         expect(page.locator("input[name='const_mode'][value='live']")).to_be_checked()
 
         # Wait for live fields to become visible

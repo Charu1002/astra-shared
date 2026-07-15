@@ -3,11 +3,16 @@
 Shared pytest fixtures for all tests.
 """
 
+import os
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+
+# satellite_planner.py requires this at import time. Tests should be runnable
+# from a clean shell without requiring callers to export app secrets.
+os.environ.setdefault("FLASK_SECRET", "test-secret")
 
 # Add project root, astra-shared, and tests dir to path
 PROJECT_ROOT = Path(__file__).parent.parent

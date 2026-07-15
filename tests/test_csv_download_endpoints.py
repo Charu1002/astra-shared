@@ -121,6 +121,29 @@ class TestCSVEndpoints:
         assert "cn_db" in body
         assert "g_over_t_db_per_k" in body
 
+    @pytest.mark.parametrize(
+        "endpoint,filename",
+        [
+            ("/rf_log", "point_analysis.csv"),
+            ("/coverage_log", "coverage_grid.csv"),
+            ("/footprint_log", "satellite_footprint.csv"),
+        ],
+    )
+    def test_run_id_download_prefers_run_scoped_file(self, production_client, endpoint, filename):
+        import satellite_planner as sp
+
+        client, tmp_path = production_client
+        run_dir = tmp_path / "runs" / "runabc123"
+        run_dir.mkdir(parents=True)
+        (tmp_path / filename).write_text("scope,value\nshared,1\n", encoding="utf-8")
+        (run_dir / filename).write_text("scope,value\nrun,2\n", encoding="utf-8")
+
+        with patch.object(sp, "resolve_output_dir", return_value=tmp_path):
+            resp = client.get(f"{endpoint}?run_id=runabc123")
+
+        assert resp.status_code == 200
+        assert resp.data.decode("utf-8").replace("\r\n", "\n") == "scope,value\nrun,2\n"
+
     def test_multibeam_cinr_download_includes_cn_headers(self, production_client):
         client, tmp_path = production_client
         csv_path = tmp_path / "multibeam_cinr.csv"

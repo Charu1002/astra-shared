@@ -17,6 +17,10 @@ function getCurrentLiveCategoryId() {
     return Number.isFinite(value) ? value : null;
 }
 
+const N2YO_UNSUPPORTED_OPERATOR_GEO_CATEGORY_IDS = new Set(['101', '102', '103', '104']);
+const N2YO_GEO_COMSAT_CATEGORY_IDS = new Set(['100', '101', '102', '103', '104']);
+const N2YO_UNSUPPORTED_OPERATOR_GEO_MESSAGE = 'N2YO supports GEO All Active, but not operator-specific GEO subcategories. Please use CelesTrak for Intelsat, SES, Eutelsat, and Telesat.';
+
 function setRunButtonDisabled(disabled, reason = '') {
     const button = document.getElementById('runSimBtn');
     if (!button) return;
@@ -76,8 +80,13 @@ function syncLiveCategoryPickerFromSelect(select) {
 
     picker.querySelectorAll('[data-category-value]').forEach(item => {
         const active = item.dataset.categoryValue === select.value;
+        const option = select.querySelector(`option[value="${CSS.escape(item.dataset.categoryValue)}"]`);
+        const disabled = Boolean(option?.disabled);
         item.classList.toggle('active', active);
+        item.classList.toggle('disabled', disabled);
         item.setAttribute('aria-selected', active ? 'true' : 'false');
+        item.setAttribute('aria-disabled', disabled ? 'true' : 'false');
+        item.disabled = disabled;
     });
 }
 
@@ -123,6 +132,7 @@ function buildLiveCategoryPicker(select) {
         item.setAttribute('role', 'option');
         item.textContent = row.label;
         item.addEventListener('click', () => {
+            if (item.disabled) return;
             select.value = row.value;
             select.dispatchEvent(new Event('change', { bubbles: true }));
             syncLiveCategoryPickerFromSelect(select);
@@ -161,7 +171,6 @@ async function loadLiveCategories() {
                 const opt = document.createElement('option');
                 opt.value = String(option.id);
                 opt.textContent = option.name;
-                opt.dataset.providerGroup = option.provider_group;
                 optgroup.appendChild(opt);
             }
 
@@ -171,6 +180,7 @@ async function loadLiveCategories() {
         restoreSavedConstellationSelection();
         select.disabled = false;
         buildLiveCategoryPicker(select);
+        updateN2yoCategoryAvailability();
         setRunButtonDisabled(false);
     } catch (err) {
         select.innerHTML = '';
@@ -200,14 +210,685 @@ document.addEventListener('click', (event) => {
 });
 
 document.addEventListener('DOMContentLoaded', () => {
-    document.getElementById('compute_mcs')?.addEventListener('change', updateDigitalLinkVisibility);
-    updateDigitalLinkVisibility();
+    const dataRateInput = document.querySelector('[name="data_rate_bps"]');
+    if (dataRateInput) {
+        dataRateInput.addEventListener('input', updateDigitalLinkVisibility);
+        updateDigitalLinkVisibility();
+    }
     document.getElementById('compute_pfd')?.addEventListener('change', updatePfdVisibility);
     document.getElementById('pfd_limit_band')?.addEventListener('change', updatePfdVisibility);
-    document.querySelector('[name="frequency_ghz"]')?.addEventListener('input', updatePfdVisibility);
-    document.querySelector('[name="frequency_ghz"]')?.addEventListener('change', updatePfdVisibility);
     updatePfdVisibility();
 });
+
+function getLiveSourceMode() {
+    return document.getElementById('live_source_select')?.value || 'category';
+}
+
+function setLiveTleStatus(message, isError = false) {
+    const el = document.getElementById('live-tle-status');
+    if (!el) return;
+    el.textContent = message || '';
+    el.style.display = message ? '' : 'none';
+    el.classList.toggle('tle-status-error', Boolean(isError));
+}
+
+function friendlyIdsNamesLookupError(message, status = null) {
+    const raw = String(message || '');
+    if (status === 403 || /\b403\b/.test(raw) || /forbidden/i.test(raw)) {
+        return 'Satellite lookup is currently blocked by the external data provider. Please try again later or use TLE List mode.';
+    }
+    return raw || 'Satellite lookup failed. Please try again later or use TLE List mode.';
+}
+
+function tokenizeLiveIdsNames(text) {
+    const tokens = [];
+    String(text || '').split(/[,;\n]+/).forEach(part => {
+        const token = part.trim();
+        if (!token) return;
+        const pieces = token.split(/\s+/);
+        if (pieces.length > 1 && pieces.every(piece => /^\d+$/.test(piece))) {
+            tokens.push(...pieces);
+        } else {
+            tokens.push(token);
+        }
+    });
+    return tokens;
+}
+
+function countDuplicateResolvedInputs(resolved) {
+    return (resolved?.resolved || []).filter(item => item?.duplicate_of !== undefined && item?.duplicate_of !== null).length;
+}
+
+function summarizeListDetails(items, formatter, limit = 3, separator = ', ') {
+    const values = (items || []).map(formatter).filter(Boolean);
+    if (!values.length) return '';
+    const shown = values.slice(0, limit).join(separator);
+    const remaining = values.length - limit;
+    return remaining > 0 ? `${shown} and ${remaining} more` : shown;
+}
+
+function getTleSkippedReference(item) {
+    const lineRange = item?.start_line && item?.end_line && item.start_line !== item.end_line
+        ? `lines ${item.start_line}-${item.end_line}`
+        : item?.start_line
+            ? `line ${item.start_line}`
+            : '';
+    const satName = String(item?.satname || '').trim();
+    return satName && !/^[12]\s/.test(satName) ? satName : lineRange;
+}
+
+function getTleSkippedIssueLabel(reason) {
+    const raw = String(reason || '').trim();
+    if (/exactly 69 characters/i.test(raw)) {
+        return 'Line length must be 69 characters';
+    }
+    if (/start with '1 ' and '2 '|start with 1 and 2/i.test(raw)) {
+        return 'TLE lines must start with "1 " and "2 "';
+    }
+    if (/missing tle line 2|expected tle line 2/i.test(raw)) {
+        return 'TLE line 2 is missing';
+    }
+    if (/expected tle line 1|missing tle line 1/i.test(raw)) {
+        return 'TLE line 1 must start with "1 "';
+    }
+    if (/checksum/i.test(raw)) {
+        return 'Invalid checksum: this TLE line may have a typing or copy-paste mistake. Please re-copy it from the original source';
+    }
+    if (/catalog ids differ/i.test(raw)) {
+        return 'TLE line catalog IDs must match';
+    }
+    if (/duplicate/i.test(raw)) {
+        return 'Duplicate TLE record';
+    }
+    return raw || 'TLE format issue';
+}
+
+function summarizeTleSkippedByIssue(skipped) {
+    const issueMap = new Map();
+    (skipped || []).forEach(item => {
+        const issue = getTleSkippedIssueLabel(item?.reason);
+        if (!issueMap.has(issue)) issueMap.set(issue, []);
+        const reference = getTleSkippedReference(item);
+        if (reference) issueMap.get(issue).push(reference);
+    });
+
+    return Array.from(issueMap.entries())
+        .map(([issue, references]) => {
+            const limit = references.length <= 5 ? 5 : 3;
+            const details = summarizeListDetails(references, value => value, limit);
+            return details ? `${issue}: ${details}.` : `${issue}.`;
+        })
+        .join(' ');
+}
+
+function getIdsNamesUnmatchedReason(item) {
+    const rawReason = String(item?.error || '').trim();
+    if (rawReason === 'catalog_unavailable') {
+        return 'Satellite name lookup is unavailable';
+    }
+    if (/no tle found/i.test(rawReason)) {
+        return 'No TLE found';
+    }
+    if (/celestrak|provider|forbidden|http|connection/i.test(rawReason)) {
+        return 'Could not fetch satellite data from CelesTrak';
+    }
+    return 'No matching satellite';
+}
+
+function formatIdsNamesUnmatchedItem(item) {
+    const token = item?.token || '';
+    const reason = getIdsNamesUnmatchedReason(item);
+    return token ? `${token} - ${reason}` : reason;
+}
+
+function summarizeIdsNamesUnmatchedByReason(unmatchedItems) {
+    const reasonMap = new Map();
+    (unmatchedItems || []).forEach(item => {
+        const reason = getIdsNamesUnmatchedReason(item);
+        if (!reasonMap.has(reason)) reasonMap.set(reason, []);
+        const token = String(item?.token || '').trim();
+        if (token) reasonMap.get(reason).push(token);
+    });
+
+    return Array.from(reasonMap.entries())
+        .map(([reason, tokens]) => {
+            const limit = tokens.length <= 5 ? 5 : 3;
+            const examples = summarizeListDetails(tokens, value => value, limit, ', ');
+            return examples ? `Reason: ${reason}. Examples: ${examples}.` : `Reason: ${reason}.`;
+        })
+        .join(' ');
+}
+
+function formatIdsNamesConfirmedStatus(count, duplicateCount = 0, unmatchedItems = []) {
+    const satLabel = count === 1 ? 'satellite' : 'satellites';
+    let message = `Confirmed ${count} unique ${satLabel}.`;
+    const unmatchedCount = Array.isArray(unmatchedItems) ? unmatchedItems.length : Number(unmatchedItems || 0);
+    if (unmatchedCount > 0) {
+        const inputLabel = unmatchedCount === 1 ? 'input' : 'inputs';
+        message += ` ${unmatchedCount} ${inputLabel} could not be matched.`;
+        if (Array.isArray(unmatchedItems)) {
+            const details = summarizeIdsNamesUnmatchedByReason(unmatchedItems);
+            if (details) message += ` ${details}`;
+        }
+    }
+    if (duplicateCount > 0) {
+        const duplicateLabel = duplicateCount === 1 ? 'duplicate input was' : 'duplicate inputs were';
+        message += ` ${duplicateCount} ${duplicateLabel} skipped.`;
+    }
+    return message;
+}
+
+function formatTleValidationStatus(data) {
+    const validCount = data.summary?.valid_count || data.satellites?.length || 0;
+    const skipped = data.skipped || [];
+    const skippedCount = data.summary?.skipped_count || skipped.length || 0;
+    let message = `Validated ${validCount} satellites${skippedCount ? `, ${skippedCount} skipped` : ''}.`;
+    if (skippedCount > 0) {
+        const issueSummary = summarizeTleSkippedByIssue(skipped);
+        if (issueSummary) message += ` ${issueSummary}`;
+    }
+    return message;
+}
+
+function getTleSourceMode() {
+    return document.querySelector('[name="tle_source"]')?.value || 'celestrak';
+}
+
+function isN2yoUnsupportedCategory(categoryId) {
+    return getTleSourceMode() === 'n2yo'
+        && N2YO_UNSUPPORTED_OPERATOR_GEO_CATEGORY_IDS.has(String(categoryId));
+}
+
+function isN2yoGeoComsatCategory(categoryId) {
+    return getTleSourceMode() === 'n2yo'
+        && N2YO_GEO_COMSAT_CATEGORY_IDS.has(String(categoryId));
+}
+
+function updateN2yoCategoryAvailability() {
+    const select = document.querySelector('[name="live_constellation"]');
+    if (!select) return;
+
+    const usingN2yo = getTleSourceMode() === 'n2yo';
+    select.querySelectorAll('option').forEach(option => {
+        const unsupported = usingN2yo && N2YO_UNSUPPORTED_OPERATOR_GEO_CATEGORY_IDS.has(String(option.value));
+        option.disabled = unsupported;
+        option.title = unsupported ? N2YO_UNSUPPORTED_OPERATOR_GEO_MESSAGE : '';
+    });
+
+    if (select.selectedOptions[0]?.disabled) {
+        const fallback = Array.from(select.options).find(option => !option.disabled);
+        if (fallback) select.value = fallback.value;
+    }
+
+    syncLiveCategoryPickerFromSelect(select);
+    if (getLiveSourceMode() === 'category') {
+        setLiveTleStatus(isN2yoGeoComsatCategory(getCurrentLiveCategoryId()) ? N2YO_UNSUPPORTED_OPERATOR_GEO_MESSAGE : '');
+    }
+}
+
+function liveSourceInputKey(source = getLiveSourceMode()) {
+    if (source === 'tle_list') {
+        return `tle_list:${document.getElementById('live_tle_text')?.value || ''}`;
+    }
+    if (source === 'ids_names') {
+        return `ids_names:${tokenizeLiveIdsNames(document.getElementById('live_ids_names_text')?.value || '').join('|')}`;
+    }
+    return 'category';
+}
+
+function getLiveStateBucket(name) {
+    const key = `live${name}BySource`;
+    if (!window[key] || typeof window[key] !== 'object') {
+        window[key] = {};
+    }
+    return window[key];
+}
+
+function setFinalValidationStatus(source, message) {
+    getLiveStateBucket('ValidationStatuses')[source] = {
+        input_key: liveSourceInputKey(source),
+        message
+    };
+    if (getLiveSourceMode() === source) {
+        setLiveTleStatus(message);
+    }
+}
+
+function getFinalValidationStatus(source = getLiveSourceMode()) {
+    const status = getLiveStateBucket('ValidationStatuses')[source];
+    if (!status || status.input_key !== liveSourceInputKey(source)) return null;
+    return status;
+}
+
+function restoreFinalValidationStatus(source = getLiveSourceMode()) {
+    const finalStatus = getFinalValidationStatus(source);
+    if (finalStatus?.message) return finalStatus.message;
+
+    const currentPayload = getValidatedLivePayload(source);
+    if (!currentPayload?.payload_id || currentPayload.input_key !== liveSourceInputKey(source)) return '';
+
+    const saved = getCurrentProjectTlesForSource(source);
+    if (!saved?.satellites?.length) return '';
+
+    if (source === 'tle_list') {
+        const message = formatTleValidationStatus({
+            satellites: saved.satellites,
+            summary: saved.validation_summary || {valid_count: saved.satellites.length},
+            skipped: saved.validation_summary?.skipped || []
+        });
+        setFinalValidationStatus(source, message);
+        return message;
+    }
+
+    if (source === 'ids_names') {
+        const message = formatIdsNamesConfirmedStatus(saved.satellites.length);
+        setFinalValidationStatus(source, message);
+        return message;
+    }
+
+    return '';
+}
+
+function setValidatedLivePayload(source, payload) {
+    const bucket = getLiveStateBucket('ValidatedPayloads');
+    bucket[source] = payload;
+    window.liveValidatedPayload = payload;
+}
+
+function getValidatedLivePayload(source = getLiveSourceMode()) {
+    const current = window.liveValidatedPayload;
+    if (current?.source === source) return current;
+    const cached = getLiveStateBucket('ValidatedPayloads')[source] || null;
+    window.liveValidatedPayload = cached;
+    return cached;
+}
+
+function setLiveResolvedDraft(source, draft) {
+    const bucket = getLiveStateBucket('ResolvedDrafts');
+    if (draft) {
+        bucket[source] = draft;
+    } else {
+        delete bucket[source];
+    }
+    window.liveResolvedDraft = draft;
+}
+
+function getLiveResolvedDraft(source = getLiveSourceMode()) {
+    const current = window.liveResolvedDraft;
+    if (current?.source === source) return current;
+    const cached = getLiveStateBucket('ResolvedDrafts')[source] || null;
+    window.liveResolvedDraft = cached;
+    return cached;
+}
+
+function setCurrentProjectTlesForSource(source, tles) {
+    const bucket = getLiveStateBucket('ProjectTles');
+    bucket[source] = tles;
+    window.currentProjectTles = tles;
+}
+
+function getCurrentProjectTlesForSource(source = getLiveSourceMode()) {
+    const current = window.currentProjectTles;
+    if (current?.source === source) return current;
+    if (current?.satellites?.length && !current.source && source === 'category') return current;
+    const cached = getLiveStateBucket('ProjectTles')[source] || null;
+    window.currentProjectTles = cached;
+    return cached;
+}
+
+function clearLiveAmbiguityPanel() {
+    const ambiguityPanel = document.getElementById('live-ambiguity-panel');
+    if (!ambiguityPanel) return;
+    ambiguityPanel.innerHTML = '';
+    ambiguityPanel.style.display = 'none';
+}
+
+function clearValidatedLiveSourcePayload(source = getLiveSourceMode()) {
+    delete getLiveStateBucket('ValidatedPayloads')[source];
+    delete getLiveStateBucket('ResolvedDrafts')[source];
+    delete getLiveStateBucket('ProjectTles')[source];
+    delete getLiveStateBucket('ValidationStatuses')[source];
+    if (window.liveValidatedPayload?.source === source) {
+        window.liveValidatedPayload = null;
+    }
+    if (window.liveResolvedDraft?.source === source) {
+        window.liveResolvedDraft = null;
+    }
+    if (window.currentProjectTles?.source === source) {
+        window.currentProjectTles = null;
+    }
+}
+
+function updateLiveSourceUi({resetState = true} = {}) {
+    const source = getLiveSourceMode();
+    const isCategory = source === 'category';
+    document.getElementById('live-category-fields')?.style.setProperty('display', isCategory ? '' : 'none');
+    document.getElementById('live-tle-list-fields')?.style.setProperty('display', source === 'tle_list' ? '' : 'none');
+    document.getElementById('live-ids-names-fields')?.style.setProperty('display', source === 'ids_names' ? '' : 'none');
+    if (resetState) {
+        window.liveValidatedPayload = getLiveStateBucket('ValidatedPayloads')[source] || null;
+        window.liveResolvedDraft = getLiveStateBucket('ResolvedDrafts')[source] || null;
+        const currentTles = window.currentProjectTles;
+        if (currentTles?.source === source) {
+            getLiveStateBucket('ProjectTles')[source] = currentTles;
+        }
+        window.currentProjectTles = getLiveStateBucket('ProjectTles')[source] || null;
+        setLiveTleStatus(restoreFinalValidationStatus(source));
+        clearLiveAmbiguityPanel();
+    } else if (source === 'category') {
+        setLiveTleStatus('');
+        clearLiveAmbiguityPanel();
+    }
+}
+
+document.getElementById('live_source_select')?.addEventListener('change', () => {
+    updateLiveSourceUi({resetState: true});
+    updateN2yoCategoryAvailability();
+});
+document.querySelector('[name="tle_source"]')?.addEventListener('change', () => updateN2yoCategoryAvailability());
+document.querySelector('[name="live_constellation"]')?.addEventListener('change', () => updateN2yoCategoryAvailability());
+document.getElementById('live_tle_file')?.addEventListener('change', async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const lower = file.name.toLowerCase();
+    if (!lower.endsWith('.tle') && !lower.endsWith('.txt')) {
+        setLiveTleStatus('Only .tle and .txt files are supported.', true);
+        event.target.value = '';
+        return;
+    }
+    const text = await file.text();
+    const textarea = document.getElementById('live_tle_text');
+    if (textarea) textarea.value = text;
+    clearValidatedLiveSourcePayload('tle_list');
+    clearLiveAmbiguityPanel();
+    setLiveTleStatus(`Loaded ${file.name}.`);
+});
+document.getElementById('live_tle_text')?.addEventListener('input', () => {
+    clearValidatedLiveSourcePayload('tle_list');
+    clearLiveAmbiguityPanel();
+    setLiveTleStatus('');
+});
+document.getElementById('live_ids_names_text')?.addEventListener('input', () => {
+    clearValidatedLiveSourcePayload('ids_names');
+    clearLiveAmbiguityPanel();
+    setLiveTleStatus('');
+});
+updateLiveSourceUi({resetState: false});
+
+function getRunScenarioEpoch() {
+    const raw = document.querySelector('[name="epoch"]')?.value?.trim();
+    if (raw) return raw;
+    if (typeof getCurrentEpochIsoString === 'function') return getCurrentEpochIsoString();
+    return new Date().toISOString().split('.')[0] + 'Z';
+}
+
+function renderAmbiguityChoices(ambiguous) {
+    const panel = document.getElementById('live-ambiguity-panel');
+    if (!panel) return;
+    panel.innerHTML = '';
+    if (!ambiguous?.length) {
+        panel.style.display = 'none';
+        return;
+    }
+    ambiguous.forEach(item => {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'live-ambiguity-item';
+        const label = document.createElement('label');
+        label.textContent = `${item.token}:`;
+        const select = document.createElement('select');
+        select.dataset.tokenIndex = String(item.token_index);
+        (item.candidates || []).forEach(candidate => {
+            const option = document.createElement('option');
+            option.value = String(candidate.norad_id);
+            option.textContent = `${candidate.satname} (${candidate.norad_id})`;
+            select.appendChild(option);
+        });
+        wrapper.appendChild(label);
+        wrapper.appendChild(select);
+        panel.appendChild(wrapper);
+    });
+    panel.style.display = '';
+}
+
+function collectAmbiguityChoices() {
+    return Array.from(document.querySelectorAll('#live-ambiguity-panel select[data-token-index]')).map(select => ({
+        token_index: Number(select.dataset.tokenIndex),
+        selected_norad_id: select.value
+    }));
+}
+
+function looksLikeTleText(text) {
+    const lines = String(text || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    return lines.some(line => /^1\s+[A-Z0-9]{5}[A-Z]?\s+/i.test(line) || /^2\s+[A-Z0-9]{5}\s+/i.test(line));
+}
+
+async function validateTleListInput({forRun = false, params = null} = {}) {
+    const source = 'tle_list';
+    const inputKey = liveSourceInputKey(source);
+    const cachedPayload = getValidatedLivePayload(source);
+    if (cachedPayload?.input_key === inputKey && cachedPayload.payload_id) {
+        if (params) params.set('payload_id', cachedPayload.payload_id);
+        if (!forRun) {
+            const finalStatus = getFinalValidationStatus(source);
+            setLiveTleStatus(finalStatus?.message || 'Already validated. Using previously validated TLE records.');
+        }
+        return true;
+    }
+    const tleText = document.getElementById('live_tle_text')?.value || '';
+    if (!tleText.trim()) {
+        setLiveTleStatus('Paste TLE records or upload a TLE file.', true);
+        return false;
+    }
+    setLiveTleStatus('Validating TLE records...');
+    const response = await fetch('/api/live-tles/validate', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({tle_text: tleText, source})
+    });
+    const data = await response.json();
+    if (!response.ok || !data.success) {
+        setLiveTleStatus(data?.error?.message || 'TLE validation failed.', true);
+        return false;
+    }
+    const validationSummary = {...(data.summary || {}), skipped: data.skipped || []};
+    setValidatedLivePayload(source, {
+        source,
+        input_key: inputKey,
+        payload_id: data.payload_id,
+        validation_summary: validationSummary
+    });
+    if (params) params.set('payload_id', data.payload_id);
+    setCurrentProjectTlesForSource(source, {
+        source,
+        provider: 'user_tle',
+        captured_at: new Date().toISOString(),
+        scenario_epoch: params?.get('scenario_epoch') || getRunScenarioEpoch(),
+        satellites: data.satellites || [],
+        validation_summary: validationSummary,
+        ambiguity_decisions: [],
+        input_key: inputKey
+    });
+    setFinalValidationStatus(source, formatTleValidationStatus(data));
+    return true;
+}
+
+async function resolveIdsNamesInput({forRun = false, params = null} = {}) {
+    const source = 'ids_names';
+    const inputKey = liveSourceInputKey(source);
+    const cachedPayload = getValidatedLivePayload(source);
+    if (cachedPayload?.input_key === inputKey && cachedPayload.payload_id) {
+        if (params) params.set('payload_id', cachedPayload.payload_id);
+        if (!forRun) {
+            const finalStatus = getFinalValidationStatus(source);
+            setLiveTleStatus(finalStatus?.message || 'Already validated. Using previously validated satellite set.');
+        }
+        return true;
+    }
+    const rawText = document.getElementById('live_ids_names_text')?.value || '';
+    if (looksLikeTleText(rawText)) {
+        clearLiveAmbiguityPanel();
+        setLiveTleStatus('This looks like TLE data. Please use TLE List mode.', true);
+        return false;
+    }
+    const tokens = tokenizeLiveIdsNames(rawText);
+    if (tokens.length === 0) {
+        setLiveTleStatus('Enter at least one NORAD ID or satellite name.', true);
+        return false;
+    }
+    if (tokens.length > 500) {
+        setLiveTleStatus('Maximum 500 IDs/names are allowed.', true);
+        return false;
+    }
+    const cachedDraft = getLiveResolvedDraft(source);
+    if (cachedDraft?.input_key === inputKey) {
+        const confirmResponse = await fetch('/api/live-tles/confirm', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({resolution_id: cachedDraft.resolution_id, choices: collectAmbiguityChoices()})
+        });
+        const confirmed = await confirmResponse.json();
+        if (!confirmResponse.ok || !confirmed.success) {
+            setLiveTleStatus(confirmed?.error?.message || 'Satellite confirmation failed.', true);
+            return false;
+        }
+        setValidatedLivePayload(source, {source, input_key: inputKey, payload_id: confirmed.payload_id});
+        setLiveResolvedDraft(source, null);
+        if (params) params.set('payload_id', confirmed.payload_id);
+        setCurrentProjectTlesForSource(source, {
+            source,
+            provider: 'celestrak',
+            captured_at: new Date().toISOString(),
+            scenario_epoch: params?.get('scenario_epoch') || getRunScenarioEpoch(),
+            satellites: confirmed.satellites || [],
+            ambiguity_decisions: confirmed.ambiguity_decisions || [],
+            input_key: inputKey
+        });
+        setFinalValidationStatus(source, formatIdsNamesConfirmedStatus(
+            confirmed.satellites?.length || 0,
+            cachedDraft.duplicate_count || 0,
+            cachedDraft.unmatched || cachedDraft.unmatched_count || 0
+        ));
+        return true;
+    }
+    setLiveTleStatus('Validating IDs / Names...');
+    const resolveResponse = await fetch('/api/live-tles/resolve', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({tokens})
+    });
+    const resolved = await resolveResponse.json();
+    if (!resolveResponse.ok || !resolved.success) {
+        setLiveTleStatus(
+            friendlyIdsNamesLookupError(resolved?.error?.message || 'Satellite resolution failed.', resolveResponse.status),
+            true
+        );
+        return false;
+    }
+    if ((resolved.resolved?.length || 0) === 0 && (resolved.ambiguous?.length || 0) === 0) {
+        setLiveTleStatus('No matching satellites found. Enter one NORAD ID or satellite name per line.', true);
+        return false;
+    }
+    renderAmbiguityChoices(resolved.ambiguous || []);
+    const duplicateCount = countDuplicateResolvedInputs(resolved);
+    setLiveResolvedDraft(source, {
+        source,
+        input_key: inputKey,
+        resolution_id: resolved.resolution_id,
+        duplicate_count: duplicateCount,
+        unmatched_count: resolved.unresolved?.length || 0,
+        unmatched: resolved.unresolved || []
+    });
+    if (!forRun && (resolved.ambiguous?.length || 0) > 0) {
+        setLiveTleStatus(`Resolved ${resolved.resolved?.length || 0} exact match(es). Choose ambiguous matches, then click Validate IDs again.`);
+        return true;
+    }
+    if ((resolved.ambiguous || []).some(item => item.too_many_matches)) {
+        setLiveTleStatus('Some names have too many matches. Enter a more specific name.', true);
+        return false;
+    }
+    const confirmResponse = await fetch('/api/live-tles/confirm', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({resolution_id: resolved.resolution_id, choices: collectAmbiguityChoices()})
+    });
+    const confirmed = await confirmResponse.json();
+    if (!confirmResponse.ok || !confirmed.success) {
+        setLiveTleStatus(confirmed?.error?.message || 'Satellite confirmation failed.', true);
+        return false;
+    }
+    setValidatedLivePayload(source, {source, input_key: inputKey, payload_id: confirmed.payload_id});
+    if (params) params.set('payload_id', confirmed.payload_id);
+    setCurrentProjectTlesForSource(source, {
+        source,
+        provider: 'celestrak',
+        captured_at: new Date().toISOString(),
+        scenario_epoch: params?.get('scenario_epoch') || getRunScenarioEpoch(),
+        satellites: confirmed.satellites || [],
+        ambiguity_decisions: confirmed.ambiguity_decisions || [],
+        input_key: inputKey
+    });
+    setFinalValidationStatus(source, formatIdsNamesConfirmedStatus(
+        confirmed.satellites?.length || 0,
+        duplicateCount,
+        resolved.unresolved || []
+    ));
+    return true;
+}
+
+document.getElementById('validate_tle_list_btn')?.addEventListener('click', () => {
+    validateTleListInput().catch(err => setLiveTleStatus(String(err), true));
+});
+document.getElementById('validate_ids_names_btn')?.addEventListener('click', () => {
+    resolveIdsNamesInput().catch(err => setLiveTleStatus(friendlyIdsNamesLookupError(err), true));
+});
+
+async function ensureLivePayloadForRun(params) {
+    const source = getLiveSourceMode();
+    if (source === 'category') return true;
+
+    params.set('live_source', source);
+    if (!params.get('scenario_epoch')) {
+        params.set('scenario_epoch', getRunScenarioEpoch());
+    }
+    params.delete('max_sats');
+
+    const saved = getCurrentProjectTlesForSource(source);
+    const inputKey = liveSourceInputKey(source);
+    const hasUserInput = inputKey !== `${source}:`;
+    const canRestoreSavedExactSet = saved?.satellites?.length
+        && saved.source === source
+        && (!hasUserInput || !saved.input_key || saved.input_key === inputKey);
+    if (canRestoreSavedExactSet) {
+        const response = await fetch('/api/live-tles/restore-from-saved', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({saved_tles: saved, live_source: source})
+        });
+        const data = await response.json();
+        if (!response.ok || !data.success) {
+            setLiveTleStatus(data?.error?.message || 'Saved TLE restore failed.', true);
+            return false;
+        }
+        setValidatedLivePayload(source, {source, input_key: inputKey, payload_id: data.payload_id});
+        setCurrentProjectTlesForSource(source, saved);
+        params.set('payload_id', data.payload_id);
+        return true;
+    }
+
+    const currentPayload = getValidatedLivePayload(source);
+    if (currentPayload?.source === source && currentPayload.input_key === inputKey && currentPayload.payload_id) {
+        params.set('payload_id', currentPayload.payload_id);
+        return true;
+    }
+
+    setLiveTleStatus(
+        source === 'tle_list'
+            ? 'Please validate TLEs before running Point/Coverage/Footprint Analysis.'
+            : 'Please validate NORAD IDs / Names before running Point/Coverage/Footprint Analysis.',
+        true
+    );
+    return false;
+}
 
 // Tab switching (sidebar navigation)
 document.querySelectorAll('.nav-item[data-tab]').forEach(nav => {
@@ -235,7 +916,6 @@ document.querySelectorAll('input[name="const_mode"]').forEach(radio => {
         document.getElementById('fixed-fields').classList.toggle('active', isFixed);
         document.getElementById('geo-fields')?.classList.toggle('active', isGeo);
         updateSettingsVisibility();
-        updatePfdVisibility();
         updateModeSummary();
     });
 });
@@ -389,27 +1069,16 @@ function validateCnReceiverInputs() {
 }
 
 function parseDigitalLinkParams() {
-    const computeMcs = (document.getElementById('compute_mcs')?.value || 'false') === 'true';
     const dataRateInput = document.querySelector('[name="data_rate_bps"]');
     const modulationInput = document.querySelector('[name="modulation"]');
     const codeRateInput = document.querySelector('[name="code_rate"]');
 
-    if (!computeMcs) {
-        if (dataRateInput) dataRateInput.setCustomValidity('');
-        if (codeRateInput) codeRateInput.setCustomValidity('');
-        return {
-            modulation: modulationInput?.value || 'QPSK',
-            data_rate_bps: null,
-            code_rate: 1.0,
-        };
-    }
-
     const dataRateRaw = dataRateInput?.value?.trim() || '';
-    const dataRateBps = dataRateRaw === '' ? NaN : Number(dataRateRaw);
+    const dataRateBps = dataRateRaw === '' ? null : Number(dataRateRaw);
 
-    if (!Number.isFinite(dataRateBps) || dataRateBps <= 0) {
+    if (dataRateBps !== null && (!Number.isFinite(dataRateBps) || dataRateBps <= 0)) {
         if (dataRateInput) {
-            dataRateInput.setCustomValidity('Data bit rate is required and must be greater than 0 bps.');
+            dataRateInput.setCustomValidity('Data bit rate must be greater than 0 bps.');
             dataRateInput.reportValidity();
             dataRateInput.focus();
         }
@@ -418,11 +1087,11 @@ function parseDigitalLinkParams() {
     if (dataRateInput) dataRateInput.setCustomValidity('');
 
     const codeRateRaw = codeRateInput?.value?.trim() || '';
-    const codeRate = codeRateRaw === '' ? NaN : Number(codeRateRaw);
+    const codeRate = codeRateRaw === '' ? 1.0 : Number(codeRateRaw);
 
-    if (!Number.isFinite(codeRate) || codeRate <= 0 || codeRate > 1.0) {
+    if (!Number.isFinite(codeRate) || codeRate < 0.1 || codeRate > 1.0) {
         if (codeRateInput) {
-            codeRateInput.setCustomValidity('Select a valid FEC code rate.');
+            codeRateInput.setCustomValidity('FEC code rate must be between 0.1 and 1.0.');
             codeRateInput.reportValidity();
             codeRateInput.focus();
         }
@@ -438,8 +1107,8 @@ function parseDigitalLinkParams() {
 }
 
 function updateDigitalLinkVisibility() {
-    const show = (document.getElementById('compute_mcs')?.value || 'false') === 'true';
-    const wasShown = document.querySelector('.digital-link-dependent')?.style.display !== 'none';
+    const dataRateRaw = document.querySelector('[name="data_rate_bps"]')?.value?.trim() || '';
+    const show = dataRateRaw !== '';
 
     document.querySelectorAll('.digital-link-dependent').forEach(field => {
         field.style.display = show ? '' : 'none';
@@ -447,165 +1116,12 @@ function updateDigitalLinkVisibility() {
             input.disabled = !show;
         });
     });
-
-    if (show && !wasShown) {
-        const dataRateInput = document.querySelector('[name="data_rate_bps"]');
-        const codeRateInput = document.querySelector('[name="code_rate"]');
-        if (dataRateInput && !dataRateInput.value.trim()) {
-            dataRateInput.value = '1000000';
-        }
-        if (codeRateInput && !codeRateInput.value.trim()) {
-            codeRateInput.value = '1';
-        }
-    }
 }
 
 const PFD_LIMIT_PRESETS = {
-    'S-2496MHz': {
-        refBwHz: 4000, l0: -144, l25: -131, minGhz: 2.496, maxGhz: 2.5,
-        auto: true, orbitClasses: ['NGSO'], label: 'S-band 2.496-2.500 GHz'
-    },
-    'C-4GHz': {
-        refBwHz: 4000, l0: -152, l25: -142, minGhz: 3.65, maxGhz: 4.2,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 3.65-4.2 GHz'
-    },
-    'C-6700MHz': {
-        refBwHz: 1000000, l0: -137, l25: -127, minGhz: 6.7, maxGhz: 6.825,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 6.700-6.825 GHz'
-    },
-    'C-6825MHz-4k': {
-        refBwHz: 4000, l0: -154, l25: -144, minGhz: 6.825, maxGhz: 7.075,
-        auto: false, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 6.825-7.075 GHz (4 kHz)'
-    },
-    'C-6825MHz-1M': {
-        refBwHz: 1000000, l0: -134, l25: -124, minGhz: 6.825, maxGhz: 7.075,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 6.825-7.075 GHz (1 MHz)'
-    },
-    'XKu-11GHz-4k': {
-        refBwHz: 4000, l0: -150, l25: -140, minGhz: 10.7, maxGhz: 11.7,
-        auto: false, orbitClasses: ['GSO', 'NGSO'], label: 'X/Ku 10.7-11.7 GHz (4 kHz)'
-    },
-    'XKu-11GHz-1M': {
-        refBwHz: 1000000, l0: -126, l25: -116, minGhz: 10.7, maxGhz: 11.7,
-        auto: true,
-        orbitClasses: ['GSO', 'NGSO'],
-        matchRanges: {
-            GSO: [{ minGhz: 10.95, maxGhz: 11.2 }, { minGhz: 11.45, maxGhz: 11.7 }],
-            NGSO: [{ minGhz: 10.7, maxGhz: 11.7 }],
-        },
-        label: 'X/Ku 10.7-11.7 GHz (1 MHz)'
-    },
-    'K-18GHz': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 17.7, maxGhz: 19.7,
-        auto: true, orbitClasses: ['GSO'], label: 'K-band 17.7-19.7 GHz'
-    },
-    'K-23GHz': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 22.55, maxGhz: 23.55,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'K-band 22.55-23.55 GHz'
-    },
-    'K-24GHz': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 24.45, maxGhz: 24.75,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'K-band 24.45-24.75 GHz'
-    },
-    'K-26GHz': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 25.25, maxGhz: 27.5,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'K-band 25.25-27.5 GHz'
-    },
-    'QV-40GHz': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 40.0, maxGhz: 40.5,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'Q/V-band 40.0-40.5 GHz'
-    },
-    'QV-40500MHz-NGSO': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 40.5, maxGhz: 42.0,
-        auto: true, orbitClasses: ['NGSO'], label: 'Q/V-band 40.5-42.0 GHz NGSO'
-    },
+    'C-4GHz': { refBwHz: 4000, l0: -152, l25: -142 },
+    'K-18GHz': { refBwHz: 1000000, l0: -115, l25: -105 },
 };
-
-function hzToMhz(valueHz) {
-    return Number(valueHz) / 1.0e6;
-}
-
-function getPfdFrequencyGhz() {
-    const raw = document.querySelector('[name="frequency_ghz"]')?.value;
-    const value = Number(raw);
-    return Number.isFinite(value) ? value : null;
-}
-
-function getPfdOrbitClass() {
-    const constMode = document.querySelector('input[name="const_mode"]:checked')?.value || 'synthetic';
-    return constMode === 'geo' ? 'GSO' : 'NGSO';
-}
-
-function pfdPresetMatchesFrequencyAndOrbit(preset, frequencyGhz, orbitClass) {
-    const orbitClasses = preset.orbitClasses || ['GSO', 'NGSO'];
-    if (!orbitClasses.includes(orbitClass)) return false;
-
-    const ranges = preset.matchRanges?.[orbitClass] || [{ minGhz: preset.minGhz, maxGhz: preset.maxGhz }];
-    return ranges.some(range => (
-        frequencyGhz >= range.minGhz &&
-        frequencyGhz <= range.maxGhz
-    ));
-}
-
-function resolveAutoPfdLimitBand() {
-    const frequencyGhz = getPfdFrequencyGhz();
-    const orbitClass = getPfdOrbitClass();
-    if (frequencyGhz === null) return null;
-
-    for (const [band, preset] of Object.entries(PFD_LIMIT_PRESETS)) {
-        if (
-            preset.auto &&
-            pfdPresetMatchesFrequencyAndOrbit(preset, frequencyGhz, orbitClass)
-        ) {
-            return band;
-        }
-    }
-    return null;
-}
-
-function resolvePfdLimitBandSelection(rawBand) {
-    const requestedBand = rawBand || document.getElementById('pfd_limit_band')?.value || 'auto';
-    const autoBand = resolveAutoPfdLimitBand();
-    let band;
-    if (requestedBand === 'auto') {
-        band = autoBand || 'custom';
-    } else if (requestedBand === 'custom') {
-        band = autoBand || 'custom';
-    } else if (requestedBand in PFD_LIMIT_PRESETS) {
-        band = requestedBand;
-    } else {
-        band = 'custom';
-    }
-
-    return {
-        requestedBand,
-        autoBand,
-        band,
-        preset: PFD_LIMIT_PRESETS[band] || null,
-    };
-}
-
-function setPfdMaskOptions(bandSelect, hasAutoMask, selectedValue) {
-    if (!bandSelect) return;
-    const options = hasAutoMask
-        ? [{ value: 'auto', label: 'Auto' }]
-        : [
-            { value: 'auto', label: 'Auto' },
-            { value: 'custom', label: 'Custom' },
-        ];
-    const signature = options.map(opt => opt.value).join('|');
-    if (bandSelect.dataset.optionSignature !== signature) {
-        bandSelect.innerHTML = '';
-        options.forEach(opt => {
-            const option = document.createElement('option');
-            option.value = opt.value;
-            option.textContent = opt.label;
-            bandSelect.appendChild(option);
-        });
-        bandSelect.dataset.optionSignature = signature;
-    }
-    bandSelect.value = options.some(opt => opt.value === selectedValue) ? selectedValue : options[0].value;
-}
 
 function updatePfdVisibility() {
     const computeSelect = document.getElementById('compute_pfd');
@@ -613,58 +1129,30 @@ function updatePfdVisibility() {
     const refInput = document.getElementById('pfd_ref_bw_hz');
     const l0Input = document.getElementById('pfd_l0_dbw_m2');
     const l25Input = document.getElementById('pfd_l25_dbw_m2');
-    const hintEl = document.getElementById('pfd_mask_hint');
     const computeEnabled = (computeSelect?.value || 'true') !== 'false';
-    const requestedBand = bandSelect?.value || 'auto';
-    const resolved = resolvePfdLimitBandSelection(requestedBand);
-    const isCustom = computeEnabled && resolved.band === 'custom';
-    const showLimits = computeEnabled;
-    const preset = resolved.preset;
-    const orbitClass = getPfdOrbitClass();
-    const selectedMaskMode = preset ? 'auto' : 'custom';
+    const band = bandSelect?.value || 'none';
+    const isCustom = computeEnabled && band === 'custom';
+    const showLimits = computeEnabled && band !== 'none';
+    const preset = PFD_LIMIT_PRESETS[band];
 
-    setPfdMaskOptions(bandSelect, Boolean(preset), selectedMaskMode);
-
-    document.querySelectorAll('.pfd-dependent, .pfd-limit-value').forEach(field => {
-        field.style.display = computeEnabled ? '' : 'none';
-        field.querySelectorAll('input, select').forEach(input => {
-            input.disabled = !computeEnabled;
-        });
+    document.querySelectorAll('#pfd_limit_band, #pfd_ref_bw_hz, #pfd_l0_dbw_m2, #pfd_l25_dbw_m2').forEach(input => {
+        input.disabled = !computeEnabled;
     });
 
     if (refInput) {
         if (preset) {
-            refInput.value = String(hzToMhz(preset.refBwHz));
+            refInput.value = String(preset.refBwHz);
             refInput.readOnly = true;
             refInput.classList.add('readonly-input');
         } else {
             refInput.readOnly = false;
             refInput.classList.remove('readonly-input');
-            if (requestedBand === 'auto') {
-                refInput.value = '1';
-            } else if (!refInput.value) {
-                refInput.value = '1';
-            }
-        }
-    }
-
-    if (hintEl) {
-        if (!computeEnabled) {
-            hintEl.textContent = 'PFD computation is disabled.';
-        } else if (preset) {
-            hintEl.textContent = `Auto selected ${preset.label} for ${orbitClass}.`;
-        } else if (requestedBand === 'auto') {
-            hintEl.textContent = `No regulatory mask matches Frequency (GHz) for ${orbitClass}. Enter a custom mask.`;
-        } else {
-            hintEl.textContent = 'Enter custom L0, L25, and reference bandwidth.';
+            if (!refInput.value) refInput.value = '1000000';
         }
     }
 
     document.querySelectorAll('.pfd-limit-value').forEach(field => {
         field.style.display = showLimits ? '' : 'none';
-        field.querySelectorAll('input, select').forEach(input => {
-            input.disabled = !showLimits;
-        });
     });
 
     if (l0Input && l25Input) {
@@ -680,8 +1168,10 @@ function updatePfdVisibility() {
             l25Input.readOnly = false;
             l0Input.classList.remove('readonly-input');
             l25Input.classList.remove('readonly-input');
-            if (!isCustom || (requestedBand === 'auto' && !preset)) l0Input.value = '';
-            if (!isCustom || (requestedBand === 'auto' && !preset)) l25Input.value = '';
+            if (!isCustom) {
+                l0Input.value = '';
+                l25Input.value = '';
+            }
         }
     }
 }
@@ -696,28 +1186,16 @@ function parsePfdParams() {
     const l25Input = document.getElementById('pfd_l25_dbw_m2');
 
     const computePfd = (computeSelect?.value || 'true') !== 'false';
-    const rawBand = bandSelect?.value || 'auto';
-    const resolved = resolvePfdLimitBandSelection(rawBand);
-    const pfdLimitBand = resolved.band;
+    const rawBand = bandSelect?.value || 'none';
+    const pfdLimitBand = rawBand === 'none' ? null : rawBand;
     const refRaw = refInput?.value?.trim() || '';
-    const refBwMhz = refRaw === '' ? 1 : Number(refRaw);
-    const refBwHz = refBwMhz * 1.0e6;
+    const refBwHz = refRaw === '' ? 1000000 : Number(refRaw);
 
     [refInput, l0Input, l25Input].forEach(input => input?.setCustomValidity(''));
 
-    if (!computePfd) {
-        return {
-            compute_pfd: false,
-            pfd_limit_band: null,
-            pfd_ref_bw_hz: refBwHz,
-            pfd_l0_dbw_m2: null,
-            pfd_l25_dbw_m2: null,
-        };
-    }
-
-    if (!Number.isFinite(refBwHz) || refBwHz <= 0) {
+    if (computePfd && (!Number.isFinite(refBwHz) || refBwHz <= 0)) {
         if (refInput) {
-            refInput.setCustomValidity('Reference bandwidth must be greater than 0 MHz.');
+            refInput.setCustomValidity('Reference bandwidth must be greater than 0 Hz.');
             refInput.reportValidity();
             refInput.focus();
         }
@@ -726,11 +1204,11 @@ function parsePfdParams() {
 
     let pfdL0 = null;
     let pfdL25 = null;
-    const preset = resolved.preset;
-    if (preset) {
+    const preset = PFD_LIMIT_PRESETS[rawBand];
+    if (computePfd && preset) {
         pfdL0 = preset.l0;
         pfdL25 = preset.l25;
-    } else if (pfdLimitBand === 'custom') {
+    } else if (computePfd && pfdLimitBand === 'custom') {
         const l0Raw = l0Input?.value?.trim() || '';
         const l25Raw = l25Input?.value?.trim() || '';
         pfdL0 = l0Raw === '' ? NaN : Number(l0Raw);
@@ -1218,17 +1696,15 @@ document.getElementById('frequency_band').addEventListener('change', (e) => {
     const bandDefaults = {
         'L': 1.5,
         'S': 2.5,
-        'C': 4.0,
-        'X': 11.0,
-        'Ku': 17.7,
-        'K': 23.0,
-        'Ka': 27.0,
-        'QV': 42.0
+        'X': 10.0,
+        'Ku': 12.0,
+        'K': 20.0,
+        'Ka': 30.0,
+        'QV': 50.0
     };
     const freq = bandDefaults[e.target.value];
     if (freq) {
         document.querySelector('[name="frequency_ghz"]').value = freq;
-        updatePfdVisibility();
     }
 });
 
@@ -1368,6 +1844,11 @@ if (runBtn) {
         const constMode = constModeEl.value;
         const analysisMode = analysisModeEl.value;
         console.log('[Form Manager] Mode:', constMode, '+', analysisMode);
+
+        if (constMode === 'live' && getLiveSourceMode() === 'category' && isN2yoUnsupportedCategory(getCurrentLiveCategoryId())) {
+            setLiveTleStatus(N2YO_UNSUPPORTED_OPERATOR_GEO_MESSAGE, true);
+            return;
+        }
 
         if (constMode === 'geo' && !validateGeoSatellitesForUi()) {
             return;
@@ -1642,7 +2123,7 @@ if (runBtn) {
                 params.set('state', document.getElementById('state_preset').value);
             }
         } else if (analysisMode === 'footprint') {
-            // Footprint mode parameters
+        // Footprint mode parameters
             params.set('rx_power_threshold_dbm', document.querySelector('[name="rx_power_threshold_dbm"]').value);
             // Temporal/recording parameters depend on constellation mode
             if (constMode === 'synthetic' || constMode === 'geo' || constMode === 'fixed') {
@@ -1654,15 +2135,28 @@ if (runBtn) {
             }
         }
 
+        if (constMode === 'live' && replayOptionsVisible && replayMode === 'resimulate' && window.replayInfo?.epoch_iso) {
+            params.set('scenario_epoch', window.replayInfo.epoch_iso);
+            params.set('epoch', window.replayInfo.epoch_iso);
+        }
+        if (constMode === 'live' && fpReplayOptionsVisible && fpReplayMode === 'resimulate' && window.footprintReplayInfo?.epoch_iso) {
+            params.set('scenario_epoch', window.footprintReplayInfo.epoch_iso);
+            params.set('epoch', window.footprintReplayInfo.epoch_iso);
+        }
+
+        if (constMode === 'live' && !(await ensureLivePayloadForRun(params))) {
+            return;
+        }
+
         // Check if we should use saved TLEs (only for live mode)
         // Skip saved TLEs if user selected "fresh" replay mode (want new TLEs)
         const useSavedTles = replayOptionsVisible && replayMode === 'fresh' ? false :
             (window.shouldUseSavedTles && window.shouldUseSavedTles());
-        if (constMode === 'live' && useSavedTles) {
+        if (constMode === 'live' && getLiveSourceMode() === 'category' && useSavedTles) {
             const savedTlesData = window.getSavedTlesWithMetadata();
             if (savedTlesData && savedTlesData.satellites.length > 0) {
                 // Pre-load TLEs to backend before opening viewer
-                // Include captured_at timestamp for reproducibility (used as simulation epoch)
+                // Include captured_at as metadata; propagation uses scenario_epoch/resolved epoch.
                 console.log('[Form Manager] Pre-loading saved TLEs to backend...');
                 fetch('/store_project_tles', {
                     method: 'POST',

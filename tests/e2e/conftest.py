@@ -3,6 +3,7 @@
 E2E test fixtures for Playwright browser automation.
 """
 
+import importlib.util
 import os
 import shutil
 import socket
@@ -24,6 +25,7 @@ SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 8000
 BASE_URL = f"http://{SERVER_HOST}:{SERVER_PORT}"
 BASELINE_DIR = Path(__file__).parent / "baselines"
+PLAYWRIGHT_AVAILABLE = importlib.util.find_spec("playwright") is not None
 
 # Global server process reference for restart capability
 _server_process: subprocess.Popen | None = None
@@ -64,6 +66,7 @@ def start_server() -> subprocess.Popen:
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     env["TESTING"] = "1"
+    env.setdefault("FLASK_SECRET", "test-secret")
 
     # Use DEVNULL for stdout/stderr to prevent pipe buffer filling up.
     # When pipes fill up, the server blocks on print() calls, causing hangs
@@ -151,8 +154,8 @@ def browser(flask_server, request):
     """Provide a Playwright browser instance."""
     from playwright.sync_api import sync_playwright
 
-    headed = request.config.getoption("--headed")
-    slow_mo = request.config.getoption("--slowmo")
+    headed = request.config.getoption("--headed", default=False)
+    slow_mo = request.config.getoption("--slowmo", default=0)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=not headed, slow_mo=slow_mo, args=["--no-sandbox", "--disable-gpu"])
@@ -194,6 +197,19 @@ def project_root() -> Path:
 def pytest_configure(config):
     """Create baseline directory if it doesn't exist."""
     BASELINE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def pytest_ignore_collect(collection_path, config):
+    """Do not import E2E modules when Playwright is unavailable.
+
+    The E2E files import ``playwright.sync_api`` at module import time, so
+    item-level skipping is too late. Ignoring collection keeps plain pytest
+    runs green on machines that intentionally do not install browser tooling.
+    """
+    if PLAYWRIGHT_AVAILABLE:
+        return False
+    path = Path(str(collection_path))
+    return path.suffix == ".py" and path.name.startswith("test_")
 
 
 def pytest_collection_modifyitems(config, items):

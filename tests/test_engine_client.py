@@ -14,6 +14,7 @@ import requests
 
 import engine_client
 from engine_client import (
+    LIVE_CATEGORY_GROUPS,
     _post_async,
     _rf_to_payload,
     constellation_access_report,
@@ -55,6 +56,16 @@ def _async_sequence(job_id: str, result_data: dict):
     status_resp = _mock_response({"status": "COMPLETED", "result_ready": True, "progress_percent": 100})
     result_resp = _mock_response(result_data)
     return post_resp, status_resp, result_resp
+
+
+def test_fallback_live_category_registry_does_not_expose_provider_group():
+    ids = []
+    for group in LIVE_CATEGORY_GROUPS:
+        for option in group["options"]:
+            ids.append(option["id"])
+            assert set(option) == {"id", "name"}
+
+    assert set(ids) == {52, 53, 15, 20, 21, 22, 100, 101, 102, 103, 104, 3, 18}
 
 
 # ---------------------------------------------------------------------------

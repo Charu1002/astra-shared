@@ -1,0 +1,287 @@
+from __future__ import annotations
+
+import json
+import shutil
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+FORM_MANAGER = (ROOT / "static" / "js" / "form-manager.js").read_text(encoding="utf-8")
+PROJECT_MANAGER = (ROOT / "static" / "js" / "project-manager.js").read_text(encoding="utf-8")
+LOADING_PROGRESS = (ROOT / "static" / "js" / "loading-progress.js").read_text(encoding="utf-8")
+POINT_ANALYSIS = (ROOT / "static" / "js" / "point-analysis.js").read_text(encoding="utf-8")
+COVERAGE_VIEWER = (ROOT / "static" / "js" / "coverage-viewer.js").read_text(encoding="utf-8")
+FOOTPRINT_VIEWER = (ROOT / "static" / "js" / "footprint-viewer.js").read_text(encoding="utf-8")
+SATELLITE_PLANNER = (ROOT / "satellite_planner.py").read_text(encoding="utf-8")
+
+
+def test_tle_list_save_includes_input_satellites_epoch_and_validation_state():
+    assert "input_text: getLiveSourceInputText(liveSource)" in PROJECT_MANAGER
+    assert (
+        "scenario_epoch: window.currentProjectTles.scenario_epoch || epochValue || getCurrentEpochIsoString()"
+        in PROJECT_MANAGER
+    )
+    assert "satellites: window.currentProjectTles.satellites || []" in PROJECT_MANAGER
+    assert "validation_summary: window.currentProjectTles.validation_summary || {}" in PROJECT_MANAGER
+    assert "input_key: window.currentProjectTles.input_key || ''" in PROJECT_MANAGER
+
+
+def test_ids_names_save_includes_ambiguity_decisions():
+    assert "ambiguity_decisions: window.currentProjectTles.ambiguity_decisions || []" in PROJECT_MANAGER
+    assert (
+        "provider: window.currentProjectTles.provider || window.currentProjectTles.tle_source || (liveSource === 'ids_names' ? 'celestrak' : 'user_tle')"
+        in PROJECT_MANAGER
+    )
+
+
+def test_tle_list_reload_restores_textarea_from_saved_input_or_satellites():
+    assert "function restoreLiveSourceInput(savedTles, liveSource)" in PROJECT_MANAGER
+    assert (
+        "const textareaId = liveSource === 'ids_names' ? 'live_ids_names_text' : liveSource === 'tle_list' ? 'live_tle_text' : '';"
+        in PROJECT_MANAGER
+    )
+    assert "textarea.value = inputText;" in PROJECT_MANAGER
+    assert "restoreLiveSourceInput(window.currentProjectTles, window.currentProjectTles.source);" in PROJECT_MANAGER
+
+
+def test_ids_names_reload_restores_input_from_saved_ids_when_text_missing():
+    assert "if (liveSource === 'ids_names')" in PROJECT_MANAGER
+    assert ".map(sat => sat?.norad_id ?? sat?.sat_id ?? '')" in PROJECT_MANAGER
+    assert ".join('\\n');" in PROJECT_MANAGER
+
+
+def test_reload_rehydrates_source_specific_saved_satellites():
+    assert (
+        "window.currentProjectTles = {...live.saved_tles, source: live.saved_tles.source || live.source || 'category'};"
+        in PROJECT_MANAGER
+    )
+    assert (
+        "setCurrentProjectTlesForSource(window.currentProjectTles.source, window.currentProjectTles);"
+        in PROJECT_MANAGER
+    )
+
+
+def test_sticky_validation_status_restores_after_source_switch_when_input_unchanged():
+    assert "function setFinalValidationStatus(source, message)" in FORM_MANAGER
+    assert "input_key: liveSourceInputKey(source)" in FORM_MANAGER
+    assert "function getFinalValidationStatus(source = getLiveSourceMode())" in FORM_MANAGER
+    assert "if (!status || status.input_key !== liveSourceInputKey(source)) return null;" in FORM_MANAGER
+    assert "setLiveTleStatus(restoreFinalValidationStatus(source));" in FORM_MANAGER
+
+
+def test_sticky_validation_status_clears_when_tle_input_changes():
+    assert "document.getElementById('live_tle_text')?.addEventListener('input', () => {" in FORM_MANAGER
+    assert "clearValidatedLiveSourcePayload('tle_list');" in FORM_MANAGER
+    assert "setLiveTleStatus('');" in FORM_MANAGER
+
+
+def test_sticky_validation_status_clears_when_ids_names_input_changes():
+    assert "document.getElementById('live_ids_names_text')?.addEventListener('input', () => {" in FORM_MANAGER
+    assert "clearValidatedLiveSourcePayload('ids_names');" in FORM_MANAGER
+    assert "setLiveTleStatus('');" in FORM_MANAGER
+
+
+def test_run_requires_prior_validation_for_tle_list_and_ids_names():
+    assert "Please validate TLEs before running Point/Coverage/Footprint Analysis." in FORM_MANAGER
+    assert "Please validate NORAD IDs / Names before running Point/Coverage/Footprint Analysis." in FORM_MANAGER
+    assert "return false;" in FORM_MANAGER
+
+
+def test_run_uses_existing_valid_payload_without_silent_revalidation():
+    assert "const currentPayload = getValidatedLivePayload(source);" in FORM_MANAGER
+    assert (
+        "currentPayload?.source === source && currentPayload.input_key === inputKey && currentPayload.payload_id"
+        in FORM_MANAGER
+    )
+    assert "params.set('payload_id', currentPayload.payload_id);" in FORM_MANAGER
+    ensure_body = FORM_MANAGER.split("async function ensureLivePayloadForRun(params)", 1)[1].split(
+        "// Tab switching", 1
+    )[0]
+    assert "validateTleListInput(" not in ensure_body
+    assert "resolveIdsNamesInput(" not in ensure_body
+
+
+def test_run_removes_max_sats_for_tle_list_and_ids_names():
+    assert "params.delete('max_sats');" in FORM_MANAGER
+
+
+def test_viewer_url_sets_scenario_epoch_before_live_payload_restore():
+    live_payload_block = FORM_MANAGER.split("if (constMode === 'live' && !(await ensureLivePayloadForRun(params)))", 1)[
+        0
+    ]
+    assert "params.set('scenario_epoch'" in live_payload_block
+    assert "params.set('scenario_epoch', getRunScenarioEpoch());" in FORM_MANAGER
+
+
+def test_feature_flag_off_saved_new_mode_disables_run_and_shows_safe_banner():
+    flag_block = PROJECT_MANAGER.split("function handleUnavailableLiveSourceV2(live)", 1)[1].split(
+        "function collectFormData()", 1
+    )[0]
+
+    assert "handleUnavailableLiveSourceV2(live);" in PROJECT_MANAGER
+    assert "window.currentProjectTles = live.saved_tles || null;" in flag_block
+    assert "runButton.disabled = true;" in flag_block
+    assert "runButton.dataset.disabledReason = 'live_source_selection_v2_disabled';" in flag_block
+    assert (
+        "warningEl.textContent = 'This project uses a source mode that requires LIVE_SOURCE_SELECTION_V2. Contact your administrator to enable it.';"
+        in flag_block
+    )
+    assert "warningEl.innerHTML" not in flag_block
+    assert "live.source =" not in flag_block
+
+
+def test_feature_flag_off_runtime_preserves_saved_new_mode_project(monkeypatch):
+    import satellite_planner as sp
+
+    user_id = "test-user"
+    project_name = "saved_tle_v2"
+    projects_root = ROOT / "tmp" / "test_projects" / uuid.uuid4().hex
+    project_dir = projects_root / user_id / project_name
+    project_dir.mkdir(parents=True)
+    config = {
+        "schema_version": 2,
+        "name": project_name,
+        "constellation": {
+            "mode": "live",
+            "live": {
+                "source": "tle_list",
+                "saved_tles": {
+                    "source": "tle_list",
+                    "captured_at": "2026-07-09T00:00:00Z",
+                    "scenario_epoch": "2026-07-09T05:42:30Z",
+                    "satellites": [
+                        {
+                            "norad_id": 25544,
+                            "satname": "ISS",
+                            "line1": "1 25544U 98067A   24168.55834491  .00016717  00000+0  30443-3 0  9998",
+                            "line2": "2 25544  51.6416  16.4891 0005051 113.7533  12.0918 15.49515343457566",
+                        }
+                    ],
+                },
+            },
+        },
+        "analysis": {"mode": "point", "point": {"lat": 12.9716, "lon": 77.5946, "min_el": 10}},
+    }
+    (project_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+    try:
+        monkeypatch.setattr(sp, "PROJECTS_DIR", projects_root)
+        monkeypatch.setattr(sp, "get_live_source_selection_enabled", lambda: False)
+        sp.APP.config["TESTING"] = True
+        with sp.APP.test_client() as client:
+            with client.session_transaction() as flask_session:
+                flask_session["user"] = {"sub": user_id}
+
+            form_response = client.get("/")
+            form_html = form_response.get_data(as_text=True)
+            assert form_response.status_code == 200
+            assert "window.LIVE_SOURCE_SELECTION_V2_ENABLED = false;" in form_html
+            assert 'id="live_source_select"' not in form_html
+
+            load_response = client.get(f"/load_project/{project_name}")
+            loaded = load_response.get_json()
+    finally:
+        shutil.rmtree(projects_root, ignore_errors=True)
+
+    assert load_response.status_code == 200
+    assert loaded["constellation"]["live"]["source"] == "tle_list"
+    assert loaded["constellation"]["live"]["saved_tles"]["satellites"][0]["norad_id"] == 25544
+    assert loaded["constellation"]["live"]["saved_tles"]["scenario_epoch"] == "2026-07-09T05:42:30Z"
+
+
+def test_provider_errors_are_mapped_to_friendly_ids_names_message():
+    assert "function friendlyIdsNamesLookupError(message, status = null)" in FORM_MANAGER
+    assert "status === 403" in FORM_MANAGER
+    assert "Satellite lookup is currently blocked by the external data provider" in FORM_MANAGER
+    assert (
+        "friendlyIdsNamesLookupError(resolved?.error?.message || 'Satellite resolution failed.', resolveResponse.status)"
+        in FORM_MANAGER
+    )
+
+
+def test_tle_partial_success_warns_without_blocking_run():
+    assert "Validated ${validCount} satellites${skippedCount ? `, ${skippedCount} skipped` : ''}." in FORM_MANAGER
+    assert 'TLE line 1 must start with "1 "' in FORM_MANAGER
+    assert "TLE line 2 is missing" in FORM_MANAGER
+    assert (
+        "Invalid checksum: this TLE line may have a typing or copy-paste mistake. Please re-copy it from the original source"
+        in FORM_MANAGER
+    )
+    assert "window.confirm(" not in FORM_MANAGER
+    assert "live-tle-skipped-ack" not in FORM_MANAGER
+    assert "skipped_accepted" not in FORM_MANAGER
+    assert "params.set('payload_id', currentPayload.payload_id);" in FORM_MANAGER
+
+
+def test_live_category_ui_does_not_depend_on_provider_group():
+    assert "provider_group" not in FORM_MANAGER
+
+
+def test_n2yo_operator_geo_categories_are_blocked_in_live_ui():
+    assert "N2YO_UNSUPPORTED_OPERATOR_GEO_CATEGORY_IDS = new Set(['101', '102', '103', '104'])" in FORM_MANAGER
+    assert "N2YO_GEO_COMSAT_CATEGORY_IDS = new Set(['100', '101', '102', '103', '104'])" in FORM_MANAGER
+    assert "N2YO supports GEO All Active, but not operator-specific GEO subcategories" in FORM_MANAGER
+    assert "option.disabled = unsupported;" in FORM_MANAGER
+    assert "item.disabled = disabled;" in FORM_MANAGER
+    assert "if (item.disabled) return;" in FORM_MANAGER
+    assert (
+        "isN2yoGeoComsatCategory(getCurrentLiveCategoryId()) ? N2YO_UNSUPPORTED_OPERATOR_GEO_MESSAGE : ''"
+        in FORM_MANAGER
+    )
+    assert "isN2yoUnsupportedCategory(getCurrentLiveCategoryId())" in FORM_MANAGER
+    assert "alert(N2YO_UNSUPPORTED_OPERATOR_GEO_MESSAGE)" not in FORM_MANAGER
+
+
+def test_project_save_preserves_zero_clutter_fallback():
+    assert "clutter_fallback: (() => {" in PROJECT_MANAGER
+    assert "return Number.isFinite(value) ? value : 0.0;" in PROJECT_MANAGER
+    assert "parseFloat(document.getElementById('clutter_fallback')?.value) || 3.0" not in PROJECT_MANAGER
+
+
+def test_loading_progress_preserves_run_id_from_prepare_response():
+    assert "if (data.run_id) this.completedRunId = data.run_id;" in LOADING_PROGRESS
+    assert "url += '&run_id=' + encodeURIComponent(this.completedRunId);" in LOADING_PROGRESS
+
+
+def test_live_viewers_send_run_id_to_followup_routes():
+    assert "'/view_poll?_=' + Date.now() + (runId ? '&run_id=' + encodeURIComponent(runId) : '')" in POINT_ANALYSIS
+    assert "fetch('/poll' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''))" in COVERAGE_VIEWER
+    assert "qs.set('run_id', runId);" in COVERAGE_VIEWER
+    assert "fetch('/footprint_poll' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''))" in FOOTPRINT_VIEWER
+    assert "qs.set('run_id', runId);" in FOOTPRINT_VIEWER
+
+
+def test_live_viewers_send_run_id_to_stop_and_log_routes():
+    assert (
+        "fetch('/stop_point_analysis' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''), { method: 'POST' })"
+        in POINT_ANALYSIS
+    )
+    assert (
+        "fetch('/stop_recording' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''), { method: 'POST' })"
+        in COVERAGE_VIEWER
+    )
+    assert (
+        "fetch('/stop_footprint_recording' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''), { method: 'POST' })"
+        in FOOTPRINT_VIEWER
+    )
+    assert "link.href = href + separator + 'run_id=' + encodeURIComponent(runId);" in POINT_ANALYSIS
+    assert (
+        "window.location.href = '/coverage_log' + (runId ? '?run_id=' + encodeURIComponent(runId) : '');"
+        in COVERAGE_VIEWER
+    )
+    assert (
+        "window.location.href = '/footprint_log' + (runId ? '?run_id=' + encodeURIComponent(runId) : '');"
+        in FOOTPRINT_VIEWER
+    )
+
+
+def test_point_ready_page_uses_prepared_first_frame_not_wall_clock():
+    cached_branch = SATELLITE_PLANNER.split("if use_cached_data:", 1)[1].split("else:", 1)[0]
+    assert 'sat_data = cached["sat_data"]' in cached_branch
+    assert "propagate_satellite_positions(_dt.datetime.now" not in cached_branch
+
+
+def test_ui_does_not_start_duplicate_live_source_sweeper():
+    startup_block = SATELLITE_PLANNER.split("APP.secret_key =", 1)[0]
+    assert "def _start_live_source_sweeper()" in startup_block
+    assert "\n_start_live_source_sweeper()\n" not in startup_block

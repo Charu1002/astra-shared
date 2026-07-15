@@ -22,7 +22,7 @@ class TestLiveModeUI:
         page.click("button[data-tab='constellation']")
 
         # Switch to live mode
-        page.click("label.mode-option:has-text('Use Live Satellites')")
+        page.click("label.mode-option:has-text('TLE-Based Satellites')")
 
         # Check live fields are visible
         expect(page.locator("select[name='live_constellation']")).to_be_visible()
@@ -36,7 +36,7 @@ class TestLiveModeUI:
         # Navigate to constellation tab first
         page.click("button[data-tab='constellation']")
 
-        page.click("label.mode-option:has-text('Use Live Satellites')")
+        page.click("label.mode-option:has-text('TLE-Based Satellites')")
 
         # Check Starlink option exists
         starlink_option = page.locator("select[name='live_constellation'] option[value='52']")
@@ -53,7 +53,7 @@ class TestLiveModeUI:
         # Navigate to constellation tab first
         page.click("button[data-tab='constellation']")
 
-        page.click("label.mode-option:has-text('Use Live Satellites')")
+        page.click("label.mode-option:has-text('TLE-Based Satellites')")
 
         # Check CelesTrak option
         expect(page.locator("select[name='tle_source'] option[value='celestrak']")).to_be_attached()
@@ -83,7 +83,7 @@ class TestLiveCoverageRecordingUI:
         page.click("button[data-tab='constellation']")
 
         # Setup live mode + coverage prediction
-        page.click("label.mode-option:has-text('Use Live Satellites')")
+        page.click("label.mode-option:has-text('TLE-Based Satellites')")
         page.click("button[data-tab='analysis']")
         page.click("label.mode-option:has-text('Coverage Prediction')")
 
@@ -126,7 +126,7 @@ class TestLiveCoverageRecordingUI:
         page.click("button[data-tab='constellation']")
 
         # Setup live mode + coverage prediction
-        page.click("label.mode-option:has-text('Use Live Satellites')")
+        page.click("label.mode-option:has-text('TLE-Based Satellites')")
         page.click("button[data-tab='analysis']")
         page.click("label.mode-option:has-text('Coverage Prediction')")
 
@@ -161,7 +161,7 @@ class TestLiveCoverageRecordingUI:
         page.click("button[data-tab='constellation']")
 
         # Setup live mode + coverage prediction
-        page.click("label.mode-option:has-text('Use Live Satellites')")
+        page.click("label.mode-option:has-text('TLE-Based Satellites')")
         page.click("button[data-tab='analysis']")
         page.click("label.mode-option:has-text('Coverage Prediction')")
         page.select_option("select[name='country_preset']", "japan")
