@@ -5,6 +5,7 @@ Tests for config module.
 
 import sys
 import unittest
+import importlib.util
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -111,7 +112,12 @@ class TestConstellationConfig(unittest.TestCase):
 
     def test_n2yo_registry_marks_operator_geo_categories_unsupported(self):
         """N2YO can list v4 IDs, but operator-specific GEO runs must be blocked."""
-        import n2yo_api
+        n2yo_path = Path(__file__).resolve().parents[2] / "astra-constellation-engine" / "n2yo_api.py"
+        spec = importlib.util.spec_from_file_location("n2yo_api_under_test", n2yo_path)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        n2yo_api = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(n2yo_api)
 
         expected_ids = {52, 53, 15, 20, 21, 22, 100, 101, 102, 103, 104, 3, 18}
 
