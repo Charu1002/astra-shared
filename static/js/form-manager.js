@@ -171,6 +171,7 @@ async function loadLiveCategories() {
                 const opt = document.createElement('option');
                 opt.value = String(option.id);
                 opt.textContent = option.name;
+                opt.dataset.providerGroup = option.provider_group;
                 optgroup.appendChild(opt);
             }
 
@@ -210,13 +211,12 @@ document.addEventListener('click', (event) => {
 });
 
 document.addEventListener('DOMContentLoaded', () => {
-    const dataRateInput = document.querySelector('[name="data_rate_bps"]');
-    if (dataRateInput) {
-        dataRateInput.addEventListener('input', updateDigitalLinkVisibility);
-        updateDigitalLinkVisibility();
-    }
+    document.getElementById('compute_mcs')?.addEventListener('change', updateDigitalLinkVisibility);
+    updateDigitalLinkVisibility();
     document.getElementById('compute_pfd')?.addEventListener('change', updatePfdVisibility);
     document.getElementById('pfd_limit_band')?.addEventListener('change', updatePfdVisibility);
+    document.querySelector('[name="frequency_ghz"]')?.addEventListener('input', updatePfdVisibility);
+    document.querySelector('[name="frequency_ghz"]')?.addEventListener('change', updatePfdVisibility);
     updatePfdVisibility();
 });
 
@@ -916,6 +916,7 @@ document.querySelectorAll('input[name="const_mode"]').forEach(radio => {
         document.getElementById('fixed-fields').classList.toggle('active', isFixed);
         document.getElementById('geo-fields')?.classList.toggle('active', isGeo);
         updateSettingsVisibility();
+        updatePfdVisibility();
         updateModeSummary();
     });
 });
@@ -1069,16 +1070,27 @@ function validateCnReceiverInputs() {
 }
 
 function parseDigitalLinkParams() {
+    const computeMcs = (document.getElementById('compute_mcs')?.value || 'false') === 'true';
     const dataRateInput = document.querySelector('[name="data_rate_bps"]');
     const modulationInput = document.querySelector('[name="modulation"]');
     const codeRateInput = document.querySelector('[name="code_rate"]');
 
-    const dataRateRaw = dataRateInput?.value?.trim() || '';
-    const dataRateBps = dataRateRaw === '' ? null : Number(dataRateRaw);
+    if (!computeMcs) {
+        if (dataRateInput) dataRateInput.setCustomValidity('');
+        if (codeRateInput) codeRateInput.setCustomValidity('');
+        return {
+            modulation: modulationInput?.value || 'QPSK',
+            data_rate_bps: null,
+            code_rate: 1.0,
+        };
+    }
 
-    if (dataRateBps !== null && (!Number.isFinite(dataRateBps) || dataRateBps <= 0)) {
+    const dataRateRaw = dataRateInput?.value?.trim() || '';
+    const dataRateBps = dataRateRaw === '' ? NaN : Number(dataRateRaw);
+
+    if (!Number.isFinite(dataRateBps) || dataRateBps <= 0) {
         if (dataRateInput) {
-            dataRateInput.setCustomValidity('Data bit rate must be greater than 0 bps.');
+            dataRateInput.setCustomValidity('Data bit rate is required and must be greater than 0 bps.');
             dataRateInput.reportValidity();
             dataRateInput.focus();
         }
@@ -1087,11 +1099,11 @@ function parseDigitalLinkParams() {
     if (dataRateInput) dataRateInput.setCustomValidity('');
 
     const codeRateRaw = codeRateInput?.value?.trim() || '';
-    const codeRate = codeRateRaw === '' ? 1.0 : Number(codeRateRaw);
+    const codeRate = codeRateRaw === '' ? NaN : Number(codeRateRaw);
 
-    if (!Number.isFinite(codeRate) || codeRate < 0.1 || codeRate > 1.0) {
+    if (!Number.isFinite(codeRate) || codeRate <= 0 || codeRate > 1.0) {
         if (codeRateInput) {
-            codeRateInput.setCustomValidity('FEC code rate must be between 0.1 and 1.0.');
+            codeRateInput.setCustomValidity('Select a valid FEC code rate.');
             codeRateInput.reportValidity();
             codeRateInput.focus();
         }
@@ -1107,8 +1119,8 @@ function parseDigitalLinkParams() {
 }
 
 function updateDigitalLinkVisibility() {
-    const dataRateRaw = document.querySelector('[name="data_rate_bps"]')?.value?.trim() || '';
-    const show = dataRateRaw !== '';
+    const show = (document.getElementById('compute_mcs')?.value || 'false') === 'true';
+    const wasShown = document.querySelector('.digital-link-dependent')?.style.display !== 'none';
 
     document.querySelectorAll('.digital-link-dependent').forEach(field => {
         field.style.display = show ? '' : 'none';
@@ -1116,12 +1128,165 @@ function updateDigitalLinkVisibility() {
             input.disabled = !show;
         });
     });
+
+    if (show && !wasShown) {
+        const dataRateInput = document.querySelector('[name="data_rate_bps"]');
+        const codeRateInput = document.querySelector('[name="code_rate"]');
+        if (dataRateInput && !dataRateInput.value.trim()) {
+            dataRateInput.value = '1000000';
+        }
+        if (codeRateInput && !codeRateInput.value.trim()) {
+            codeRateInput.value = '1';
+        }
+    }
 }
 
 const PFD_LIMIT_PRESETS = {
-    'C-4GHz': { refBwHz: 4000, l0: -152, l25: -142 },
-    'K-18GHz': { refBwHz: 1000000, l0: -115, l25: -105 },
+    'S-2496MHz': {
+        refBwHz: 4000, l0: -144, l25: -131, minGhz: 2.496, maxGhz: 2.5,
+        auto: true, orbitClasses: ['NGSO'], label: 'S-band 2.496-2.500 GHz'
+    },
+    'C-4GHz': {
+        refBwHz: 4000, l0: -152, l25: -142, minGhz: 3.65, maxGhz: 4.2,
+        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 3.65-4.2 GHz'
+    },
+    'C-6700MHz': {
+        refBwHz: 1000000, l0: -137, l25: -127, minGhz: 6.7, maxGhz: 6.825,
+        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 6.700-6.825 GHz'
+    },
+    'C-6825MHz-4k': {
+        refBwHz: 4000, l0: -154, l25: -144, minGhz: 6.825, maxGhz: 7.075,
+        auto: false, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 6.825-7.075 GHz (4 kHz)'
+    },
+    'C-6825MHz-1M': {
+        refBwHz: 1000000, l0: -134, l25: -124, minGhz: 6.825, maxGhz: 7.075,
+        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 6.825-7.075 GHz (1 MHz)'
+    },
+    'XKu-11GHz-4k': {
+        refBwHz: 4000, l0: -150, l25: -140, minGhz: 10.7, maxGhz: 11.7,
+        auto: false, orbitClasses: ['GSO', 'NGSO'], label: 'X/Ku 10.7-11.7 GHz (4 kHz)'
+    },
+    'XKu-11GHz-1M': {
+        refBwHz: 1000000, l0: -126, l25: -116, minGhz: 10.7, maxGhz: 11.7,
+        auto: true,
+        orbitClasses: ['GSO', 'NGSO'],
+        matchRanges: {
+            GSO: [{ minGhz: 10.95, maxGhz: 11.2 }, { minGhz: 11.45, maxGhz: 11.7 }],
+            NGSO: [{ minGhz: 10.7, maxGhz: 11.7 }],
+        },
+        label: 'X/Ku 10.7-11.7 GHz (1 MHz)'
+    },
+    'K-18GHz': {
+        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 17.7, maxGhz: 19.7,
+        auto: true, orbitClasses: ['GSO'], label: 'K-band 17.7-19.7 GHz'
+    },
+    'K-23GHz': {
+        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 22.55, maxGhz: 23.55,
+        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'K-band 22.55-23.55 GHz'
+    },
+    'K-24GHz': {
+        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 24.45, maxGhz: 24.75,
+        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'K-band 24.45-24.75 GHz'
+    },
+    'K-26GHz': {
+        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 25.25, maxGhz: 27.5,
+        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'K-band 25.25-27.5 GHz'
+    },
+    'QV-40GHz': {
+        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 40.0, maxGhz: 40.5,
+        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'Q/V-band 40.0-40.5 GHz'
+    },
+    'QV-40500MHz-NGSO': {
+        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 40.5, maxGhz: 42.0,
+        auto: true, orbitClasses: ['NGSO'], label: 'Q/V-band 40.5-42.0 GHz NGSO'
+    },
 };
+
+function hzToMhz(valueHz) {
+    return Number(valueHz) / 1.0e6;
+}
+
+function getPfdFrequencyGhz() {
+    const raw = document.querySelector('[name="frequency_ghz"]')?.value;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : null;
+}
+
+function getPfdOrbitClass() {
+    const constMode = document.querySelector('input[name="const_mode"]:checked')?.value || 'synthetic';
+    return constMode === 'geo' ? 'GSO' : 'NGSO';
+}
+
+function pfdPresetMatchesFrequencyAndOrbit(preset, frequencyGhz, orbitClass) {
+    const orbitClasses = preset.orbitClasses || ['GSO', 'NGSO'];
+    if (!orbitClasses.includes(orbitClass)) return false;
+
+    const ranges = preset.matchRanges?.[orbitClass] || [{ minGhz: preset.minGhz, maxGhz: preset.maxGhz }];
+    return ranges.some(range => (
+        frequencyGhz >= range.minGhz &&
+        frequencyGhz <= range.maxGhz
+    ));
+}
+
+function resolveAutoPfdLimitBand() {
+    const frequencyGhz = getPfdFrequencyGhz();
+    const orbitClass = getPfdOrbitClass();
+    if (frequencyGhz === null) return null;
+
+    for (const [band, preset] of Object.entries(PFD_LIMIT_PRESETS)) {
+        if (
+            preset.auto &&
+            pfdPresetMatchesFrequencyAndOrbit(preset, frequencyGhz, orbitClass)
+        ) {
+            return band;
+        }
+    }
+    return null;
+}
+
+function resolvePfdLimitBandSelection(rawBand) {
+    const requestedBand = rawBand || document.getElementById('pfd_limit_band')?.value || 'auto';
+    const autoBand = resolveAutoPfdLimitBand();
+    let band;
+    if (requestedBand === 'auto') {
+        band = autoBand || 'custom';
+    } else if (requestedBand === 'custom') {
+        band = autoBand || 'custom';
+    } else if (requestedBand in PFD_LIMIT_PRESETS) {
+        band = requestedBand;
+    } else {
+        band = 'custom';
+    }
+
+    return {
+        requestedBand,
+        autoBand,
+        band,
+        preset: PFD_LIMIT_PRESETS[band] || null,
+    };
+}
+
+function setPfdMaskOptions(bandSelect, hasAutoMask, selectedValue) {
+    if (!bandSelect) return;
+    const options = hasAutoMask
+        ? [{ value: 'auto', label: 'Auto' }]
+        : [
+            { value: 'auto', label: 'Auto' },
+            { value: 'custom', label: 'Custom' },
+        ];
+    const signature = options.map(opt => opt.value).join('|');
+    if (bandSelect.dataset.optionSignature !== signature) {
+        bandSelect.innerHTML = '';
+        options.forEach(opt => {
+            const option = document.createElement('option');
+            option.value = opt.value;
+            option.textContent = opt.label;
+            bandSelect.appendChild(option);
+        });
+        bandSelect.dataset.optionSignature = signature;
+    }
+    bandSelect.value = options.some(opt => opt.value === selectedValue) ? selectedValue : options[0].value;
+}
 
 function updatePfdVisibility() {
     const computeSelect = document.getElementById('compute_pfd');
@@ -1129,30 +1294,58 @@ function updatePfdVisibility() {
     const refInput = document.getElementById('pfd_ref_bw_hz');
     const l0Input = document.getElementById('pfd_l0_dbw_m2');
     const l25Input = document.getElementById('pfd_l25_dbw_m2');
+    const hintEl = document.getElementById('pfd_mask_hint');
     const computeEnabled = (computeSelect?.value || 'true') !== 'false';
-    const band = bandSelect?.value || 'none';
-    const isCustom = computeEnabled && band === 'custom';
-    const showLimits = computeEnabled && band !== 'none';
-    const preset = PFD_LIMIT_PRESETS[band];
+    const requestedBand = bandSelect?.value || 'auto';
+    const resolved = resolvePfdLimitBandSelection(requestedBand);
+    const isCustom = computeEnabled && resolved.band === 'custom';
+    const showLimits = computeEnabled;
+    const preset = resolved.preset;
+    const orbitClass = getPfdOrbitClass();
+    const selectedMaskMode = preset ? 'auto' : 'custom';
 
-    document.querySelectorAll('#pfd_limit_band, #pfd_ref_bw_hz, #pfd_l0_dbw_m2, #pfd_l25_dbw_m2').forEach(input => {
-        input.disabled = !computeEnabled;
+    setPfdMaskOptions(bandSelect, Boolean(preset), selectedMaskMode);
+
+    document.querySelectorAll('.pfd-dependent, .pfd-limit-value').forEach(field => {
+        field.style.display = computeEnabled ? '' : 'none';
+        field.querySelectorAll('input, select').forEach(input => {
+            input.disabled = !computeEnabled;
+        });
     });
 
     if (refInput) {
         if (preset) {
-            refInput.value = String(preset.refBwHz);
+            refInput.value = String(hzToMhz(preset.refBwHz));
             refInput.readOnly = true;
             refInput.classList.add('readonly-input');
         } else {
             refInput.readOnly = false;
             refInput.classList.remove('readonly-input');
-            if (!refInput.value) refInput.value = '1000000';
+            if (requestedBand === 'auto') {
+                refInput.value = '1';
+            } else if (!refInput.value) {
+                refInput.value = '1';
+            }
+        }
+    }
+
+    if (hintEl) {
+        if (!computeEnabled) {
+            hintEl.textContent = 'PFD computation is disabled.';
+        } else if (preset) {
+            hintEl.textContent = `Auto selected ${preset.label} for ${orbitClass}.`;
+        } else if (requestedBand === 'auto') {
+            hintEl.textContent = `No regulatory mask matches Frequency (GHz) for ${orbitClass}. Enter a custom mask.`;
+        } else {
+            hintEl.textContent = 'Enter custom L0, L25, and reference bandwidth.';
         }
     }
 
     document.querySelectorAll('.pfd-limit-value').forEach(field => {
         field.style.display = showLimits ? '' : 'none';
+        field.querySelectorAll('input, select').forEach(input => {
+            input.disabled = !showLimits;
+        });
     });
 
     if (l0Input && l25Input) {
@@ -1168,10 +1361,8 @@ function updatePfdVisibility() {
             l25Input.readOnly = false;
             l0Input.classList.remove('readonly-input');
             l25Input.classList.remove('readonly-input');
-            if (!isCustom) {
-                l0Input.value = '';
-                l25Input.value = '';
-            }
+            if (!isCustom || (requestedBand === 'auto' && !preset)) l0Input.value = '';
+            if (!isCustom || (requestedBand === 'auto' && !preset)) l25Input.value = '';
         }
     }
 }
@@ -1186,16 +1377,28 @@ function parsePfdParams() {
     const l25Input = document.getElementById('pfd_l25_dbw_m2');
 
     const computePfd = (computeSelect?.value || 'true') !== 'false';
-    const rawBand = bandSelect?.value || 'none';
-    const pfdLimitBand = rawBand === 'none' ? null : rawBand;
+    const rawBand = bandSelect?.value || 'auto';
+    const resolved = resolvePfdLimitBandSelection(rawBand);
+    const pfdLimitBand = resolved.band;
     const refRaw = refInput?.value?.trim() || '';
-    const refBwHz = refRaw === '' ? 1000000 : Number(refRaw);
+    const refBwMhz = refRaw === '' ? 1 : Number(refRaw);
+    const refBwHz = refBwMhz * 1.0e6;
 
     [refInput, l0Input, l25Input].forEach(input => input?.setCustomValidity(''));
 
-    if (computePfd && (!Number.isFinite(refBwHz) || refBwHz <= 0)) {
+    if (!computePfd) {
+        return {
+            compute_pfd: false,
+            pfd_limit_band: null,
+            pfd_ref_bw_hz: refBwHz,
+            pfd_l0_dbw_m2: null,
+            pfd_l25_dbw_m2: null,
+        };
+    }
+
+    if (!Number.isFinite(refBwHz) || refBwHz <= 0) {
         if (refInput) {
-            refInput.setCustomValidity('Reference bandwidth must be greater than 0 Hz.');
+            refInput.setCustomValidity('Reference bandwidth must be greater than 0 MHz.');
             refInput.reportValidity();
             refInput.focus();
         }
@@ -1204,11 +1407,11 @@ function parsePfdParams() {
 
     let pfdL0 = null;
     let pfdL25 = null;
-    const preset = PFD_LIMIT_PRESETS[rawBand];
-    if (computePfd && preset) {
+    const preset = resolved.preset;
+    if (preset) {
         pfdL0 = preset.l0;
         pfdL25 = preset.l25;
-    } else if (computePfd && pfdLimitBand === 'custom') {
+    } else if (pfdLimitBand === 'custom') {
         const l0Raw = l0Input?.value?.trim() || '';
         const l25Raw = l25Input?.value?.trim() || '';
         pfdL0 = l0Raw === '' ? NaN : Number(l0Raw);
@@ -1696,15 +1899,17 @@ document.getElementById('frequency_band').addEventListener('change', (e) => {
     const bandDefaults = {
         'L': 1.5,
         'S': 2.5,
-        'X': 10.0,
-        'Ku': 12.0,
-        'K': 20.0,
-        'Ka': 30.0,
-        'QV': 50.0
+        'C': 4.0,
+        'X': 11.0,
+        'Ku': 17.7,
+        'K': 23.0,
+        'Ka': 27.0,
+        'QV': 42.0
     };
     const freq = bandDefaults[e.target.value];
     if (freq) {
         document.querySelector('[name="frequency_ghz"]').value = freq;
+        updatePfdVisibility();
     }
 });
 

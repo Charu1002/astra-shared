@@ -209,8 +209,10 @@ function collectFormData() {
             polarization_loss_db: parseFloat(document.querySelector('[name="polarization_loss_db"]')?.value) || 0.0,
             modulation: document.querySelector('[name="modulation"]')?.value || 'QPSK',
             data_rate_bps: (() => {
+                const computeMcs = (document.querySelector('[name="compute_mcs"]')?.value || 'false') === 'true';
+                if (!computeMcs) return null;
                 const raw = document.querySelector('[name="data_rate_bps"]')?.value?.trim() || '';
-                return raw === '' ? null : parseFloat(raw);
+                return raw === '' ? 1000000 : parseFloat(raw);
             })(),
             code_rate: (() => {
                 const raw = document.querySelector('[name="code_rate"]')?.value?.trim() || '';
@@ -218,12 +220,18 @@ function collectFormData() {
             })(),
             compute_pfd: (document.querySelector('[name="compute_pfd"]')?.value || 'true') !== 'false',
             pfd_limit_band: (() => {
+                if (typeof updatePfdVisibility === 'function') {
+                    updatePfdVisibility();
+                }
                 const raw = document.querySelector('[name="pfd_limit_band"]')?.value || 'none';
+                if (typeof resolvePfdLimitBandSelection === 'function') {
+                    return resolvePfdLimitBandSelection(raw).band;
+                }
                 return raw === 'none' ? null : raw;
             })(),
             pfd_ref_bw_hz: (() => {
                 const raw = document.querySelector('[name="pfd_ref_bw_hz"]')?.value?.trim() || '';
-                return raw === '' ? 1.0e6 : parseFloat(raw);
+                return (raw === '' ? 1.0 : parseFloat(raw)) * 1.0e6;
             })(),
             pfd_l0_dbw_m2: (() => {
                 const raw = document.querySelector('[name="pfd_l0_dbw_m2"]')?.value?.trim() || '';
@@ -464,13 +472,21 @@ function populateForm(data) {
     }
 
     if (rf.data_rate_bps !== undefined) {
+        const computeMcsInput = document.querySelector('[name="compute_mcs"]');
+        if (computeMcsInput) computeMcsInput.value = rf.data_rate_bps == null ? 'false' : 'true';
         const dataRateInput = document.querySelector('[name="data_rate_bps"]');
-        if (dataRateInput) dataRateInput.value = rf.data_rate_bps == null ? '' : rf.data_rate_bps;
+        if (dataRateInput) dataRateInput.value = rf.data_rate_bps == null ? '1000000' : rf.data_rate_bps;
     }
 
     if (rf.code_rate !== undefined) {
         const codeRateInput = document.querySelector('[name="code_rate"]');
-        if (codeRateInput) codeRateInput.value = rf.code_rate == null ? '1.0' : rf.code_rate;
+        if (codeRateInput) {
+            const savedRate = rf.code_rate == null ? 1.0 : Number(rf.code_rate);
+            const matchingOption = Array.from(codeRateInput.options).find(option => (
+                Math.abs(Number(option.value) - savedRate) < 1.0e-9
+            ));
+            codeRateInput.value = matchingOption ? matchingOption.value : '1';
+        }
     }
 
     if (typeof updateDigitalLinkVisibility === 'function') {
@@ -483,11 +499,13 @@ function populateForm(data) {
     }
     if (rf.pfd_limit_band !== undefined) {
         const bandInput = document.querySelector('[name="pfd_limit_band"]');
-        if (bandInput) bandInput.value = rf.pfd_limit_band || 'none';
+        if (bandInput) {
+            bandInput.value = rf.pfd_limit_band === 'custom' || !rf.pfd_limit_band ? 'custom' : 'auto';
+        }
     }
     if (rf.pfd_ref_bw_hz !== undefined) {
         const refInput = document.querySelector('[name="pfd_ref_bw_hz"]');
-        if (refInput) refInput.value = rf.pfd_ref_bw_hz == null ? '1000000' : rf.pfd_ref_bw_hz;
+        if (refInput) refInput.value = rf.pfd_ref_bw_hz == null ? '1' : rf.pfd_ref_bw_hz / 1.0e6;
     }
     if (rf.pfd_l0_dbw_m2 !== undefined) {
         const l0Input = document.querySelector('[name="pfd_l0_dbw_m2"]');
@@ -1300,25 +1318,7 @@ function saveProject(name, overwrite = false) {
 
 // =============== Event Handlers ===============
 
-// New project button
-document.getElementById('newProjectBtn').addEventListener('click', (e) => {
-    e.stopPropagation();
-    document.getElementById('saveInputWrapper').classList.remove('show');
-    document.getElementById('projectDropdown').classList.remove('show');
-    newProject();
-});
-
-// Keyboard shortcut: Ctrl+Shift+N for New Project
-document.addEventListener('keydown', (e) => {
-    if (e.ctrlKey && e.shiftKey && e.key === 'N') {
-        e.preventDefault();
-        newProject();
-    }
-});
-
-// Save button - show input
-document.getElementById('saveProjectBtn').addEventListener('click', (e) => {
-    e.stopPropagation();
+function openSaveProjectInput() {
     const wrapper = document.getElementById('saveInputWrapper');
     const dropdown = document.getElementById('projectDropdown');
     dropdown.classList.remove('show');
@@ -1330,6 +1330,116 @@ document.getElementById('saveProjectBtn').addEventListener('click', (e) => {
     if (wrapper.classList.contains('show')) {
         document.getElementById('projectNameInput').focus();
     }
+}
+
+function generateDefaultProjectName() {
+    const existingNames = new Set(
+        projectList
+            .map(project => (project.name || '').trim().toLowerCase())
+            .filter(Boolean)
+    );
+
+    let index = 1;
+    let candidate = `Project ${index}`;
+    while (existingNames.has(candidate.toLowerCase())) {
+        index += 1;
+        candidate = `Project ${index}`;
+    }
+
+    return candidate;
+}
+
+function saveProjectFromShortcut() {
+    const wrapper = document.getElementById('saveInputWrapper');
+    const projectNameInput = document.getElementById('projectNameInput');
+
+    if (wrapper?.classList.contains('show')) {
+        if (!projectNameInput?.value.trim()) {
+            projectNameInput.value = generateDefaultProjectName();
+        }
+        projectNameInput?.focus();
+        projectNameInput?.select();
+        return;
+    }
+
+    if (currentProjectName) {
+        saveProject(currentProjectName);
+        return;
+    }
+
+    if (projectNameInput) {
+        projectNameInput.value = generateDefaultProjectName();
+    }
+    openSaveProjectInput();
+}
+
+function runSimulationFromShortcut() {
+    document.getElementById('runSimBtn')?.click();
+}
+
+// New project button
+document.getElementById('newProjectBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    document.getElementById('saveInputWrapper').classList.remove('show');
+    document.getElementById('projectDropdown').classList.remove('show');
+    newProject();
+});
+
+// Keyboard shortcut: Ctrl+Alt+N for New Project
+window.addEventListener('keydown', (e) => {
+    const isNewProjectShortcut =
+        e.ctrlKey &&
+        e.altKey &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        (e.key.toLowerCase() === 'n' || e.code === 'KeyN');
+
+    if (isNewProjectShortcut) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        newProject();
+    }
+}, true);
+
+// Keyboard shortcut: Ctrl+S for Save Project
+window.addEventListener('keydown', (e) => {
+    const isSaveShortcut =
+        e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        (e.key.toLowerCase() === 's' || e.code === 'KeyS');
+
+    if (isSaveShortcut) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        saveProjectFromShortcut();
+    }
+}, true);
+
+// Keyboard shortcut: Ctrl+R for Run Simulation
+window.addEventListener('keydown', (e) => {
+    const isRunShortcut =
+        e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        (e.key.toLowerCase() === 'r' || e.code === 'KeyR');
+
+    if (isRunShortcut) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        runSimulationFromShortcut();
+    }
+}, true);
+
+// Save button - show input
+document.getElementById('saveProjectBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    openSaveProjectInput();
 });
 
 // Save confirm button
