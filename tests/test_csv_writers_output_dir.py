@@ -1,8 +1,8 @@
 """Test that write_multibeam_cinr_csv and write_multibeam_footprint_csv respect output_dir."""
 
+import csv
 import sys
 from pathlib import Path
-import csv
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -110,6 +110,28 @@ class TestMultibeamCinrOutputDir:
         # File should exist in redirect_dir, NOT in default_dir
         assert (redirect_dir / "multibeam_cinr.csv").exists()
         assert not (default_dir / "multibeam_cinr.csv").exists()
+
+    def test_footprint_multibeam_cinr_omits_unused_loss_columns(self, tmp_path):
+        out_path = tmp_path / "multibeam_cinr.csv"
+        write_multibeam_cinr_csv(
+            [SAMPLE_GRID_POINT],
+            "2025-01-01T00:00:00Z",
+            {"lat": 0.0, "lon": 77.0, "alt_km": 35786.0},
+            [{"label": "B1"}],
+            1,
+            100.0,
+            out_path,
+            include_clutter_column=False,
+        )
+        with out_path.open(newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            assert "clutter_db" not in reader.fieldnames
+            assert "atmospheric_loss_db" not in reader.fieldnames
+            assert "pfd_atm_dbw_m2" in reader.fieldnames
+            row = next(reader)
+
+        assert row["c_dbm"] == "-80.00"
+        assert row["cinr_db"] == "15.00"
 
 
 class TestMultibeamFootprintOutputDir:

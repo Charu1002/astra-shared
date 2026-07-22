@@ -997,7 +997,7 @@ function loadProject(filename) {
 }
 
 /**
- * Delete a project and its replay file
+ * Delete a project and any associated project files.
  * @param {string} filename - Project filename
  * @param {string} displayName - Display name for confirmation dialog
  */
@@ -1013,7 +1013,7 @@ async function deleteProject(filename, displayName) {
     // Show confirmation dialog
     const confirmed = await showConfirm(
         'Delete Project',
-        `Delete "${displayName}"?\n\nThis will also delete any associated replay recording.`,
+        `Delete "${displayName}"?\n\nThis will also delete any associated project files.`,
         'Delete', 'Cancel', true
     );
     if (!confirmed) {
@@ -1125,6 +1125,11 @@ async function newProject(skipConfirmation = false) {
     document.getElementById('saveInputWrapper').classList.remove('show');
     document.getElementById('projectDropdown').classList.remove('show');
 
+    const analysisNav = document.querySelector('.nav-item[data-tab="analysis"]');
+    if (analysisNav) {
+        analysisNav.click();
+    }
+
     showProjectMessage('New project created');
 }
 
@@ -1135,6 +1140,7 @@ async function newProject(skipConfirmation = false) {
 function resetFormToDefaults() {
     // Reset all inputs to their HTML default values
     document.querySelectorAll('input, select, textarea').forEach(el => {
+        if (el.closest('#tab-user-settings')) return;
         if (el.type === 'radio' || el.type === 'checkbox') {
             el.checked = el.defaultChecked;
         } else if (el.tagName === 'SELECT') {
@@ -1188,6 +1194,12 @@ function resetFormToDefaults() {
         statePreset.dispatchEvent(new Event('change'));
     }
 
+    // Reset GEO source sections and dependent controls after restoring defaults.
+    const geoSourceRadio = document.querySelector('input[name="geo_source"]:checked');
+    if (geoSourceRadio) {
+        geoSourceRadio.dispatchEvent(new Event('change'));
+    }
+
     // Trigger constellation mode change to update UI sections
     const constModeRadio = document.querySelector('input[name="const_mode"]:checked');
     if (constModeRadio) {
@@ -1198,6 +1210,23 @@ function resetFormToDefaults() {
     const analysisModeRadio = document.querySelector('input[name="analysis_mode"]:checked');
     if (analysisModeRadio) {
         analysisModeRadio.dispatchEvent(new Event('change'));
+    }
+
+    if (typeof updateLiveSourceUi === 'function') {
+        updateLiveSourceUi({resetState: true});
+    }
+
+    const multibeamEnabled = document.getElementById('multibeam_enabled');
+    if (multibeamEnabled) {
+        multibeamEnabled.checked = false;
+    }
+    const multibeamConfig = document.getElementById('multibeam-config');
+    if (multibeamConfig) {
+        multibeamConfig.style.display = 'none';
+    }
+
+    if (typeof updateSettingsVisibility === 'function') {
+        updateSettingsVisibility();
     }
 
     // Update EIRP calculation
@@ -2412,6 +2441,17 @@ function updateTleStatusDisplay(savedTles) {
     // Show options (use saved vs fetch fresh)
     if (optionsEl) {
         optionsEl.style.display = '';
+        const source = savedTles.source || window.currentProjectTles?.source || document.getElementById('live_source_select')?.value || 'category';
+        const savedLabel = document.querySelector('label[for="use_saved_tles"] span') || document.querySelector('#use_saved_tles')?.closest('label')?.querySelector('span');
+        const freshLabel = document.querySelector('label[for="use_fresh_tles"]') || document.querySelector('#use_fresh_tles')?.closest('label');
+        if (savedLabel) {
+            savedLabel.textContent = source === 'tle_list'
+                ? 'Use saved uploaded TLE file'
+                : 'Use saved TLEs (for exact reproducibility)';
+        }
+        if (freshLabel) {
+            freshLabel.style.display = source === 'tle_list' ? 'none' : '';
+        }
         // Default to using saved TLEs
         const useSavedRadio = document.getElementById('use_saved_tles');
         if (useSavedRadio) useSavedRadio.checked = true;
