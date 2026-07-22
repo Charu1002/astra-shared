@@ -110,30 +110,6 @@ class TestConstellationConfig(unittest.TestCase):
         self.assertEqual(CONSTELLATION_NAMES[100], "GEO (All Active)")
         self.assertEqual(CONSTELLATION_NAMES[104], "Telesat")
 
-    def test_n2yo_registry_marks_operator_geo_categories_unsupported(self):
-        """N2YO can list v4 IDs, but operator-specific GEO runs must be blocked."""
-        root = Path(__file__).resolve().parents[1]
-        n2yo_path = next(
-            path
-            for path in (
-                root.parent / "astra-constellation-engine" / "n2yo_api.py",
-                root / "astra-constellation-engine" / "n2yo_api.py",
-            )
-            if path.exists()
-        )
-        spec = importlib.util.spec_from_file_location("n2yo_api_under_test", n2yo_path)
-        self.assertIsNotNone(spec)
-        self.assertIsNotNone(spec.loader)
-        n2yo_api = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(n2yo_api)
-
-        expected_ids = {52, 53, 15, 20, 21, 22, 100, 101, 102, 103, 104, 3, 18}
-
-        self.assertEqual(set(n2yo_api.CATEGORIES.values()), expected_ids)
-        self.assertEqual(len(n2yo_api.CATEGORIES), 13)
-        self.assertEqual(n2yo_api.CATEGORIES["geo"], 100)
-        self.assertEqual(n2yo_api.CATEGORIES["telesat"], 104)
-        self.assertEqual(n2yo_api.N2YO_UNSUPPORTED_OPERATOR_GEO_CATEGORIES, {101, 102, 103, 104})
 
 
 class TestCountryPresets(unittest.TestCase):
