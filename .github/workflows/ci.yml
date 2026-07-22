@@ -19,6 +19,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Checkout constellation engine
+        uses: actions/checkout@v4
+        with:
+          repository: NetsimAstra/astra-constellation-engine
+          path: ../astra-constellation-engine
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
