@@ -87,7 +87,7 @@ def test_run_requires_prior_validation_for_tle_list_and_ids_names():
     assert "return false;" in FORM_MANAGER
 
 
-def test_run_uses_existing_valid_payload_without_silent_revalidation():
+def test_run_uses_existing_valid_payload_without_silent_revalidation_unless_norad_fresh_selected():
     assert "const currentPayload = getValidatedLivePayload(source);" in FORM_MANAGER
     assert (
         "currentPayload?.source === source && currentPayload.input_key === inputKey && currentPayload.payload_id"
@@ -98,7 +98,22 @@ def test_run_uses_existing_valid_payload_without_silent_revalidation():
         "// Tab switching", 1
     )[0]
     assert "validateTleListInput(" not in ensure_body
-    assert "resolveIdsNamesInput(" not in ensure_body
+    assert "source === 'ids_names' && useFreshTles" in ensure_body
+    assert "resolveIdsNamesInput({forRun: true, params, forceRefresh: true})" in ensure_body
+
+
+def test_tle_list_saved_project_hides_fresh_api_option():
+    assert "Use saved uploaded TLE file" in PROJECT_MANAGER
+    assert "freshLabel.style.display = source === 'tle_list' ? 'none' : '';" in PROJECT_MANAGER
+
+
+def test_ids_names_fresh_bypasses_saved_restore_and_cached_payload():
+    assert (
+        "async function resolveIdsNamesInput({forRun = false, params = null, forceRefresh = false} = {})"
+        in FORM_MANAGER
+    )
+    assert "if (!forceRefresh && cachedPayload?.input_key === inputKey && cachedPayload.payload_id)" in FORM_MANAGER
+    assert "if (!forceRefresh && cachedDraft?.input_key === inputKey)" in FORM_MANAGER
 
 
 def test_run_removes_max_sats_for_tle_list_and_ids_names():
@@ -201,12 +216,18 @@ def test_provider_errors_are_mapped_to_friendly_ids_names_message():
 
 def test_tle_partial_success_warns_without_blocking_run():
     assert "Validated ${validCount} satellites${skippedCount ? `, ${skippedCount} skipped` : ''}." in FORM_MANAGER
+    assert "satellites validated successfully." in FORM_MANAGER
+    assert "records were'} skipped before reaching the limit." in FORM_MANAGER
+    assert "Any remaining TLE records in the file were not checked." in FORM_MANAGER
+    assert "limit_reached" in FORM_MANAGER
+    assert "max_records" in FORM_MANAGER
     assert 'TLE line 1 must start with "1 "' in FORM_MANAGER
     assert "TLE line 2 is missing" in FORM_MANAGER
     assert (
         "Invalid checksum: this TLE line may have a typing or copy-paste mistake. Please re-copy it from the original source"
         in FORM_MANAGER
     )
+    assert "Reasons: ${issueSummary}" in FORM_MANAGER
     assert "window.confirm(" not in FORM_MANAGER
     assert "live-tle-skipped-ack" not in FORM_MANAGER
     assert "skipped_accepted" not in FORM_MANAGER
@@ -214,7 +235,20 @@ def test_tle_partial_success_warns_without_blocking_run():
 
 
 def test_live_category_ui_does_not_depend_on_provider_group():
-    assert "provider_group" not in FORM_MANAGER
+    n2yo_category_block = FORM_MANAGER.split("function isN2yoUnsupportedCategory(categoryId)", 1)[1].split(
+        "function liveSourceInputKey", 1
+    )[0]
+    assert "provider_group" not in n2yo_category_block
+    assert "providerGroup" not in n2yo_category_block
+
+
+def test_new_project_reset_refreshes_live_source_sections():
+    reset_body = PROJECT_MANAGER.split("function resetFormToDefaults()", 1)[1].split("function saveProject", 1)[0]
+    assert "updateLiveSourceUi({resetState: true});" in reset_body
+    assert "document.querySelector('input[name=\"geo_source\"]:checked')" in reset_body
+    assert "geoSourceRadio.dispatchEvent(new Event('change'));" in reset_body
+    assert "multibeamEnabled.checked = false;" in reset_body
+    assert "updateSettingsVisibility();" in reset_body
 
 
 def test_n2yo_operator_geo_categories_are_blocked_in_live_ui():
@@ -236,6 +270,11 @@ def test_project_save_preserves_zero_clutter_fallback():
     assert "clutter_fallback: (() => {" in PROJECT_MANAGER
     assert "return Number.isFinite(value) ? value : 0.0;" in PROJECT_MANAGER
     assert "parseFloat(document.getElementById('clutter_fallback')?.value) || 3.0" not in PROJECT_MANAGER
+
+
+def test_delete_project_confirmation_uses_generic_associated_files_warning():
+    assert "This will also delete any associated project files." in PROJECT_MANAGER
+    assert "This will also delete any associated replay recording." not in PROJECT_MANAGER
 
 
 def test_loading_progress_preserves_run_id_from_prepare_response():

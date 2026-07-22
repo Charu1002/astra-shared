@@ -122,9 +122,9 @@
                     const details = Object.entries(data.errors)
                         .map(([key, message]) => `${formatErrorField(key)}: ${message}`)
                         .join(' ');
-                    throw new Error(details || data.error || 'Failed to save settings');
+                    throw new Error(data.message || details || data.error || 'Failed to save settings');
                 }
-                throw new Error(data.error || 'Failed to save settings');
+                throw new Error(data.message || data.error || 'Failed to save settings');
             }
             loaded = true;
             setTokenInputsPasswordMode();

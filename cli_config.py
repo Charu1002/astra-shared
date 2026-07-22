@@ -254,8 +254,7 @@ def validate_config(config: dict) -> list[str]:
         if not isinstance(code_rate, (int, float)):
             errors.append(f"rf.code_rate must be one of: {valid_code_rate_labels} (got {type(code_rate).__name__})")
         elif not math.isfinite(code_rate) or not any(
-            math.isclose(code_rate, allowed, rel_tol=0.0, abs_tol=1.0e-9)
-            for allowed in valid_code_rates
+            math.isclose(code_rate, allowed, rel_tol=0.0, abs_tol=1.0e-9) for allowed in valid_code_rates
         ):
             errors.append(f"rf.code_rate must be one of: {valid_code_rate_labels} (got {code_rate!r})")
 
@@ -296,6 +295,8 @@ def validate_config(config: dict) -> list[str]:
 
     pfd_l0 = rf.get("pfd_l0_dbw_m2")
     pfd_l25 = rf.get("pfd_l25_dbw_m2")
+    custom_pfd_min = -200.0
+    custom_pfd_max = 0.0
     if compute_pfd and pfd_limit_band == "custom":
         if pfd_l0 in (None, "", "null"):
             errors.append("rf.pfd_l0_dbw_m2 is required when rf.pfd_limit_band is 'custom'")
@@ -308,6 +309,8 @@ def validate_config(config: dict) -> list[str]:
             errors.append(f"rf.{key} must be a number (got {type(value).__name__})")
         elif not math.isfinite(value):
             errors.append(f"rf.{key} must be finite (got {value})")
+        elif value < custom_pfd_min or value > custom_pfd_max:
+            errors.append(f"rf.{key} must be between {custom_pfd_min:g} and {custom_pfd_max:g} dBW/m^2 (got {value!r})")
 
     clutter_vals = rf.get("clutter_values")
     if clutter_vals is not None:

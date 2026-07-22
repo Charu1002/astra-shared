@@ -752,11 +752,11 @@
             <!-- Section 2: Transmitter -->
             <div class="section-header">Transmitter</div>
             <div class="form-grid form-grid-3">
-                <div class="field">
+                <div class="field" id="clutter-mode-field">
                     <label>TX Power (dBW)</label>
                     <input type="number" name="tx_power_dbw" id="tx_power_dbw" value="40" step="0.1">
                 </div>
-                <div class="field">
+                <div class="field" id="atmospheric-mode-field">
                     <label>TX Antenna Gain (dBi)</label>
                     <input type="number" name="max_gain_dbi" id="max_gain_dbi" value="30" step="0.1">
                 </div>
@@ -855,11 +855,11 @@
                 </div>
                 <div class="field pfd-limit-value" style="display: none;">
                     <label>L0 Limit (dBW/m²)</label>
-                    <input type="number" name="pfd_l0_dbw_m2" id="pfd_l0_dbw_m2" value="" step="any">
+                    <input type="number" name="pfd_l0_dbw_m2" id="pfd_l0_dbw_m2" value="" step="any" min="-200" max="0">
                 </div>
                 <div class="field pfd-limit-value" style="display: none;">
                     <label>L25 Limit (dBW/m²)</label>
-                    <input type="number" name="pfd_l25_dbw_m2" id="pfd_l25_dbw_m2" value="" step="any">
+                    <input type="number" name="pfd_l25_dbw_m2" id="pfd_l25_dbw_m2" value="" step="any" min="-200" max="0">
                 </div>
                 <div class="field pfd-dependent">
                     <label>&nbsp;</label>
@@ -1005,6 +1005,10 @@
                 style="display: none; font-size: 11px; color: #f0a030; background: rgba(240, 160, 48, 0.1); padding: 8px 12px; border-radius: 4px; margin: 8px 0; border-left: 3px solid #f0a030;">
                 Atmospheric loss not available in Live mode (calculations too slow for real-time updates). Use Synthetic
                 mode for atmospheric modeling.
+            </div>
+            <div id="footprint-losses-disabled-notice"
+                style="display: none; font-size: 11px; color: #0066ff; background: rgba(0, 102, 255, 0.1); padding: 8px 12px; border-radius: 4px; margin: 8px 0; border-left: 3px solid #0066ff;">
+                Clutter and atmospheric losses are disabled for Footprint mode because footprint computation uses theoretical maximum coverage.
             </div>
             <div class="form-grid form-grid-3" style="margin-top: 12px;">
                 <div class="field" id="availability-field" style="display: none;">

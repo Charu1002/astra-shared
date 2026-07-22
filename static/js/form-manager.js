@@ -382,6 +382,18 @@ function formatTleValidationStatus(data) {
     const validCount = data.summary?.valid_count || data.satellites?.length || 0;
     const skipped = data.skipped || [];
     const skippedCount = data.summary?.skipped_count || skipped.length || 0;
+    const limitReached = Boolean(data.summary?.limit_reached);
+    const maxRecords = data.summary?.max_records || 500;
+    if (limitReached && validCount >= maxRecords) {
+        let message = `${maxRecords} satellites validated successfully.`;
+        if (skippedCount > 0) {
+            message += ` ${skippedCount} ${skippedCount === 1 ? 'record was' : 'records were'} skipped before reaching the limit.`;
+            const issueSummary = summarizeTleSkippedByIssue(skipped);
+            if (issueSummary) message += ` Reasons: ${issueSummary}`;
+        }
+        message += ` Validation stopped after ${maxRecords} valid satellites because that is the maximum supported. Any remaining TLE records in the file were not checked.`;
+        return message;
+    }
     let message = `Validated ${validCount} satellites${skippedCount ? `, ${skippedCount} skipped` : ''}.`;
     if (skippedCount > 0) {
         const issueSummary = summarizeTleSkippedByIssue(skipped);
@@ -573,6 +585,9 @@ function updateLiveSourceUi({resetState = true} = {}) {
             getLiveStateBucket('ProjectTles')[source] = currentTles;
         }
         window.currentProjectTles = getLiveStateBucket('ProjectTles')[source] || null;
+        if (window.currentProjectTles?.satellites?.length && typeof updateTleStatusDisplay === 'function') {
+            updateTleStatusDisplay(window.currentProjectTles);
+        }
         setLiveTleStatus(restoreFinalValidationStatus(source));
         clearLiveAmbiguityPanel();
     } else if (source === 'category') {
@@ -712,11 +727,11 @@ async function validateTleListInput({forRun = false, params = null} = {}) {
     return true;
 }
 
-async function resolveIdsNamesInput({forRun = false, params = null} = {}) {
+async function resolveIdsNamesInput({forRun = false, params = null, forceRefresh = false} = {}) {
     const source = 'ids_names';
     const inputKey = liveSourceInputKey(source);
     const cachedPayload = getValidatedLivePayload(source);
-    if (cachedPayload?.input_key === inputKey && cachedPayload.payload_id) {
+    if (!forceRefresh && cachedPayload?.input_key === inputKey && cachedPayload.payload_id) {
         if (params) params.set('payload_id', cachedPayload.payload_id);
         if (!forRun) {
             const finalStatus = getFinalValidationStatus(source);
@@ -740,7 +755,7 @@ async function resolveIdsNamesInput({forRun = false, params = null} = {}) {
         return false;
     }
     const cachedDraft = getLiveResolvedDraft(source);
-    if (cachedDraft?.input_key === inputKey) {
+    if (!forceRefresh && cachedDraft?.input_key === inputKey) {
         const confirmResponse = await fetch('/api/live-tles/confirm', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
@@ -855,6 +870,10 @@ async function ensureLivePayloadForRun(params) {
     const saved = getCurrentProjectTlesForSource(source);
     const inputKey = liveSourceInputKey(source);
     const hasUserInput = inputKey !== `${source}:`;
+    const useFreshTles = document.getElementById('use_fresh_tles')?.checked;
+    if (source === 'ids_names' && useFreshTles) {
+        return resolveIdsNamesInput({forRun: true, params, forceRefresh: true});
+    }
     const canRestoreSavedExactSet = saved?.satellites?.length
         && saved.source === source
         && (!hasUserInput || !saved.input_key || saved.input_key === inputKey);
@@ -1270,10 +1289,7 @@ function setPfdMaskOptions(bandSelect, hasAutoMask, selectedValue) {
     if (!bandSelect) return;
     const options = hasAutoMask
         ? [{ value: 'auto', label: 'Auto' }]
-        : [
-            { value: 'auto', label: 'Auto' },
-            { value: 'custom', label: 'Custom' },
-        ];
+        : [{ value: 'custom', label: 'Custom' }];
     const signature = options.map(opt => opt.value).join('|');
     if (bandSelect.dataset.optionSignature !== signature) {
         bandSelect.innerHTML = '';
@@ -1383,6 +1399,8 @@ function parsePfdParams() {
     const refRaw = refInput?.value?.trim() || '';
     const refBwMhz = refRaw === '' ? 1 : Number(refRaw);
     const refBwHz = refBwMhz * 1.0e6;
+    const customPfdMin = -200;
+    const customPfdMax = 0;
 
     [refInput, l0Input, l25Input].forEach(input => input?.setCustomValidity(''));
 
@@ -1425,9 +1443,25 @@ function parsePfdParams() {
             }
             return null;
         }
+        if (pfdL0 < customPfdMin || pfdL0 > customPfdMax) {
+            if (l0Input) {
+                l0Input.setCustomValidity('Custom L0 limit must be between -200 and 0 dBW/m².');
+                l0Input.reportValidity();
+                l0Input.focus();
+            }
+            return null;
+        }
         if (!Number.isFinite(pfdL25)) {
             if (l25Input) {
                 l25Input.setCustomValidity('Custom L25 limit is required.');
+                l25Input.reportValidity();
+                l25Input.focus();
+            }
+            return null;
+        }
+        if (pfdL25 < customPfdMin || pfdL25 > customPfdMax) {
+            if (l25Input) {
+                l25Input.setCustomValidity('Custom L25 limit must be between -200 and 0 dBW/m².');
                 l25Input.reportValidity();
                 l25Input.focus();
             }
@@ -1535,12 +1569,44 @@ function updateSettingsVisibility() {
 
     updateCnReceiverVisibility();
 
-    // Atmospheric loss settings (not available for Live mode - too slow for real-time polling)
+    // Footprint uses theoretical maximum coverage, so these loss controls do
+    // not apply in that mode.
+    const clutterModeField = document.getElementById('clutter-mode-field');
+    const atmosphericModeField = document.getElementById('atmospheric-mode-field');
+    const clutterSelect = document.getElementById('clutter_mode');
     const atmSelect = document.getElementById('atmospheric_mode');
+    if (clutterModeField) clutterModeField.style.display = '';
+    if (atmosphericModeField) atmosphericModeField.style.display = '';
+    if (clutterSelect) {
+        if (isFootprint) clutterSelect.value = 'disable';
+        clutterSelect.disabled = isFootprint;
+        clutterSelect.style.opacity = isFootprint ? '0.5' : '';
+        clutterSelect.style.cursor = isFootprint ? 'not-allowed' : '';
+    }
+    if (atmSelect && isFootprint) {
+        atmSelect.value = 'disable';
+    }
+
+    // Atmospheric loss settings (not available for Live mode - too slow for real-time polling)
     const atmNotice = document.getElementById('atmospheric-disabled-notice');
+    const footprintLossesNotice = document.getElementById('footprint-losses-disabled-notice');
     const availField = document.getElementById('availability_percent');
+    if (footprintLossesNotice) {
+        footprintLossesNotice.style.display = isFootprint ? '' : 'none';
+    }
     if (atmSelect && atmNotice) {
-        if (isLive) {
+        if (isFootprint) {
+            atmSelect.disabled = true;
+            atmSelect.value = 'disable';
+            atmSelect.style.opacity = '0.5';
+            atmSelect.style.cursor = 'not-allowed';
+            if (availField) {
+                availField.disabled = true;
+                availField.style.opacity = '';
+            }
+            document.getElementById('availability-field').style.display = 'none';
+            atmNotice.style.display = 'none';
+        } else if (isLive) {
             // Disable controls and show notice
             atmSelect.disabled = true;
             atmSelect.value = 'disable';
@@ -1569,7 +1635,7 @@ function updateSettingsVisibility() {
     const clutterSection = document.getElementById('clutter-values-section');
     if (clutterSection) {
         const clutterMode = document.getElementById('clutter_mode')?.value;
-        clutterSection.style.display = clutterMode === 'enable' ? '' : 'none';
+        clutterSection.style.display = !isFootprint && clutterMode === 'enable' ? '' : 'none';
     }
 }
 
@@ -1577,7 +1643,8 @@ function updateSettingsVisibility() {
 document.getElementById('clutter_mode')?.addEventListener('change', (e) => {
     const clutterSection = document.getElementById('clutter-values-section');
     if (clutterSection) {
-        clutterSection.style.display = e.target.value === 'enable' ? '' : 'none';
+        const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
+        clutterSection.style.display = analysisMode !== 'footprint' && e.target.value === 'enable' ? '' : 'none';
     }
 });
 
@@ -1849,6 +1916,12 @@ updateEirp();
 
 // Atmospheric mode toggle - show/hide availability field
 document.getElementById('atmospheric_mode').addEventListener('change', (e) => {
+    const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
+    if (analysisMode === 'footprint') {
+        e.target.value = 'disable';
+        document.getElementById('availability-field').style.display = 'none';
+        return;
+    }
     const isEnabled = e.target.value === 'enable';
     document.getElementById('availability-field').style.display = isEnabled ? '' : 'none';
 });
@@ -2270,7 +2343,7 @@ if (runBtn) {
         params.set('num_elements_y', document.querySelector('[name="num_elements_y"]')?.value || '8');
         params.set('spacing_wl', document.querySelector('[name="spacing_wl"]')?.value || '0.5');
         params.set('element_exponent', document.querySelector('[name="element_exponent"]')?.value || '1.3');
-        params.set('clutter_mode', document.querySelector('[name="clutter_mode"]').value);
+        params.set('clutter_mode', analysisMode === 'footprint' ? 'disable' : document.querySelector('[name="clutter_mode"]').value);
         // Custom clutter values (serialize as JSON)
         const clutterInputs = document.querySelectorAll('#clutter-table-body input[data-class-id]');
         if (clutterInputs.length > 0) {
@@ -2285,7 +2358,7 @@ if (runBtn) {
             params.set('clutter_fallback', clutterFallback.value);
         }
         // ITU-R P.618 atmospheric loss parameters
-        params.set('atmospheric_mode', document.querySelector('[name="atmospheric_mode"]').value);
+        params.set('atmospheric_mode', analysisMode === 'footprint' ? 'disable' : document.querySelector('[name="atmospheric_mode"]').value);
         params.set('availability_percent', document.querySelector('[name="availability_percent"]').value);
         // Additional losses
         params.set('additional_losses_db', document.querySelector('[name="additional_losses_db"]')?.value || '2.0');

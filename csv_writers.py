@@ -96,7 +96,11 @@ def _format_optional_number_list(values, fmt: str) -> str:
     return ";".join(_format_optional_number(value, fmt) for value in values)
 
 
-def _append_pfd_cells(row: list, data: dict, include_multibeam: bool = False) -> None:
+def _append_pfd_cells(
+    row: list,
+    data: dict,
+    include_multibeam: bool = False,
+) -> None:
     band = data.get("pfd_limit_band")
     row.extend(
         [
@@ -337,6 +341,7 @@ def write_multibeam_cinr_csv(
     bandwidth_mhz: float,
     out_path: Path,
     output_dir: Path | None = None,
+    include_clutter_column: bool = True,
 ) -> None:
     """
     Write multibeam CINR grid data to CSV.
@@ -365,7 +370,6 @@ def write_multibeam_cinr_csv(
         "off_axis_deg",
         "fspl_db",
         "pattern_db",
-        "clutter_db",
         "c_dbm",
         "i_dbm",
         "n_dbm",
@@ -375,6 +379,8 @@ def write_multibeam_cinr_csv(
         "cn_db",
         "g_over_t_db_per_k",
     ]
+    if include_clutter_column:
+        headers.insert(headers.index("c_dbm"), "clutter_db")
     headers.extend(DIGITAL_LINK_COLUMNS)
     headers.extend(PFD_COLUMNS)
     headers.extend(MULTIBEAM_PFD_COLUMNS)
@@ -412,7 +418,6 @@ def write_multibeam_cinr_csv(
                 f"{pt.get('off_axis_deg', 0):.2f}",
                 f"{pt.get('fspl', 0):.2f}",
                 f"{pt.get('pattern_db', 0):.2f}",
-                f"{pt.get('clutter', 0):.2f}",
                 f"{pt.get('c_dbm', 0):.2f}",
                 f"{pt.get('i_dbm', 0):.2f}",
                 f"{pt.get('n_dbm', 0):.2f}",
@@ -422,6 +427,8 @@ def write_multibeam_cinr_csv(
                 f"{cn_db:.3f}" if cn_db is not None else "",
                 f"{g_over_t:.3f}" if g_over_t is not None else "",
             ]
+            if include_clutter_column:
+                row.insert(headers.index("clutter_db"), f"{pt.get('clutter', 0):.2f}")
             _append_digital_link_cells(row, pt)
             _append_pfd_cells(row, pt, include_multibeam=True)
             writer.writerow(row)

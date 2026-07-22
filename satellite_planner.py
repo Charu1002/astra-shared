@@ -6835,10 +6835,29 @@ def _format_user_token_save_message(
     elif not errors:
         parts.append(_format_user_token_state_message(using_cesium, using_n2yo))
 
+    previous_cesium_active = using_cesium and "CESIUM_TOKEN" not in saved
+    previous_n2yo_active = using_n2yo and "N2YO_TOKEN" not in saved
+    if "CESIUM_TOKEN" in errors and "N2YO_TOKEN" in errors and previous_cesium_active and previous_n2yo_active:
+        parts.append(
+            "Invalid Cesium token and N2YO API key. New values were not saved. "
+            "Your previous saved tokens are still active."
+        )
+        return " ".join(part for part in parts if part).strip()
+
     if "CESIUM_TOKEN" in errors:
-        parts.append(f"Cesium token was rejected: {errors['CESIUM_TOKEN']}")
+        if previous_cesium_active:
+            parts.append(
+                "Invalid Cesium token. The new token was not saved. Your previous saved Cesium token is still active."
+            )
+        else:
+            parts.append(f"Cesium token was rejected: {errors['CESIUM_TOKEN']}")
     if "N2YO_TOKEN" in errors:
-        parts.append(f"N2YO API key was rejected: {errors['N2YO_TOKEN']}")
+        if previous_n2yo_active:
+            parts.append(
+                "Invalid N2YO API key. The new key was not saved. Your previous saved N2YO API key is still active."
+            )
+        else:
+            parts.append(f"N2YO API key was rejected: {errors['N2YO_TOKEN']}")
 
     return " ".join(part for part in parts if part).strip() or _format_user_token_state_message(
         using_cesium, using_n2yo
@@ -7834,6 +7853,7 @@ def footprint():
                         multibeam_bandwidth_mhz,
                         REPO_ROOT / "multibeam_cinr.csv",
                         output_dir=out_dir,
+                        include_clutter_column=False,
                     )
 
                 # 5. Store data in dedicated global
