@@ -23,7 +23,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: NetsimAstra/astra-constellation-engine
-          path: ../astra-constellation-engine
+          path: astra-constellation-engine
 
       - uses: actions/setup-python@v5
         with:

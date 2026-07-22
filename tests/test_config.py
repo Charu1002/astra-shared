@@ -112,7 +112,15 @@ class TestConstellationConfig(unittest.TestCase):
 
     def test_n2yo_registry_marks_operator_geo_categories_unsupported(self):
         """N2YO can list v4 IDs, but operator-specific GEO runs must be blocked."""
-        n2yo_path = Path(__file__).resolve().parents[2] / "astra-constellation-engine" / "n2yo_api.py"
+        root = Path(__file__).resolve().parents[1]
+        n2yo_path = next(
+            path
+            for path in (
+                root.parent / "astra-constellation-engine" / "n2yo_api.py",
+                root / "astra-constellation-engine" / "n2yo_api.py",
+            )
+            if path.exists()
+        )
         spec = importlib.util.spec_from_file_location("n2yo_api_under_test", n2yo_path)
         self.assertIsNotNone(spec)
         self.assertIsNotNone(spec.loader)
