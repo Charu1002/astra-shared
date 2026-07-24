@@ -39,7 +39,48 @@
         return { min: min - pad, max: max + pad };
     }
 
-    function drawAxes(svg, dims, yRange, xLabel, yLabel) {
+    function formatTimeTickLabel(iso, includeDate) {
+        if (!iso) return "";
+        var d = new Date(iso);
+        if (!isNaN(d.getTime())) {
+            var time = d.toISOString().slice(11, 19);
+            return includeDate ? d.toISOString().slice(0, 10) + " " + time : time;
+        }
+        var text = String(iso);
+        var match = text.match(/T(\d{2}:\d{2}:\d{2})/);
+        if (match) return includeDate ? text.slice(0, 10) + " " + match[1] : match[1];
+        return text.length > 19 ? text.slice(0, 19) : text;
+    }
+
+    function buildTimeTicks(series, maxTicks) {
+        var points = (series || []).filter(function (pt) {
+            return typeof pt.time_frac === "number" && isFinite(pt.time_frac) && pt.time_iso;
+        }).sort(function (a, b) {
+            return a.time_frac - b.time_frac;
+        });
+        if (points.length === 0) return [];
+
+        var unique = [];
+        points.forEach(function (pt) {
+            if (unique.length === 0 || unique[unique.length - 1].time_iso !== pt.time_iso) {
+                unique.push(pt);
+            }
+        });
+
+        var tickCount = Math.min(Math.max(maxTicks || 5, 2), unique.length);
+        if (unique.length <= tickCount) return unique;
+
+        var ticks = [];
+        for (var i = 0; i < tickCount; i++) {
+            var idx = Math.round(i * (unique.length - 1) / (tickCount - 1));
+            if (ticks.length === 0 || ticks[ticks.length - 1].time_iso !== unique[idx].time_iso) {
+                ticks.push(unique[idx]);
+            }
+        }
+        return ticks;
+    }
+
+    function drawAxes(svg, dims, yRange, xLabel, yLabel, xTicks) {
         var left = dims.left;
         var top = dims.top;
         var width = dims.width;
@@ -70,8 +111,29 @@
             svg.appendChild(label);
         }
 
+        var ticks = xTicks || [];
+        if (ticks.length > 0) {
+            var firstDate = String(ticks[0].time_iso || "").slice(0, 10);
+            var includeDate = ticks.some(function (tick) {
+                return String(tick.time_iso || "").slice(0, 10) !== firstDate;
+            });
+            ticks.forEach(function (tick) {
+                var x = left + Math.max(0, Math.min(1, tick.time_frac)) * width;
+                svg.appendChild(svgEl("line", {
+                    x1: x, y1: top + height, x2: x, y2: top + height + 6,
+                    "class": "chart-axis-line"
+                }));
+                var tickLabel = svgEl("text", {
+                    x: x, y: top + height + 20,
+                    "text-anchor": "middle", "class": "chart-axis-text"
+                });
+                tickLabel.textContent = formatTimeTickLabel(tick.time_iso, includeDate);
+                svg.appendChild(tickLabel);
+            });
+        }
+
         var xText = svgEl("text", {
-            x: left + width / 2, y: top + height + 38,
+            x: left + width / 2, y: top + height + 46,
             "text-anchor": "middle", "class": "chart-axis-text"
         });
         xText.textContent = xLabel;
@@ -200,7 +262,7 @@
             return dims.left + Math.max(0, Math.min(1, frac)) * dims.width;
         };
 
-        drawAxes(svg, dims, yRange, "Time", seriesData.y_label || "");
+        drawAxes(svg, dims, yRange, "Time", seriesData.y_label || "", buildTimeTicks(series, 8));
 
         var linePoints = series.map(function (pt) {
             return { x: xScale(pt.time_frac), y: yScale(pt.value) };
@@ -240,7 +302,7 @@
 
         var chartWidth = Math.max(container.clientWidth - 32, 700);
         var dims = { left: 78, top: 34, width: chartWidth - 108, height: 180 };
-        var chartHeight = dims.top + dims.height + 100;
+        var chartHeight = dims.top + dims.height + 130;
         var svg = svgEl("svg", { width: chartWidth, height: chartHeight });
 
         var title = svgEl("text", {
@@ -264,7 +326,7 @@
             return dims.left + Math.max(0, Math.min(1, frac)) * dims.width;
         };
 
-        drawAxes(svg, dims, yRange, "Time", "dBW/m\u00B2");
+        drawAxes(svg, dims, yRange, "Time", "dBW/m\u00B2", buildTimeTicks(series, 8));
 
         var pfdPoints = series.map(function (pt) {
             return { x: xScale(pt.time_frac), y: yScale(pt.pfd) };
@@ -312,7 +374,7 @@
 
         var chartWidth = Math.max(container.clientWidth - 32, 700);
         var dims = { left: 78, top: 34, width: chartWidth - 108, height: 190 };
-        var chartHeight = dims.top + dims.height + 90;
+        var chartHeight = dims.top + dims.height + 115;
         var svg = svgEl("svg", { width: chartWidth, height: chartHeight });
 
         var title = svgEl("text", {
