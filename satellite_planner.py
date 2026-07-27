@@ -1300,7 +1300,7 @@ def build_coverage_constellation(
     epoch: _dt.datetime | None = None,
     user_id: str | None = None,
 ) -> list[dict]:
-    """Store Walker constellation params for coverage mode â€” positions fetched from CONST engine per timestep."""
+    """Store Walker constellation params for coverage mode — positions fetched from CONST engine per timestep."""
     us = get_user_state(user_id)
 
     resolved_epoch = epoch or _dt.datetime.now(_dt.timezone.utc)
@@ -1315,9 +1315,9 @@ def build_coverage_constellation(
         "pattern": constellation_pattern,
         "epoch_iso": resolved_epoch.isoformat(),
     }
-    us.constellation_sats = []  # No Satrec objects â€” CONST engine handles propagation
+    us.constellation_sats = []  # No Satrec objects — CONST engine handles propagation
     n = planes * sats_per_plane
-    us.progress.add_message(f"Walker constellation: {planes} planes Ã— {sats_per_plane} sats = {n} total")
+    us.progress.add_message(f"Walker constellation: {planes} planes × {sats_per_plane} sats = {n} total")
     return []
 
 
@@ -1468,7 +1468,7 @@ def build_geo_coverage_constellation(
         epoch = _dt.datetime.now(_dt.timezone.utc)
     us.constellation_epoch = epoch
 
-    # Store params â€” positions fetched per-poll from constellation engine
+    # Store params — positions fetched per-poll from constellation engine
     us.constellation_params = {
         "mode": "geo",
         "satellites": satellites,
@@ -2126,7 +2126,7 @@ def write_point_analysis_live_csv(
     """
     _result = _radio_point_analysis_bulk(satellites, ground_lat, ground_lon, rf_params)
     if "error" in _result:
-        return  # silently skip â€” error already logged by engine_client
+        return  # silently skip — error already logged by engine_client
 
     import csv as _csv
 
@@ -2698,9 +2698,9 @@ def _render_antenna_pattern(params: dict) -> str:
     if model == "itu_s672":
         param_info = f"Model: {model_display} | Beamwidth: {beamwidth} deg | Gm: {max_gain_dbi} dBi | LN: {ln_db} dB | z: {ellipticity_ratio}"
     elif model == "bessel":
-        param_info = f"Model: {model_display} | Beamwidth: {beamwidth} deg | Aperture: {aperture_wl} Î» | Frequency: {freq_ghz} GHz"
+        param_info = f"Model: {model_display} | Beamwidth: {beamwidth} deg | Aperture: {aperture_wl} λ | Frequency: {freq_ghz} GHz"
     elif model == "phased_array":
-        param_info = f"Model: {model_display} | Elements: {num_elements_x}Ã—{num_elements_y} | Spacing: {spacing_wl}Î» | Ï†={phi_deg}Â°"
+        param_info = f"Model: {model_display} | Elements: {num_elements_x}×{num_elements_y} | Spacing: {spacing_wl}λ | φ={phi_deg}°"
     elif model == "custom":
         param_info = f"Model: {model_display}"
     else:
@@ -4220,7 +4220,7 @@ def globe():
             center_lat = (coverage_bbox[1] + coverage_bbox[3]) / 2.0
             center_lon = (coverage_bbox[0] + coverage_bbox[2]) / 2.0
             us.progress.add_message(
-                f"Using boundary bbox: {bbox[1]:.2f}Â°N to {bbox[3]:.2f}Â°N, {bbox[0]:.2f}Â°E to {bbox[2]:.2f}Â°E"
+                f"Using boundary bbox: {bbox[1]:.2f}°N to {bbox[3]:.2f}°N, {bbox[0]:.2f}°E to {bbox[2]:.2f}°E"
             )
         # RF parameters
         invalid_rf_response = _reject_invalid_cn_rf_inputs(params)
@@ -5740,7 +5740,7 @@ def rf_log():
 @APP.route("/access_report")
 @login_required
 def access_report():
-    """Access Report page â€” satellite visibility statistics from point_analysis.csv."""
+    """Access Report page — satellite visibility statistics from point_analysis.csv."""
     us = get_user_state()
     from access_report import build_report_context, find_output_csv
 
@@ -6446,7 +6446,7 @@ def save_project():
         try:
             with open(config_path, encoding="utf-8") as _f:
                 _existing = json.load(_f)
-            _analysis_mode = _existing.get("analysis", {}).get("mode", "â€”")
+            _analysis_mode = _existing.get("analysis", {}).get("mode", "—")
             _country = ""
             if _analysis_mode == "coverage":
                 _country = _existing.get("country") or _existing.get("analysis", {}).get("coverage", {}).get(
@@ -6454,7 +6454,7 @@ def save_project():
                 )
             existing_details = {
                 "analysis_mode": _analysis_mode,
-                "constellation_mode": _existing.get("constellation", {}).get("mode", "â€”"),
+                "constellation_mode": _existing.get("constellation", {}).get("mode", "—"),
                 "modified_at": _existing.get("modified_at", ""),
                 "antenna_model": _existing.get("rf", {}).get("antenna_model", ""),
                 "country": _country,
@@ -7727,7 +7727,7 @@ def footprint():
                     return jsonify({"error": _mb_result["error"], "detail": _mb_result.get("detail", "")}), 503
                 beam_footprints = _mb_result["footprints"]
 
-                # 2. Auto-derive bounding box from all beam footprint boundaries (+1Â° padding)
+                # 2. Auto-derive bounding box from all beam footprint boundaries (+1° padding)
                 all_lats = []
                 all_lons = []
                 for bf in beam_footprints:
@@ -8202,7 +8202,7 @@ def footprint_poll():
                     }
                 )
         else:
-            # Fixed satellite â€” zero velocity triggers NED fallback
+            # Fixed satellite — zero velocity triggers NED fallback
             satellites.append(
                 {
                     "id": sat_id,
