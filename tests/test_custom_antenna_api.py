@@ -140,15 +140,49 @@ def test_store_viewer_payload_returns_short_handle_and_resolver_expands_payload(
     with APP.test_client() as client:
         response = client.post("/api/custom_antenna/store_viewer_payload", json={"custom_antenna": payload})
 
-    body = response.get_json()
-    assert response.status_code == 200
-    assert body["success"] is True
-    assert isinstance(body["custom_pattern_id"], str)
-    assert len(body["custom_pattern_id"]) < 80
+        body = response.get_json()
+        assert response.status_code == 200
+        assert body["success"] is True
+        assert isinstance(body["custom_pattern_id"], str)
+        assert len(body["custom_pattern_id"]) < 80
 
-    resolved = _resolve_custom_antenna_viewer_params({"custom_pattern_id": body["custom_pattern_id"]})
-    assert resolved["custom_antenna"]["filename"] == "pattern.csv"
-    assert resolved["custom_antenna"]["gain_dbi"] == [[10.0, 9.0], [8.0, 7.0]]
+        # The resolver is user-scoped: a cached pattern is readable only by the
+        # user who stored it, so it has to be called inside the same request
+        # context. Matches test_store_viewer_payload_survives_memory_cache_miss.
+        resolved = _resolve_custom_antenna_viewer_params({"custom_pattern_id": body["custom_pattern_id"]})
+        assert resolved["custom_antenna"]["filename"] == "pattern.csv"
+        assert resolved["custom_antenna"]["gain_dbi"] == [[10.0, 9.0], [8.0, 7.0]]
+
+
+def test_viewer_payload_is_not_readable_by_a_different_user():
+    """A leaked handle must not be enough to read another user's pattern."""
+    payload = {
+        "enabled": True,
+        "source_format": "csv",
+        "frequency_hz": 12_000_000_000,
+        "filename": "pattern.csv",
+        "psi_deg": [0, 30],
+        "phi_deg": [0, 90],
+        "gain_dbi": [[10, 9], [8, 7]],
+        "validation": {"is_valid": True, "errors": [], "warnings": []},
+    }
+
+    with APP.test_client() as client:
+        with client.session_transaction() as sess:
+            sess["user"] = {"sub": "user-a"}
+        response = client.post("/api/custom_antenna/store_viewer_payload", json={"custom_antenna": payload})
+        handle = response.get_json()["custom_pattern_id"]
+
+        owner_view = _resolve_custom_antenna_viewer_params({"custom_pattern_id": handle})
+        assert owner_view["custom_antenna"]["filename"] == "pattern.csv"
+
+    with APP.test_client() as client:
+        with client.session_transaction() as sess:
+            sess["user"] = {"sub": "user-b"}
+        client.get("/health")
+        other_view = _resolve_custom_antenna_viewer_params({"custom_pattern_id": handle})
+
+    assert "custom_antenna" not in other_view
 
 
 def test_store_viewer_payload_missing_body_uses_viewer_invalid_payload_code():
