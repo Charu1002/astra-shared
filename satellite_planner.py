@@ -562,6 +562,18 @@ def get_user_id() -> str:
     return str(session["user"]["sub"])
 
 
+def _current_user_id_or_none() -> str | None:
+    """Return the current user's subject identifier, or None when unauthenticated.
+
+    Used for ownership tagging where the caller must not raise -- the guard is
+    @login_required on the route, this is the binding of the record to the user.
+    """
+    try:
+        return get_user_id()
+    except RuntimeError:
+        return None
+
+
 def _last_run_config_path() -> Path:
     """Return per-user LastRunConfig path under their Current folder."""
     try:
@@ -777,7 +789,11 @@ def _cleanup_custom_antenna_viewer_cache() -> None:
 def _store_custom_antenna_viewer_payload(payload: dict) -> str:
     normalized = normalize_custom_antenna(payload)
     handle = secrets.token_urlsafe(24)
-    record = {"created_at": time.time(), "custom_antenna": normalized}
+    record = {
+        "created_at": time.time(),
+        "owner": _current_user_id_or_none(),
+        "custom_antenna": normalized,
+    }
     CUSTOM_ANTENNA_VIEWER_CACHE[handle] = record
     CUSTOM_ANTENNA_VIEWER_CACHE.move_to_end(handle)
     try:
@@ -801,6 +817,11 @@ def _get_custom_antenna_viewer_payload(handle: str | None) -> dict | None:
             return None
     if time.time() - float(record.get("created_at", 0.0)) > CUSTOM_ANTENNA_VIEWER_TTL_S:
         CUSTOM_ANTENNA_VIEWER_CACHE.pop(handle, None)
+        return None
+    # Ownership binding: an unguessable handle is not an access control. A record
+    # is readable only by the user who created it. Entries written before this
+    # check existed carry no owner and are rejected; they expire within the TTL.
+    if record.get("owner") != _current_user_id_or_none():
         return None
     CUSTOM_ANTENNA_VIEWER_CACHE[handle] = record
     CUSTOM_ANTENNA_VIEWER_CACHE.move_to_end(handle)
@@ -5938,6 +5959,7 @@ def geo_preset_info(preset_key):
 
 
 @APP.route("/antenna_pattern")
+@login_required
 def antenna_pattern():
     """Render antenna pattern visualization."""
     params = _slim_loading_query_params(request.args)
@@ -6022,6 +6044,7 @@ def list_projects():
 
 
 @APP.route("/store_last_run_config", methods=["POST"])
+@login_required
 def store_last_run_config():
     """Persist the latest run configuration for later comparison."""
     data = request.get_json()
