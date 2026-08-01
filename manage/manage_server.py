@@ -167,9 +167,17 @@ USAGE_HEADER_V1 = [
     "num_satellites_configured", "num_planes", "freq_ghz", "eirp_dbw",
     "bandwidth_mhz", "rx_gain_dbi", "details",
 ]
+# v2 appends the event source and the stable subject identifier. Mirrors
+# astra-ui-app/usage_log.py -- keep the two in step when the schema changes.
+USAGE_HEADER_V2 = USAGE_HEADER_V1 + ["source_ip", "user_sub"]
 # Reader registry: on-disk header -> version tag. Newest version = last entry.
-USAGE_KNOWN_HEADERS = {tuple(USAGE_HEADER_V1): ("v1", USAGE_HEADER_V1)}
-USAGE_NEWEST_HEADER = USAGE_HEADER_V1  # header used to normalize mixed-version exports
+# v1 stays registered so a rotated pre-bump file remains readable; its rows
+# normalize with the new columns empty.
+USAGE_KNOWN_HEADERS = {
+    tuple(USAGE_HEADER_V1): ("v1", USAGE_HEADER_V1),
+    tuple(USAGE_HEADER_V2): ("v2", USAGE_HEADER_V2),
+}
+USAGE_NEWEST_HEADER = USAGE_HEADER_V2  # header used to normalize mixed-version exports
 USAGE_ROW_CAP = 5000                   # max rows returned for on-screen display
 USAGE_RANGES = ("today", "7d", "30d", "3m")
 

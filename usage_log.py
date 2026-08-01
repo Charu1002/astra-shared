@@ -43,7 +43,7 @@ PREV = USAGE_DIR / "usage_log.1.csv"
 
 # ── Schema / versioning ─────────────────────────────────────────────────────────
 
-SCHEMA_VERSION = 1  # bump when columns are added/renamed
+SCHEMA_VERSION = 2  # bump when columns are added/renamed
 HEADER_V1 = [
     "time",
     "run_id",
@@ -58,10 +58,15 @@ HEADER_V1 = [
     "rx_gain_dbi",
     "details",
 ]
-HEADER = HEADER_V1  # the writer always writes the current version's header
+# v2 adds the event source and the stable subject identifier. New columns are
+# appended, never inserted: a v1 file keeps its column positions, so the reader
+# resolves it by header row and back-fills the new fields as empty.
+HEADER_V2 = HEADER_V1 + ["source_ip", "user_sub"]
+HEADER = HEADER_V2  # the writer always writes the current version's header
 
 # Reader registry: on-disk header row -> version tag. Future versions register here.
-KNOWN_HEADERS = {tuple(HEADER_V1): "v1"}
+# Both are registered so a rotated v1 file stays readable after the bump.
+KNOWN_HEADERS = {tuple(HEADER_V1): "v1", tuple(HEADER_V2): "v2"}
 
 # ── State ───────────────────────────────────────────────────────────────────────
 
@@ -198,7 +203,13 @@ def _now_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def build_row(run_id: str, user_name: str, config: dict) -> list:
+def build_row(
+    run_id: str,
+    user_name: str,
+    config: dict,
+    source_ip: str = "",
+    user_sub: str = "",
+) -> list:
     c = build_usage_columns(config)
     return [
         _scrub(_now_iso()),
@@ -213,6 +224,8 @@ def build_row(run_id: str, user_name: str, config: dict) -> list:
         _num(c["bandwidth_mhz"]),
         _num(c["rx_gain_dbi"]),
         _harden(build_details(config)),  # JSON text cell; starts with '{' so guard never fires
+        _harden(source_ip),
+        _harden(user_sub),
     ]
 
 
@@ -262,13 +275,23 @@ def _append_row(row: list) -> None:
 
 # ── Public API ──────────────────────────────────────────────────────────────────
 
-def log_run(user_name: str, config: dict) -> None:
-    """Append one usage row. Best-effort: never raises into the caller."""
+def log_run(
+    user_name: str,
+    config: dict,
+    source_ip: str = "",
+    user_sub: str = "",
+) -> None:
+    """Append one usage row. Best-effort: never raises into the caller.
+
+    source_ip is the request's remote address. The application runs behind
+    ProxyFix(x_for=1) and nginx sets X-Forwarded-For, so request.remote_addr is
+    already the real client address and needs no header parsing here.
+    """
     if not ENABLED:
         return
     try:
         run_id = uuid.uuid4().hex[:16]  # 64-bit; 8 chars would collide under ~1.9M rows
-        row = build_row(run_id, user_name, config)  # built outside the lock (pure)
+        row = build_row(run_id, user_name, config, source_ip, user_sub)  # outside the lock (pure)
         with _LOCK:
             global _counter
             _ensure_counter()

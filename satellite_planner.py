@@ -6384,8 +6384,14 @@ def save_run_config():
     # marker out of the saved config.json.
     if data.pop("usage_event", None) == "run_simulation":
         try:
-            uname = (session.get("user") or {}).get("preferred_username") or "unknown"
-            usage_log.log_run(uname, data)
+            _sess_user = session.get("user") or {}
+            uname = _sess_user.get("preferred_username") or "unknown"
+            usage_log.log_run(
+                uname,
+                data,
+                source_ip=request.remote_addr or "",
+                user_sub=_sess_user.get("sub") or "",
+            )
         except Exception:
             pass
 
