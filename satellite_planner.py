@@ -324,18 +324,22 @@ DEV_BYPASS_USER = {
 }
 
 # PUBLIC_HOST allows overriding the externally-visible base URL (scheme + host).
-# When set, we treat the application as running over HTTP for that host.
+# It must carry an explicit scheme. An earlier version assumed "http" when the
+# scheme was missing, which silently dropped the Secure attribute from the
+# session cookie and generated http:// OIDC redirect URIs -- while deploy.ps1
+# was passing PUBLIC_SCHEME=https that nothing read.
 PUBLIC_HOST = os.environ.get("PUBLIC_HOST", "").strip()
 
 # Determine the externally visible scheme for redirects and cookies.
 if PUBLIC_HOST:
-    # If PUBLIC_HOST is provided without a scheme (e.g. "10.0.0.5"),
-    # assume HTTP; if a scheme is included ("http://10.0.0.5"), use it.
-    if "://" in PUBLIC_HOST:
-        _parsed_public = urlparse(PUBLIC_HOST)
-        EXTERNAL_SCHEME = (_parsed_public.scheme or "http").lower()
-    else:
-        EXTERNAL_SCHEME = "http"
+    if "://" not in PUBLIC_HOST:
+        raise RuntimeError(
+            "PUBLIC_HOST must include an explicit scheme, e.g. "
+            f"https://astra.example.com (got {PUBLIC_HOST!r}). "
+            "Use http:// only for local development."
+        )
+    _parsed_public = urlparse(PUBLIC_HOST)
+    EXTERNAL_SCHEME = (_parsed_public.scheme or PUBLIC_SCHEME).lower()
 elif DEV_AUTH_BYPASS:
     EXTERNAL_SCHEME = "http"
 else:
