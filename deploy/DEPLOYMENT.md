@@ -12,8 +12,9 @@ Complete sections in order. Each section only needs to be done once unless noted
 3. [Internal Testing Server Deployment](#3-internal-testing-server-deployment)
 4. [Customer Server Deployment](#4-customer-server-deployment)
 5. [Adding a New Customer Server](#5-adding-a-new-customer-server)
-6. [Verifying a Deployment](#6-verifying-a-deployment)
-7. [Troubleshooting](#7-troubleshooting)
+6. [Application Resource Limits](#6-application-resource-limits) — **required on every server**
+7. [Verifying a Deployment](#7-verifying-a-deployment)
+8. [Troubleshooting](#8-troubleshooting)
 
 ---
 
@@ -335,8 +336,9 @@ sc query netsim-astra-manage
 
 Both should show `STATE: 4 RUNNING`.
 
-Now open a browser and go to `https://<internal-server>/manage`.
-Run through the verification checklist in [Section 6](#6-verifying-a-deployment).
+Set the application resource limits — [Section 6](#6-application-resource-limits) — then open a
+browser and go to `https://<internal-server>/manage`.
+Run through the verification checklist in [Section 7](#7-verifying-a-deployment).
 
 ---
 
@@ -445,6 +447,7 @@ Complete these steps in order:
 | Run `nssm-install-customer.bat` as Administrator | [Section 4.3](#43-run-install-set-env-vars-configure-nginx-start-services) |
 | Set `MANAGE_SECRET` + `MANAGE_KC_CLIENT_SECRET` in NSSM | [Section 3.4](#34-set-secret-env-vars-in-nssm) |
 | Add nginx location block with this server's office IP | [Section 3.5](#35-add-nginx-location-block) |
+| Set `MAX_TOTAL_ROWS` on `netsim-astra` | [Section 6](#6-application-resource-limits) |
 | Start both services, verify | [Section 3.6](#36-start-services-and-verify) |
 
 > **Note**: Each server gets its own `MANAGE_SECRET` (different random value per server).
@@ -452,7 +455,97 @@ Complete these steps in order:
 
 ---
 
-## 6. Verifying a Deployment
+## 6. Application Resource Limits
+
+**Required on every server.** Applies to the main app service `netsim-astra`, not the manage
+service. Do this before putting a server into use.
+
+### Why this is needed
+
+`MAX_TOTAL_ROWS` is checked as a *CSV size* estimate before a temporal coverage run starts
+(`satellite_planner.py`, `estimated_rows = min(approx_points, MAX_GRID_POINTS) * total_steps`).
+It is also the only thing that transitively bounds `us.precomputed_timesteps`, which holds the
+**full unslimmed grid for every timestep in per-user process memory** — `_slim_grid` runs when a
+timestep is served, not when it is stored, so it does not reduce what is retained.
+
+Measured cost of a real 48-field grid point: **~2,700 bytes**. So the limit maps directly to RAM
+held by a *single* run:
+
+| `MAX_TOTAL_ROWS` | Retained by one run |
+|------------------|---------------------|
+| 1,000,000        | ~2.5 GB             |
+| 2,000,000        | ~5 GB               |
+| 5,000,000        | ~12.6 GB            |
+| 100,000,000      | ~251 GB             |
+
+Set too high, a run passes validation and then **exhausts memory mid-computation** — the user
+gets a crash instead of the clean *"Estimated CSV too large… Reduce grid size or duration"*
+error the check exists to produce.
+
+**Sizing formula:**
+
+```
+MAX_TOTAL_ROWS = (RAM budget for the app in bytes) / 2700 / (concurrent runs to support)
+```
+
+A 16 GB server allocating ~8 GB to the app and supporting ~3 concurrent runs lands near
+1,000,000. **Use 1,000,000 unless you have measured headroom to go higher.**
+
+> The code default in `config_ui.py` is deliberately permissive for developer machines. It is
+> **not** a safe production value — set the env var explicitly on every server.
+
+### Apply it
+
+> **Important**: `AppEnvironmentExtra` **replaces** the entire environment block; it does not
+> append. Capture the existing value first, or you will silently drop variables the service
+> needs and it will fail to start.
+
+```cmd
+REM 1. Record what is already set — copy the output
+nssm get netsim-astra AppEnvironmentExtra
+```
+
+```cmd
+REM 2. Re-set it with the existing variables PLUS the new one.
+REM    Run from C:\ — see the AppEnvironmentExtra corruption note in Troubleshooting.
+cd C:\
+nssm set netsim-astra AppEnvironmentExtra ^
+    MAX_TOTAL_ROWS=1000000 ^
+    <every variable that step 1 printed>
+```
+
+If step 1 printed nothing, the single `MAX_TOTAL_ROWS` line is all that is required.
+
+```cmd
+REM 3. Restart and confirm the service came back
+nssm restart netsim-astra
+sc query netsim-astra
+```
+
+### Verify the app picked it up
+
+Request a coverage run large enough to trip the guard. The error message reports the live value:
+
+```
+Estimated CSV too large (N rows). Max: 1,000,000. Reduce grid size or duration.
+```
+
+Seeing `1,000,000` confirms it. A larger number means the service is still running with the old
+environment — re-check step 2 and restart again.
+
+### Related limits
+
+`MAX_GRID_POINTS` and `MAX_TIMESTEPS` are set the same way and default in the same file.
+`MAX_GRID_POINTS` is not only a ceiling: it also derives the grid step for synthesised
+no-satellite timesteps (`target_step_deg = sqrt(area_deg2 / MAX_GRID_POINTS)`), so changing it
+alters output geometry, not just the cap.
+
+Only `netsim-astra` reads these. The engine services (`netsim-constellation`, `netsim-radio`)
+do not — no need to set them there.
+
+---
+
+## 7. Verifying a Deployment
 
 Run through this checklist after every new server deployment.
 
@@ -490,7 +583,7 @@ sc query netsim-astra-manage ← should show RUNNING again
 
 ---
 
-## 7. Troubleshooting
+## 8. Troubleshooting
 
 ### Manage page returns 502 Bad Gateway
 The manage Flask service is not running.
@@ -753,4 +846,4 @@ nssm restart netsim-astra-manage
 
 ---
 
-*Last updated: 2026-03-07*
+*Last updated: 2026-08-03*

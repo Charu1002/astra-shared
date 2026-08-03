@@ -27,9 +27,9 @@ PORT = int(os.environ.get("PORT", 8000))
 # Coverage Grid Limits
 # =============================================================================
 
-MAX_GRID_POINTS = int(os.environ.get("MAX_GRID_POINTS", 20000))
-MAX_TIMESTEPS = int(os.environ.get("MAX_TIMESTEPS", 1000))
-MAX_TOTAL_ROWS = int(os.environ.get("MAX_TOTAL_ROWS", 1_000_000))
+MAX_GRID_POINTS = int(os.environ.get("MAX_GRID_POINTS", 100000))
+MAX_TIMESTEPS = int(os.environ.get("MAX_TIMESTEPS", 10000))
+MAX_TOTAL_ROWS = int(os.environ.get("MAX_TOTAL_ROWS", 100_000_000))
 
 # =============================================================================
 # Coverage Form Defaults

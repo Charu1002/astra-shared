@@ -7,10 +7,58 @@ const HeatmapGenerator = {
     ctx: null,
     DEFAULT_RX_MIN: -130,
     DEFAULT_RX_MAX: -60,
-    // Cached grid index maps — reused when grid dimensions are unchanged between calls.
-    // Grid positions (lat/lon) are fixed across all timesteps within a single analysis run;
-    // only the RF values (rx, cinr_db, etc.) change.
-    cachedGridIndex: null,
+
+    // Web Worker for off-thread pixel loop. Lazy-initialized on first generate() call.
+    // undefined = not yet initialized; null = unavailable on this browser.
+    _worker: undefined,
+    _workerBusy: false,
+
+    _getWorker() {
+        if (this._worker === undefined) {
+            try {
+                this._worker = typeof Worker !== 'undefined'
+                    ? new Worker('/static/js/heatmap-worker.js')
+                    : null;
+                if (this._worker) {
+                    this._worker.onerror = (e) => {
+                        console.warn('[HeatmapGenerator] Worker error:', e.message);
+                        this._worker = null;
+                    };
+                }
+            } catch (e) {
+                console.warn('[HeatmapGenerator] Worker unavailable:', e.message);
+                this._worker = null;
+            }
+        }
+        return this._worker;
+    },
+
+    _renderInWorker(receivedPowerGrid, latSteps, lonSteps, supersample, workerOpts) {
+        const worker = this._getWorker();
+        return new Promise((resolve, reject) => {
+            const onMsg = ({ data }) => {
+                worker.removeEventListener('message', onMsg);
+                worker.removeEventListener('error', onErr);
+                this._workerBusy = false;
+                resolve(data);
+            };
+            const onErr = (e) => {
+                worker.removeEventListener('message', onMsg);
+                worker.removeEventListener('error', onErr);
+                this._workerBusy = false;
+                reject(e);
+            };
+            worker.addEventListener('message', onMsg);
+            worker.addEventListener('error', onErr);
+            this._workerBusy = true;
+            // Always clone before transfer — receivedPowerGrid may be a cached typed array
+            const toSend = receivedPowerGrid.slice();
+            worker.postMessage(
+                { receivedPowerGrid: toSend, latSteps, lonSteps, supersample, ...workerOpts },
+                [toSend.buffer]
+            );
+        });
+    },
 
     /**
      * Initialize canvas for heatmap rendering
@@ -226,6 +274,47 @@ const HeatmapGenerator = {
         this.ctx.globalCompositeOperation = 'source-over';
     },
 
+    // Render-path instrumentation. `lastPath` is the observable signal gate G7 checks:
+    // worker success is otherwise silent, so its absence cannot be distinguished from
+    // the sync path having run. Inspect via HeatmapGenerator.stats in the console.
+    stats: { workerRenders: 0, syncRenders: 0, workerFailures: 0, lastPath: null, lastRenderMs: 0 },
+
+    /**
+     * Extract the renderable value for one grid point.
+     *
+     * Single source of truth for generate() and generateAsync() — the two used to
+     * carry separate copies of this expression and had drifted apart.
+     *
+     * Two rules, both load-bearing:
+     *  - A named metric must NOT fall back to Rx. Missing metric data is no coverage,
+     *    so it returns the -999 sentinel.
+     *  - The Rx alias fallback must skip null as well as undefined. `rssi: null` with a
+     *    valid `rx` used to select null, and null in a Float32Array becomes 0 — which
+     *    passes the worker's `q > -900` check and paints a confident mid-scale colour
+     *    over a point that had a perfectly good reading.
+     *
+     * Alias order matches the click and info-panel paths in coverage-viewer.js: rssi first.
+     *
+     * @param {Object} pt - grid point
+     * @param {string|null} dataField - named metric, or null for Rx power
+     * @returns {number} value, or -999 for no data
+     */
+    pointValue(pt, dataField = null) {
+        // Number.isFinite, not !isNaN: isNaN(Infinity) is false, so !isNaN would accept
+        // ±Infinity as a valid reading. The engine masks points with -inf before
+        // converting to the -999 sentinel, so an infinity reaching here is no data.
+        if (!pt) return -999;
+        if (dataField) {
+            const v = pt[dataField];
+            return Number.isFinite(v) ? v : -999;
+        }
+        for (const key of ['rssi', 'rx', 'rx_dbm']) {
+            const v = pt[key];
+            if (Number.isFinite(v)) return v;
+        }
+        return -999;
+    },
+
     /**
      * Generate heatmap canvas from grid data with bilinear interpolation
      * @param {Array} grid - Array of {lat, lon, rx} objects
@@ -250,43 +339,10 @@ const HeatmapGenerator = {
         const receivedPowerGrid = new Float32Array(latSteps * lonSteps);
         receivedPowerGrid.fill(NaN);
 
-        // Reuse cached grid index if dimensions match (grid positions are stable across timesteps)
-        let latIndex, lonIndex;
-        let gridIndexCached = false;
-        if (this.cachedGridIndex
-            && this.cachedGridIndex.latSteps === latSteps
-            && this.cachedGridIndex.lonSteps === lonSteps) {
-            latIndex = this.cachedGridIndex.latIndex;
-            lonIndex = this.cachedGridIndex.lonIndex;
-            gridIndexCached = true;
-        } else {
-            // Sort grid points and build index mapping
-            const latValues = [...new Set(grid.map(p => p.lat))].sort((a, b) => a - b);
-            const lonValues = [...new Set(grid.map(p => p.lon))].sort((a, b) => a - b);
-
-            // Create lookup maps for fast indexing
-            latIndex = new Map(latValues.map((v, i) => [v.toFixed(6), i]));
-            lonIndex = new Map(lonValues.map((v, i) => [v.toFixed(6), i]));
-
-            this.cachedGridIndex = { latSteps, lonSteps, latIndex, lonIndex };
-        }
-
-        // Populate the 2D array
-        for (const pt of grid) {
-            const latIdx = latIndex.get(pt.lat.toFixed(6));
-            const lonIdx = lonIndex.get(pt.lon.toFixed(6));
-            if (latIdx !== undefined && lonIdx !== undefined) {
-                // Named metrics must not fall back to Rx; missing metric data is no coverage.
-                const fieldValue = dataField ? pt[dataField] : undefined;
-                const receivedPower = dataField
-                    ? (
-                        fieldValue !== undefined && fieldValue !== null && !isNaN(fieldValue)
-                            ? fieldValue
-                            : -999
-                    )
-                    : (pt.rssi !== undefined ? pt.rssi : (pt.rx !== undefined ? pt.rx : pt.rx_dbm));
-                receivedPowerGrid[latIdx * lonSteps + lonIdx] = receivedPower;
-            }
+        // Grid is ordered: lat varies slowly (outer index), lon varies fast (inner index).
+        // Direct integer index — no Map lookups, no toFixed string allocations.
+        for (let i = 0; i < grid.length && i < latSteps * lonSteps; i++) {
+            receivedPowerGrid[i] = this.pointValue(grid[i], dataField);
         }
 
         // Canvas size with supersampling
@@ -355,8 +411,59 @@ const HeatmapGenerator = {
         }
 
         const elapsed = performance.now() - startTime;
-        console.log(`[HeatmapGenerator] Generated ${canvasWidth}x${canvasHeight} canvas in ${elapsed.toFixed(1)}ms (grid index: ${gridIndexCached ? 'cached' : 'rebuilt'})`);
+        console.log(`[HeatmapGenerator] Generated ${canvasWidth}x${canvasHeight} canvas in ${elapsed.toFixed(1)}ms`);
         return this.canvas;
+    },
+
+    /**
+     * Async variant of generate() — runs the pixel loop in a Web Worker when available,
+     * falling back to the synchronous implementation on older browsers.
+     * Returns a Promise<HTMLCanvasElement|null>.
+     *
+     * Use this for playback / timestep rendering where jank is most noticeable.
+     * A custom colorFunc is not supported via worker path (falls back to sync).
+     */
+    // workerOpts: { mode: 'rx'|'cinr', scaleMin, scaleMax, cinrFloorDb }
+    // Required to use the worker path — carries color params that can't cross thread boundaries as functions.
+    async generateAsync(grid, bounds, supersample = 4, boundary = null, dataField = null, colorFunc = null, workerOpts = null) {
+        const latSteps = bounds.latSteps || Math.ceil(Math.sqrt(grid.length));
+        const lonSteps = bounds.lonSteps || latSteps;
+
+        if (workerOpts && !this._workerBusy && this._getWorker()) {
+            const receivedPowerGrid = new Float32Array(latSteps * lonSteps);
+            receivedPowerGrid.fill(NaN);
+            // Same extraction rules as generate() — see pointValue().
+            for (let i = 0; i < grid.length && i < latSteps * lonSteps; i++) {
+                receivedPowerGrid[i] = this.pointValue(grid[i], dataField);
+            }
+            const t0 = performance.now();
+            try {
+                const { pixels, width, height } = await this._renderInWorker(
+                    receivedPowerGrid, latSteps, lonSteps, supersample, workerOpts
+                );
+                this.init(width, height);
+                const imageData = this.ctx.createImageData(width, height);
+                imageData.data.set(pixels);
+                this.ctx.putImageData(imageData, 0, 0);
+                if (boundary) this.applyBoundaryMask(boundary, bounds);
+                // Observable proof the worker path ran. Without this, the only
+                // [HeatmapGenerator] timing line comes from the SYNC generate(), so
+                // seeing one proved the worker had NOT been used. Gate G7 depends on this.
+                this.stats.workerRenders++;
+                this.stats.lastPath = 'worker';
+                this.stats.lastRenderMs = performance.now() - t0;
+                console.log(`[HeatmapGenerator] Worker rendered ${width}x${height} in `
+                    + `${this.stats.lastRenderMs.toFixed(1)}ms (mode=${workerOpts.mode})`);
+                return this.canvas;
+            } catch (e) {
+                this.stats.workerFailures++;
+                console.warn('[HeatmapGenerator] Worker render failed, falling back:', e.message);
+            }
+        }
+        // Synchronous fallback (also used when workerOpts is null or worker unavailable)
+        this.stats.syncRenders++;
+        this.stats.lastPath = 'sync';
+        return this.generate(grid, bounds, supersample, boundary, dataField, colorFunc);
     },
 
     /**
@@ -403,33 +510,11 @@ const HeatmapGenerator = {
         cinrValues.fill(NaN);
         beamValues.fill(-1);
 
-        // Reuse cached grid index if dimensions match (grid positions are stable across timesteps)
-        let latIndex, lonIndex;
-        if (this.cachedGridIndex
-            && this.cachedGridIndex.latSteps === latSteps
-            && this.cachedGridIndex.lonSteps === lonSteps) {
-            latIndex = this.cachedGridIndex.latIndex;
-            lonIndex = this.cachedGridIndex.lonIndex;
-        } else {
-            // Sort and index grid points
-            const latValues = [...new Set(grid.map(p => p.lat))].sort((a, b) => a - b);
-            const lonValues = [...new Set(grid.map(p => p.lon))].sort((a, b) => a - b);
-            latIndex = new Map(latValues.map((v, i) => [v.toFixed(6), i]));
-            lonIndex = new Map(lonValues.map((v, i) => [v.toFixed(6), i]));
-
-            this.cachedGridIndex = { latSteps, lonSteps, latIndex, lonIndex };
-        }
-
-        for (const pt of grid) {
-            const latIdx = latIndex.get(pt.lat.toFixed(6));
-            const lonIdx = lonIndex.get(pt.lon.toFixed(6));
-            if (latIdx !== undefined && lonIdx !== undefined) {
-                const idx = latIdx * lonSteps + lonIdx;
-                if (idx >= 0 && idx < latSteps * lonSteps) {
-                    cinrValues[idx] = pt.cinr_db !== undefined ? pt.cinr_db : NaN;
-                    beamValues[idx] = pt.serving_beam_idx !== undefined ? pt.serving_beam_idx : -1;
-                }
-            }
+        // Grid is ordered: lat varies slowly (outer index), lon varies fast (inner index).
+        for (let i = 0; i < grid.length && i < latSteps * lonSteps; i++) {
+            const pt = grid[i];
+            cinrValues[i] = pt.cinr_db !== undefined ? pt.cinr_db : NaN;
+            beamValues[i] = pt.serving_beam_idx !== undefined ? pt.serving_beam_idx : -1;
         }
 
         // Canvas size with supersampling

@@ -5325,7 +5325,18 @@ def poll():
 @APP.route("/timestep/<int:index>")
 @login_required
 def get_timestep(index: int):
-    """Return a specific pre-computed timestep by index (for synthetic + coverage playback)."""
+    """Return a specific pre-computed timestep by index (for synthetic + coverage playback).
+
+    Note: the ?compact=1 variant was deliberately not merged. It emitted only rx and
+    cinr_db, silently dropping every PFD and click-panel field; it inverted the Rx alias
+    precedence (rx before rssi, where the client prefers rssi); and it required every
+    timestep to share timestep 0's geometry, which build_na_grid breaks when a timestep
+    has no visible satellites.
+
+    The successor design is a per-metric column endpoint -- one metric column for
+    rendering plus a full record fetched on demand for clicks, keyed by a geometry token.
+    See optimization-merge-plan.md section 9 (added by PR #47).
+    """
     us = get_user_state()
     _restore_new_live_run_from_request(us, "coverage")
 
