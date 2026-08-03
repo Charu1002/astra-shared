@@ -1,6 +1,6 @@
 # Merge Plan: `Optimization` → `main`
 
-**Date:** 2026-08-03 (rev 5 — §9 contract, bootstrap-corrected totals, field allowlist)
+**Date:** 2026-08-03 (rev 6 — no-data encoding, rx coalesce, geometry token, S7-S9 in §2)
 **Feature branch:** `Optimization`
 **Repos with real work:** `astra-ui-app` only
 **Status:** ⛔ **Do not execute rev 1.** Merge recommendation in §2; payload successor design in §9.
@@ -64,18 +64,24 @@ significant amount of new, CI-unverified code in the highest-risk area of the ap
 
 **Recommendation: land the low-risk optimizations now; defer the compact payload to its own PR.**
 
-| Optimization | Commit(s) | Depends on compact? | Verdict |
+| Optimization | Commit(s) | Needs compact? | Verdict — **conditional on** |
 |---|---|---|---|
-| Worker pixel loop | `92d04cc` (part) | No | **Land** — after fixing S4 |
-| Sliding-window prefetch | `c464411` | No | **Land** |
-| Dynamic LRU cap | `2d1bad0` | No | **Land** |
-| `pendingFetches` Set→Map | `f71d368` | No | **Land** |
-| Direct-index grid extraction | `26ea354` | No | **Land** — after fixing T3/T3b |
-| **Compact payload** | `92d04cc` (part), `936e828`, `615fc58` | — | **Defer** |
+| Worker pixel loop | `92d04cc` (part) | No | **Land** — blocked on **S4** (mode chain + generation token) and **S7** (`requestRenderMode` audit) |
+| Sliding-window prefetch | `c464411` | No | **Land** — unconditional |
+| Dynamic LRU cap | `2d1bad0` | No | **Land** — blocked on **S8**; the cap is meaningless while eviction is index-ordered rather than access-ordered |
+| `pendingFetches` Set→Map | `f71d368` | No | **Land** — unconditional |
+| Direct-index grid extraction | `26ea354` | No | **Land** — blocked on **T3 + T3b** (both loops) and **S9** (click axes; the binary-search click path ships in this same commit) |
+| `requestRenderMode` + `requestRender()` | `26ea354` | No | **Land** — blocked on **S7**. Changes a global rendering invariant all of main's newer code was written without; not optional cleanup |
+| **Compact payload** | `92d04cc` (part), `936e828`, `615fc58` | — | **Defer to §9** |
 
-Deferring compact eliminates **S1, S2, S3, S6 and the cache-staleness finding outright**, leaving only
-S4 and T3b as must-fixes. Note the split is at **code level, not commit level** — `92d04cc` contains
-both the compact payload and the worker, so it cannot be dropped wholesale.
+> **Corrected in rev 6.** Rev 2–5 said deferring compact left "only S4 and T3b" as must-fixes. That
+> predates S7, S8 and S9, which are **pre-existing branch defects, not compact-related** — deferring
+> the payload does nothing for them. The authoritative must-fix set is the one in §8:
+> **T1, T2, T3, T3b, S4, S7, S8, S9.**
+
+Deferring compact eliminates **S1, S2, S3, S6 and the cache-staleness finding (§4a) outright**. Note
+the split is at **code level, not commit level** — `92d04cc` contains both the compact payload and the
+worker, so it cannot be dropped wholesale.
 
 Concretely, to defer: never request `compact=1` client-side, drop the `_baseLatLonGrid` machinery
 (`615fc58`) as dead code, and **delete the server's `want_compact` branch and `_compact_grid_arrays`
@@ -92,11 +98,11 @@ helper outright**.
 papers over a more general bug.
 
 **Deferring is not dropping.** The payload problem is real and severe on slow links — at today's
-format a 120-timestep run is ~2.1 GB gzipped, about an hour at 5 Mbps. **§9 is the successor design**
-and should be scheduled as its own PR alongside this merge, not left open-ended.
+format a 120-timestep run is **~1.95 GB gzipped, ~55 min at 5 Mbps** (§9.1). **§9 is the successor
+design** and should be scheduled as its own PR alongside this merge, not left open-ended.
 
-§4 documents what "properly"
-requires. **If you'd rather land compact now, every item in §4 is mandatory, not optional.**
+§4 documents what landing compact *now* would require instead. **If you'd rather do that, every item
+in §4 is mandatory, not optional.**
 
 ---
 
@@ -433,8 +439,10 @@ mutually exclusive `else if`. Multibeam is a static single-snapshot path that ne
       broken cache. Confirm no refetch/evict loop (watch the `ANIM_DEBUG` fetch counter for the same
       index climbing).
 - [ ] **G4.** Confirm missing/masked samples render as **no coverage** (grey), not a plausible colour —
-      the T3/T3b `-999` rule. Exercise a metric that is `None` (not merely absent) to hit the
-      `Float32Array` null→0 path.
+      the T3/T3b `-999` rule. Exercise **all four** no-data inputs: `null`, **absent key**, `NaN`, and
+      `-999`. The `null` case is the one that matters most: `Float32Array` coerces it to `0`, which
+      passes the worker's `!isNaN(q) && q > -900` validity check. (Same vectors gate §9's column
+      decode — see §9.3.)
 - [ ] **G5.** A live/TLE-import run carrying a `run_id`, exercised through `/timestep/` — T2 cover.
 - [ ] **G6.** Switch display mode *mid-playback* and confirm the heat map changes metric immediately
       and correctly — covers S4's generation token and, if compact was kept, 4a's cache staleness.
@@ -485,7 +493,9 @@ mutually exclusive `else if`. Multibeam is a static single-snapshot path that ne
      - S7  (audit requestRender() coverage for satellite-only updates
             and for main's PFD/TLE paths)
      - S8  (real access-order eviction; never evict what was just asked for)
-     - S9  (build click axes from bounds.latStep/lonStep or real points)
+     - S9  (build click axes from ACTUAL grid coordinates; the
+            bounds.latStep/lonStep route is rejected — build_na_grid
+            emits neither. Fall back to the O(N) scan on short rows.)
      - Defer compact per §2: never request compact=1, drop _baseLatLonGrid,
        and DELETE the server want_compact branch + _compact_grid_arrays.
        Leaving it "unreachable" does not work — it is reachable by any
@@ -535,39 +545,45 @@ fields** (36 varying + `lat`/`lon`).
 **Run totals include the timestep-0 bootstrap** *(corrected in rev 5 — rev 3/4 omitted it)*. Every
 format that sends only values needs the geometry first. Two bootstrap options:
 
-| Bootstrap | Gzipped | Notes |
+Modelled with a realistic **12% no-data** share (points with no serving satellite), so the
+missing-value encoding above is exercised rather than assumed.
+
+| Bootstrap | Gzipped | Carries t0 values? |
 |---|---|---|
-| Full `_slim_grid` at t0 (today) | 18.03 MB | What the page embeds now; what Optimization's compact depends on |
-| **Geometry-only** (`lat`/`lon` + token) | **0.01 MB** | Proposed for §9 — effectively free |
+| Full `_slim_grid` at t0 (today) | 16.29 MB | **Yes** — covers one timestep; what Optimization's compact depends on |
+| **Geometry-only** (`lat`/`lon` + token + count) | **0.01 MB** | **No** — a 120-step run needs geometry **plus 120** column responses |
+
+*(Run totals account for that difference — corrected rev 6; rev 5 charged every format `steps-1`
+responses, undercounting the geometry-only rows by one column, ~0.4 MB.)*
 
 | Format | Per step | Bootstrap | **120-step run** | vs today | @ 5 Mbps |
 |---|---|---|---|---|---|
-| Current (`_slim_grid`, 38 fields/pt) | 18.03 MB | — | 2164 MB | 1.0× | ~61 min |
-| Columnar, **all** varying fields | 12.88 MB | 0.01 MB | 1533 MB | 1.4× | ~43 min |
-| Columnar + int16/base64, **all** fields | 4.83 MB | 0.01 MB | 575 MB | 3.8× | ~16 min |
-| Optimization's compact (rx + cinr) | 0.86 MB | 18.03 MB | 120 MB | 18.1× | ~3.4 min |
-| **§9 Phase 1 — 1 column + metadata, JSON** | **0.42 MB** | **0.01 MB** | **50.5 MB** | **42.8×** | **~85 s** |
-| **§9 Phase 2 — 1 column + metadata, int16** | **0.16 MB** | **0.01 MB** | **19.0 MB** | **113.7×** | **~32 s** |
+| Current (`_slim_grid`, 38 fields/pt) | 16.29 MB | — | 1954 MB | 1.0× | ~55 min |
+| Columnar, **all** varying fields | 11.84 MB | 0.01 MB | 1420 MB | 1.4× | ~40 min |
+| Columnar + int16/base64, **all** fields | 4.78 MB | 0.01 MB | 573 MB | 3.4× | ~16 min |
+| Optimization's compact (rx + cinr) | 0.78 MB | 16.29 MB | 110 MB | 17.8× | ~3 min |
+| **§9 Phase 1 — 1 column + metadata, JSON** | **0.39 MB** | **0.01 MB** | **46.7 MB** | **41.8×** | **~78 s** |
+| **§9 Phase 2 — 1 column + metadata, int16** | **0.16 MB** | **0.01 MB** | **18.9 MB** | **103.3×** | **~32 s** |
 
 Two things the bootstrap correction reveals:
 
-- **Optimization's compact is 18.1×, not 20.8×** — it *requires* the full 18 MB t0 grid, because
+- **Optimization's compact is 17.8×, not 20.8×** — it *requires* the full 16 MB t0 grid, because
   `_baseLatLonGrid` is seeded from it. The bootstrap is load-bearing for that design, not incidental.
-- **§9 is unaffected**, because a geometry-only bootstrap costs 0.01 MB. Phase 1 lands at 50.5 MB
-  rather than the ~69 MB it would cost if it kept today's full-grid bootstrap. **Specifying the
+- **§9 is unaffected**, because a geometry-only bootstrap costs 0.01 MB. Phase 1 lands at 46.7 MB
+  rather than the ~63 MB it would cost if it kept today's full-grid bootstrap. **Specifying the
   geometry-only bootstrap is therefore part of the design, not an optimisation** — see §9.3.
-- The per-step figures now carry the **complete** playback contract (time, bounds, satellites, token),
-  not a bare column: 0.42 MB vs 0.43 MB for the bare version. **The metadata is free.**
+- The per-step figures carry the **complete** playback contract (time, bounds, satellites, token,
+  nodata), not a bare column, and the difference is under 1%. **The metadata is free.**
 
 ### 9.2 The finding that drives the design
 
 **Columnar encoding is not the lever.** The intuition that removing 100,000 repetitions of the key
 names would dominate is wrong once gzip is in the picture — gzip already collapses repeated keys
 almost perfectly, so field-complete columnar buys only **1.4×**. Even binary-encoding every field
-reaches just 3.7×.
+reaches just 3.4×.
 
 There is no encoding clever enough to keep all 38 fields and reach a good number. **The win comes from
-not sending data.** Optimization's 18.1× is entirely "drop 36 of 38 fields" — which is precisely why
+not sending data.** Optimization's 17.8× is entirely "drop 36 of 38 fields" — which is precisely why
 it broke PFD (S1/S2) and the click panel (S6). The lesson is not "compact was too aggressive"; it is
 that it dropped fields *implicitly* instead of *by request*.
 
@@ -597,9 +613,52 @@ implemented literally would update the heatmap while satellite entities froze an
   "bounds": { "west":…, "south":…, "east":…, "north":…,
               "latSteps":…, "lonSteps":…, "latStep":…, "lonStep":… },
   "satellites": [ { "id":…, "lat":…, "lon":…, "alt_km":… }, … ],  // required: entity positions
-  "values": [ -131.4, -130.9, … ]       // Phase 2: base64 int16 + "scale"/"dtype"
+  "nodata": null,                 // Phase 1: null. Phase 2: -32768 (int16 reserved)
+  "values": [ -131.4, null, … ]   // Phase 2: base64 int16 + "dtype"/"scale"
 }
 ```
+
+#### Missing-value encoding — mandatory, not an edge case *(added rev 6)*
+
+Rev 5 left this undefined, which silently recreates **T3b**. It is not rare: ~12% of points in a
+typical scene have no serving satellite, and named metrics arrive as `null` (`_slim_grid` keeps the key
+with a null value), as an **absent key** (`build_na_grid` omits them entirely), or as the `-999`
+sentinel.
+
+| Phase | No-data on the wire | Client decode |
+|---|---|---|
+| **1** (JSON) | `null` | → **`NaN`**, never `0`. `new Float32Array(json)` maps `null`→`0`, which the worker's `!isNaN(q) && q > -900` check passes — a confident mid-scale colour for a point with no data. Convert explicitly. |
+| **2** (int16) | `-32768`, **reserved** — never a real value; real values clamp to ±32767 | → `NaN` |
+
+**`-999 × 100 = -99900` overflows int16.** Clamping it (as a naive encoder does) yields `-32768`, which
+decodes to **`-327.68 dBm` — a plausible reading, not a sentinel.** The encoder must map `null` /
+`NaN` / `-999` to the reserved value and **raise on any other overflow** rather than clamp; a field
+whose range does not fit needs its own scale or a `float32` column.
+
+Test vectors for all four inputs — `null`, missing key, `NaN`, `-999` — are required; they must all
+render as no-data (grey), matching gate **G4**.
+
+#### `rx` is an alias set, not a field *(added rev 6)*
+
+The render path treats `rssi`, `rx`, `rx_dbm` as interchangeable
+(`pt.rssi ?? pt.rx ?? pt.rx_dbm`), and which one is populated varies with the producer — replay and
+legacy runs differ. Allowlisting all three does not tell the client which exists, so `field=rx` could
+return a **mostly-null column** that renders as an empty map with no error.
+
+Resolve server-side: **`field=rx` is canonical and coalesces `rx → rssi → rx_dbm` per point.** The
+aliases are not separately requestable. If the coalesce yields no data for a point, that is genuine
+no-data and encodes as above — never a null column standing in for "wrong alias requested."
+
+#### Geometry token — hash the coordinates, not the bounds *(tightened rev 6)*
+
+"Hash of the grid definition" was ambiguous enough to be implemented from `bounds`, which is **exactly
+the insufficient check §5 rejects** — `build_na_grid` can produce matching bounds with different
+coordinates, and truncated grids contradict their own bounds.
+
+Define it as a hash over the **ordered actual coordinates plus the point count**, using a canonical
+server-side byte encoding (e.g. `sha256` of `struct.pack('<Q', n)` followed by little-endian
+`float64` `lat`/`lon` pairs in grid order). It must be computed from the same array the values are
+derived from — never recomputed from `bounds`/`latSteps`/`lonSteps`.
 
 Non-negotiable elements, each tied to a defect this plan already records:
 
@@ -629,16 +688,16 @@ server-side key; unvalidated it would let any authenticated caller pull **CSV-on
 that `_BROWSER_GRID_FIELDS` deliberately withholds, or request a string column
 (`sat_id`, `modulation`, `serving_beam`) the renderer cannot consume.
 
-Accept only **numeric metrics the heatmap can actually render** — currently six:
+Accept only **canonical numeric metrics the heatmap can actually render** — four:
 
 ```
-rx, rssi, rx_dbm, cinr_db, pfd_dbw_m2, pfd_margin_db
+rx  (coalesces rx -> rssi -> rx_dbm),  cinr_db,  pfd_dbw_m2,  pfd_margin_db
 ```
 
-Everything else — the other 30 fields in `_BROWSER_GRID_FIELDS`, plus anything outside it — returns
-**400**, never an empty column or a silent fallback to `rx`. `scripts/payload_bench.py` prints both
-lists so the allowlist and the field contract can be diffed. A test asserting
-`RENDERABLE ⊆ _BROWSER_GRID_FIELDS` keeps them honest.
+Everything else — the other 30 fields in `_BROWSER_GRID_FIELDS`, the raw `rssi`/`rx_dbm` aliases, and
+anything outside the set — returns **400**, never an empty column or a silent fallback to `rx`.
+`scripts/payload_bench.py` prints both lists so the allowlist and the field contract can be diffed. A
+test asserting `RENDERABLE ⊆ _BROWSER_GRID_FIELDS` keeps them honest.
 
 **The underlying principle.** The shipped compact was *implicitly* "rx + cinr_db, on timestep 0's
 geometry", with nothing in the payload recording either fact — which is exactly why both failures were
@@ -660,24 +719,42 @@ failure classes become structurally impossible rather than merely unlikely.
 > still needs the host-level `MAX_TOTAL_ROWS` override. Server memory improves only if timestep
 > *storage* is redesigned — a separate piece of work (stream to disk, store columnar arrays instead of
 > dicts, or evict server-side), explicitly out of scope here.
-- **Zero-copy to the worker.** The column can be stored as a `Float32Array` and handed straight to
-  `heatmap-worker.js` — no per-point object scan at all. This is Fix 7 step 3, finally reachable.
+- **Eliminates the per-point object scan.** The column can be stored directly as a `Float32Array` and
+  handed to `heatmap-worker.js` without walking 100k dicts to extract one field. This is Fix 7 step 3,
+  finally reachable.
+
+  > ⚠️ **Corrected in rev 6.** Rev 3–5 called this "zero-copy to the worker." It is not.
+  > `_renderInWorker()` does `const toSend = receivedPowerGrid.slice()` before `postMessage`
+  > (`heatmap-generator.js:55`, comment: *"Always clone before transfer — receivedPowerGrid may be a
+  > cached typed array"*), and that clone is **necessary**: transferring the cached array would detach
+  > it and destroy the main-thread copy. The saving is the removed object scan, not the copy. Genuine
+  > zero-copy would need worker-owned caching or a `SharedArrayBuffer` (which carries
+  > cross-origin-isolation requirements) — out of scope for §9.
 
 ### 9.5 Phasing
 
 **Phase 0 — geometry-only bootstrap.** `GET /timestep/0/geometry` returning `lat`/`lon` plus the
-geometry token, replacing today's embedded full-grid t0. **0.01 MB.** This is a prerequisite, not an
-optimisation: without it Phase 1 still pays the 18 MB bootstrap and lands at ~69 MB rather than 50.5 MB.
+geometry token and point count, replacing today's embedded full-grid t0. **0.01 MB.** A prerequisite,
+not an optimisation: without it Phase 1 still pays the 16 MB bootstrap and lands at ~63 MB rather than
+46.7 MB. Note it carries **no values**, so a 120-step run needs geometry **plus 120** column responses.
 
-**Phase 1 — one active column + full playback metadata (§9.3), plain JSON floats.** 42.8×;
-2164 MB → **50.5 MB** per 120-step run, **~85 s** at 5 Mbps instead of ~61 min. No binary encoding, no
-precision questions. Ship Phase 0 + 1 together.
+**Phase 1 — one active column + full playback metadata (§9.3), plain JSON floats.** 41.8×;
+1954 MB → **46.7 MB** per 120-step run, **~78 s** at 5 Mbps instead of ~55 min. No binary encoding, no
+precision questions — but the **`null` → `NaN` decode is mandatory from day one**, not a Phase 2
+concern. Ship Phase 0 + 1 together.
 
-**Phase 2 — int16 + base64.** A further 2.7× (→ **19.0 MB**, **~32 s** at 5 Mbps). Deliberately
-deferred: `data_rate_bps` and `symbol_rate_baud` overflow int16, so the encoder needs **per-column
-scale and dtype** and must reject rather than silently wrap. All six allowlisted metrics are dB/dBm
-scale and safe at 0.01 precision; quantization only ever affects rendering, since the click path
-fetches full precision. Do this only if Phase 1 still hurts on the slowest target link.
+**Phase 2 — int16 + base64.** A further 2.5× (→ **18.9 MB**, **~32 s** at 5 Mbps). Deliberately
+deferred, because the encoding has two traps:
+
+- **`-32768` must be reserved as NO-DATA**, with real values clamped to ±32767. `-999 × 100` overflows
+  int16 and clamps to exactly that value, decoding as a plausible `-327.68 dBm` (§9.3).
+- **Per-column scale and dtype.** `data_rate_bps` and `symbol_rate_baud` overflow int16 outright; the
+  encoder must **raise, not clamp**, and fall back to `float32` for wide-range columns.
+  `scripts/payload_bench.py` implements exactly this and exercises the fallback.
+
+All four allowlisted metrics are dB/dBm scale and safe at 0.01 precision. Quantization only ever
+affects rendering — the click path fetches full precision. Do this only if Phase 1 still hurts on the
+slowest target link.
 
 ### 9.6 Caveats
 

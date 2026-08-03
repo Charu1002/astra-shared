@@ -2,7 +2,9 @@
 
 Imports _BROWSER_GRID_FIELDS from server_common so the field set cannot drift
 from the real contract. Models spatially smooth RF (real coverage data is
-smooth; random data understates every compression ratio).
+smooth; random data understates every compression ratio) and includes a
+realistic fraction of no-data points, so the missing-value encoding required by
+§9.3 is actually exercised.
 
 Run:  python scripts/payload_bench.py [--points 100000] [--timesteps 120]
 """
@@ -28,17 +30,39 @@ except ImportError:  # pragma: no cover - orjson is in requirements
     def dumps(o):
         return json.dumps(o, separators=(",", ":")).encode()
 
-# Fields whose values are strings rather than numbers.
 STR_FIELDS = {"pfd_limit_band", "modulation", "sat_id", "serving_beam", "serving_freq_group"}
 INT_FIELDS = {"serving_beam_idx"}
 GEOMETRY = {"lat", "lon"}
 
-# Numeric metrics the heatmap can actually render — the field= allowlist (§9.3).
-RENDERABLE = {"rx", "rssi", "rx_dbm", "cinr_db", "pfd_dbw_m2", "pfd_margin_db"}
+# Numeric metrics the heatmap can render — the field= allowlist (§9.3).
+# rx/rssi/rx_dbm are aliases; the server coalesces them behind canonical "rx".
+RENDERABLE = {"rx", "cinr_db", "pfd_dbw_m2", "pfd_margin_db"}
+RX_ALIASES = ("rx", "rssi", "rx_dbm")
+
+# int16 wire encoding (§9.3): -32768 is reserved as NO-DATA, never a real value.
+NODATA_I16 = -32768
+I16_MIN, I16_MAX = -32767, 32767
+SCALE = 100
+
+NODATA_FRACTION = 0.12  # share of points with no serving satellite
 
 BANDS = ["Ku-band", "Ka-band", "C-band"]
 MODS = ["QPSK", "8PSK", "16APSK", "32APSK"]
 SATS = [f"STARLINK-{i}" for i in range(1, 61)]
+
+
+def encode_i16(values: list) -> str:
+    """Quantise to int16 with a reserved NO-DATA sentinel. Rejects overflow."""
+    out = []
+    for v in values:
+        if v is None or (isinstance(v, float) and math.isnan(v)) or v == -999:
+            out.append(NODATA_I16)
+            continue
+        q = int(round(v * SCALE))
+        if not (I16_MIN <= q <= I16_MAX):
+            raise ValueError(f"value {v} overflows int16 at scale {SCALE} — needs per-column scale")
+        out.append(q)
+    return base64.b64encode(struct.pack(f"<{len(out)}h", *out)).decode()
 
 
 def build_fields(lat_steps: int, lon_steps: int) -> dict:
@@ -46,26 +70,39 @@ def build_fields(lat_steps: int, lon_steps: int) -> dict:
     all_fields = sorted(_BROWSER_GRID_FIELDS)
     num_fields = [f for f in all_fields if f not in STR_FIELDS and f not in INT_FIELDS]
 
+    # Deterministic no-data mask: a contiguous-ish patch, as a coverage gap is.
+    nodata = [((i * 7919) % 1000) / 1000.0 < NODATA_FRACTION for i in range(n)]
+
     fields: dict[str, list] = {}
     for k, f in enumerate(num_fields):
         base, amp, seed = -100 + k * 3, 20, k * 5
         col = []
         for i in range(lat_steps):
             for j in range(lon_steps):
-                col.append(round(base + amp * math.sin((i + seed) / 40.0) * math.cos((j + seed) / 37.0), 6))
+                idx = i * lon_steps + j
+                if nodata[idx] and f not in GEOMETRY:
+                    col.append(None)  # _slim_grid keeps the key with a null value
+                else:
+                    col.append(round(base + amp * math.sin((i + seed) / 40.0)
+                                     * math.cos((j + seed) / 37.0), 6))
         fields[f] = col
 
     fields["lat"] = [round(10.0 + (i // lon_steps) * 0.01, 6) for i in range(n)]
     fields["lon"] = [round(70.0 + (i % lon_steps) * 0.01, 6) for i in range(n)]
 
     beam = [((i // lon_steps) // 80 * 4 + (i % lon_steps) // 80) % 16 for i in range(n)]
-    fields["serving_beam_idx"] = beam
-    fields["sat_id"] = [SATS[((i // lon_steps) // 40 * 8 + (i % lon_steps) // 40) % 60] for i in range(n)]
-    fields["serving_beam"] = [f"beam-{b}" for b in beam]
+    fields["serving_beam_idx"] = [None if nodata[i] else beam[i] for i in range(n)]
+    fields["sat_id"] = ["NO_VISIBLE_SAT" if nodata[i]
+                        else SATS[((i // lon_steps) // 40 * 8 + (i % lon_steps) // 40) % 60]
+                        for i in range(n)]
+    fields["serving_beam"] = [None if nodata[i] else f"beam-{beam[i]}" for i in range(n)]
     fields["pfd_limit_band"] = [BANDS[0]] * n
-    fields["modulation"] = [MODS[min(3, int(abs(fields["cinr_db"][i]) / 40))] for i in range(n)]
-    fields["serving_freq_group"] = [["A", "B", "C"][b % 3] for b in beam]
-    return fields
+    fields["modulation"] = [None if nodata[i]
+                            else MODS[min(3, int(abs(fields["cinr_db"][i] or 0) / 40))]
+                            for i in range(n)]
+    fields["serving_freq_group"] = [None if nodata[i] else ["A", "B", "C"][beam[i] % 3]
+                                    for i in range(n)]
+    return fields, nodata
 
 
 def gz(b: bytes) -> int:
@@ -86,92 +123,98 @@ def main() -> None:
     n = side * side
     steps = args.timesteps
 
-    fields = build_fields(side, side)
+    fields, nodata = build_fields(side, side)
     all_fields = sorted(_BROWSER_GRID_FIELDS)
     varying = [f for f in all_fields if f not in GEOMETRY]
     grid = [{f: fields[f][i] for f in all_fields} for i in range(n)]
 
     print(f"\n_BROWSER_GRID_FIELDS: {len(all_fields)} fields "
           f"({len(varying)} varying, {len(GEOMETRY)} geometry)")
-    print(f"grid: {n:,} points ({side}x{side}), run: {steps} timesteps, spatially smooth RF\n")
+    print(f"grid: {n:,} points ({side}x{side}), {sum(nodata):,} no-data "
+          f"({100*sum(nodata)/n:.0f}%), run: {steps} timesteps\n")
 
-    # --- bootstrap options (timestep 0) ---
-    full_t0 = gz(dumps({"index": 0, "grid": grid, "bounds": {}, "satellites": []}))
-    geom_only = gz(dumps({"format": "geometry", "geometry_token": "sha256:...",
-                          "lat": fields["lat"], "lon": fields["lon"], "bounds": {}}))
+    meta = {
+        "time_iso": "2026-01-01T12:00:07Z",
+        "bounds": {"west": 70.0, "south": 10.0, "east": 73.16, "north": 13.16,
+                   "latSteps": side, "lonSteps": side, "latStep": 0.01, "lonStep": 0.01},
+        "satellites": [{"id": f"SAT-{i}", "lat": 1.0, "lon": 2.0, "alt_km": 550.0}
+                       for i in range(60)],
+    }
 
-    # --- per-timestep formats ---
-    per: list[tuple[str, int, int]] = []  # (name, gz_bytes, bootstrap_gz)
+    # --- bootstrap options. boot_has_values: does t0 also carry rendering values? ---
+    full_t0 = gz(dumps({"index": 0, "grid": grid, **meta}))
+    geom_only = gz(dumps({"format": "geometry", "geometry_token": "sha256:" + "0" * 64,
+                          "point_count": n, "lat": fields["lat"], "lon": fields["lon"],
+                          "bounds": meta["bounds"]}))
 
-    cur = gz(dumps({"index": 7, "grid": grid, "bounds": {}, "satellites": []}))
-    per.append(("Current (_slim_grid, all fields/point)", cur, 0))
+    # (name, per_step_gz, bootstrap_gz, boot_has_values)
+    per: list[tuple[str, int, int, bool]] = []
 
-    shipped = gz(dumps({"format": "compact", "index": 7,
-                        "rx": fields["rx"], "cinr_db": fields["cinr_db"]}))
-    per.append(("Optimization compact (rx+cinr) *LOSSY*", shipped, full_t0))
+    per.append(("Current (_slim_grid, all fields/point)",
+                gz(dumps({"index": 7, "grid": grid, **meta})), 0, True))
+
+    per.append(("Optimization compact (rx+cinr) *LOSSY*",
+                gz(dumps({"format": "compact", "index": 7,
+                          "rx": fields["rx"], "cinr_db": fields["cinr_db"]})),
+                full_t0, True))
 
     cols = {f: fields[f] for f in varying}
-    per.append(("Columnar, ALL varying fields", gz(dumps({"cols": cols})), geom_only))
+    per.append(("Columnar, ALL varying fields",
+                gz(dumps({"cols": cols, **meta})), geom_only, False))
 
     cols_q = {}
     for f in varying:
         src = fields[f]
         if f in STR_FIELDS:
-            tbl = sorted(set(src))
+            tbl = sorted({v for v in src if v is not None})
             idx = {v: i for i, v in enumerate(tbl)}
-            q = [idx[v] for v in src]
-        elif f in INT_FIELDS:
-            q = [int(v) for v in src]
+            cols_q[f] = encode_i16([None if v is None else idx[v] for v in src])
         else:
-            q = [max(-32768, min(32767, int(v * 100))) for v in src]
-        cols_q[f] = base64.b64encode(struct.pack(f"<{n}h", *q)).decode()
+            try:
+                cols_q[f] = encode_i16(src)
+            except ValueError:
+                cols_q[f] = base64.b64encode(
+                    struct.pack(f"<{n}f", *[float("nan") if v is None else float(v) for v in src])
+                ).decode()  # float32 fallback for wide-range fields
     per.append(("Columnar + int16/base64, ALL fields",
-                gz(dumps({"cols": cols_q, "scale": 100})), geom_only))
+                gz(dumps({"cols": cols_q, "scale": SCALE, **meta})), geom_only, False))
 
-    # §9 Phase 1 — full contract: one column + playback metadata
-    p1 = gz(dumps({
-        "format": "column", "index": 7, "field": "rx", "geometry_token": "sha256:...",
-        "time_iso": "2026-01-01T12:00:07Z",
-        "bounds": {"west": 70.0, "south": 10.0, "east": 73.16, "north": 13.16,
-                   "latSteps": side, "lonSteps": side, "latStep": 0.01, "lonStep": 0.01},
-        "satellites": [{"id": f"SAT-{i}", "lat": 1.0, "lon": 2.0, "alt_km": 550.0}
-                       for i in range(60)],
-        "values": fields["rx"],
-    }))
-    per.append(("§9 Phase 1 — 1 column + metadata, JSON", p1, geom_only))
+    p1 = gz(dumps({"format": "column", "index": 7, "field": "rx",
+                   "geometry_token": "sha256:" + "0" * 64, "nodata": None,
+                   **meta, "values": fields["rx"]}))
+    per.append(("§9 Phase 1 — 1 column + metadata, JSON", p1, geom_only, False))
 
-    q = [max(-32768, min(32767, int(v * 100))) for v in fields["rx"]]
-    p2 = gz(dumps({
-        "format": "column", "index": 7, "field": "rx", "geometry_token": "sha256:...",
-        "scale": 100, "dtype": "int16",
-        "time_iso": "2026-01-01T12:00:07Z",
-        "bounds": {"west": 70.0, "south": 10.0, "east": 73.16, "north": 13.16,
-                   "latSteps": side, "lonSteps": side, "latStep": 0.01, "lonStep": 0.01},
-        "satellites": [{"id": f"SAT-{i}", "lat": 1.0, "lon": 2.0, "alt_km": 550.0}
-                       for i in range(60)],
-        "values": base64.b64encode(struct.pack(f"<{n}h", *q)).decode(),
-    }))
-    per.append(("§9 Phase 2 — 1 column + metadata, int16", p2, geom_only))
+    p2 = gz(dumps({"format": "column", "index": 7, "field": "rx",
+                   "geometry_token": "sha256:" + "0" * 64,
+                   "dtype": "int16", "scale": SCALE, "nodata": NODATA_I16,
+                   **meta, "values": encode_i16(fields["rx"])}))
+    per.append(("§9 Phase 2 — 1 column + metadata, int16", p2, geom_only, False))
 
-    print(f"bootstrap (timestep 0): full grid {mb(full_t0)} | geometry-only {mb(geom_only)}\n")
+    print(f"bootstrap: full grid {mb(full_t0)} (carries t0 values) | "
+          f"geometry-only {mb(geom_only)} (no values -> needs {steps} column responses)\n")
     print(f"{'format':<42} {'per-step':>11} {'bootstrap':>11} {'RUN TOTAL':>12} {'vs now':>8}")
     print("-" * 90)
     base_total = per[0][1] * steps
-    for name, g, boot in per:
-        total = boot + g * (steps - 1) if boot else g * steps
+    totals = []
+    for name, g, boot, boot_vals in per:
+        # A bootstrap carrying t0's values covers one timestep; one without does not.
+        total = boot + g * (steps - 1 if boot_vals and boot else steps)
+        totals.append((name, total))
         print(f"{name:<42} {mb(g):>11} {mb(boot):>11} {mb(total):>12} {base_total/total:>7.1f}x")
 
     print(f"\n{'format':<42} {'@ 5 Mbps':>11} {'@ 20 Mbps':>11}   (run total, gzipped)")
     print("-" * 78)
-    for name, g, boot in per:
-        total = boot + g * (steps - 1) if boot else g * steps
+    for name, total in totals:
         bits = total * 8
         print(f"{name:<42} {bits/5e6:>9.0f} s {bits/20e6:>9.0f} s")
 
-    print(f"\nfield= allowlist ({len(RENDERABLE)} renderable numeric metrics): "
-          f"{', '.join(sorted(RENDERABLE))}")
-    non_render = sorted(set(all_fields) - RENDERABLE - GEOMETRY)
-    print(f"rejected with 400 ({len(non_render)}): {', '.join(non_render)}")
+    print(f"\nfield= allowlist ({len(RENDERABLE)} canonical metrics): {', '.join(sorted(RENDERABLE))}")
+    print(f"  'rx' coalesces server-side: {' -> '.join(RX_ALIASES)}")
+    rejected = sorted(set(all_fields) - RENDERABLE - GEOMETRY - set(RX_ALIASES))
+    print(f"rejected with 400 ({len(rejected)}): {', '.join(rejected)}")
+    print(f"\nno-data encoding: Phase 1 JSON null (client -> NaN, never 0); "
+          f"Phase 2 int16 {NODATA_I16} reserved")
+    print(f"  -999 * {SCALE} = {-999*SCALE} overflows int16 -> must encode as NO-DATA, not clamp")
 
 
 if __name__ == "__main__":
