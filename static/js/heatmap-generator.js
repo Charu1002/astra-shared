@@ -300,14 +300,17 @@ const HeatmapGenerator = {
      * @returns {number} value, or -999 for no data
      */
     pointValue(pt, dataField = null) {
+        // Number.isFinite, not !isNaN: isNaN(Infinity) is false, so !isNaN would accept
+        // ±Infinity as a valid reading. The engine masks points with -inf before
+        // converting to the -999 sentinel, so an infinity reaching here is no data.
         if (!pt) return -999;
         if (dataField) {
             const v = pt[dataField];
-            return (v !== undefined && v !== null && !isNaN(v)) ? v : -999;
+            return Number.isFinite(v) ? v : -999;
         }
         for (const key of ['rssi', 'rx', 'rx_dbm']) {
             const v = pt[key];
-            if (v !== undefined && v !== null && !isNaN(v)) return v;
+            if (Number.isFinite(v)) return v;
         }
         return -999;
     },

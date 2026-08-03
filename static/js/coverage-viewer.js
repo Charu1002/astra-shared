@@ -735,8 +735,11 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         }
 
         const isSingleSat = constMode === 'fixed' || isMultibeam;
-        const rxPowerVal = nearest.rssi !== undefined ? nearest.rssi : (nearest.rx !== undefined ? nearest.rx : nearest.rx_dbm);
-        const hasValidRx = rxPowerVal !== null && rxPowerVal !== undefined && !isNaN(rxPowerVal);
+        // Same alias rules as the heatmap — this was the third copy of the expression and
+        // still tested `!== undefined`, so a point with `rssi: null, rx: -108` rendered
+        // -108 on the map but reported "N/A" in the panel.
+        const rxPowerVal = HeatmapGenerator.pointValue(nearest, null);
+        const hasValidRx = rxPowerVal > -900;   // -999 is the no-data sentinel
 
         // Build info panel HTML
         const lines = [];
@@ -921,6 +924,14 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
      */
     async function ensureTimestepsCached(idx0, idx1) {
         const promises = [];
+        // Mark the timesteps we are about to use as most-recently-used BEFORE awaiting.
+        // A cached hit never reaches fetchAndCacheTimestep, so without this it is never
+        // touched: it can sit at the LRU end and be evicted by the prune that runs when
+        // the adjacent fetch below lands — dropping the very frame being displayed and
+        // forcing an immediate refetch.
+        if (timestepCache[idx0]) touchCacheEntry(idx0);
+        if (idx1 !== idx0 && timestepCache[idx1]) touchCacheEntry(idx1);
+
         // fetchAndCacheTimestep now returns the in-progress promise when already pending,
         // so we don't need the !pendingFetches.has() guard here — dedup is handled inside.
         if (!timestepCache[idx0]) {
