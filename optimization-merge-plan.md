@@ -1,6 +1,6 @@
 # Merge Plan: `Optimization` → `main`
 
-**Date:** 2026-08-03 (rev 6 — no-data encoding, rx coalesce, geometry token, S7-S9 in §2)
+**Date:** 2026-08-03 (rev 7 — rx precedence (S10), int16 overflow rule, point-detail contract)
 **Feature branch:** `Optimization`
 **Repos with real work:** `astra-ui-app` only
 **Status:** ⛔ **Do not execute rev 1.** Merge recommendation in §2; payload successor design in §9.
@@ -98,7 +98,7 @@ helper outright**.
 papers over a more general bug.
 
 **Deferring is not dropping.** The payload problem is real and severe on slow links — at today's
-format a 120-timestep run is **~1.95 GB gzipped, ~55 min at 5 Mbps** (§9.1). **§9 is the successor
+format a 120-timestep run is **~2.06 GB gzipped, ~58 min at 5 Mbps** (§9.1). **§9 is the successor
 design** and should be scheduled as its own PR alongside this merge, not left open-ended.
 
 §4 documents what landing compact *now* would require instead. **If you'd rather do that, every item
@@ -512,7 +512,7 @@ mutually exclusive `else if`. Multibeam is a static single-snapshot path that ne
    arbitrary old index) catches S8.
 4. PR -> main.
 5. Schedule §9 Phase 1 as its own PR — the payload problem is real
-   (~2.1 GB gzipped per 120-step run today) and deferral is not a fix.
+   (~2.06 GB gzipped per 120-step run today) and deferral is not a fix.
 6. Follow-ups: build_na_grid truncation (§5); MAX_TOTAL_ROWS
    per-host (§3g); §9 Phase 2 only if Phase 1 still hurts.
 ```
@@ -550,7 +550,7 @@ missing-value encoding above is exercised rather than assumed.
 
 | Bootstrap | Gzipped | Carries t0 values? |
 |---|---|---|
-| Full `_slim_grid` at t0 (today) | 16.29 MB | **Yes** — covers one timestep; what Optimization's compact depends on |
+| Full `_slim_grid` at t0 (today) | 17.16 MB | **Yes** — covers one timestep; what Optimization's compact depends on |
 | **Geometry-only** (`lat`/`lon` + token + count) | **0.01 MB** | **No** — a 120-step run needs geometry **plus 120** column responses |
 
 *(Run totals account for that difference — corrected rev 6; rev 5 charged every format `steps-1`
@@ -558,16 +558,22 @@ responses, undercounting the geometry-only rows by one column, ~0.4 MB.)*
 
 | Format | Per step | Bootstrap | **120-step run** | vs today | @ 5 Mbps |
 |---|---|---|---|---|---|
-| Current (`_slim_grid`, 38 fields/pt) | 16.29 MB | — | 1954 MB | 1.0× | ~55 min |
-| Columnar, **all** varying fields | 11.84 MB | 0.01 MB | 1420 MB | 1.4× | ~40 min |
-| Columnar + int16/base64, **all** fields | 4.78 MB | 0.01 MB | 573 MB | 3.4× | ~16 min |
-| Optimization's compact (rx + cinr) | 0.78 MB | 16.29 MB | 110 MB | 17.8× | ~3 min |
-| **§9 Phase 1 — 1 column + metadata, JSON** | **0.39 MB** | **0.01 MB** | **46.7 MB** | **41.8×** | **~78 s** |
-| **§9 Phase 2 — 1 column + metadata, int16** | **0.16 MB** | **0.01 MB** | **18.9 MB** | **103.3×** | **~32 s** |
+| Current (`_slim_grid`, 38 fields/pt) | 17.16 MB | — | 2060 MB | 1.0× | ~58 min |
+| Columnar, **all** varying fields | 12.60 MB | 0.01 MB | 1512 MB | 1.4× | ~42 min |
+| Columnar + int16/base64, **all** fields | 5.30 MB | 0.01 MB | 636 MB | 3.2× | ~18 min |
+| Optimization's compact (rx + cinr) | 0.78 MB | 17.16 MB | 110 MB | 18.6× | ~3 min |
+| **§9 Phase 1 — 1 column + metadata, JSON** | **0.39 MB** | **0.01 MB** | **46.7 MB** | **44.1×** | **~78 s** |
+| **§9 Phase 2 — 1 column + metadata, int16** | **0.16 MB** | **0.01 MB** | **18.9 MB** | **108.9×** | **~32 s** |
+
+The **all-fields int16 row is a decodable wire format**, not a size experiment *(fixed rev 7)*: it
+carries 36 per-column `{dtype, scale, nodata}` descriptors and 5 dictionary tables for the string
+columns, and three fields (`data_rate_bps`, `symbol_rate_baud`, `pfd_ref_bw_hz`) take the `float32`
+fallback because they overflow int16. Rev 6's version omitted descriptors and tables and applied one
+global scale, so its 4.78 MB was not a payload anything could decode.
 
 Two things the bootstrap correction reveals:
 
-- **Optimization's compact is 17.8×, not 20.8×** — it *requires* the full 16 MB t0 grid, because
+- **Optimization's compact is 18.6×, not 20.8×** — it *requires* the full 17 MB t0 grid, because
   `_baseLatLonGrid` is seeded from it. The bootstrap is load-bearing for that design, not incidental.
 - **§9 is unaffected**, because a geometry-only bootstrap costs 0.01 MB. Phase 1 lands at 46.7 MB
   rather than the ~63 MB it would cost if it kept today's full-grid bootstrap. **Specifying the
@@ -580,10 +586,10 @@ Two things the bootstrap correction reveals:
 **Columnar encoding is not the lever.** The intuition that removing 100,000 repetitions of the key
 names would dominate is wrong once gzip is in the picture — gzip already collapses repeated keys
 almost perfectly, so field-complete columnar buys only **1.4×**. Even binary-encoding every field
-reaches just 3.4×.
+reaches just 3.2×.
 
 There is no encoding clever enough to keep all 38 fields and reach a good number. **The win comes from
-not sending data.** Optimization's 17.8× is entirely "drop 36 of 38 fields" — which is precisely why
+not sending data.** Optimization's 18.6× is entirely "drop 36 of 38 fields" — which is precisely why
 it broke PFD (S1/S2) and the click panel (S6). The lesson is not "compact was too aggressive"; it is
 that it dropped fields *implicitly* instead of *by request*.
 
@@ -628,7 +634,16 @@ sentinel.
 | Phase | No-data on the wire | Client decode |
 |---|---|---|
 | **1** (JSON) | `null` | → **`NaN`**, never `0`. `new Float32Array(json)` maps `null`→`0`, which the worker's `!isNaN(q) && q > -900` check passes — a confident mid-scale colour for a point with no data. Convert explicitly. |
-| **2** (int16) | `-32768`, **reserved** — never a real value; real values clamp to ±32767 | → `NaN` |
+| **2** (int16) | `-32768`, **reserved** — never a real value | → `NaN` |
+
+**The int16 rule, stated once** *(rev 7 — rev 6 said "clamp to ±32767" in this table and "raise, never
+clamp" in the text; the clamp wording was wrong)*:
+
+1. `-32768` is **reserved** for no-data. Never emitted for a real measurement.
+2. Valid encoded values occupy **`[-32767, +32767]`**.
+3. A value that does not fit that range after scaling is an **error, not a clamp** — the encoder
+   raises, and the column falls back to `float32`. **Clamping is never correct**, because it maps an
+   out-of-range value onto a legitimate-looking one.
 
 **`-999 × 100 = -99900` overflows int16.** Clamping it (as a naive encoder does) yields `-32768`, which
 decodes to **`-327.68 dBm` — a plausible reading, not a sentinel.** The encoder must map `null` /
@@ -638,6 +653,28 @@ whose range does not fit needs its own scale or a `float32` column.
 Test vectors for all four inputs — `null`, missing key, `NaN`, `-999` — are required; they must all
 render as no-data (grey), matching gate **G4**.
 
+#### Point-detail response — needs the same staleness guard *(added rev 7)*
+
+Rev 5/6 defined only the column contract, leaving `/timestep/<idx>/point/<i>` unspecified. Because it
+is asynchronous and playback keeps advancing, a click issued at timestep 7 can resolve **after** the
+display has moved to timestep 8, populating the panel with the wrong timestep's values — the same
+class of race as S4's worker result, and just as silent.
+
+```jsonc
+{
+  "index": 7,                     // echoed — the timestep this record belongs to
+  "point_index": 41235,           // echoed — the grid slot requested
+  "geometry_token": "sha256:…",   // echoed — the geometry it was resolved against
+  "lat": 12.53, "lon": 77.61,     // for S9: assert against the clicked location
+  "values": { …all 38 fields… }
+}
+```
+
+The client **discards the response unless `index`, `point_index` and `geometry_token` all still match
+the currently displayed generation.** Same discipline as S4's render-generation token: an in-flight
+result that arrives after its context has changed must be dropped, never displayed. Returning `lat`
+and `lon` also lets gate G9(b) verify the selected point rather than trusting the index arithmetic.
+
 #### `rx` is an alias set, not a field *(added rev 6)*
 
 The render path treats `rssi`, `rx`, `rx_dbm` as interchangeable
@@ -645,9 +682,25 @@ The render path treats `rssi`, `rx`, `rx_dbm` as interchangeable
 legacy runs differ. Allowlisting all three does not tell the client which exists, so `field=rx` could
 return a **mostly-null column** that renders as an empty map with no error.
 
-Resolve server-side: **`field=rx` is canonical and coalesces `rx → rssi → rx_dbm` per point.** The
+Resolve server-side: **`field=rx` is canonical and coalesces `rssi → rx → rx_dbm` per point.** The
 aliases are not separately requestable. If the coalesce yields no data for a point, that is genuine
 no-data and encodes as above — never a null column standing in for "wrong alias requested."
+
+> ⚠️ **Precedence corrected in rev 7 — and it exposes S10.** Rev 6 specified `rx → rssi → rx_dbm`,
+> which does **not** match main. Every client site prefers **`rssi` first**:
+> `heatmap-generator.js:287`, `coverage-viewer.js:417` (click) and `:596` (info panel). Getting this
+> backwards silently changes the displayed value wherever both keys exist and differ.
+>
+> **S10 (new, P2): `Optimization`'s own `_compact_grid_arrays` already inverts main's precedence** —
+> it reads `pt.get("rx")` first, then `rssi`, then `rx_dbm`. So the shipped compact payload renders a
+> *different Rx value* than the full path for any point carrying both keys. Another silent
+> wrong-value defect in the same family as S1/S2/S4, independent of §9. Deferring compact (§2) avoids
+> it; landing compact requires fixing it.
+>
+> The two also differ on **nulls**: the client tests `!== undefined`, so a `null` `rssi` is *used*
+> (then coerced to `0` in a `Float32Array` — T3b again), whereas the server tests `is None` and falls
+> through. The canonical coalesce must skip `null` **and** `undefined`, matching neither implementation
+> exactly. Test a point with `rssi: null, rx: -108`.
 
 #### Geometry token — hash the coordinates, not the bounds *(tightened rev 6)*
 
@@ -738,19 +791,20 @@ geometry token and point count, replacing today's embedded full-grid t0. **0.01 
 not an optimisation: without it Phase 1 still pays the 16 MB bootstrap and lands at ~63 MB rather than
 46.7 MB. Note it carries **no values**, so a 120-step run needs geometry **plus 120** column responses.
 
-**Phase 1 — one active column + full playback metadata (§9.3), plain JSON floats.** 41.8×;
-1954 MB → **46.7 MB** per 120-step run, **~78 s** at 5 Mbps instead of ~55 min. No binary encoding, no
+**Phase 1 — one active column + full playback metadata (§9.3), plain JSON floats.** 44.1×;
+2060 MB → **46.7 MB** per 120-step run, **~78 s** at 5 Mbps instead of ~58 min. No binary encoding, no
 precision questions — but the **`null` → `NaN` decode is mandatory from day one**, not a Phase 2
 concern. Ship Phase 0 + 1 together.
 
-**Phase 2 — int16 + base64.** A further 2.5× (→ **18.9 MB**, **~32 s** at 5 Mbps). Deliberately
+**Phase 2 — int16 + base64.** A further 2.5× (→ **18.9 MB**, **~32 s** at 5 Mbps; 108.9× overall). Deliberately
 deferred, because the encoding has two traps:
 
-- **`-32768` must be reserved as NO-DATA**, with real values clamped to ±32767. `-999 × 100` overflows
-  int16 and clamps to exactly that value, decoding as a plausible `-327.68 dBm` (§9.3).
-- **Per-column scale and dtype.** `data_rate_bps` and `symbol_rate_baud` overflow int16 outright; the
-  encoder must **raise, not clamp**, and fall back to `float32` for wide-range columns.
-  `scripts/payload_bench.py` implements exactly this and exercises the fallback.
+- **`-32768` reserved as NO-DATA; valid range `[-32767, 32767]`; overflow raises.** `-999 × 100`
+  overflows int16, and a clamping encoder maps it to exactly `-32768`, decoding as a plausible
+  `-327.68 dBm`. See the three-point rule in §9.3 — **never clamp**.
+- **Per-column scale and dtype.** `data_rate_bps`, `symbol_rate_baud` and `pfd_ref_bw_hz` overflow
+  int16 outright and take the `float32` fallback. `scripts/payload_bench.py` implements this and the
+  benchmark exercises all three (it reports which columns fell back).
 
 All four allowlisted metrics are dB/dBm scale and safe at 0.01 precision. Quantization only ever
 affects rendering — the click path fetches full precision. Do this only if Phase 1 still hurts on the
@@ -769,6 +823,6 @@ slowest target link.
   The stated ratios are unaffected (the original script did enumerate all 38), but the label was wrong.
   The file is currently **uncommitted**.
 - Phase 2's `int16` encoding needs **per-column** scale/dtype: `data_rate_bps` and `symbol_rate_baud`
-  overflow int16. Only the six renderable metrics ever cross the wire as columns, and all six are dB-
+  overflow int16. Only the four canonical metrics ever cross the wire as columns, and all four are dB-
   or dBm-scale, so Phase 2 is safe for them — but the encoder must reject rather than silently wrap.
 

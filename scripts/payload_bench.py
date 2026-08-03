@@ -37,7 +37,10 @@ GEOMETRY = {"lat", "lon"}
 # Numeric metrics the heatmap can render — the field= allowlist (§9.3).
 # rx/rssi/rx_dbm are aliases; the server coalesces them behind canonical "rx".
 RENDERABLE = {"rx", "cinr_db", "pfd_dbw_m2", "pfd_margin_db"}
-RX_ALIASES = ("rx", "rssi", "rx_dbm")
+# Precedence MUST match main's render/click paths (heatmap-generator.js:287,
+# coverage-viewer.js:417,596), which prefer rssi. Optimization's server-side
+# _compact_grid_arrays inverts this to rx-first — see S10.
+RX_ALIASES = ("rssi", "rx", "rx_dbm")
 
 # int16 wire encoding (§9.3): -32768 is reserved as NO-DATA, never a real value.
 NODATA_I16 = -32768
@@ -73,9 +76,16 @@ def build_fields(lat_steps: int, lon_steps: int) -> dict:
     # Deterministic no-data mask: a contiguous-ish patch, as a coverage gap is.
     nodata = [((i * 7919) % 1000) / 1000.0 < NODATA_FRACTION for i in range(n)]
 
+    # Realistic magnitudes. The wide-range ones overflow int16 at scale 100 and
+    # must take the float32 fallback rather than being clamped.
+    WIDE = {"data_rate_bps": (5.0e8, 2.0e8), "symbol_rate_baud": (5.0e7, 2.0e7),
+            "pfd_ref_bw_hz": (4.0e6, 1.0e6), "cn0_db_hz": (75.0, 10.0)}
+
     fields: dict[str, list] = {}
     for k, f in enumerate(num_fields):
         base, amp, seed = -100 + k * 3, 20, k * 5
+        if f in WIDE:
+            base, amp = WIDE[f]
         col = []
         for i in range(lat_steps):
             for j in range(lon_steps):
@@ -162,22 +172,32 @@ def main() -> None:
     per.append(("Columnar, ALL varying fields",
                 gz(dumps({"cols": cols, **meta})), geom_only, False))
 
-    cols_q = {}
+    # Fully decodable: every column carries its own dtype/scale descriptor, and
+    # dictionary-encoded string columns ship their table. Without these the
+    # payload is un-decodable and the size is meaningless.
+    cols_q, descriptors, tables = {}, {}, {}
     for f in varying:
         src = fields[f]
         if f in STR_FIELDS:
             tbl = sorted({v for v in src if v is not None})
             idx = {v: i for i, v in enumerate(tbl)}
+            tables[f] = tbl
             cols_q[f] = encode_i16([None if v is None else idx[v] for v in src])
+            descriptors[f] = {"dtype": "int16", "scale": 1, "dict": True, "nodata": NODATA_I16}
         else:
             try:
                 cols_q[f] = encode_i16(src)
+                descriptors[f] = {"dtype": "int16", "scale": SCALE, "nodata": NODATA_I16}
             except ValueError:
+                # Range does not fit int16 — fall back to float32, never clamp.
                 cols_q[f] = base64.b64encode(
                     struct.pack(f"<{n}f", *[float("nan") if v is None else float(v) for v in src])
-                ).decode()  # float32 fallback for wide-range fields
+                ).decode()
+                descriptors[f] = {"dtype": "float32", "scale": 1, "nodata": "nan"}
+    f32 = sorted(k for k, d in descriptors.items() if d["dtype"] == "float32")
     per.append(("Columnar + int16/base64, ALL fields",
-                gz(dumps({"cols": cols_q, "scale": SCALE, **meta})), geom_only, False))
+                gz(dumps({"cols": cols_q, "columns": descriptors, "tables": tables, **meta})),
+                geom_only, False))
 
     p1 = gz(dumps({"format": "column", "index": 7, "field": "rx",
                    "geometry_token": "sha256:" + "0" * 64, "nodata": None,
@@ -208,8 +228,10 @@ def main() -> None:
         bits = total * 8
         print(f"{name:<42} {bits/5e6:>9.0f} s {bits/20e6:>9.0f} s")
 
+    print(f"\nall-fields int16 row is fully decodable: {len(descriptors)} column descriptors, "
+          f"{len(tables)} dict tables, {len(f32)} float32 fallback ({', '.join(f32) or 'none'})")
     print(f"\nfield= allowlist ({len(RENDERABLE)} canonical metrics): {', '.join(sorted(RENDERABLE))}")
-    print(f"  'rx' coalesces server-side: {' -> '.join(RX_ALIASES)}")
+    print(f"  'rx' coalesces server-side: {' -> '.join(RX_ALIASES)}  (matches main's render path)")
     rejected = sorted(set(all_fields) - RENDERABLE - GEOMETRY - set(RX_ALIASES))
     print(f"rejected with 400 ({len(rejected)}): {', '.join(rejected)}")
     print(f"\nno-data encoding: Phase 1 JSON null (client -> NaN, never 0); "
