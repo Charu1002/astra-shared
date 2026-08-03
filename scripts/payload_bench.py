@@ -265,8 +265,14 @@ def main() -> None:
           f"{len(tables)} dict tables, {len(f32)} float32 fallback ({', '.join(f32) or 'none'})")
     print(f"\nfield= allowlist ({len(RENDERABLE)} canonical metrics): {', '.join(sorted(RENDERABLE))}")
     print(f"  'rx' coalesces server-side: {' -> '.join(RX_ALIASES)}  (matches main's render path)")
-    rejected = sorted(set(all_fields) - RENDERABLE - GEOMETRY - set(RX_ALIASES))
+    # Everything not in RENDERABLE is a 400 — including the raw rx aliases
+    # (rssi, rx_dbm), which are reachable only through canonical "rx", and the
+    # geometry fields, which are served by /geometry/<token>, not field=.
+    rejected = sorted(set(all_fields) - RENDERABLE)
+    assert len(rejected) == len(all_fields) - len(RENDERABLE)
     print(f"rejected with 400 ({len(rejected)}): {', '.join(rejected)}")
+    print(f"  incl. raw aliases {', '.join(a for a in RX_ALIASES if a not in RENDERABLE)} "
+          f"and geometry {', '.join(sorted(GEOMETRY))}")
     print(f"\nno-data encoding: Phase 1 JSON null (client -> NaN, never 0); "
           f"Phase 2 int16 {NODATA_I16} reserved")
     print(f"  -999 * {SCALE} = {-999*SCALE} overflows int16 -> must encode as NO-DATA, not clamp")

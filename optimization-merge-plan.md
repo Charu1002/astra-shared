@@ -1,6 +1,6 @@
 # Merge Plan: `Optimization` → `main`
 
-**Date:** 2026-08-03 (rev 8 — T3/T3b alias fix, geometry-by-token, S10 in §4)
+**Date:** 2026-08-03 (rev 9 — geometry-by-token consistency, length invariant, scope split)
 **Feature branch:** `Optimization`
 **Repos with real work:** `astra-ui-app` only
 **Status:** ⛔ **Do not execute rev 1.** Merge recommendation in §2; payload successor design in §9.
@@ -58,9 +58,10 @@ Both of `Optimization`'s headline features — the compact payload and the worke
 ## 2. ⭐ Revised recommendation: split the merge
 
 Rev 1 treated this as "merge with three conflict resolutions." Review showed that is wrong: the
-**compact payload** alone is the root of five separate defects (S1, S2, S3, S6, and the cache-staleness
-finding), and the **worker** carries a sixth (S4). Fixing all of them at once means writing a
-significant amount of new, CI-unverified code in the highest-risk area of the app.
+**compact payload** alone is the root of **six** defects — **S1, S2, S3, S6, S10 and the
+cache-staleness finding (§4a)** — and the **worker** carries a seventh (S4). Fixing all of them at
+once means writing a significant amount of new, CI-unverified code in the highest-risk area of the
+app.
 
 **Recommendation: land the low-risk optimizations now; defer the compact payload to its own PR.**
 
@@ -79,9 +80,9 @@ significant amount of new, CI-unverified code in the highest-risk area of the ap
 > the payload does nothing for them. The authoritative must-fix set is the one in §8:
 > **T1, T2, T3, T3b, S4, S7, S8, S9.**
 
-Deferring compact eliminates **S1, S2, S3, S6 and the cache-staleness finding (§4a) outright**. Note
-the split is at **code level, not commit level** — `92d04cc` contains both the compact payload and the
-worker, so it cannot be dropped wholesale.
+Deferring compact eliminates **S1, S2, S3, S6, S10 and the cache-staleness finding (§4a) outright**.
+Note the split is at **code level, not commit level** — `92d04cc` contains both the compact payload and
+the worker, so it cannot be dropped wholesale.
 
 Concretely, to defer: never request `compact=1` client-side, drop the `_baseLatLonGrid` machinery
 (`615fc58`) as dead code, and **delete the server's `want_compact` branch and `_compact_grid_arrays`
@@ -90,7 +91,7 @@ helper outright**.
 > ⚠️ **Corrected in rev 4.** Rev 2 said to leave the server branch "in place but unreachable." That was
 > wrong: `/timestep/<idx>?compact=1` is reachable by **any authenticated caller** — the route is
 > `@login_required`, not internal — and the endpoint docstring actively advertises the parameter. Not
-> calling it from our own client does not make it unreachable, so S1/S2/S3/S6 would still ship as
+> calling it from our own client does not make it unreachable, so S1/S2/S3/S6/S10 would still ship as
 > live defects behind a documented query parameter. Remove the code, or gate it behind a
 > default-off flag that **rejects** the request rather than silently serving the lossy payload.
 
@@ -192,7 +193,7 @@ Required fix:
 
 ### 3d. Silent semantic defects — auto-merge clean, break at runtime
 
-All four are consequences of the compact payload and **disappear entirely if §2 is adopted.**
+All five are consequences of the compact payload and **disappear entirely if §2 is adopted.**
 
 | # | Where | Problem |
 |---|---|---|
@@ -200,6 +201,7 @@ All four are consequences of the compact payload and **disappear entirely if §2
 | **S2** | `coverage-viewer.js` compact expansion | Rebuilds `{lat, lon, rx, cinr_db}` only — same omission client-side. |
 | **S3** | `coverage-viewer.js` `_baseLatLonGrid` | Assumes every timestep shares timestep 0's geometry — false, see §5. |
 | **S6** | compact expansion *(review finding, P2)* | Also drops `sat_id`, `cn_db`, `elevation_deg`, `distance_km`, digital-link metrics, losses and PFD detail — **all consumed by the click-info panel**. So even in Rx/CINR mode, clicking any point on a timestep > 0 shows incomplete data. Independent of display mode. |
+| **S10** | `server_common.py::_compact_grid_arrays` *(rev 7)* | Reads `rx` **before** `rssi`, inverting main's precedence (`rssi → rx → rx_dbm` at `heatmap-generator.js:287`, `coverage-viewer.js:417`/`:596`). Any point carrying both keys renders a **different Rx value** on the compact path than on the full path. Fix is §4e. |
 
 **S6 is a known deviation from the branch's own design.** `CesiumRenderingSlowness.md` Fix 4 (L341-350)
 specified a compact payload carrying `sat_id` indices plus a `sat_table`, precisely so per-point
@@ -411,11 +413,17 @@ in the branch**, not one the merge creates, but it ships with the merge.
 **Guard — and it must be geometry identity, not shape** *(review finding, P2)*. Rev 1 proposed
 `grid.length === bounds.latSteps * bounds.lonSteps` plus an array-length match. That is necessary but
 **not sufficient**: two grids can share dimensions and still sit at different coordinates or step
-sizes, which is precisely what `build_na_grid`'s independent `step_km` can produce. Accept a compact
-response only when the actual lat/lon geometry matches timestep 0 — compare `bounds`
-(west/south/east/north + latStep/lonStep) as well as dimensions, or have the server emit a **geometry
-identifier** hashed from the grid definition and require it to match. Fall back to a full fetch
-otherwise.
+sizes, which is precisely what `build_na_grid`'s independent `step_km` can produce.
+
+The server must emit a **geometry token** hashed from the ordered actual coordinates plus the point
+count (never recomputed from `bounds` — §9.3), and the client merges positionally only against the
+geometry that token identifies.
+
+> **Do not implement this as "compare against timestep 0, else refetch full"** *(rev 9)*. That is the
+> shape §9 originally took and it collapses in this very scenario: if timestep 0 is satellite-less,
+> its geometry differs from every engine timestep and *every* one falls back to a full grid. Keep a
+> **token → geometry map** and fetch an unseen geometry (~0.01 MB) instead. Full fallback is for a
+> failed geometry fetch, not for ordinary variation. Same rule for compact if it lands and for §9.
 
 ### Follow-on ticket
 
@@ -655,7 +663,8 @@ implemented literally would update the heatmap while satellite entities froze an
   "format": "column",
   "index": 7,
   "field": "pfd_dbw_m2",          // echoed back — the client asserts it matches what it asked for
-  "geometry_token": "sha256:…",   // must equal the token from /geometry, else refetch (S3)
+  "geometry_token": "sha256:…",   // selects the cached geometry; fetch /geometry/<token> if unseen
+  "point_count": 99856,           // MUST equal values.length — see the length invariant below
   "time_iso": "2026-01-01T12:00:07Z",   // required: playback clock
   "bounds": { "west":…, "south":…, "east":…, "north":…,
               "latSteps":…, "lonSteps":…, "latStep":…, "lonStep":… },
@@ -664,6 +673,21 @@ implemented literally would update the heatmap while satellite entities froze an
   "values": [ -131.4, null, … ]   // Phase 2: base64 int16 + "dtype"/"scale"
 }
 ```
+
+#### Column-length invariant — validate before caching or rendering *(added rev 9)*
+
+The geometry carries a point count; nothing so far *required* the column to agree with it. Check both,
+before the response enters the cache or reaches the worker:
+
+1. **`values.length === geometry.point_count`** for the token in hand. Mismatch ⇒ reject the response
+   and refetch; never render a column against a geometry of a different size.
+2. **`point_count === bounds.latSteps × bounds.lonSteps`** before taking the rectangular
+   positional fast path. If it does not hold, the grid is **truncated or sparse** — take the safe
+   incomplete-grid path (coordinate lookup) instead.
+
+Check 2 is the direct guard for the truncation class in §5: `build_na_grid` can return a mid-row
+`MAX_GRID_POINTS` cut while its `bounds` still advertise full dimensions, so agreeing dimensions are
+an assertion to test, not a fact to assume.
 
 #### Missing-value encoding — mandatory, not an edge case *(added rev 6)*
 
@@ -773,7 +797,7 @@ This is **smaller than the shipped compact** (one column, not two) while being s
 | **S1 / S2** (PFD dropped) | You request the metric you are displaying. A field you named explicitly cannot be silently omitted. |
 | **S6** (click panel gutted) | Click fetches the complete record on demand; playback never carries it. |
 | **Cache staleness** (§4a) | Cache key becomes `(index, field)`. A mode switch cannot serve the wrong column. |
-| **S3** (geometry misalignment) | Server emits a **geometry token** (hash of the grid definition). Merge positionally only when it matches timestep 0's; otherwise refetch full. |
+| **S3** (geometry misalignment) | Server emits a **geometry token** (hash of the ordered coordinates + point count). Merge positionally against the **cached geometry for that token**; fetch `/geometry/<token>` if unseen (~0.01 MB). Full-grid fallback only if that fetch fails — never for ordinary geometry variation. |
 | **Contract rot** (§4d) | No hardcoded *payload* field list to fall behind `_BROWSER_GRID_FIELDS`. But see the allowlist below — `field=` is untrusted input and does need validation. |
 
 **`field=` requires an explicit allowlist** *(added rev 5)*. Rev 3/4 claimed there was "nothing to keep
@@ -845,13 +869,20 @@ deferred, because the encoding has two traps:
 - **`-32768` reserved as NO-DATA; valid range `[-32767, 32767]`; overflow raises.** `-999 × 100`
   overflows int16, and a clamping encoder maps it to exactly `-32768`, decoding as a plausible
   `-327.68 dBm`. See the three-point rule in §9.3 — **never clamp**.
-- **Per-column scale and dtype.** `data_rate_bps`, `symbol_rate_baud` and `pfd_ref_bw_hz` overflow
-  int16 outright and take the `float32` fallback. `scripts/payload_bench.py` implements this and the
-  benchmark exercises all three (it reports which columns fell back).
+**Product scope is only the four canonical metrics** *(clarified rev 9)*. `rx`, `cinr_db`,
+`pfd_dbw_m2` and `pfd_margin_db` are all dB/dBm scale and fit int16 at 0.01 precision comfortably, so
+**production Phase 2 needs no wide-field handling at all** — the endpoint rejects `data_rate_bps` and
+friends with a 400 (§9.3). Quantization only ever affects rendering; the click path fetches full
+precision.
 
-All four allowlisted metrics are dB/dBm scale and safe at 0.01 precision. Quantization only ever
-affects rendering — the click path fetches full precision. Do this only if Phase 1 still hurts on the
-slowest target link.
+> Per-column `float32` fallback belongs to the **experimental all-fields row** in §9.1, not to the
+> product endpoint. `scripts/payload_bench.py` implements it there because that row encodes all 36
+> varying fields, three of which (`data_rate_bps`, `symbol_rate_baud`, `pfd_ref_bw_hz`) overflow
+> int16. Rev 7/8 stated this under Phase 2 and blurred the two scopes. The encoder must still
+> **raise rather than clamp** on any overflow — that rule is universal, even though the product path
+> should never hit it.
+
+Do this only if Phase 1 still hurts on the slowest target link.
 
 ### 9.6 Caveats
 
