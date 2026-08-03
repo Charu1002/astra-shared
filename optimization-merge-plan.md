@@ -1,6 +1,6 @@
 # Merge Plan: `Optimization` → `main`
 
-**Date:** 2026-08-03 (rev 7 — rx precedence (S10), int16 overflow rule, point-detail contract)
+**Date:** 2026-08-03 (rev 8 — T3/T3b alias fix, geometry-by-token, S10 in §4)
 **Feature branch:** `Optimization`
 **Repos with real work:** `astra-ui-app` only
 **Status:** ⛔ **Do not execute rev 1.** Merge recommendation in §2; payload successor design in §9.
@@ -125,6 +125,25 @@ hunk is the `-999` rule, so the two sides compose cleanly.
 Main's guard is `!== undefined && !== null && !isNaN(...)`; Optimization's is `!== undefined` alone.
 Both weak cases are real: `_slim_grid` filters on *key membership*, so a `None` metric survives as a
 null value, while `build_na_grid` points omit the key entirely. **Keep main's full three-part guard.**
+
+#### T3/T3b also cover the **alias fallback**, not just the named metric *(added rev 8, P1)*
+
+Main's three-part guard protects the `dataField` branch. The **`else` branch — the Rx alias
+fallback — is separately broken on both sides and must be fixed by the same edit**:
+
+```js
+: (pt.rssi !== undefined ? pt.rssi : (pt.rx !== undefined ? pt.rx : pt.rx_dbm));
+```
+
+`!== undefined` is the only test, so a point with **`rssi: null, rx: -108`** selects `null` — and
+`null` in a `Float32Array` becomes **`0`**, which passes the worker's `!isNaN(q) && q > -900` check
+and paints a confident mid-scale colour over a point that has a perfectly good `rx` value. This is
+`_slim_grid`'s normal output whenever the producer emitted `rssi: None`, so it is not hypothetical.
+
+**Required in both extraction loops** (`generate()` ~L301 and `generateAsync()` L357-361): select the
+first alias that is **present, non-null and finite**, in main's order **`rssi → rx → rx_dbm`**; if
+none qualify, emit `-999`. Rev 7 recorded this problem but assigned the fix only to §9's future
+canonical endpoint — the merged full-grid path needs it too, and that path ships first. Gate **G4**.
 
 ### 3b. T3b — the second extraction loop *(review finding, P1)*
 
@@ -344,6 +363,11 @@ Only relevant if you reject §2. All of these are mandatory together.
 - **4d. Keep the compact contract and `_BROWSER_GRID_FIELDS` in sync** — there is currently nothing
   preventing the next added field from silently repeating S1. A test asserting the two agree would
   close the class of bug rather than this instance.
+- **4e. Fix S10 — the Rx alias precedence inversion** *(added rev 8)*. `_compact_grid_arrays` reads
+  `rx` before `rssi`, while every client site prefers `rssi` (§9.3). Any point carrying both keys
+  renders a **different value** on the compact path than on the full path. Align the helper to
+  `rssi → rx → rx_dbm`, skipping `null` as well as absent, and add a test comparing compact and full
+  output for a point with both keys populated and differing.
 
 ---
 
@@ -443,6 +467,11 @@ mutually exclusive `else if`. Multibeam is a static single-snapshot path that ne
       `-999`. The `null` case is the one that matters most: `Float32Array` coerces it to `0`, which
       passes the worker's `!isNaN(q) && q > -900` validity check. (Same vectors gate §9's column
       decode — see §9.3.)
+- [ ] **G4b.** **Null alias, valid sibling** *(added rev 8)*. A point with **`rssi: null, rx: -108`**
+      must render **−108 dBm**, not grey and not mid-scale. This is the alias-fallback half of T3/T3b
+      and it fails *differently* from G4: the data is present and valid, merely under the second
+      alias. Test in both loops — sync (`generate`) and worker (`generateAsync`) — since only the
+      worker path exhibits the `Float32Array` null→0 coercion.
 - [ ] **G5.** A live/TLE-import run carrying a `run_id`, exercised through `/timestep/` — T2 cover.
 - [ ] **G6.** Switch display mode *mid-playback* and confirm the heat map changes metric immediately
       and correctly — covers S4's generation token and, if compact was kept, 4a's cache staleness.
@@ -517,8 +546,8 @@ mutually exclusive `else if`. Multibeam is a static single-snapshot path that ne
    per-host (§3g); §9 Phase 2 only if Phase 1 still hurts.
 ```
 
-If §2 is rejected and compact lands now, insert S1/S2/S3/S6 plus all of §4 at step 2, and add G9 and
-the compact half of G6 to the blocking set.
+If §2 is rejected and compact lands now, insert **S1, S2, S3, S6 and S10** plus all of §4 (including
+**4e**) at step 2, and add G9 and the compact half of G6 to the blocking set.
 
 ---
 
@@ -601,10 +630,22 @@ The two consumers want opposite shapes, and one endpoint serves neither well:
 - **The click panel** needs **all 38 fields, for one point**.
 
 ```
-GET /timestep/0/geometry?run_id=<rid>              -> lat/lon + token, once   (~0.01 MB)
+GET /geometry/<token>?run_id=<rid>                 -> lat/lon for that token  (~0.01 MB)
 GET /timestep/<idx>?field=<metric>&run_id=<rid>    -> one column + metadata   (~0.42 MB)
 GET /timestep/<idx>/point/<i>?run_id=<rid>         -> full 38-field record    (~1 KB)
 ```
+
+> ⚠️ **Geometry is fetched *by token*, not "once from timestep 0"** *(corrected rev 8, P1)*.
+> Rev 5–7 specified a single `/timestep/0/geometry` bootstrap with a **full-grid fallback** whenever a
+> later token differed. That turns §5's correctness guard into a **bandwidth cliff**: if timestep 0 is
+> satellite-less, its `build_na_grid` geometry differs from every engine-produced timestep, so *every
+> normal timestep* would fall back to a 17 MB full grid — **worse than doing nothing**, and it fires
+> in exactly the S3 worst case the guard exists to catch.
+>
+> Instead: the client keeps a **map of token → geometry** and fetches any unseen token on demand.
+> A run mixing engine and N/A geometries costs one extra **~0.01 MB** fetch per distinct geometry —
+> typically two for a whole run — instead of 120 full grids. Full-grid fallback is then reserved for
+> genuine errors (missing token, empty `bounds`), not for normal geometry variation.
 
 **Complete Phase 1 response contract** *(added rev 5 — rev 3/4 showed only the values array, which if
 implemented literally would update the heatmap while satellite entities froze and TLE restore broke)*:
@@ -744,7 +785,7 @@ that `_BROWSER_GRID_FIELDS` deliberately withholds, or request a string column
 Accept only **canonical numeric metrics the heatmap can actually render** — four:
 
 ```
-rx  (coalesces rx -> rssi -> rx_dbm),  cinr_db,  pfd_dbw_m2,  pfd_margin_db
+rx  (coalesces rssi -> rx -> rx_dbm),  cinr_db,  pfd_dbw_m2,  pfd_margin_db
 ```
 
 Everything else — the other 30 fields in `_BROWSER_GRID_FIELDS`, the raw `rssi`/`rx_dbm` aliases, and
@@ -786,10 +827,12 @@ failure classes become structurally impossible rather than merely unlikely.
 
 ### 9.5 Phasing
 
-**Phase 0 — geometry-only bootstrap.** `GET /timestep/0/geometry` returning `lat`/`lon` plus the
-geometry token and point count, replacing today's embedded full-grid t0. **0.01 MB.** A prerequisite,
-not an optimisation: without it Phase 1 still pays the 16 MB bootstrap and lands at ~63 MB rather than
-46.7 MB. Note it carries **no values**, so a 120-step run needs geometry **plus 120** column responses.
+**Phase 0 — geometry by token.** `GET /geometry/<token>` returning `lat`/`lon` plus the point count,
+replacing today's embedded full-grid t0. **0.01 MB each**, cached client-side in a token → geometry
+map and fetched on first sight of any unseen token. A prerequisite, not an optimisation: without it
+Phase 1 still pays the 17 MB bootstrap and lands at ~63 MB rather than 46.7 MB. It carries **no
+values**, so a 120-step run needs geometry **plus 120** column responses. A run mixing engine and
+`build_na_grid` geometries fetches two geometries, not two full grids — see the §9.3 warning.
 
 **Phase 1 — one active column + full playback metadata (§9.3), plain JSON floats.** 44.1×;
 2060 MB → **46.7 MB** per 120-step run, **~78 s** at 5 Mbps instead of ~58 min. No binary encoding, no
@@ -822,7 +865,7 @@ slowest target link.
   directly, so it cannot drift from the contract — rev 3/4 quoted "37 fields" against an actual 38.
   The stated ratios are unaffected (the original script did enumerate all 38), but the label was wrong.
   The file is currently **uncommitted**.
-- Phase 2's `int16` encoding needs **per-column** scale/dtype: `data_rate_bps` and `symbol_rate_baud`
-  overflow int16. Only the four canonical metrics ever cross the wire as columns, and all four are dB-
+- Phase 2's `int16` encoding needs **per-column** scale/dtype: `data_rate_bps`, `symbol_rate_baud`
+  and `pfd_ref_bw_hz` overflow int16. Only the four canonical metrics ever cross the wire as columns, and all four are dB-
   or dBm-scale, so Phase 2 is safe for them — but the encoder must reject rather than silently wrap.
 

@@ -54,16 +54,20 @@ MODS = ["QPSK", "8PSK", "16APSK", "32APSK"]
 SATS = [f"STARLINK-{i}" for i in range(1, 61)]
 
 
-def encode_i16(values: list) -> str:
-    """Quantise to int16 with a reserved NO-DATA sentinel. Rejects overflow."""
+def encode_i16(values: list, scale: int = SCALE) -> str:
+    """Quantise to int16 with a reserved NO-DATA sentinel. Rejects overflow.
+
+    `scale` must match the column descriptor. Dictionary-index columns pass
+    scale=1 — scaling an index would decode to the wrong table entry.
+    """
     out = []
     for v in values:
         if v is None or (isinstance(v, float) and math.isnan(v)) or v == -999:
             out.append(NODATA_I16)
             continue
-        q = int(round(v * SCALE))
+        q = int(round(v * scale))
         if not (I16_MIN <= q <= I16_MAX):
-            raise ValueError(f"value {v} overflows int16 at scale {SCALE} — needs per-column scale")
+            raise ValueError(f"value {v} overflows int16 at scale {scale} — needs per-column scale")
         out.append(q)
     return base64.b64encode(struct.pack(f"<{len(out)}h", *out)).decode()
 
@@ -182,7 +186,8 @@ def main() -> None:
             tbl = sorted({v for v in src if v is not None})
             idx = {v: i for i, v in enumerate(tbl)}
             tables[f] = tbl
-            cols_q[f] = encode_i16([None if v is None else idx[v] for v in src])
+            # scale=1: an index must survive the round trip unscaled.
+            cols_q[f] = encode_i16([None if v is None else idx[v] for v in src], scale=1)
             descriptors[f] = {"dtype": "int16", "scale": 1, "dict": True, "nodata": NODATA_I16}
         else:
             try:
@@ -195,6 +200,34 @@ def main() -> None:
                 ).decode()
                 descriptors[f] = {"dtype": "float32", "scale": 1, "nodata": "nan"}
     f32 = sorted(k for k, d in descriptors.items() if d["dtype"] == "float32")
+
+    # Prove the payload is decodable: round-trip every column back to source.
+    # A size claim for a format nothing can decode is meaningless.
+    for f, blob in cols_q.items():
+        d = descriptors[f]
+        buf = base64.b64decode(blob)
+        if d["dtype"] == "float32":
+            got = list(struct.unpack(f"<{n}f", buf))
+            got = [None if math.isnan(v) else v for v in got]
+        else:
+            raw = struct.unpack(f"<{n}h", buf)
+            got = [None if q == NODATA_I16 else q / d["scale"] for q in raw]
+            if d.get("dict"):
+                got = [None if q is None else tables[f][int(q)] for q in got]
+        src = fields[f]
+        for i in (0, n // 3, n // 2, n - 1):
+            exp, act = src[i], got[i]
+            if exp is None or exp == -999:
+                assert act is None, f"{f}[{i}]: no-data lost -> {act!r}"
+            elif isinstance(exp, str):
+                assert act == exp, f"{f}[{i}]: {act!r} != {exp!r} (dict scale bug?)"
+            else:
+                # int16: absolute tolerance of one quantisation step.
+                # float32: ~7 significant digits, so relative tolerance.
+                tol = (abs(exp) * 1e-6) if d["dtype"] == "float32" else (1.0 / d["scale"])
+                assert act is not None and abs(act - exp) <= tol, \
+                    f"{f}[{i}]: {act!r} != {exp!r} (tol {tol})"
+
     per.append(("Columnar + int16/base64, ALL fields",
                 gz(dumps({"cols": cols_q, "columns": descriptors, "tables": tables, **meta})),
                 geom_only, False))
@@ -228,7 +261,7 @@ def main() -> None:
         bits = total * 8
         print(f"{name:<42} {bits/5e6:>9.0f} s {bits/20e6:>9.0f} s")
 
-    print(f"\nall-fields int16 row is fully decodable: {len(descriptors)} column descriptors, "
+    print(f"\nall-fields int16 row round-trips cleanly: {len(descriptors)} column descriptors, "
           f"{len(tables)} dict tables, {len(f32)} float32 fallback ({', '.join(f32) or 'none'})")
     print(f"\nfield= allowlist ({len(RENDERABLE)} canonical metrics): {', '.join(sorted(RENDERABLE))}")
     print(f"  'rx' coalesces server-side: {' -> '.join(RX_ALIASES)}  (matches main's render path)")
