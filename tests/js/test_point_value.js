@@ -2,8 +2,8 @@
  * HeatmapGenerator.pointValue — value-extraction rules for the coverage heatmap.
  *
  * Covers the logic behind manual gates G4 (no-data inputs) and G4b (null alias with a
- * valid sibling) from optimization-merge-plan.md. Those gates still need a browser to
- * confirm what is painted; this pins the decision function that feeds them.
+ * valid sibling) from optimization-merge-plan.md, added by PR #47. Those gates still
+ * need a browser to confirm what is painted; this pins the decision function feeding them.
  *
  * Run:  node tests/js/test_point_value.js
  * No dependencies — plain node, no test framework.

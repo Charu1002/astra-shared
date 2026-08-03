@@ -24,6 +24,10 @@ jobs:
           python-version: "3.11"
           cache: pip
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Install astra-shared
         run: pip install "git+https://github.com/NetsimAstra/astra-shared.git"
 
@@ -32,6 +36,19 @@ jobs:
 
       - name: Run unit tests
         run: python -m pytest tests/ --ignore=tests/e2e --ignore=tests/integration -v
+
+      # The coverage viewer is entirely JavaScript and pytest covers none of it.
+      # These are dependency-free node scripts — no package.json, no install step.
+      - name: Check JS syntax
+        run: |
+          for f in static/js/coverage-viewer.js static/js/heatmap-generator.js static/js/heatmap-worker.js; do
+            node --check "$f"
+          done
+
+      - name: Run JS unit tests
+        run: |
+          node tests/js/test_point_value.js
+          node tests/js/test_cache_lru.js
 
       - name: Run integration tests
         run: python -m pytest tests/integration/ -v 2>/dev/null || echo "No integration tests yet"
