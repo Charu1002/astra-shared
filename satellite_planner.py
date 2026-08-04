@@ -367,7 +367,23 @@ APP.config.update(
     # permanent session, so this expires only after a period of inactivity.
     PERMANENT_SESSION_LIFETIME=_dt.timedelta(minutes=SESSION_IDLE_MINUTES),
     SESSION_REFRESH_EACH_REQUEST=True,
+    # Global request-body limit (SEC-015). nginx enforces client_max_body_size
+    # 10M in front of this, but that only protects requests that arrive through
+    # nginx: the service listens on 8000 and anything reaching it directly --
+    # loopback, a misconfigured proxy, a container port mapping -- was
+    # previously unbounded. Matched to the nginx value so the two agree; if one
+    # is raised, raise both.
+    MAX_CONTENT_LENGTH=int(os.environ.get("MAX_CONTENT_LENGTH_BYTES", str(10 * 1024 * 1024))),
 )
+
+
+@APP.errorhandler(413)
+def _request_entity_too_large(_err):
+    """Answer an oversized upload without a stack trace or a raw exception."""
+    message = "Upload is too large. The maximum request size is 10 MB."
+    if request.path.startswith("/api/") or request.is_json:
+        return jsonify({"error": message}), 413
+    return message, 413
 
 
 # ========== Keycloak Config ==========
