@@ -53,6 +53,57 @@ jobs:
       - name: Run integration tests
         run: python -m pytest tests/integration/ -v 2>/dev/null || echo "No integration tests yet"
 
+      # SBOM for control 10.02 (SEC-016). Generated here rather than by hand
+      # because this runner has exactly requirements.txt plus astra-shared
+      # installed -- the real dependency set. Generating it on a developer
+      # machine captures that developer's tooling too: a first attempt on 4 Aug
+      # reported chardet (LGPL-2.1) as a component, which turned out to be a
+      # dependency of the SBOM generator itself, not of this application. That
+      # is precisely the kind of false finding a licence review must not produce.
+      #
+      # Note the generator is installed AFTER the SBOM would otherwise be taken,
+      # into the same environment, so it appears in its own output. It is
+      # excluded below by name for that reason.
+      - name: Generate CycloneDX SBOM
+        run: |
+          pip install cyclonedx-bom
+          python -m cyclonedx_py environment --output-format JSON -o sbom-raw.json
+          python - <<'PY'
+          import json
+
+          TOOLING = {"cyclonedx-bom", "cyclonedx-python-lib", "chardet",
+                     "packageurl-python", "py-serializable", "sortedcontainers",
+                     "license-expression", "boolean-py"}
+
+          sbom = json.load(open("sbom-raw.json", encoding="utf-8"))
+          before = len(sbom.get("components", []))
+          sbom["components"] = [
+              c for c in sbom.get("components", []) if c["name"].lower() not in TOOLING
+          ]
+          json.dump(sbom, open("sbom.json", "w", encoding="utf-8"), indent=2)
+
+          comps = sbom["components"]
+          print(f"components: {len(comps)} (excluded {before - len(comps)} SBOM-tool packages)")
+          print(f"with a version: {sum(1 for c in comps if c.get('version'))}/{len(comps)}")
+
+          copyleft = sorted(
+              c["name"] for c in comps
+              if any(k in json.dumps(c.get("licenses", [])).upper() for k in ("GPL", "AGPL", "LGPL"))
+          )
+          print(f"GPL/LGPL/AGPL components: {copyleft or 'none'}")
+          if copyleft:
+              print("::warning::Copyleft-licensed components present. Control 10.02 "
+                    "states no direct component carries a GPL-family primary licence. "
+                    "Confirm whether these are direct or transitive before submitting.")
+          PY
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cyclonedx
+          path: sbom.json
+          retention-days: 90
+
   build:
     needs: test
     runs-on: ubuntu-latest
