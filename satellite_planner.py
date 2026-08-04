@@ -350,12 +350,23 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 APP.wsgi_app = ProxyFix(APP.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
+# Session timeouts (SEC-013, control 1.06). Defaults deliberately match the
+# Keycloak realm -- ssoSessionIdleTimeout 1800s and ssoSessionMaxLifespan
+# 36000s -- so the application and the identity provider expire a session at
+# the same point rather than one silently outliving the other.
+SESSION_IDLE_MINUTES = int(os.environ.get("SESSION_IDLE_MINUTES", "30"))
+SESSION_ABSOLUTE_HOURS = int(os.environ.get("SESSION_ABSOLUTE_HOURS", "10"))
+
 APP.config.update(
     SESSION_COOKIE_NAME="satplan_session",
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SECURE=(EXTERNAL_SCHEME == "https"),
     SESSION_COOKIE_SAMESITE="None" if EXTERNAL_SCHEME == "https" else "Lax",
     PREFERRED_URL_SCHEME=EXTERNAL_SCHEME,
+    # Idle timeout. Flask refreshes the cookie expiry on each request for a
+    # permanent session, so this expires only after a period of inactivity.
+    PERMANENT_SESSION_LIFETIME=_dt.timedelta(minutes=SESSION_IDLE_MINUTES),
+    SESSION_REFRESH_EACH_REQUEST=True,
 )
 
 
@@ -406,6 +417,38 @@ def _is_local_request_host() -> bool:
 
 def _dev_auth_bypass_active() -> bool:
     return DEV_AUTH_BYPASS and _is_local_request_host()
+
+
+@APP.before_request
+def _enforce_absolute_session_lifetime():
+    """Expire a session a fixed period after authentication, however active.
+
+    The idle timeout is handled by PERMANENT_SESSION_LIFETIME, which Flask
+    refreshes on every request -- so on its own a user who keeps clicking is
+    never logged out. This is the second half of SEC-013: an absolute cap
+    measured from the moment of authentication, which activity cannot extend.
+
+    Sessions predating this change carry no auth_time. They are stamped on
+    first sight rather than rejected, so deploying it does not log everyone out;
+    they then expire normally from that point.
+    """
+    if _dev_auth_bypass_active() or _test_bypass_active():
+        return None
+    if "user" not in session:
+        return None
+
+    now = time.time()
+    started = session.get("auth_time")
+    if not started:
+        session["auth_time"] = now
+        return None
+
+    if now - float(started) > SESSION_ABSOLUTE_HOURS * 3600:
+        session.clear()
+        if request.path.startswith("/api/") or request.is_json:
+            return jsonify({"error": "Session expired. Please sign in again."}), 401
+        return redirect(url_for("login", next=request.url))
+    return None
 
 
 @APP.before_request
@@ -521,6 +564,11 @@ def callback():
     display_name = (userinfo.get("preferred_username") or userinfo.get("name") or "").strip()
     if not display_name:
         display_name = "Tetcos Local User"
+
+    # Idle timeout applies only to a permanent session; auth_time is the anchor
+    # for the absolute cap enforced in _enforce_absolute_session_lifetime().
+    session.permanent = True
+    session["auth_time"] = time.time()
 
     session["token"] = token
     session["user"] = {
@@ -3570,9 +3618,14 @@ def view():
                     us.progress.complete = True
                     return jsonify({"ready": False, "error": str(e)})
                 source_name = "Celestrak" if tle_source == "celestrak" else "N2YO"
+                # Escaped: this exception wraps a live HTTP fetch from CelesTrak
+                # or N2YO, so the message can carry third-party response content
+                # into a page rendered for an authenticated user. The equivalent
+                # handler at :3503 already escapes; this one did not, and there
+                # is no CSP to contain the result (SEC-014).
                 return f"""<html><body style="background:#0c1220;color:#e8f0ff;padding:40px;font-family:Arial;">
                 <h3 style='color:#ff6b6b;'>Failed to fetch live satellites from {source_name}</h3>
-                <p>{str(e)}</p>
+                <p>{html.escape(str(e))}</p>
                 <p>Possible causes:</p>
                 <ul>
                     <li>Network connectivity issues</li>
