@@ -31,6 +31,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
@@ -937,6 +938,186 @@ def deploy_sequence(
     }
 
 
+# ── User data lifecycle (SEC-031) ──────────────────────────────────────────────
+#
+# Reads the same projects/ tree the UI app writes, so this console needs no
+# access to Keycloak. Last-login comes from projects/<sub>/account.json, stamped
+# by the UI app at login, rather than from Keycloak's event log -- which expires
+# after 30 days and would therefore go blank for exactly the dormant accounts
+# this page exists to find.
+#
+# Deletion here removes data only, never the account. Retention is an
+# administrator's judgement: a user who may return can be left alone.
+
+USERS_ROOT = REPO_PATH / "projects"
+ACCOUNT_RECORD_FILENAME = "account.json"
+USER_SETTINGS_FILENAME = "UserSettings.json"
+DATA_EVENTS_FILE = USAGE_LOG_DIR / "data_events.jsonl"
+
+
+def _resolve_user_dir(sub: str) -> Path | None:
+    """Resolve a subject to its folder, or None if it escapes the projects root.
+
+    The subject arrives in the URL. Every route below passes it through here
+    first: without this, "../.." would let an administrator export or delete
+    arbitrary directories on the server through a data-management page.
+    """
+    if not sub or sub in (".", "..") or "/" in sub or "\\" in sub or chr(0) in sub:
+        return None
+    try:
+        candidate = (USERS_ROOT / sub).resolve()
+        root = USERS_ROOT.resolve()
+    except OSError:
+        return None
+    if candidate.parent != root or not candidate.is_dir():
+        return None
+    return candidate
+
+
+def _dir_size(path: Path) -> tuple[int, int]:
+    """Return (bytes, file count) for a directory tree."""
+    total = files = 0
+    for item in path.rglob("*"):
+        if item.is_file():
+            try:
+                total += item.stat().st_size
+                files += 1
+            except OSError:
+                continue
+    return total, files
+
+
+def _usage_names_by_sub() -> dict:
+    """Map subject -> (username, last activity) from the usage log.
+
+    Folders created before account.json existed have no record, so without this
+    every pre-existing user would render as an unnamed row. The usage log
+    carries both user_name and user_sub, so it back-fills them.
+    """
+    out = {}
+    for path in (USAGE_PREV, USAGE_ACTIVE):
+        if not path.exists():
+            continue
+        try:
+            with open(path, encoding="utf-8", newline="") as fh:
+                reader = csv.reader(fh)
+                header = next(reader, None)
+                if not header:
+                    continue
+                idx = {name: i for i, name in enumerate(header)}
+                if "user_sub" not in idx:
+                    continue
+                for row in reader:
+                    if len(row) <= idx["user_sub"]:
+                        continue
+                    sub = row[idx["user_sub"]].strip()
+                    if not sub:
+                        continue
+                    name = row[idx["user_name"]].strip() if "user_name" in idx else ""
+                    when = row[idx["time"]].strip() if "time" in idx else ""
+                    prev = out.get(sub)
+                    if prev is None or when > prev[1]:
+                        out[sub] = (name or (prev[0] if prev else ""), when)
+        except (OSError, csv.Error):
+            continue
+    return out
+
+
+def _days_since(iso: str) -> int | None:
+    if not iso:
+        return None
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S%z"):
+        try:
+            when = datetime.strptime(iso, fmt)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            return max(0, (datetime.now(timezone.utc) - when).days)
+        except ValueError:
+            continue
+    return None
+
+
+def collect_user_rows() -> list:
+    """One row per user folder, sorted most-dormant first."""
+    if not USERS_ROOT.is_dir():
+        return []
+
+    fallback = _usage_names_by_sub()
+    rows = []
+    for folder in sorted(USERS_ROOT.iterdir()):
+        if not folder.is_dir() or folder.name.startswith("_"):
+            continue
+        sub = folder.name
+
+        account = {}
+        record = folder / ACCOUNT_RECORD_FILENAME
+        if record.exists():
+            try:
+                account = json.loads(record.read_text(encoding="utf-8")) or {}
+            except (OSError, ValueError):
+                account = {}
+
+        fb_name, fb_when = fallback.get(sub, ("", ""))
+        last_login = account.get("last_login") or ""
+        last_activity = max(filter(None, [last_login, fb_when]), default="")
+        size_bytes, file_count = _dir_size(folder)
+
+        rows.append(
+            {
+                "sub": sub,
+                "username": account.get("username") or fb_name or "",
+                "email": account.get("email") or "",
+                "name": account.get("name") or "",
+                "first_seen": account.get("first_seen") or "",
+                "last_login": last_login,
+                "last_activity": last_activity,
+                "days_since": _days_since(last_activity),
+                "login_count": account.get("login_count") or 0,
+                "projects": sum(1 for p in folder.iterdir() if p.is_dir()),
+                "files": file_count,
+                "bytes": size_bytes,
+                # A folder with no record and no usage rows predates account.json
+                # and has never run a simulation since -- the strongest signal
+                # that it is an orphan, so it is surfaced rather than inferred.
+                "orphaned": not account and not fb_name,
+            }
+        )
+
+    rows.sort(key=lambda r: (-1 if r["days_since"] is None else r["days_since"]), reverse=True)
+    return rows
+
+
+def write_data_event(*, action: str, target_sub: str, target_name: str, detail: dict) -> None:
+    """Append a data-lifecycle audit event. Never raises into the caller.
+
+    Written in the same format and to the same file as the UI app's
+    self-service events, so one file answers "who touched this user's data"
+    regardless of which application did it.
+
+    With the network allowlist declined (constraint C-2), this is the control
+    that makes administrator access to customer data reconstructable. It is not
+    optional decoration on these routes.
+    """
+    user = session.get("user") or {}
+    entry = {
+        "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "action": action,
+        "user_name": target_name,
+        "user_sub": target_sub,
+        "actor_name": user.get("username", "unknown"),
+        "actor_sub": user.get("sub", ""),
+        "self_service": False,
+        "source_ip": request.remote_addr or "",
+        "detail": detail,
+    }
+    try:
+        USAGE_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(DATA_EVENTS_FILE, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + chr(10))
+    except Exception as exc:  # noqa: BLE001 - audit must not break the action
+        log.error("Failed to write data event %s for %s: %s", action, target_sub, exc)
+
+
 # ── Auth routes ────────────────────────────────────────────────────────────────
 
 
@@ -1363,6 +1544,115 @@ def api_usage():
         "summary": summary,
     })
 
+
+
+# ── User data lifecycle routes (SEC-031) ───────────────────────────────────────
+
+
+@APP.route("/manage/users")
+@admin_required
+def manage_users():
+    return render_template("manage/users.html", csrf_token=_csrf_token())
+
+
+@APP.route("/manage/api/users")
+@admin_required
+def api_users():
+    rows = collect_user_rows()
+    # Viewing the list is itself access to information about customer data, and
+    # with no network restriction in front of this console (constraint C-2) the
+    # log is what makes that reconstructable. Recorded once per view, in
+    # aggregate -- a row per user would bury the export and delete events.
+    write_data_event(
+        action="admin_user_list_viewed",
+        target_sub="",
+        target_name="",
+        detail={"users": len(rows), "total_bytes": sum(r["bytes"] for r in rows)},
+    )
+    return jsonify({"users": rows})
+
+
+@APP.route("/manage/api/users/<sub>/export")
+@admin_required
+def api_user_export(sub: str):
+    folder = _resolve_user_dir(sub)
+    if folder is None:
+        return jsonify({"error": "Unknown user."}), 404
+
+    size_bytes, file_count = _dir_size(folder)
+    buffer = io.BytesIO()
+    redacted = 0
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(folder.rglob("*")):
+            if not path.is_file():
+                continue
+            arcname = path.relative_to(folder).as_posix()
+            # UserSettings.json holds the user's own third-party API tokens.
+            # An administrator exporting someone else's data must not receive
+            # them, or this page becomes a credential-harvesting tool. Replaced
+            # with a note rather than dropped, so the export does not silently
+            # look complete. The user can export their own copy in full.
+            if path.name == USER_SETTINGS_FILENAME:
+                archive.writestr(
+                    arcname + ".REDACTED.txt",
+                    "Withheld from an administrator-initiated export: this file holds "
+                    "the user's own third-party API tokens." + chr(10) +
+                    "The user can export it themselves from within the application." + chr(10),
+                )
+                redacted += 1
+                continue
+            try:
+                archive.write(path, arcname)
+            except OSError:
+                log.warning("Skipped unreadable file in export: %s", arcname)
+    buffer.seek(0)
+
+    write_data_event(
+        action="admin_data_export",
+        target_sub=sub,
+        target_name=request.args.get("username", ""),
+        detail={"files": file_count, "bytes": size_bytes, "redacted_files": redacted},
+    )
+
+    return Response(
+        buffer.getvalue(),
+        mimetype="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="astra-user-' + sub + '.zip"'},
+    )
+
+
+@APP.route("/manage/api/users/<sub>/delete", methods=["POST"])
+@admin_required
+def api_user_delete(sub: str):
+    folder = _resolve_user_dir(sub)
+    if folder is None:
+        return jsonify({"error": "Unknown user."}), 404
+
+    # The subject must be typed back. This is irreversible and there is no
+    # backup to restore from today (SEC-012).
+    body = request.get_json(silent=True) or {}
+    if str(body.get("confirm", "")).strip() != sub:
+        return jsonify({"error": "Type the user id exactly to confirm. This cannot be undone."}), 400
+
+    size_bytes, file_count = _dir_size(folder)
+    projects = sum(1 for p in folder.iterdir() if p.is_dir())
+    try:
+        shutil.rmtree(folder)
+    except OSError as exc:
+        log.exception("Failed to delete user data for %s", sub)
+        write_data_event(
+            action="admin_data_delete_failed",
+            target_sub=sub, target_name="", detail={"error": str(exc)},
+        )
+        return jsonify({"error": "Deletion failed: " + str(exc)}), 500
+
+    write_data_event(
+        action="admin_data_delete",
+        target_sub=sub,
+        target_name=str(body.get("username", "")),
+        detail={"projects": projects, "files": file_count, "bytes": size_bytes},
+    )
+    return jsonify({"deleted": {"projects": projects, "files": file_count, "bytes": size_bytes}})
 
 @APP.route("/manage/api/pull", methods=["POST"])
 @admin_required
