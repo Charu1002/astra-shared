@@ -430,10 +430,26 @@ def _is_safe_next(url):
         return False
 
 
+def _test_bypass_active() -> bool:
+    """True when an in-process test harness has enabled the test bypass.
+
+    Keyed on Flask's app config, which only a test harness sets, rather than on a
+    process environment variable. The previous form -- os.environ["TESTING"] == "1"
+    -- disabled authentication, CSRF and rate limiting for the whole process with
+    **no host restriction**, unlike DEV_AUTH_BYPASS which is confined to loopback.
+    A production host that happened to carry TESTING=1 served every @login_required
+    route unauthenticated.
+
+    Out-of-process tests (tests/e2e launches the app as a subprocess) cannot set
+    app config, and use DEV_AUTH_BYPASS instead -- which is host-restricted.
+    """
+    return bool(APP.config.get("TESTING"))
+
+
 def login_required(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if os.environ.get("TESTING") == "1" or _dev_auth_bypass_active():
+        if _test_bypass_active() or _dev_auth_bypass_active():
             return fn(*args, **kwargs)
         if "user" not in session:
             return redirect(url_for("login", next=request.url))
@@ -580,7 +596,7 @@ def get_user_id() -> str:
     Raises RuntimeError when no user in session (should be guarded by @login_required).
     """
     if "user" not in session or not session["user"].get("sub"):
-        if os.environ.get("TESTING") == "1":
+        if _test_bypass_active():
             return str(DEV_BYPASS_USER["sub"])
         raise RuntimeError("Unauthenticated")
     return str(session["user"]["sub"])
@@ -632,7 +648,7 @@ def _custom_antenna_csrf_token() -> str:
 def custom_antenna_csrf_required(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if os.environ.get("TESTING") == "1" or _dev_auth_bypass_active():
+        if _test_bypass_active() or _dev_auth_bypass_active():
             return fn(*args, **kwargs)
         expected = session.get(_CUSTOM_ANTENNA_CSRF_SESSION_KEY)
         supplied = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token")
@@ -653,7 +669,7 @@ def _custom_antenna_rate_identity() -> str:
 def custom_antenna_rate_limited(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if os.environ.get("TESTING") == "1":
+        if _test_bypass_active():
             return fn(*args, **kwargs)
         now = time.monotonic()
         cutoff = now - CUSTOM_ANTENNA_RATE_LIMIT_WINDOW_S

@@ -65,7 +65,16 @@ def start_server() -> subprocess.Popen:
     server_script = PROJECT_ROOT / "satellite_planner.py"
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
-    env["TESTING"] = "1"
+    # The app runs here as a subprocess, so APP.config cannot be set from the
+    # test process. DEV_AUTH_BYPASS is the out-of-process equivalent and is
+    # restricted to loopback -- see _dev_auth_bypass_active(). It replaces the
+    # former TESTING=1, which carried no host restriction at all (SEC-008).
+    # This suite connects to 127.0.0.1, so the restriction is satisfied.
+    env["DEV_AUTH_BYPASS"] = "1"
+    # DEV_AUTH_BYPASS covers authentication and CSRF but deliberately does not
+    # skip rate limiting, so raise the limit rather than adding a fourth bypass
+    # condition to the production guard. The knob already exists.
+    env["CUSTOM_ANTENNA_RATE_LIMIT_COUNT"] = "100000"
     env.setdefault("FLASK_SECRET", "test-secret")
 
     # Use DEVNULL for stdout/stderr to prevent pipe buffer filling up.

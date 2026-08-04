@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 
-import os
 import time
 from collections import deque
 from io import BytesIO
@@ -13,7 +12,8 @@ from satellite_planner import (
     _resolve_custom_antenna_viewer_params,
 )
 
-os.environ["TESTING"] = "1"
+# The test bypass is enabled by the autouse flask_testing_mode fixture in
+# conftest.py, via APP.config["TESTING"] -- not via the process environment.
 
 
 def _upload_csv(client, content: bytes, filename: str = "pattern.csv"):

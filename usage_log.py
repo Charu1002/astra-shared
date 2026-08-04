@@ -17,6 +17,7 @@ from __future__ import annotations
 import csv
 import datetime as _dt
 import json
+import logging
 import os
 import threading
 import time
@@ -27,6 +28,8 @@ from pathlib import Path
 
 ENABLED = os.environ.get("USAGE_LOG_ENABLED", "1").strip() != "0"
 MAX_DATA_ROWS = 950_000  # data rows per file (header row is separate, not counted)
+
+_LOG = logging.getLogger(__name__)
 
 
 def _resolve_usage_dir() -> Path:
@@ -40,6 +43,53 @@ def _resolve_usage_dir() -> Path:
 USAGE_DIR = _resolve_usage_dir()
 ACTIVE = USAGE_DIR / "usage_log.csv"
 PREV = USAGE_DIR / "usage_log.1.csv"
+
+
+def _audit_logging_state() -> None:
+    """Record whether usage logging is enabled, at import time.
+
+    Control 2.02 requires security-setting changes to be captured. Disabling the
+    usage log is such a change, and USAGE_LOG_ENABLED=0 previously took effect
+    silently -- the audit trail simply stopped, with nothing anywhere recording
+    that it had been switched off or by whom.
+
+    Two records are written. The application log always states the posture, so
+    "was logging on that day?" is answerable. When logging is being disabled, a
+    final marker is also appended to the usage log itself, so the gap is visible
+    to whoever reads that file rather than only to whoever reads the service log.
+    """
+    if ENABLED:
+        _LOG.info("AUDIT usage logging ENABLED (USAGE_LOG_ENABLED != 0), dir=%s", USAGE_DIR)
+        return
+
+    _LOG.warning(
+        "AUDIT usage logging DISABLED by USAGE_LOG_ENABLED=0 -- no run activity "
+        "will be recorded for the lifetime of this process (dir=%s)",
+        USAGE_DIR,
+    )
+    # Best-effort marker in the log being silenced. Never raises: an unwritable
+    # directory is exactly the condition under which logging is already lost.
+    try:
+        _append_disabled_marker()
+    except Exception:  # pragma: no cover - defensive
+        _LOG.warning("AUDIT could not write the usage-log disabled marker", exc_info=True)
+
+
+def _append_disabled_marker() -> None:
+    """Append a single row marking the point at which logging was switched off."""
+    USAGE_DIR.mkdir(parents=True, exist_ok=True)
+    is_new = not ACTIVE.exists() or ACTIVE.stat().st_size == 0
+    with open(ACTIVE, "a", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        if is_new:
+            writer.writerow(HEADER)
+        row = [""] * len(HEADER)
+        row[0] = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        row[1] = "audit-logging-disabled"
+        row[2] = "system"
+        row[HEADER.index("details")] = json.dumps({"event": "usage_logging_disabled", "reason": "USAGE_LOG_ENABLED=0"})
+        writer.writerow(row)
+
 
 # ── Schema / versioning ─────────────────────────────────────────────────────────
 
@@ -303,3 +353,9 @@ def log_run(
             _counter += 1
     except Exception as e:  # noqa: BLE001 — best-effort telemetry must not break the run
         print(f"[usage_log] failed: {e}")
+
+
+# Emitted at import, after HEADER is defined so the marker row can be shaped.
+# Placed here rather than beside ENABLED because _append_disabled_marker needs
+# the schema, and the audit record is worthless if it cannot name the columns.
+_audit_logging_state()
