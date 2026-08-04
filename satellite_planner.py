@@ -457,9 +457,12 @@ def login():
         session["user"] = dict(DEV_BYPASS_USER)
         return redirect(session.pop("next_url", None) or "/")
 
-    # OIDC nonce (required by some Authlib versions)
+    # OIDC nonce. Authlib persists this against the OAuth state and checks it in
+    # authorize_access_token(); the application does not validate it itself.
+    # It is deliberately not stored in the session -- an unread session key here
+    # previously read as "the nonce is never validated" and produced an incorrect
+    # defect disclosure in the security questionnaire (control 5.04).
     nonce = secrets.token_urlsafe(16)
-    session["oidc_nonce"] = nonce
 
     # Use externally visible scheme so HTTP deployments work when PUBLIC_HOST is set.
     redirect_uri = url_for("callback", _external=True, _scheme=APP.config.get("PREFERRED_URL_SCHEME", "https"))
@@ -479,8 +482,24 @@ def callback():
 
     token = oauth.keycloak.authorize_access_token()
 
-    # Fetch user info from Keycloak (simplest; avoids parse_id_token nonce issues)
+    # authorize_access_token() has already validated the ID Token -- signature,
+    # issuer, audience, expiry and nonce -- and placed its claims here. These are
+    # the authoritative identity for the session; the UserInfo endpoint is a
+    # second, separate request and is not a substitute for them.
+    id_claims = token.get("userinfo") or {}
+    id_sub = id_claims.get("sub")
+    if not id_sub:
+        APP.logger.warning("OIDC callback rejected: no validated ID Token subject")
+        abort(401)
+
+    # UserInfo still supplies the profile fields, which the ID Token need not carry.
     userinfo = oauth.keycloak.get(f"{ISSUER}/protocol/openid-connect/userinfo").json()
+
+    # OIDC Core 5.3.2: the UserInfo subject MUST match the ID Token subject.
+    # Without this the session identity comes from an unvalidated response body.
+    if userinfo.get("sub") != id_sub:
+        APP.logger.warning("OIDC callback rejected: UserInfo subject does not match ID Token subject")
+        abort(401)
 
     # Derive a display username with fallback for null/empty values
     display_name = (userinfo.get("preferred_username") or userinfo.get("name") or "").strip()
@@ -489,7 +508,8 @@ def callback():
 
     session["token"] = token
     session["user"] = {
-        "sub": userinfo.get("sub"),
+        # Bound to the validated ID Token, not to the UserInfo response.
+        "sub": id_sub,
         "preferred_username": userinfo.get("preferred_username"),
         "email": userinfo.get("email"),
         "name": userinfo.get("name"),

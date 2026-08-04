@@ -1,6 +1,10 @@
 flask
 flask-compress
-authlib
+# Pinned deliberately. The OIDC ID Token and nonce validation the login flow
+# relies on is performed by Authlib, not by application code, so an unbounded
+# requirement makes that protection a property of whichever version resolves at
+# deployment. Verified against 1.6.8; upper bound guards the 2.x API break.
+authlib>=1.6.8,<2
 click
 numpy
 scipy

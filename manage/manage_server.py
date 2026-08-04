@@ -939,8 +939,10 @@ def deploy_sequence(
 def manage_login():
     if DEV_BYPASS:
         return redirect(url_for("manage_index"))
+    # Authlib persists the nonce against the OAuth state and checks it in
+    # authorize_access_token(). Not stored in the session: an unread key here
+    # reads as "the nonce is never validated" and it is. Mirrors /login.
     nonce = secrets.token_urlsafe(16)
-    session["oidc_nonce"] = nonce
     redirect_uri = url_for("manage_callback", _external=True)
     return oauth.keycloak.authorize_redirect(redirect_uri, nonce=nonce)
 
@@ -951,12 +953,31 @@ def manage_callback():
         return redirect(url_for("manage_index"))
     try:
         token = oauth.keycloak.authorize_access_token()
+
+        # authorize_access_token() has already validated the ID Token. Its claims
+        # are the authoritative identity; the UserInfo endpoint is a separate
+        # request and is not a substitute for them. Mirrors satellite_planner.py.
+        id_claims = token.get("userinfo") or {}
+        id_sub = id_claims.get("sub")
+        if not id_sub:
+            log.warning("OIDC callback rejected: no validated ID Token subject")
+            # Returned rather than aborted: the surrounding handler catches
+            # Exception, and abort() would be reported as a 500.
+            return "Authentication failed.", 401
+
         userinfo = oauth.keycloak.get(f"{ISSUER}/protocol/openid-connect/userinfo").json()
+
+        # OIDC Core 5.3.2: the UserInfo subject MUST match the ID Token subject.
+        if userinfo.get("sub") != id_sub:
+            log.warning("OIDC callback rejected: UserInfo subject does not match ID Token subject")
+            return "Authentication failed.", 401
+
         payload = _jwt_payload(token.get("access_token", ""))
         roles = payload.get("realm_access", {}).get("roles", [])
         session["token"] = {"id_token": token.get("id_token", "")}
         session["user"] = {
-            "sub": userinfo.get("sub", ""),
+            # Bound to the validated ID Token, not to the UserInfo response.
+            "sub": id_sub,
             "username": userinfo.get("preferred_username", ""),
             "roles": roles,
         }
