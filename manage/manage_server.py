@@ -188,8 +188,13 @@ START_TIMEOUT_S = 60
 HEALTH_TIMEOUT_S = 10
 LOCK_STALE_MIN = 10
 
-KEYCLOAK_BASE = "https://auth.netsim-astra.com/auth"
-ISSUER = f"{KEYCLOAK_BASE}/realms/Tetcos"
+# Realm, client and Keycloak base are configuration, not source (SEC-034,
+# F-14). Hardcoding them meant a customer deployment required editing this file
+# on their server, and a `git pull` from this very console reverts that edit.
+# Defaults preserve the existing TETCOS deployment exactly.
+KEYCLOAK_BASE = os.environ.get("KC_BASE_URL", "https://auth.netsim-astra.com/auth").rstrip("/")
+KC_REALM = os.environ.get("KC_REALM", "Tetcos")
+ISSUER = f"{KEYCLOAK_BASE}/realms/{KC_REALM}"
 
 # ── Stale lock cleanup (before Flask starts) ───────────────────────────────────
 

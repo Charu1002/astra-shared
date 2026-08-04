@@ -388,8 +388,17 @@ def _request_entity_too_large(_err):
 
 # ========== Keycloak Config ==========
 # KEYCLOAK_BASE = f"{PUBLIC_HOST}/auth"
-REALM = "Tetcos"
-CLIENT_ID = "heatmap-web"
+#
+# Realm and client identity are configuration, not source (SEC-034, F-14).
+# These were hardcoded, so provisioning a customer with their own realm meant
+# editing this file on their server -- a per-customer source modification that
+# a `git pull` from the management console silently reverts, taking the
+# customer's login with it.
+#
+# The defaults preserve the existing TETCOS deployment exactly, so nothing
+# changes for an environment that sets none of these.
+REALM = os.environ.get("KC_REALM", "Tetcos")
+CLIENT_ID = os.environ.get("KC_CLIENT_ID", "heatmap-web")
 CLIENT_SECRET = os.environ.get("KC_CLIENT_SECRET")
 
 # KEYCLOAK_PUBLIC_BASE determines where the browser is sent for login.
