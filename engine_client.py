@@ -48,7 +48,13 @@ ENGINE_POLL_INTERVAL: float = float(os.environ.get("ENGINE_POLL_INTERVAL", "5"))
 ENGINE_POLL_MAX_WAIT: float = float(os.environ.get("ENGINE_POLL_MAX_WAIT", "120"))
 ENGINE_HTTP_MAX_RETRIES: int = int(os.environ.get("ENGINE_HTTP_MAX_RETRIES", "10"))
 ENGINE_HTTP_RETRY_INTERVAL: float = float(os.environ.get("ENGINE_HTTP_RETRY_INTERVAL", "120"))
-ENGINE_SECRET_TOKEN = os.environ.get("ENGINE_SECRET_TOKEN", "dev-shared-token")
+# No default. The previous fallback was "dev-shared-token", the same literal
+# both engines used, so with the variable unset the UI and the engines agreed on
+# a constant published in these repositories. Both engines now refuse to start
+# without a real value; if this is unset the header is simply omitted below and
+# every engine call returns 401, which is a visible failure rather than a silent
+# downgrade to a public secret.
+ENGINE_SECRET_TOKEN = os.environ.get("ENGINE_SECRET_TOKEN", "")
 OWNED_JOB_IDS_MAX: int = int(os.environ.get("UI_OWNED_JOB_IDS_MAX", "1024"))
 
 # ---------------------------------------------------------------------------
