@@ -605,6 +605,10 @@ def callback():
         "username": display_name,
     }
 
+    # Stamp the account record for the management console's user page
+    # (SEC-031). Best-effort by design -- see record_account_login.
+    record_account_login(session["user"])
+
     next_url = session.pop("next_url", None)
     if next_url and _is_safe_next(next_url):
         return redirect(next_url)
@@ -644,8 +648,21 @@ PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 # Working folder name for unsaved/current outputs under each user's projects
 CURRENT_PROJECT_FOLDER = "Current"
 USER_SETTINGS_FILENAME = "UserSettings.json"
-RESERVED_PROJECT_NAMES = {CURRENT_PROJECT_FOLDER.lower()}
-RESERVED_PROJECT_NAMES = {CURRENT_PROJECT_FOLDER.lower()}
+
+# Account record read by the management console's user page (SEC-031). Written
+# at login so deprovisioning decisions can be made from real dates rather than
+# from Keycloak's event log, which expires after 30 days -- exactly the window
+# that makes a dormant account invisible.
+ACCOUNT_RECORD_FILENAME = "account.json"
+
+# Project folders are directories at the same level as these files, so a project
+# named "account.json" or "UserSettings.json" would collide with them. Reserved
+# so it cannot happen. (The duplicate assignment previously here was a no-op.)
+RESERVED_PROJECT_NAMES = {
+    CURRENT_PROJECT_FOLDER.lower(),
+    USER_SETTINGS_FILENAME.lower(),
+    ACCOUNT_RECORD_FILENAME.lower(),
+}
 
 
 def get_user_state(user_id: str | None = None) -> UserState:
@@ -708,6 +725,68 @@ def get_user_projects_base(user_id: str | None = None) -> Path:
 def get_user_settings_path(user_id: str | None = None) -> Path:
     """Return the per-user settings JSON path."""
     return get_user_projects_base(user_id) / USER_SETTINGS_FILENAME
+
+
+def get_account_record_path(user_id: str | None = None) -> Path:
+    """Return the per-user account-record path."""
+    return get_user_projects_base(user_id) / ACCOUNT_RECORD_FILENAME
+
+
+def record_account_login(user: dict) -> None:
+    """Stamp the user's account record at login. Never raises into the caller.
+
+    The management console's user page reads these to show who owns each project
+    folder and how long it has been dormant, so an administrator can decide what
+    to delete (SEC-031). Deletion is a human decision here; there is no
+    automatic expiry, which is why the dates have to be trustworthy.
+
+    Deliberately written by the application rather than read from Keycloak. The
+    realm expires login events after 30 days, so a user idle longer than that
+    has no login event left -- and dormant accounts are precisely the ones the
+    page exists to surface. A file on disk has no such horizon, and it keeps the
+    console free of any dependency on the identity provider, which matters once
+    a customer federates to their own (5.08).
+
+    Failure is logged and swallowed. A full disk or a permissions fault must not
+    stop anyone signing in.
+    """
+    sub = (user or {}).get("sub")
+    if not sub:
+        return
+
+    try:
+        path = get_account_record_path(str(sub))
+
+        existing = {}
+        if path.exists():
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8")) or {}
+            except (OSError, ValueError):
+                # A corrupt record is replaced rather than allowed to block the
+                # write; losing a login count matters less than losing the date.
+                existing = {}
+
+        now = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        record = {
+            "sub": str(sub),
+            "username": user.get("preferred_username") or user.get("username") or "",
+            "email": user.get("email") or "",
+            "name": user.get("name") or "",
+            # Timestamps live in the file, not in its mtime: a restore from
+            # backup or a file copy rewrites mtime and would silently make a
+            # dormant account look active.
+            "first_seen": existing.get("first_seen") or now,
+            "last_login": now,
+            "login_count": int(existing.get("login_count") or 0) + 1,
+        }
+
+        # Atomic: a crash mid-write must not leave truncated JSON for the
+        # console to parse on every page load.
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(record, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        APP.logger.warning("Failed to write account record for %s", sub, exc_info=True)
 
 
 def _custom_antenna_csrf_token() -> str:
