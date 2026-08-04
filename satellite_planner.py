@@ -26,6 +26,7 @@ import concurrent.futures as _cf
 import csv
 import datetime as _dt
 import html
+import io
 import json
 import logging
 import math
@@ -35,6 +36,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -663,6 +665,90 @@ RESERVED_PROJECT_NAMES = {
     USER_SETTINGS_FILENAME.lower(),
     ACCOUNT_RECORD_FILENAME.lower(),
 }
+
+
+def summarise_user_data(user_id: str) -> dict:
+    """Return project count, file count and total bytes for one user's folder."""
+    base = PROJECTS_DIR / str(user_id)
+    if not base.is_dir():
+        return {"projects": 0, "files": 0, "bytes": 0}
+
+    total = 0
+    files = 0
+    for path in base.rglob("*"):
+        if path.is_file():
+            try:
+                total += path.stat().st_size
+                files += 1
+            except OSError:
+                # A file removed mid-walk should not fail the whole summary.
+                continue
+    projects = sum(1 for p in base.iterdir() if p.is_dir())
+    return {"projects": projects, "files": files, "bytes": total}
+
+
+def build_user_data_archive(user_id: str, *, redact_settings: bool) -> io.BytesIO:
+    """Zip one user's folder into memory and return the buffer.
+
+    Built in memory rather than to a temp file deliberately. On Windows
+    send_file still holds the handle when after_this_request fires, so the
+    temp-file version leaked one zip per export -- silently, into the system
+    temp directory, indefinitely. An in-memory buffer has nothing to clean up.
+
+    The cost is holding one compressed copy in RAM. Project folders are CSV and
+    JSON, so that is modest; if exports ever grow large enough to matter the fix
+    is a streaming zip, not a return to temp files.
+
+    redact_settings controls UserSettings.json, which holds third-party API
+    tokens in plaintext. A user exporting their own data gets their own tokens
+    back -- theirs to have. An administrator exporting someone else's data must
+    not, or a data-portability feature becomes a credential-harvesting one. The
+    file is replaced with a note rather than dropped, so the export does not
+    silently look complete when it is not.
+    """
+    base = PROJECTS_DIR / str(user_id)
+    buffer = io.BytesIO()
+
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        if base.is_dir():
+            for path in sorted(base.rglob("*")):
+                if not path.is_file():
+                    continue
+                arcname = path.relative_to(base).as_posix()
+                if redact_settings and path.name == USER_SETTINGS_FILENAME:
+                    archive.writestr(
+                        arcname + ".REDACTED.txt",
+                        "This file holds the user's own third-party API tokens and is "
+                        "deliberately excluded from an administrator-initiated export.\n"
+                        "The user can export it themselves from within the application.\n",
+                    )
+                    continue
+                try:
+                    archive.write(path, arcname)
+                except OSError:
+                    # A file removed mid-archive must not fail the whole export.
+                    APP.logger.warning("Skipped unreadable file in export: %s", arcname)
+
+    buffer.seek(0)
+    return buffer
+
+
+def delete_user_data(user_id: str) -> dict:
+    """Delete one user's project data. Returns what was removed.
+
+    Removes the contents of projects/<sub>/ and the directory itself. The
+    account is untouched: this is data deletion, not deprovisioning, so the user
+    can sign in again and start clean. Summarised before deletion so the audit
+    record can state what was actually destroyed rather than merely that a
+    delete was requested.
+    """
+    base = PROJECTS_DIR / str(user_id)
+    summary = summarise_user_data(user_id)
+    if base.is_dir():
+        shutil.rmtree(base, ignore_errors=False)
+    with _USER_STATES_LOCK:
+        _USER_STATES.pop(str(user_id), None)
+    return summary
 
 
 def get_user_state(user_id: str | None = None) -> UserState:
@@ -7099,6 +7185,108 @@ def _format_user_token_save_message(
     return " ".join(part for part in parts if part).strip() or _format_user_token_state_message(
         using_cesium, using_n2yo
     )
+
+
+# ---------------------------------------------------------------------------
+# Self-service data export and deletion (SEC-031)
+#
+# A user can take their own data out and remove it themselves, so a customer
+# who wants their data gone at the end of an evaluation or licence period does
+# not have to ask TETCOS and wait. That is also the honest answer to the
+# question an assessor asks about data at end of engagement.
+#
+# The subject is taken from the session on every one of these routes and never
+# from the request. Accepting a subject from a caller is exactly the defect
+# F-4 recorded, and here it would mean one user exporting or deleting another
+# user's data.
+# ---------------------------------------------------------------------------
+
+
+@APP.route("/api/my-data/summary", methods=["GET"])
+@login_required
+def my_data_summary():
+    """What the signed-in user currently has stored."""
+    user_id = get_user_id()
+    summary = summarise_user_data(user_id)
+    record_path = get_account_record_path(user_id)
+    account = {}
+    if record_path.exists():
+        try:
+            account = json.loads(record_path.read_text(encoding="utf-8")) or {}
+        except (OSError, ValueError):
+            account = {}
+    return jsonify(
+        {
+            "projects": summary["projects"],
+            "files": summary["files"],
+            "bytes": summary["bytes"],
+            "first_seen": account.get("first_seen"),
+            "last_login": account.get("last_login"),
+        }
+    )
+
+
+@APP.route("/api/my-data/export", methods=["GET"])
+@login_required
+def my_data_export():
+    """Download everything the signed-in user has stored, as a zip."""
+    user_id = get_user_id()
+    summary = summarise_user_data(user_id)
+    # Their own export includes their own API tokens; those are theirs to have.
+    archive = build_user_data_archive(user_id, redact_settings=False)
+
+    usage_log.log_event(
+        action="self_data_export",
+        user_name=(session.get("user") or {}).get("preferred_username") or "unknown",
+        user_sub=user_id,
+        source_ip=request.remote_addr or "",
+        detail={"projects": summary["projects"], "files": summary["files"], "bytes": summary["bytes"]},
+    )
+
+    return send_file(
+        archive,
+        as_attachment=True,
+        download_name=f"netsim-astra-data-{_dt.datetime.now(_dt.timezone.utc):%Y%m%d}.zip",
+        mimetype="application/zip",
+    )
+
+
+@APP.route("/api/my-data/delete", methods=["POST"])
+@login_required
+def my_data_delete():
+    """Delete everything the signed-in user has stored.
+
+    Requires the user to type their own username back, because this is
+    irreversible and there is no backup to restore from today (SEC-012).
+    """
+    user_id = get_user_id()
+    user = session.get("user") or {}
+    expected = (user.get("preferred_username") or user.get("username") or "").strip()
+    supplied = str((request.get_json(silent=True) or {}).get("confirm", "")).strip()
+
+    if not expected or supplied != expected:
+        return jsonify(
+            {
+                "error": "Type your username exactly to confirm. This cannot be undone.",
+                "expected_hint": "your username",
+            }
+        ), 400
+
+    try:
+        removed = delete_user_data(user_id)
+    except OSError as exc:
+        APP.logger.exception("Self-service delete failed for %s", user_id)
+        return jsonify({"error": f"Deletion failed: {exc}"}), 500
+
+    usage_log.log_event(
+        action="self_data_delete",
+        user_name=expected,
+        user_sub=user_id,
+        source_ip=request.remote_addr or "",
+        detail={"projects": removed["projects"], "files": removed["files"], "bytes": removed["bytes"]},
+    )
+
+    return jsonify({"deleted": removed, "message": "All of your stored data has been deleted."})
 
 
 @APP.route("/api/user-settings", methods=["GET"])

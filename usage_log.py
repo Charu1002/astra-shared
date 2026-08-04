@@ -359,3 +359,45 @@ def log_run(
 # Placed here rather than beside ENABLED because _append_disabled_marker needs
 # the schema, and the audit record is worthless if it cannot name the columns.
 _audit_logging_state()
+
+
+# ── Data-lifecycle audit events ────────────────────────────────────────────────
+#
+# Separate from the run log on purpose. That file is columnar and run-shaped
+# (constellation type, satellite counts, RF parameters); forcing export and
+# deletion events into those columns would distort both. These are append-only
+# JSON lines beside it.
+#
+# Control 2.06 asks whether access to customer data appears in an activity log.
+# Export and deletion are exactly that, whether performed by the user or by an
+# administrator, so both are recorded here.
+
+EVENTS = USAGE_DIR / "data_events.jsonl"
+
+
+def log_event(*, action: str, user_name: str, user_sub: str, source_ip: str = "", detail: dict | None = None,
+              actor_name: str = "", actor_sub: str = "") -> None:
+    """Append one data-lifecycle audit event. Never raises into the caller.
+
+    user_* identify whose data was acted on; actor_* identify who did it when
+    that is somebody else. For a self-service action they are the same person
+    and the actor fields stay empty, which is what makes an administrator's
+    action distinguishable from a user's own in the log.
+    """
+    entry = {
+        "time": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "action": _scrub(action),
+        "user_name": _scrub(user_name),
+        "user_sub": _scrub(user_sub),
+        "actor_name": _scrub(actor_name or user_name),
+        "actor_sub": _scrub(actor_sub or user_sub),
+        "self_service": not bool(actor_sub and actor_sub != user_sub),
+        "source_ip": _scrub(source_ip),
+        "detail": detail or {},
+    }
+    try:
+        USAGE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(EVENTS, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+    except Exception as exc:  # noqa: BLE001 - audit must not break the action
+        _LOG.warning("Failed to write data event %s: %s", action, exc)
