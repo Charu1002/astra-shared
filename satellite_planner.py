@@ -39,6 +39,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import webbrowser
 import zipfile
 from collections import OrderedDict, deque
@@ -665,6 +666,23 @@ RESERVED_PROJECT_NAMES = {
     USER_SETTINGS_FILENAME.lower(),
     ACCOUNT_RECORD_FILENAME.lower(),
 }
+
+
+def _filesystem_error(message: str, exc: BaseException, status: int = 500):
+    """Return a generic error carrying a correlation id, and log the detail.
+
+    OSError messages carry the path that failed -- for example
+    "[Errno 13] Permission denied: /app/ui/projects/<subject>/Mission/config.json".
+    Returning that to the browser discloses the server's directory layout, the
+    deployment root and another user's subject identifier, to anyone who can
+    provoke a file error (SEC-015, F-8).
+
+    The correlation id is the point: the user gets something to quote, and the
+    detail stays in the server log where it is useful and not disclosed.
+    """
+    ref = uuid.uuid4().hex[:12]
+    APP.logger.error("[%s] %s", ref, message, exc_info=exc)
+    return jsonify({"error": f"{message}. Reference: {ref}"}), status
 
 
 def summarise_user_data(user_id: str) -> dict:
@@ -6362,7 +6380,7 @@ def store_last_run_config():
         return jsonify({"success": True})
     except OSError as exc:
         logging.warning("Failed to write LastRunConfig.json to %s: %s", target_path, exc)
-        return jsonify({"success": False, "warning": str(exc)})
+        return _filesystem_error("Could not complete the operation", exc, 200)
 
 
 def _do_save_project(data: dict, user_id: str | None = None) -> None:
@@ -6704,8 +6722,7 @@ def save_run_config():
             json.dump(data, f, indent=2)
         return jsonify({"success": True})
     except OSError as e:
-        print(f"[Run Config] Failed to write config.json: {e}")
-        return jsonify({"error": str(e)}), 500
+        return _filesystem_error("Failed to write the run configuration", e)
 
 
 @APP.route("/save_project", methods=["POST"])
@@ -6838,7 +6855,7 @@ def import_project():
     try:
         raw_bytes = file.read()
     except Exception as exc:  # noqa: BLE001
-        return jsonify({"error": f"Failed to read upload: {exc}"}), 400
+        return _filesystem_error("Failed to read the uploaded file", exc, 400)
 
     if not raw_bytes:
         return jsonify({"error": "Empty config file"}), 400
@@ -6914,8 +6931,7 @@ def import_project():
             json.dump(payload, fp, indent=2)
         tmp_path.replace(config_path)
     except OSError as exc:
-        logging.exception("Failed to import project '%s'", safe_name)
-        return jsonify({"error": "Failed to create project", "details": str(exc)}), 500
+        return _filesystem_error(f"Failed to create project '{safe_name}'", exc)
 
     return jsonify({"success": True, "name": safe_name})
 
@@ -7029,7 +7045,7 @@ def load_project(name):
     except json.JSONDecodeError:
         return jsonify({"error": "Invalid project file format"}), 400
     except OSError as e:
-        return jsonify({"error": f"Failed to load: {str(e)}"}), 500
+        return _filesystem_error("Failed to load the project", e)
 
 
 @APP.route("/delete_project/<name>", methods=["DELETE", "POST"])
@@ -7079,7 +7095,7 @@ def delete_project(name):
 
         return jsonify({"success": True, "deleted_files": deleted_files, "deleted_folder": safe_name})
     except OSError as e:
-        return jsonify({"error": f"Failed to delete: {str(e)}"}), 500
+        return _filesystem_error("Failed to delete the project", e)
 
 
 @APP.route("/cesium/<path:filename>")
@@ -7118,7 +7134,7 @@ def clear_current():
                     logging.exception("Failed to delete file in Current folder: %s", p)
         return jsonify({"success": True, "deleted_files": deleted_files})
     except OSError as e:
-        return jsonify({"error": f"Failed to clear Current folder: {str(e)}"}), 500
+        return _filesystem_error("Failed to clear the Current folder", e)
 
 
 def _format_user_token_state_message(using_cesium: bool, using_n2yo: bool) -> str:
@@ -7276,7 +7292,7 @@ def my_data_delete():
         removed = delete_user_data(user_id)
     except OSError as exc:
         APP.logger.exception("Self-service delete failed for %s", user_id)
-        return jsonify({"error": f"Deletion failed: {exc}"}), 500
+        return _filesystem_error("Deletion failed", exc)
 
     usage_log.log_event(
         action="self_data_delete",
@@ -7354,8 +7370,9 @@ def save_user_settings():
             _write_user_settings(settings_data, user_id)
             _refresh_runtime_tokens()
         except OSError as exc:
-            logging.exception("Failed to save user settings")
-            return jsonify({"success": False, "error": f"Failed to save user settings: {exc}"}), 500
+            ref = uuid.uuid4().hex[:12]
+            APP.logger.error("[%s] Failed to save user settings", ref, exc_info=exc)
+            return jsonify({"success": False, "error": f"Failed to save user settings. Reference: {ref}"}), 500
 
     using_cesium = bool(settings_data.get("CESIUM_TOKEN"))
     using_n2yo = bool(settings_data.get("N2YO_TOKEN") or settings_data.get("N2YO_API_KEY"))
@@ -7398,8 +7415,7 @@ def reset_user_settings():
             path.unlink()
         _refresh_runtime_tokens()
     except OSError as exc:
-        logging.exception("Failed to reset user settings")
-        return jsonify({"success": False, "error": f"Failed to reset user settings: {exc}"}), 500
+        return _filesystem_error("Failed to reset user settings", exc)
 
     return jsonify({"success": True, "message": "Using default application tokens."})
 
@@ -7439,8 +7455,7 @@ def reset_user_setting_token(token_name: str):
             path.unlink()
         _refresh_runtime_tokens()
     except OSError as exc:
-        logging.exception("Failed to reset user token setting")
-        return jsonify({"success": False, "error": f"Failed to reset token setting: {exc}"}), 500
+        return _filesystem_error("Failed to reset the token setting", exc)
 
     settings_data = _load_user_settings(user_id)
     saved_cesium_token = str(settings_data.get("CESIUM_TOKEN") or "").strip()
@@ -7627,7 +7642,7 @@ def load_replay(name):
     except json.JSONDecodeError:
         return jsonify({"error": "Invalid replay file format"}), 400
     except OSError as e:
-        return jsonify({"error": f"Failed to load: {str(e)}"}), 500
+        return _filesystem_error("Failed to load the project", e)
 
 
 @APP.route("/load_footprint_replay/<name>", methods=["POST"])
