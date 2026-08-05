@@ -15,7 +15,11 @@ jobs:
     runs-on: ubuntu-latest
     env:
       FLASK_SECRET: test-secret
-      TESTING: "1"
+      # TESTING is deliberately NOT set here. It used to switch off
+      # login_required, CSRF and rate limiting via os.environ, with no host
+      # restriction -- removed in b47a440 (SEC-008). The test bypass is now
+      # keyed on APP.config["TESTING"], set by conftest. Leaving the variable
+      # here would imply an environment switch still exists. It does not.
     steps:
       - uses: actions/checkout@v4
 
@@ -103,6 +107,60 @@ jobs:
           name: sbom-cyclonedx
           path: sbom.json
           retention-days: 90
+
+      # Vulnerability discovery for control 7.03 (SEC-028). The answer commits
+      # to patching or mitigating within ninety days of *discovery* -- which
+      # requires a discovery mechanism. There was none: nothing scanned
+      # dependencies, so "discovery" had no defined moment and the ninety-day
+      # clock could not start.
+      #
+      # Deliberately non-blocking. The commitment is a ninety-day remediation
+      # window, not zero known vulnerabilities, so a new advisory must not stop
+      # unrelated work the day it publishes. It reports, annotates and keeps a
+      # dated artefact -- which is what makes "discovered on" answerable.
+      - name: Dependency vulnerability scan
+        continue-on-error: true
+        run: |
+          pip install pip-audit
+          set +e
+          python -m pip_audit --progress-spinner off --format json --output audit.json
+          set -e
+          python - <<'PY'
+          import json, os, pathlib
+
+          path = pathlib.Path("audit.json")
+          if not path.exists():
+              print("::warning::pip-audit produced no report")
+              raise SystemExit(0)
+
+          data = json.loads(path.read_text(encoding="utf-8"))
+          findings = []
+          for dep in data.get("dependencies", []):
+              for vuln in dep.get("vulns", []):
+                  findings.append((dep["name"], dep.get("version", "?"), vuln["id"],
+                                   ", ".join(vuln.get("fix_versions", [])) or "none"))
+
+          if not findings:
+              print("No known vulnerabilities in the deployed dependency set.")
+              raise SystemExit(0)
+
+          print(f"{len(findings)} known vulnerabilities:")
+          for name, version, vid, fix in sorted(findings):
+              print(f"  {name} {version}  {vid}  fixed in: {fix}")
+
+          print(f"::warning::{len(findings)} known dependency vulnerabilities. "
+                "Control 7.03 commits to patch or mitigate within 90 days of discovery -- "
+                "this run is the discovery date. Assess and record a decision for each.")
+          PY
+
+      - name: Upload vulnerability report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-audit
+          path: audit.json
+          retention-days: 90
+          if-no-files-found: warn
 
   build:
     needs: test
