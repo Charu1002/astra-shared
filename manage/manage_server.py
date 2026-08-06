@@ -235,6 +235,27 @@ APP.config["SESSION_COOKIE_HTTPONLY"] = True
 APP.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 APP.config["PREFERRED_URL_SCHEME"] = "http" if DEV_BYPASS else "https"
 
+# Session timeouts (SEC-013, control 1.06). The console is a separate Flask
+# application with its own cookie, so satellite_planner.py's settings do not
+# reach it -- it needs its own copy. Defaults match that file and the Keycloak
+# realm (ssoSessionIdleTimeout 1800s, ssoSessionMaxLifespan 36000s), read from
+# the same two environment variables so a host cannot configure the two halves
+# of the product to disagree.
+#
+# The risk this closes is small and worth stating honestly: every deploy-admin
+# holder also holds Administrator on the host, so a reused console session
+# grants no privilege its holder did not already have. It is here because it
+# costs nothing operationally -- a deploy runs inside a single request, and
+# Flask refreshes the idle window on every request, so neither timer can fire
+# mid-task.
+MANAGE_SESSION_IDLE_MINUTES = int(os.environ.get("SESSION_IDLE_MINUTES", "30"))
+MANAGE_SESSION_ABSOLUTE_HOURS = int(os.environ.get("SESSION_ABSOLUTE_HOURS", "10"))
+
+# Idle timeout. Flask refreshes the cookie expiry on each request for a
+# permanent session, so this expires only after a period of inactivity.
+APP.config["PERMANENT_SESSION_LIFETIME"] = timedelta(minutes=MANAGE_SESSION_IDLE_MINUTES)
+APP.config["SESSION_REFRESH_EACH_REQUEST"] = True
+
 PORT = int(os.environ.get("MANAGE_PORT", 8500))
 
 # ── Keycloak OIDC ──────────────────────────────────────────────────────────────
@@ -309,6 +330,41 @@ def _inject_dev_user() -> None:
         return "DEV_AUTH_BYPASS is restricted to localhost.", 403
     if "user" not in session:
         session["user"] = dict(_DEV_USER)
+    return None
+
+
+@APP.before_request
+def _enforce_absolute_session_lifetime():
+    """Expire a console session a fixed period after authentication.
+
+    PERMANENT_SESSION_LIFETIME covers the idle half, and Flask refreshes it on
+    every request -- so on its own an operator who keeps clicking is never
+    signed out. This is the absolute cap, measured from the moment of
+    authentication, which activity cannot extend.
+
+    Sessions predating this change carry no auth_time. They are stamped on
+    first sight rather than rejected, so deploying it does not sign anyone out
+    mid-task; they expire normally from that point.
+
+    Registered after _inject_dev_user so the bypass short-circuits first and a
+    local development session is never stamped or expired.
+    """
+    if DEV_BYPASS:
+        return None
+    if "user" not in session:
+        return None
+
+    now = time.time()
+    started = session.get("auth_time")
+    if not started:
+        session["auth_time"] = now
+        return None
+
+    if now - float(started) > MANAGE_SESSION_ABSOLUTE_HOURS * 3600:
+        session.clear()
+        if request.path.startswith("/manage/api/") or request.is_json:
+            return jsonify({"error": "Session expired. Please sign in again."}), 401
+        return redirect(url_for("manage_login"))
     return None
 
 
@@ -1160,6 +1216,10 @@ def manage_callback():
 
         payload = _jwt_payload(token.get("access_token", ""))
         roles = payload.get("realm_access", {}).get("roles", [])
+        # The idle timeout applies only to a permanent session; auth_time is
+        # the anchor for the absolute cap in _enforce_absolute_session_lifetime.
+        session.permanent = True
+        session["auth_time"] = time.time()
         session["token"] = {"id_token": token.get("id_token", "")}
         session["user"] = {
             # Bound to the validated ID Token, not to the UserInfo response.
