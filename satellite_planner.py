@@ -175,7 +175,7 @@ from config_ui import (
     WORLDCOVER_DIR,
 )
 from csv_writers import write_coverage_grid_csv
-from engine_client import bind_engine_cancel_event, get_retry_status
+from engine_client import bind_engine_cancel_event, engine_failures, get_retry_status
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import constellation_fetch_tles as _constellation_fetch_tles_http
@@ -531,7 +531,31 @@ def login_required(fn):
 
 @APP.get("/health")
 def health():
-    return jsonify({"status": "ok", "service": "ui-app"})
+    """Liveness, plus whether the compute engines are actually being used.
+
+    The engine client falls back to in-process computation whenever an HTTP
+    call fails, so the application keeps working with a completely broken
+    engine -- just slower, and with no outward sign. Publishing the last
+    failure here means "are the engines being used?" can be answered without
+    reading stderr on the host, which is what it took on 10 August 2026.
+
+    status stays "ok" while the application is serving. A failed engine is
+    degradation, not an outage, and deploy.ps1 waits on this endpoint during
+    provisioning -- failing it here would block a deployment over a condition
+    the fallback is designed to survive.
+    """
+    body = {"status": "ok", "service": "ui-app"}
+    failures = engine_failures()
+    if failures:
+        body["engines"] = {
+            "degraded": True,
+            "detail": failures,
+            "note": (
+                "Engine calls are failing and falling back to in-process "
+                "computation. Results stay correct; runs are slower."
+            ),
+        }
+    return jsonify(body)
 
 
 @APP.route("/login")

@@ -57,6 +57,128 @@ ENGINE_HTTP_RETRY_INTERVAL: float = float(os.environ.get("ENGINE_HTTP_RETRY_INTE
 ENGINE_SECRET_TOKEN = os.environ.get("ENGINE_SECRET_TOKEN", "")
 OWNED_JOB_IDS_MAX: int = int(os.environ.get("UI_OWNED_JOB_IDS_MAX", "1024"))
 
+
+# ---------------------------------------------------------------------------
+# Engine failure visibility
+#
+# Every engine call in this module falls back to in-process computation when the
+# HTTP call fails. That is deliberate and worth keeping -- the application stays
+# usable when an engine is down. What was wrong was the reporting: each site
+# logged one logger.warning line and returned None, so a completely broken
+# engine looked identical to a healthy one from outside.
+#
+# On 10 August 2026 that cost a day of diagnosis. Coverage returned 502 and
+# point analysis did not, so the engines looked implicated. They were not -- the
+# real cause was response-header size -- but nothing anywhere could confirm the
+# engines were fine, because a failing engine produces no visible signal.
+#
+# Three things change here. Failures are classified, so a token mismatch reads
+# differently from an engine that is simply down. Configuration faults log at
+# ERROR with the remediation in the message, because they never fix themselves.
+# And the last failure per engine is retained and published on /health, so the
+# question "are the engines actually being used?" has an answer that does not
+# involve grepping stderr.
+# ---------------------------------------------------------------------------
+
+# Kept deliberately small: last failure per engine plus a count. This is a
+# breadcrumb for whoever is debugging, not a metrics system.
+_ENGINE_FAILURES: dict[str, dict] = {}
+_ENGINE_FAILURES_LOCK = threading.Lock()
+
+FAILURE_AUTH = "auth"
+FAILURE_UNREACHABLE = "unreachable"
+FAILURE_TIMEOUT = "timeout"
+FAILURE_HTTP = "http"
+FAILURE_OTHER = "other"
+
+# Configuration faults. These do not heal on their own and every subsequent
+# call fails the same way, so they are logged at ERROR however often they recur.
+_CONFIG_FAULTS = (FAILURE_AUTH, FAILURE_UNREACHABLE)
+
+_REMEDIATION = {
+    FAILURE_AUTH: (
+        "ENGINE_SECRET_TOKEN does not match the engine's. Compare "
+        "'nssm get netsim-astra AppEnvironmentExtra' with the engine service; "
+        "the values must be byte-identical. Every engine call will fail until "
+        "they agree."
+    ),
+    FAILURE_UNREACHABLE: (
+        "The engine is not accepting connections. Check the service is running "
+        "and answering /health on its loopback port."
+    ),
+    FAILURE_TIMEOUT: (
+        "The engine accepted the request but did not answer within "
+        "ENGINE_HTTP_TIMEOUT. It may be overloaded, or the job may be larger "
+        "than the timeout allows."
+    ),
+}
+
+
+def _classify_failure(exc: BaseException) -> str:
+    """Map an exception to a cause an operator can act on."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status in (401, 403):
+        return FAILURE_AUTH
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return FAILURE_UNREACHABLE
+    if isinstance(exc, requests.exceptions.Timeout):
+        return FAILURE_TIMEOUT
+    if status is not None:
+        return FAILURE_HTTP
+    return FAILURE_OTHER
+
+
+def record_engine_failure(engine: str, operation: str, exc: BaseException) -> str:
+    """Log an engine failure at a level matching its cause, and remember it.
+
+    Returns the classification, so callers can vary their own behaviour.
+    """
+    kind = _classify_failure(exc)
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+
+    with _ENGINE_FAILURES_LOCK:
+        prior = _ENGINE_FAILURES.get(engine, {})
+        _ENGINE_FAILURES[engine] = {
+            "kind": kind,
+            "operation": operation,
+            "error": f"{type(exc).__name__}: {exc}"[:300],
+            "status_code": status,
+            "at": time.time(),
+            "consecutive": int(prior.get("consecutive", 0)) + 1
+            if prior.get("kind") == kind
+            else 1,
+        }
+
+    remedy = _REMEDIATION.get(kind, "")
+    detail = f" (HTTP {status})" if status is not None else ""
+    message = (
+        "Engine call failed: %s on the %s engine%s -- %s. "
+        "Falling back to in-process computation, which is slower and hides "
+        "this from the user.%s"
+    )
+    args = (operation, engine, detail, exc, f" {remedy}" if remedy else "")
+
+    if kind in _CONFIG_FAULTS:
+        logger.error(message, *args)
+    elif kind == FAILURE_OTHER:
+        # Unexpected shape -- the traceback is the only useful thing here.
+        logger.error(message, *args, exc_info=exc)
+    else:
+        logger.warning(message, *args)
+    return kind
+
+
+def record_engine_success(engine: str) -> None:
+    """Clear a remembered failure once the engine answers again."""
+    with _ENGINE_FAILURES_LOCK:
+        _ENGINE_FAILURES.pop(engine, None)
+
+
+def engine_failures() -> dict:
+    """Snapshot of the last failure per engine, for /health."""
+    with _ENGINE_FAILURES_LOCK:
+        return {k: dict(v) for k, v in _ENGINE_FAILURES.items()}
+
 # ---------------------------------------------------------------------------
 # Unified engine status — covers both connection retries and long poll waits.
 #
@@ -171,12 +293,20 @@ def _post_with_retry(
                     "wait_remaining": int(ENGINE_HTTP_RETRY_INTERVAL),
                 }
             )
-            logger.warning(
-                "Engine HTTP call failed (%s) — retry %d/%d in %ds",
+            # Recorded, not just logged. A retry means the engine is not
+            # answering right now, which is exactly what /health should show
+            # while it is happening. It self-corrects: a later success calls
+            # record_engine_success and clears the entry, and if the retries
+            # are exhausted the caller records the final failure too.
+            record_engine_failure(
+                _engine_name(args[0]) if args else "engine",
+                "{} retry {}/{} in {}s".format(
+                    args[1] if len(args) > 1 else "call",
+                    attempt + 1,
+                    ENGINE_HTTP_MAX_RETRIES,
+                    int(ENGINE_HTTP_RETRY_INTERVAL),
+                ),
                 exc,
-                attempt + 1,
-                ENGINE_HTTP_MAX_RETRIES,
-                int(ENGINE_HTTP_RETRY_INTERVAL),
             )
             if _interruptible_sleep(ENGINE_HTTP_RETRY_INTERVAL, cancel_event):
                 status["active"] = False
@@ -278,11 +408,19 @@ def _assert_job_owned(job_id: str, owned_job_ids: set[str] | None) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _engine_name(base_url: str) -> str:
+    """Short label for the engine at base_url, for failure reporting."""
+    return "radio" if base_url == RADIO_ENGINE_URL else "constellation"
+
+
 def _post_sync(base_url: str, path: str, payload: dict, timeout: float = ENGINE_HTTP_TIMEOUT) -> dict:
     """POST JSON payload, return parsed response dict. Raises on error."""
     url = f"{base_url}{path}"
     r = _session(base_url).post(url, json=payload, timeout=timeout, headers=_engine_headers())
     r.raise_for_status()
+    # A remembered failure has to be cleared by a success, or /health keeps
+    # reporting a fault that has already been fixed.
+    record_engine_success(_engine_name(base_url))
     return r.json()
 
 
@@ -383,9 +521,13 @@ def _health_check(base_url: str, timeout: float = 3.0) -> bool:
     """Return True if the engine's /health endpoint responds OK."""
     try:
         r = _session(base_url).get(f"{base_url}/health", timeout=timeout)
-        return r.ok and r.json().get("status") == "ok"
-    except Exception:
+        ok = r.ok and r.json().get("status") == "ok"
+    except Exception as exc:
+        record_engine_failure(_engine_name(base_url), "health", exc)
         return False
+    if ok:
+        record_engine_success(_engine_name(base_url))
+    return ok
 
 
 def fetch_live_categories() -> dict:
@@ -596,7 +738,7 @@ def radio_footprint(
             owned_job_ids=owned_job_ids,
         )
     except Exception as exc:
-        logger.error("radio_footprint HTTP call failed: %s", exc)
+        record_engine_failure("radio", "footprint", exc)
         return {
             "error": "Radio engine request failed",
             "detail": str(exc),
@@ -689,7 +831,7 @@ def radio_multibeam_cinr(
         bounds = result.get("bounds", {})
         return points, bounds
     except Exception as exc:
-        logger.warning("radio_multibeam_cinr HTTP call failed (%s), falling back to in-process", exc)
+        record_engine_failure("radio", "multibeam-cinr", exc)
         return None
 
 
@@ -708,7 +850,7 @@ def radio_point_analysis(payload: dict) -> dict | None:
     try:
         return _post_sync(RADIO_ENGINE_URL, "/jobs/point-analysis", payload)
     except Exception as exc:
-        logger.warning("radio_point_analysis HTTP call failed (%s), falling back to in-process", exc)
+        record_engine_failure("radio", "point-analysis", exc)
         return None
 
 
@@ -768,7 +910,7 @@ def radio_coverage(
         bounds = result.get("bounds", {})
         return points, bounds
     except Exception as exc:
-        logger.warning("radio_coverage HTTP call failed (%s), falling back to in-process", exc)
+        record_engine_failure("radio", "coverage", exc)
         return None
 
 
@@ -787,7 +929,7 @@ def constellation_pass_analysis(payload: dict) -> dict | None:
     try:
         return _post_sync(CONSTELLATION_ENGINE_URL, "/jobs/pass-analysis", payload)
     except Exception as exc:
-        logger.warning("constellation_pass_analysis HTTP call failed (%s), falling back to in-process", exc)
+        record_engine_failure("constellation", "pass-analysis", exc)
         return None
 
 
@@ -811,7 +953,7 @@ def constellation_access_report(payload: dict, progress_cb: Callable | None = No
             progress_cb=_make_progress_adapter(progress_cb),
         )
     except Exception as exc:
-        logger.warning("constellation_access_report HTTP call failed (%s), falling back to in-process", exc)
+        record_engine_failure("constellation", "access-report", exc)
         return None
 
 
@@ -835,7 +977,7 @@ def constellation_coverage_windows(payload: dict, progress_cb: Callable | None =
             progress_cb=_make_progress_adapter(progress_cb),
         )
     except Exception as exc:
-        logger.warning("constellation_coverage_windows HTTP call failed (%s), falling back to in-process", exc)
+        record_engine_failure("constellation", "coverage-windows", exc)
         return None
 
 
@@ -873,7 +1015,7 @@ def constellation_live_positions(
         )
         return result.get("positions", {})
     except Exception as exc:
-        logger.warning("constellation_live_positions HTTP call failed (%s)", exc)
+        record_engine_failure("constellation", "live-positions", exc)
         return None
 
 
@@ -914,9 +1056,9 @@ def constellation_fetch_tles(
         return r.json()
     except Exception as exc:
         if "detail" in locals() and detail:
-            logger.warning("constellation_fetch_tles HTTP call failed (%s: %s)", exc, detail)
+            record_engine_failure("constellation", f"fetch-tles ({detail})", exc)
         else:
-            logger.warning("constellation_fetch_tles HTTP call failed (%s)", exc)
+            record_engine_failure("constellation", "fetch-tles", exc)
         return None
 
 
@@ -952,7 +1094,7 @@ def constellation_geo_positions(
         )
         return result.get("positions", {})
     except Exception as exc:
-        logger.warning("constellation_geo_positions HTTP call failed (%s)", exc)
+        record_engine_failure("constellation", "geo-positions", exc)
         return None
 
 
@@ -989,7 +1131,7 @@ def constellation_geo_build(
             progress_cb=_make_progress_adapter(progress_cb),
         )
     except Exception as exc:
-        logger.warning("constellation_geo_build HTTP call failed (%s)", exc)
+        record_engine_failure("constellation", "geo-build", exc)
         return None
 
 
@@ -1030,7 +1172,7 @@ def constellation_live_build(
             progress_cb=_make_progress_adapter(progress_cb),
         )
     except Exception as exc:
-        logger.warning("constellation_live_build HTTP call failed (%s)", exc)
+        record_engine_failure("constellation", "live-build", exc)
         return None
 
 
@@ -1079,7 +1221,7 @@ def constellation_build(
             progress_cb=_make_progress_adapter(progress_cb),
         )
     except Exception as exc:
-        logger.warning("constellation_build HTTP call failed (%s)", exc)
+        record_engine_failure("constellation", "build", exc)
         return None
 
 
@@ -1129,7 +1271,7 @@ def constellation_coverage_positions(
         )
         return result.get("positions", {})
     except Exception as exc:
-        logger.warning("constellation_coverage_positions HTTP call failed (%s)", exc)
+        record_engine_failure("constellation", "coverage-positions", exc)
         return None
 
 
@@ -1172,7 +1314,7 @@ def radio_point_analysis_bulk(
         }
         return _post_sync(RADIO_ENGINE_URL, "/utils/point-analysis-bulk", payload)
     except Exception as exc:
-        logger.error("radio_point_analysis_bulk failed: %s", exc)
+        record_engine_failure("radio", "point-analysis-bulk", exc)
         return {"error": "Radio engine request failed", "detail": str(exc)}
 
 
@@ -1204,7 +1346,7 @@ def radio_atmospheric_attenuation(
         }
         return _post_sync(RADIO_ENGINE_URL, "/utils/atmospheric-attenuation", payload)
     except Exception as exc:
-        logger.warning("radio_atmospheric_attenuation failed: %s", exc)
+        record_engine_failure("radio", "atmospheric-attenuation", exc)
         return None
 
 
@@ -1231,7 +1373,7 @@ def radio_antenna_pattern(rf_params: dict) -> dict:
     try:
         return _post_sync(RADIO_ENGINE_URL, "/utils/antenna-pattern", rf_params)
     except Exception as exc:
-        logger.error("radio_antenna_pattern failed: %s", exc)
+        record_engine_failure("radio", "antenna-pattern", exc)
         return {"error": "Radio engine request failed", "detail": str(exc)}
 
 
@@ -1295,7 +1437,7 @@ def radio_rf_log(
             owned_job_ids=owned_job_ids,
         )
     except Exception as exc:
-        logger.error("radio_rf_log HTTP call failed: %s", exc)
+        record_engine_failure("radio", "rf-log", exc)
         return {
             "error": "Radio engine request failed",
             "detail": str(exc),
