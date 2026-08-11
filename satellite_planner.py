@@ -598,7 +598,32 @@ def callback():
     session.permanent = True
     session["auth_time"] = time.time()
 
-    session["token"] = token
+    # The OIDC token is NOT stored. Flask's session is a client-side signed
+    # cookie, so anything put here is serialised into Set-Cookie on every
+    # response. The full authlib token dict -- access_token, refresh_token,
+    # id_token and userinfo, three JWTs -- added several KB to every response
+    # and nothing ever read it back: logout clears the session and redirects
+    # rather than calling end-session, and no other route touched it.
+    #
+    # It broke coverage and footprint on 10 August 2026. Those modes redirect
+    # /globe -> /globe_loading carrying a ~1.7k query string in Location, and
+    # Location plus this cookie overflowed nginx's page-sized header buffer:
+    # "upstream sent too big header", surfacing as 502. Point analysis passes
+    # a handful of parameters, fit inside the buffer, and kept working --
+    # which is what made it look like an engine fault.
+    #
+    # SESSION_REFRESH_EACH_REQUEST (SEC-013) turned this from intermittent
+    # into constant, since Set-Cookie now rides every response rather than
+    # only the ones that modify the session. That flag has to stay for the
+    # idle timeout to be an idle timeout, so the cookie is what shrinks.
+    #
+    # nginx's buffers were raised as well. Both were needed: the buffer stops
+    # a long query string alone from overflowing, this stops the cookie from
+    # spending the budget before the query string arrives.
+    #
+    # If a future change needs the id_token -- RP-initiated logout is the
+    # likely one -- store that single field, as manage_server.py does, not
+    # the whole dict.
     session["user"] = {
         # Bound to the validated ID Token, not to the UserInfo response.
         "sub": id_sub,
