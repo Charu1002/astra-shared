@@ -220,6 +220,7 @@ import threading as _threading
 from astra_shared.worldcover import (
     clear_clutter_cache,
     clear_tile_cache,
+    clutter_loss_and_class,
     clutter_loss_db,
     get_geojson_bounding_box,
     load_country_boundary,
@@ -4981,7 +4982,7 @@ def globe():
                 _mb_cf = rf.get("clutter_fallback")
 
                 def _mb_clutter(lat, lon):
-                    return clutter_loss_db(lat, lon, 0, loss_table=_mb_cv, fallback_db=_mb_cf)
+                    return clutter_loss_and_class(lat, lon, 0, loss_table=_mb_cv, fallback_db=_mb_cf)
             else:
                 _mb_clutter = None
 

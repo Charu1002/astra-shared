@@ -128,9 +128,33 @@ html, body {
     display: none;
 }
 
+.click-info-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+}
+
 #click-info .metrics {
     margin-bottom: 6px;
     font-weight: 500;
+}
+
+.click-info-close {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--color-text-muted, #8b9ab4);
+    cursor: pointer;
+    font-size: 16px;
+    line-height: 1;
+    padding: 0 0 4px 4px;
+}
+
+.click-info-close:hover,
+.click-info-close:focus-visible {
+    color: var(--color-text, #e5f0ff);
+    outline: none;
 }
 
 #click-info .coords {

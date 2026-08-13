@@ -40,6 +40,7 @@ def test_upload_csv_success_returns_canonical_payload_and_summary():
     assert response.status_code == 200
     assert body["success"] is True
     assert body["custom_antenna"]["source_format"] == "csv"
+    assert body["custom_antenna"]["gain_dbi"] == [[0.0, -1.0], [-2.0, -3.0]]
     assert body["summary"]["num_psi"] == 2
     assert body["summary"]["num_phi"] == 2
     assert body["summary"]["num_cells"] == 4

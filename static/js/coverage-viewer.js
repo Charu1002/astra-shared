@@ -119,41 +119,17 @@
 
     function addDigitalLinkMetrics(lines, point) {
         addTextMetric(lines, 'Modulation', point.modulation);
-        addNumberMetric(lines, 'Code Rate', point.code_rate, 3, '');
         if (point.data_rate_bps !== null && point.data_rate_bps !== undefined) {
             lines.push(`<div class="coords">Data Rate: ${formatRate(point.data_rate_bps, 'bps')}</div>`);
         }
-        if (point.symbol_rate_baud !== null && point.symbol_rate_baud !== undefined) {
-            lines.push(`<div class="coords">Symbol Rate: ${formatRate(point.symbol_rate_baud, 'baud')}</div>`);
-        }
         addNumberMetric(lines, 'Eb/N0', point.eb_n0_db, 1, ' dB');
-        if (point.ber !== null && point.ber !== undefined) {
-            lines.push(`<div class="coords">BER: ${formatSci(point.ber)}</div>`);
-        }
-        const codedBer = point.ber_coded !== undefined ? point.ber_coded : point.ber_coded_approx;
-        if (codedBer !== null && codedBer !== undefined) {
-            lines.push(`<div class="coords">Coded BER: ${formatSci(codedBer)}</div>`);
-        }
     }
 
-    function addPfdMetrics(lines, point) {
-        const pfdLimitBand = point.pfd_limit_band;
-        if (pfdLimitBand !== 'none') {
-            addTextMetric(lines, 'PFD Limit Band', pfdLimitBand);
-        }
-        if (point.pfd_ref_bw_hz !== null && point.pfd_ref_bw_hz !== undefined) {
-            lines.push(`<div class="coords">PFD Ref BW: ${formatRate(point.pfd_ref_bw_hz, 'Hz')}</div>`);
-        }
-        addNumberMetric(lines, 'PFD', point.pfd_dbw_m2, 3, ' dBW/m\u00B2');
-        addNumberMetric(lines, 'Atmospheric PFD', point.pfd_atm_dbw_m2, 3, ' dBW/m\u00B2');
-        addNumberMetric(lines, 'Spectral PFD', point.pfd_ref_dbw_m2, 3, ' dBW/m\u00B2');
-        if (point.pfd_limit_dbw_m2 !== null && point.pfd_limit_dbw_m2 !== undefined) {
-            lines.push(`<div class="coords">PFD Limit: ${formatFixed(point.pfd_limit_dbw_m2, 3, ' dBW/m\u00B2')}</div>`);
-        } else if (point.pfd_dbw_m2 !== null && point.pfd_dbw_m2 !== undefined) {
-            lines.push('<div class="coords">PFD Limit: No limit selected</div>');
-        }
-        if (point.pfd_margin_db !== null && point.pfd_margin_db !== undefined) {
-            lines.push(`<div class="coords">PFD Margin: ${formatFixed(point.pfd_margin_db, 3, ' dB')}</div>`);
+    function hideClickInfo() {
+        const panel = document.getElementById('click-info');
+        if (panel) {
+            panel.style.display = 'none';
+            panel.innerHTML = '';
         }
     }
 
@@ -348,13 +324,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     // Single source of truth for "what does this display mode render, and how".
     //
     // Both the synchronous layer update and the async playback path need this mapping.
-    // They used to carry separate copies, and the playback copy knew only about CINR —
-    // so selecting PFD during playback rendered received power under a PFD legend.
-    //
-    // workerMode === null means "no worker for this mode": heatmap-worker.js implements
-    // only the rx and cinr colour ramps, and a colorFunc cannot cross a thread boundary.
-    // Passing workerOpts = null makes generateAsync() take the synchronous path, which
-    // honours colorFunc and therefore renders PFD correctly (just unaccelerated).
     function displayModeSpec(mode) {
         switch (mode) {
             case 'cinr':
@@ -362,18 +331,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                     dataField: 'cinr_db',
                     colorFunc: (v) => HeatmapGenerator.cinrToRgba(v, cinrFloorDb),
                     workerMode: 'cinr',
-                };
-            case 'pfd':
-                return {
-                    dataField: 'pfd_dbw_m2',
-                    colorFunc: (v) => HeatmapGenerator.pfdToRgba(v),
-                    workerMode: null,
-                };
-            case 'pfd_margin':
-                return {
-                    dataField: 'pfd_margin_db',
-                    colorFunc: (v) => HeatmapGenerator.pfdMarginToRgba(v),
-                    workerMode: null,
                 };
             default: // 'rx'
                 return {
@@ -546,16 +503,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             if (legendLabel) legendLabel.textContent = 'CINR (dB)';
             if (legendRange) legendRange.textContent = `${cinrFloorDb} dB (blue) to 30 dB (red)`;
             if (scaleControls) scaleControls.style.display = 'none';
-        } else if (displayMode === 'pfd') {
-            if (legendBar) legendBar.style.background = 'linear-gradient(to right, #ff0000, #ffff00, #00ff00)';
-            if (legendLabel) legendLabel.textContent = 'PFD (dBW/m\u00B2)';
-            if (legendRange) legendRange.textContent = '-150 dBW/m\u00B2 (low) to -80 dBW/m\u00B2 (high)';
-            if (scaleControls) scaleControls.style.display = 'none';
-        } else if (displayMode === 'pfd_margin') {
-            if (legendBar) legendBar.style.background = 'linear-gradient(to right, #dc2828, #ffaa00, #ffeb50, #28b45a)';
-            if (legendLabel) legendLabel.textContent = 'PFD Margin (dB)';
-            if (legendRange) legendRange.textContent = '< 0 dB exceeded, 0-3 low, 3-10 moderate, > 10 good';
-            if (scaleControls) scaleControls.style.display = 'none';
         } else {
             if (legendBar) legendBar.style.background = 'linear-gradient(to right, #ff0000, #ffff00, #00ff00)';
             if (legendLabel) legendLabel.textContent = 'Rx (dBm)';
@@ -577,14 +524,13 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         toggleDiv.innerHTML = `
             ${cinrOption}
             <label><input type="radio" name="display_mode" value="rx"${rxChecked}> <span>Rx Power (dBm)</span></label>
-            <label><input type="radio" name="display_mode" value="pfd"> <span>PFD (dBW/m\u00B2)</span></label>
-            <label><input type="radio" name="display_mode" value="pfd_margin"> <span>PFD Margin (dB)</span></label>
         `;
         document.body.appendChild(toggleDiv);
 
         toggleDiv.querySelectorAll('input[name="display_mode"]').forEach(radio => {
             radio.addEventListener('change', function() {
                 displayMode = this.value;
+                hideClickInfo();
                 // Invalidate any in-flight async render for the previous mode, so its
                 // result cannot land after this synchronous one and undo the switch.
                 _renderGeneration++;
@@ -695,7 +641,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     handler.setInputAction(function(movement) {
         const cartesian = viewer.camera.pickEllipsoid(movement.position, viewer.scene.globe.ellipsoid);
         if (!cartesian) {
-            clickInfo.style.display = 'none';
+            hideClickInfo();
             return;
         }
 
@@ -704,7 +650,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         const clickLon = Cesium.Math.toDegrees(cartographic.longitude);
 
         if (!grid2D_points || grid2D_points.length === 0) {
-            clickInfo.style.display = 'none';
+            hideClickInfo();
             return;
         }
 
@@ -730,7 +676,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         const minDist = dlat * dlat + dlon * dlon;
 
         if (!nearest || minDist >= 0.5) {
-            clickInfo.style.display = 'none';
+            hideClickInfo();
             return;
         }
 
@@ -748,7 +694,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             // Multibeam CINR click info
             const title = 'Multibeam CINR Analysis';
             const satelliteName = multibeamConfig?.satellite_name || multibeamConfig?.satellite_id || 'GEO-1';
-            lines.push(`<div class="metrics">${title}</div>`);
+            lines.push(`<div class="click-info-header"><div class="metrics">${title}</div><button type="button" class="click-info-close" aria-label="Close link analysis panel" title="Close">&times;</button></div>`);
             lines.push(`<div class="coords">Lat: ${nearest.lat.toFixed(4)}, Lon: ${nearest.lon.toFixed(4)}</div>`);
             lines.push(`<div class="coords">Satellite: ${satelliteName}</div>`);
             if (nearest.serving_beam) {
@@ -775,7 +721,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             // Standard coverage click info
             const title = isSingleSat ? 'Satellite Link Analysis' : 'Best Satellite Link Analysis';
             const satLabel = isSingleSat ? 'Satellite' : 'Best Sat';
-            lines.push(`<div class="metrics">${title}</div>`);
+            lines.push(`<div class="click-info-header"><div class="metrics">${title}</div><button type="button" class="click-info-close" aria-label="Close link analysis panel" title="Close">&times;</button></div>`);
             lines.push(`<div class="coords">Lat: ${nearest.lat.toFixed(4)}, Lon: ${nearest.lon.toFixed(4)}</div>`);
             if (nearest.sat_id) {
                 lines.push(`<div class="coords">${satLabel}: ${nearest.sat_id}</div>`);
@@ -794,27 +740,39 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         if (nearest.distance_km !== undefined) {
             lines.push(`<div class="coords">Distance: ${nearest.distance_km.toFixed(0)} km</div>`);
         }
-        if (nearest.pattern_db != null) {
-            lines.push(`<div class="coords">Antenna Gain: ${nearest.pattern_db.toFixed(1)} dB</div>`);
-        }
-        if (nearest.clutter != null && !isMultibeam) {
-            lines.push(`<div class="coords">Clutter: ${nearest.clutter.toFixed(1)} dB</div>`);
-        }
         // Loss metrics - only show if enabled (value > 0)
         if (nearest.atm_total_db > 0) {
             lines.push(`<div class="coords">Atmospheric: ${nearest.atm_total_db.toFixed(1)} dB</div>`);
         }
-        if (nearest.additional_losses_db > 0) {
-            lines.push(`<div class="coords">Additional Losses: ${nearest.additional_losses_db.toFixed(1)} dB</div>`);
-        }
         if (nearest.polarization_loss_db > 0) {
             lines.push(`<div class="coords">Polarization Loss: ${nearest.polarization_loss_db.toFixed(1)} dB</div>`);
         }
-        addPfdMetrics(lines, nearest);
 
         clickInfo.innerHTML = lines.join('');
+        const closeBtn = clickInfo.querySelector('.click-info-close');
+        if (closeBtn) {
+            closeBtn.addEventListener('click', function(e) {
+                e.preventDefault();
+                e.stopPropagation();
+                hideClickInfo();
+            });
+        }
         clickInfo.style.display = 'block';
     }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+
+    document.addEventListener('keydown', function(e) {
+        if (e.key === 'Escape') {
+            hideClickInfo();
+        }
+    });
+
+    document.addEventListener('pointerdown', function(e) {
+        const panel = document.getElementById('click-info');
+        if (!panel || panel.style.display === 'none' || panel.contains(e.target)) {
+            return;
+        }
+        hideClickInfo();
+    });
 
     // Access-order (true LRU) eviction for the timestep cache.
     //
@@ -1066,12 +1024,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                     const renderT0 = ANIM_DEBUG ? performance.now() : 0;
                     // Pre-render pixel loop off the main thread while we still have async context,
                     // then commit the resulting canvas inside the RAF to keep GPU work on the frame boundary.
-                    //
-                    // Use the shared mode spec — this block used to carry its own reduced copy that
-                    // knew only about CINR, so PFD playback rendered received power under a PFD legend.
                     const spec = displayModeSpec(displayMode);
-                    // workerMode null (PFD modes) => pass no workerOpts, so generateAsync() takes the
-                    // synchronous path and honours colorFunc. The worker has no PFD colour ramp.
                     const workerOpts = spec.workerMode
                         ? { mode: spec.workerMode, scaleMin, scaleMax, cinrFloorDb }
                         : null;
@@ -1429,6 +1382,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
 
         scaleMin = minVal;
         scaleMax = maxVal;
+        hideClickInfo();
         updateHeatmapLayer(currentGrid, currentBounds);
 
         const legendRange = document.getElementById('legend-range');
@@ -1450,6 +1404,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         scaleResetBtn.addEventListener('click', function() {
             if (scaleMinInput) scaleMinInput.value = HeatmapGenerator.DEFAULT_RX_MIN;
             if (scaleMaxInput) scaleMaxInput.value = HeatmapGenerator.DEFAULT_RX_MAX;
+            hideClickInfo();
             applyScale();
         });
     }

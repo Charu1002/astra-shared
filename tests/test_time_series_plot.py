@@ -25,6 +25,36 @@ def test_build_received_power_time_series_data():
     assert series["points"][1]["time_frac"] == 1.0
 
 
+def test_build_metric_time_series_data_uses_rank_one_rows():
+    df = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                [
+                    "2026-01-01T00:00:00Z",
+                    "2026-01-01T00:00:00Z",
+                    "2026-01-01T00:00:10Z",
+                    "2026-01-01T00:00:10Z",
+                ],
+                utc=True,
+            ),
+            "sat_id": ["SAT-1", "SAT-2", "SAT-1", "SAT-2"],
+            "rank": [1, 2, 2, 1],
+            "received_power_dbm": ["-111.3", "-108.0", "-110.0", "-109.8"],
+        }
+    )
+
+    series = build_metric_time_series_data(
+        df,
+        column="received_power_dbm",
+        title="Received Power Time Series",
+        y_label="dBm",
+        unavailable_message="missing",
+    )
+
+    assert [pt["sat"] for pt in series["points"]] == ["SAT-1", "SAT-2"]
+    assert [pt["value"] for pt in series["points"]] == [-111.3, -109.8]
+
+
 def test_build_cn_time_series_data_prefers_cn_db():
     df = pd.DataFrame(
         {

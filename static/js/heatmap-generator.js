@@ -149,47 +149,6 @@ const HeatmapGenerator = {
     },
 
     /**
-     * Convert PFD value to RGBA color.
-     * Red (low) -> Yellow -> Green (high). Gray for missing values.
-     * @param {number} pfdDbwM2 - PFD in dBW/m^2
-     * @returns {object} {r, g, b, a} values 0-255
-     */
-    pfdToRgba(pfdDbwM2) {
-        if (pfdDbwM2 === null || pfdDbwM2 === undefined || isNaN(pfdDbwM2) || pfdDbwM2 <= -900) {
-            return { r: 128, g: 128, b: 128, a: 128 };
-        }
-
-        const minPfd = -150;
-        const maxPfd = -80;
-        const t = Math.max(0, Math.min(1, (pfdDbwM2 - minPfd) / (maxPfd - minPfd)));
-
-        return this.receivedPowerToRgba(t * 100, 0, 100);
-    },
-
-    /**
-     * Convert PFD margin to RGBA color.
-     * Negative margin is red; larger positive margin is green.
-     * @param {number} marginDb - PFD margin in dB
-     * @returns {object} {r, g, b, a} values 0-255
-     */
-    pfdMarginToRgba(marginDb) {
-        if (marginDb === null || marginDb === undefined || isNaN(marginDb) || marginDb <= -900) {
-            return { r: 128, g: 128, b: 128, a: 128 };
-        }
-
-        if (marginDb < 0) {
-            return { r: 220, g: 40, b: 40, a: 190 };
-        }
-        if (marginDb < 3) {
-            return { r: 255, g: 170, b: 0, a: 180 };
-        }
-        if (marginDb < 10) {
-            return { r: 255, g: 235, b: 80, a: 170 };
-        }
-        return { r: 40, g: 180, b: 90, a: 170 };
-    },
-
-    /**
      * Bilinear interpolation between four corner values
      * @param {number} q11 - Value at (0,0) - bottom-left
      * @param {number} q21 - Value at (1,0) - bottom-right
