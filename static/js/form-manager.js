@@ -1161,64 +1161,25 @@ function updateDigitalLinkVisibility() {
 }
 
 const PFD_LIMIT_PRESETS = {
-    'S-2496MHz': {
-        refBwHz: 4000, l0: -144, l25: -131, minGhz: 2.496, maxGhz: 2.5,
-        auto: true, orbitClasses: ['NGSO'], label: 'S-band 2.496-2.500 GHz'
-    },
-    'C-4GHz': {
-        refBwHz: 4000, l0: -152, l25: -142, minGhz: 3.65, maxGhz: 4.2,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 3.65-4.2 GHz'
-    },
-    'C-6700MHz': {
-        refBwHz: 1000000, l0: -137, l25: -127, minGhz: 6.7, maxGhz: 6.825,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 6.700-6.825 GHz'
-    },
-    'C-6825MHz-4k': {
-        refBwHz: 4000, l0: -154, l25: -144, minGhz: 6.825, maxGhz: 7.075,
-        auto: false, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 6.825-7.075 GHz (4 kHz)'
-    },
-    'C-6825MHz-1M': {
-        refBwHz: 1000000, l0: -134, l25: -124, minGhz: 6.825, maxGhz: 7.075,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 6.825-7.075 GHz (1 MHz)'
-    },
-    'XKu-11GHz-4k': {
-        refBwHz: 4000, l0: -150, l25: -140, minGhz: 10.7, maxGhz: 11.7,
-        auto: false, orbitClasses: ['GSO', 'NGSO'], label: 'X/Ku 10.7-11.7 GHz (4 kHz)'
-    },
-    'XKu-11GHz-1M': {
-        refBwHz: 1000000, l0: -126, l25: -116, minGhz: 10.7, maxGhz: 11.7,
-        auto: true,
-        orbitClasses: ['GSO', 'NGSO'],
-        matchRanges: {
-            GSO: [{ minGhz: 10.95, maxGhz: 11.2 }, { minGhz: 11.45, maxGhz: 11.7 }],
-            NGSO: [{ minGhz: 10.7, maxGhz: 11.7 }],
-        },
-        label: 'X/Ku 10.7-11.7 GHz (1 MHz)'
-    },
-    'K-18GHz': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 17.7, maxGhz: 19.7,
-        auto: true, orbitClasses: ['GSO'], label: 'K-band 17.7-19.7 GHz'
-    },
-    'K-23GHz': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 22.55, maxGhz: 23.55,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'K-band 22.55-23.55 GHz'
-    },
-    'K-24GHz': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 24.45, maxGhz: 24.75,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'K-band 24.45-24.75 GHz'
-    },
-    'K-26GHz': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 25.25, maxGhz: 27.5,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'K-band 25.25-27.5 GHz'
-    },
-    'QV-40GHz': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 40.0, maxGhz: 40.5,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'Q/V-band 40.0-40.5 GHz'
-    },
-    'QV-40500MHz-NGSO': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 40.5, maxGhz: 42.0,
-        auto: true, orbitClasses: ['NGSO'], label: 'Q/V-band 40.5-42.0 GHz NGSO'
-    },
+    'S-2500-2690-FSS': { refBwHz: 1000000, l0: -136, l25: -125, minGhz: 2.5, maxGhz: 2.69, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'S-band 2.500-2.690 GHz FSS' },
+    'C-3400-4200-GSO': { refBwHz: 4000, l0: -152, l25: -142, minGhz: 3.4, maxGhz: 4.2, auto: true, orbitClasses: ['GSO'], label: 'C-band 3.400-4.200 GHz GSO FSS' },
+    'C-4500-4800-FSS': { refBwHz: 4000, l0: -152, l25: -142, minGhz: 4.5, maxGhz: 4.8, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 4.500-4.800 GHz FSS' },
+    'C-5150-5216-FSS': { refBwHz: 4000, l0: -164, l25: -164, minGhz: 5.15, maxGhz: 5.216, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 5.150-5.216 GHz FSS' },
+    'C-6700-6825-FSS': { refBwHz: 1000000, l0: -137, l25: -127, minGhz: 6.7, maxGhz: 6.825, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 6.700-6.825 GHz FSS' },
+    'C-6825-7075-FSS': { refBwHz: 4000, l0: -154, l25: -144, minGhz: 6.825, maxGhz: 7.075, auto: true, orbitClasses: ['GSO', 'NGSO'], conjunctive: [{ l0: -154, l25: -144, refBwHz: 4000 }, { l0: -134, l25: -124, refBwHz: 1000000 }], label: 'C-band 6.825-7.075 GHz FSS' },
+    'X-7250-7900-FSS': { refBwHz: 4000, l0: -152, l25: -142, minGhz: 7.25, maxGhz: 7.9, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'X-band 7.250-7.900 GHz FSS' },
+    'Ku-10700-11700-GSO': { refBwHz: 4000, l0: -150, l25: -140, minGhz: 10.7, maxGhz: 11.7, auto: true, orbitClasses: ['GSO'], label: 'Ku-band 10.700-11.700 GHz GSO FSS' },
+    'Ku-10700-11700-NGSO-normal': { refBwHz: 1000000, l0: -126, l25: -116, minGhz: 10.7, maxGhz: 11.7, auto: true, orbitClasses: ['NGSO'], label: 'Ku-band 10.700-11.700 GHz NGSO FSS' },
+    'Ka-17700-19300-GSO-or-old-NGSO': { refBwHz: 1000000, l0: -115, l25: -105, minGhz: 17.7, maxGhz: 19.3, auto: true, orbitClasses: ['GSO'], label: 'Ka-band 17.700-19.300 GHz GSO / old NGSO FSS' },
+    'Ka-19300-19700-FSS': { refBwHz: 1000000, l0: -115, l25: -105, minGhz: 19.3, maxGhz: 19.7, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'Ka-band 19.300-19.700 GHz FSS' },
+    'Ka-27500-27501-FSS': { refBwHz: 1000000, l0: -115, l25: -105, minGhz: 27.5, maxGhz: 27.501, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'Ka-band 27.500-27.501 GHz FSS' },
+    'Q-37500-40000-NGSO': { refBwHz: 1000000, l0: -120, l25: -105, slope: 0.75, minGhz: 37.5, maxGhz: 40.0, auto: true, orbitClasses: ['NGSO'], label: 'Q-band 37.500-40.000 GHz NGSO FSS' },
+    'Q-37500-40000-GSO': { refBwHz: 1000000, l0: -127, l25: -105, shape: 'q_gso_127', minGhz: 37.5, maxGhz: 40.0, auto: true, orbitClasses: ['GSO'], label: 'Q-band 37.500-40.000 GHz GSO FSS' },
+    'Q-40000-40500-FSS': { refBwHz: 1000000, l0: -115, l25: -105, minGhz: 40.0, maxGhz: 40.5, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'Q-band 40.000-40.500 GHz FSS' },
+    'Q-40500-42000-NGSO': { refBwHz: 1000000, l0: -115, l25: -105, minGhz: 40.5, maxGhz: 42.0, auto: true, orbitClasses: ['NGSO'], label: 'Q-band 40.500-42.000 GHz NGSO FSS' },
+    'Q-40500-42000-GSO': { refBwHz: 1000000, l0: -120, l25: -105, shape: 'q_gso_120', minGhz: 40.5, maxGhz: 42.0, auto: true, orbitClasses: ['GSO'], label: 'Q-band 40.500-42.000 GHz GSO FSS' },
+    'Q-42000-42500-NGSO': { refBwHz: 1000000, l0: -120, l25: -105, slope: 0.75, minGhz: 42.0, maxGhz: 42.5, auto: true, orbitClasses: ['NGSO'], label: 'Q-band 42.000-42.500 GHz NGSO FSS' },
+    'Q-42000-42500-GSO': { refBwHz: 1000000, l0: -127, l25: -105, shape: 'q_gso_127', minGhz: 42.0, maxGhz: 42.5, auto: true, orbitClasses: ['GSO'], label: 'Q-band 42.000-42.500 GHz GSO FSS' },
 };
 
 function hzToMhz(valueHz) {

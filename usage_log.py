@@ -17,6 +17,7 @@ from __future__ import annotations
 import csv
 import datetime as _dt
 import json
+import logging
 import os
 import threading
 import time
@@ -27,6 +28,8 @@ from pathlib import Path
 
 ENABLED = os.environ.get("USAGE_LOG_ENABLED", "1").strip() != "0"
 MAX_DATA_ROWS = 950_000  # data rows per file (header row is separate, not counted)
+
+_LOG = logging.getLogger(__name__)
 
 
 def _resolve_usage_dir() -> Path:
@@ -41,9 +44,56 @@ USAGE_DIR = _resolve_usage_dir()
 ACTIVE = USAGE_DIR / "usage_log.csv"
 PREV = USAGE_DIR / "usage_log.1.csv"
 
+
+def _audit_logging_state() -> None:
+    """Record whether usage logging is enabled, at import time.
+
+    Control 2.02 requires security-setting changes to be captured. Disabling the
+    usage log is such a change, and USAGE_LOG_ENABLED=0 previously took effect
+    silently -- the audit trail simply stopped, with nothing anywhere recording
+    that it had been switched off or by whom.
+
+    Two records are written. The application log always states the posture, so
+    "was logging on that day?" is answerable. When logging is being disabled, a
+    final marker is also appended to the usage log itself, so the gap is visible
+    to whoever reads that file rather than only to whoever reads the service log.
+    """
+    if ENABLED:
+        _LOG.info("AUDIT usage logging ENABLED (USAGE_LOG_ENABLED != 0), dir=%s", USAGE_DIR)
+        return
+
+    _LOG.warning(
+        "AUDIT usage logging DISABLED by USAGE_LOG_ENABLED=0 -- no run activity "
+        "will be recorded for the lifetime of this process (dir=%s)",
+        USAGE_DIR,
+    )
+    # Best-effort marker in the log being silenced. Never raises: an unwritable
+    # directory is exactly the condition under which logging is already lost.
+    try:
+        _append_disabled_marker()
+    except Exception:  # pragma: no cover - defensive
+        _LOG.warning("AUDIT could not write the usage-log disabled marker", exc_info=True)
+
+
+def _append_disabled_marker() -> None:
+    """Append a single row marking the point at which logging was switched off."""
+    USAGE_DIR.mkdir(parents=True, exist_ok=True)
+    is_new = not ACTIVE.exists() or ACTIVE.stat().st_size == 0
+    with open(ACTIVE, "a", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        if is_new:
+            writer.writerow(HEADER)
+        row = [""] * len(HEADER)
+        row[0] = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        row[1] = "audit-logging-disabled"
+        row[2] = "system"
+        row[HEADER.index("details")] = json.dumps({"event": "usage_logging_disabled", "reason": "USAGE_LOG_ENABLED=0"})
+        writer.writerow(row)
+
+
 # ── Schema / versioning ─────────────────────────────────────────────────────────
 
-SCHEMA_VERSION = 1  # bump when columns are added/renamed
+SCHEMA_VERSION = 2  # bump when columns are added/renamed
 HEADER_V1 = [
     "time",
     "run_id",
@@ -58,10 +108,15 @@ HEADER_V1 = [
     "rx_gain_dbi",
     "details",
 ]
-HEADER = HEADER_V1  # the writer always writes the current version's header
+# v2 adds the event source and the stable subject identifier. New columns are
+# appended, never inserted: a v1 file keeps its column positions, so the reader
+# resolves it by header row and back-fills the new fields as empty.
+HEADER_V2 = HEADER_V1 + ["source_ip", "user_sub"]
+HEADER = HEADER_V2  # the writer always writes the current version's header
 
 # Reader registry: on-disk header row -> version tag. Future versions register here.
-KNOWN_HEADERS = {tuple(HEADER_V1): "v1"}
+# Both are registered so a rotated v1 file stays readable after the bump.
+KNOWN_HEADERS = {tuple(HEADER_V1): "v1", tuple(HEADER_V2): "v2"}
 
 # ── State ───────────────────────────────────────────────────────────────────────
 
@@ -198,7 +253,13 @@ def _now_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def build_row(run_id: str, user_name: str, config: dict) -> list:
+def build_row(
+    run_id: str,
+    user_name: str,
+    config: dict,
+    source_ip: str = "",
+    user_sub: str = "",
+) -> list:
     c = build_usage_columns(config)
     return [
         _scrub(_now_iso()),
@@ -213,6 +274,8 @@ def build_row(run_id: str, user_name: str, config: dict) -> list:
         _num(c["bandwidth_mhz"]),
         _num(c["rx_gain_dbi"]),
         _harden(build_details(config)),  # JSON text cell; starts with '{' so guard never fires
+        _harden(source_ip),
+        _harden(user_sub),
     ]
 
 
@@ -262,13 +325,23 @@ def _append_row(row: list) -> None:
 
 # ── Public API ──────────────────────────────────────────────────────────────────
 
-def log_run(user_name: str, config: dict) -> None:
-    """Append one usage row. Best-effort: never raises into the caller."""
+def log_run(
+    user_name: str,
+    config: dict,
+    source_ip: str = "",
+    user_sub: str = "",
+) -> None:
+    """Append one usage row. Best-effort: never raises into the caller.
+
+    source_ip is the request's remote address. The application runs behind
+    ProxyFix(x_for=1) and nginx sets X-Forwarded-For, so request.remote_addr is
+    already the real client address and needs no header parsing here.
+    """
     if not ENABLED:
         return
     try:
         run_id = uuid.uuid4().hex[:16]  # 64-bit; 8 chars would collide under ~1.9M rows
-        row = build_row(run_id, user_name, config)  # built outside the lock (pure)
+        row = build_row(run_id, user_name, config, source_ip, user_sub)  # outside the lock (pure)
         with _LOCK:
             global _counter
             _ensure_counter()
@@ -280,3 +353,51 @@ def log_run(user_name: str, config: dict) -> None:
             _counter += 1
     except Exception as e:  # noqa: BLE001 — best-effort telemetry must not break the run
         print(f"[usage_log] failed: {e}")
+
+
+# Emitted at import, after HEADER is defined so the marker row can be shaped.
+# Placed here rather than beside ENABLED because _append_disabled_marker needs
+# the schema, and the audit record is worthless if it cannot name the columns.
+_audit_logging_state()
+
+
+# ── Data-lifecycle audit events ────────────────────────────────────────────────
+#
+# Separate from the run log on purpose. That file is columnar and run-shaped
+# (constellation type, satellite counts, RF parameters); forcing export and
+# deletion events into those columns would distort both. These are append-only
+# JSON lines beside it.
+#
+# Control 2.06 asks whether access to customer data appears in an activity log.
+# Export and deletion are exactly that, whether performed by the user or by an
+# administrator, so both are recorded here.
+
+EVENTS = USAGE_DIR / "data_events.jsonl"
+
+
+def log_event(*, action: str, user_name: str, user_sub: str, source_ip: str = "", detail: dict | None = None,
+              actor_name: str = "", actor_sub: str = "") -> None:
+    """Append one data-lifecycle audit event. Never raises into the caller.
+
+    user_* identify whose data was acted on; actor_* identify who did it when
+    that is somebody else. For a self-service action they are the same person
+    and the actor fields stay empty, which is what makes an administrator's
+    action distinguishable from a user's own in the log.
+    """
+    entry = {
+        "time": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "action": _scrub(action),
+        "user_name": _scrub(user_name),
+        "user_sub": _scrub(user_sub),
+        "actor_name": _scrub(actor_name or user_name),
+        "actor_sub": _scrub(actor_sub or user_sub),
+        "self_service": not bool(actor_sub and actor_sub != user_sub),
+        "source_ip": _scrub(source_ip),
+        "detail": detail or {},
+    }
+    try:
+        USAGE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(EVENTS, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+    except Exception as exc:  # noqa: BLE001 - audit must not break the action
+        _LOG.warning("Failed to write data event %s: %s", action, exc)

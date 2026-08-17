@@ -26,6 +26,7 @@ import concurrent.futures as _cf
 import csv
 import datetime as _dt
 import html
+import io
 import json
 import logging
 import math
@@ -35,8 +36,10 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import uuid
 import webbrowser
 import zipfile
 from collections import OrderedDict, deque
@@ -172,7 +175,7 @@ from config_ui import (
     WORLDCOVER_DIR,
 )
 from csv_writers import write_coverage_grid_csv
-from engine_client import bind_engine_cancel_event, get_retry_status
+from engine_client import bind_engine_cancel_event, engine_failures, get_retry_status
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import constellation_fetch_tles as _constellation_fetch_tles_http
@@ -217,6 +220,7 @@ import threading as _threading
 from astra_shared.worldcover import (
     clear_clutter_cache,
     clear_tile_cache,
+    clutter_loss_and_class,
     clutter_loss_db,
     get_geojson_bounding_box,
     load_country_boundary,
@@ -324,18 +328,22 @@ DEV_BYPASS_USER = {
 }
 
 # PUBLIC_HOST allows overriding the externally-visible base URL (scheme + host).
-# When set, we treat the application as running over HTTP for that host.
+# It must carry an explicit scheme. An earlier version assumed "http" when the
+# scheme was missing, which silently dropped the Secure attribute from the
+# session cookie and generated http:// OIDC redirect URIs -- while deploy.ps1
+# was passing PUBLIC_SCHEME=https that nothing read.
 PUBLIC_HOST = os.environ.get("PUBLIC_HOST", "").strip()
 
 # Determine the externally visible scheme for redirects and cookies.
 if PUBLIC_HOST:
-    # If PUBLIC_HOST is provided without a scheme (e.g. "10.0.0.5"),
-    # assume HTTP; if a scheme is included ("http://10.0.0.5"), use it.
-    if "://" in PUBLIC_HOST:
-        _parsed_public = urlparse(PUBLIC_HOST)
-        EXTERNAL_SCHEME = (_parsed_public.scheme or "http").lower()
-    else:
-        EXTERNAL_SCHEME = "http"
+    if "://" not in PUBLIC_HOST:
+        raise RuntimeError(
+            "PUBLIC_HOST must include an explicit scheme, e.g. "
+            f"https://astra.example.com (got {PUBLIC_HOST!r}). "
+            "Use http:// only for local development."
+        )
+    _parsed_public = urlparse(PUBLIC_HOST)
+    EXTERNAL_SCHEME = (_parsed_public.scheme or PUBLIC_SCHEME).lower()
 elif DEV_AUTH_BYPASS:
     EXTERNAL_SCHEME = "http"
 else:
@@ -346,19 +354,55 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 APP.wsgi_app = ProxyFix(APP.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
+# Session timeouts (SEC-013, control 1.06). Defaults deliberately match the
+# Keycloak realm -- ssoSessionIdleTimeout 1800s and ssoSessionMaxLifespan
+# 36000s -- so the application and the identity provider expire a session at
+# the same point rather than one silently outliving the other.
+SESSION_IDLE_MINUTES = int(os.environ.get("SESSION_IDLE_MINUTES", "30"))
+SESSION_ABSOLUTE_HOURS = int(os.environ.get("SESSION_ABSOLUTE_HOURS", "10"))
+
 APP.config.update(
     SESSION_COOKIE_NAME="satplan_session",
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SECURE=(EXTERNAL_SCHEME == "https"),
     SESSION_COOKIE_SAMESITE="None" if EXTERNAL_SCHEME == "https" else "Lax",
     PREFERRED_URL_SCHEME=EXTERNAL_SCHEME,
+    # Idle timeout. Flask refreshes the cookie expiry on each request for a
+    # permanent session, so this expires only after a period of inactivity.
+    PERMANENT_SESSION_LIFETIME=_dt.timedelta(minutes=SESSION_IDLE_MINUTES),
+    SESSION_REFRESH_EACH_REQUEST=True,
+    # Global request-body limit (SEC-015). nginx enforces client_max_body_size
+    # 10M in front of this, but that only protects requests that arrive through
+    # nginx: the service listens on 8000 and anything reaching it directly --
+    # loopback, a misconfigured proxy, a container port mapping -- was
+    # previously unbounded. Matched to the nginx value so the two agree; if one
+    # is raised, raise both.
+    MAX_CONTENT_LENGTH=int(os.environ.get("MAX_CONTENT_LENGTH_BYTES", str(10 * 1024 * 1024))),
 )
+
+
+@APP.errorhandler(413)
+def _request_entity_too_large(_err):
+    """Answer an oversized upload without a stack trace or a raw exception."""
+    message = "Upload is too large. The maximum request size is 10 MB."
+    if request.path.startswith("/api/") or request.is_json:
+        return jsonify({"error": message}), 413
+    return message, 413
 
 
 # ========== Keycloak Config ==========
 # KEYCLOAK_BASE = f"{PUBLIC_HOST}/auth"
-REALM = "Tetcos"
-CLIENT_ID = "heatmap-web"
+#
+# Realm and client identity are configuration, not source (SEC-034, F-14).
+# These were hardcoded, so provisioning a customer with their own realm meant
+# editing this file on their server -- a per-customer source modification that
+# a `git pull` from the management console silently reverts, taking the
+# customer's login with it.
+#
+# The defaults preserve the existing TETCOS deployment exactly, so nothing
+# changes for an environment that sets none of these.
+REALM = os.environ.get("KC_REALM", "Tetcos")
+CLIENT_ID = os.environ.get("KC_CLIENT_ID", "heatmap-web")
 CLIENT_SECRET = os.environ.get("KC_CLIENT_SECRET")
 
 # KEYCLOAK_PUBLIC_BASE determines where the browser is sent for login.
@@ -405,6 +449,38 @@ def _dev_auth_bypass_active() -> bool:
 
 
 @APP.before_request
+def _enforce_absolute_session_lifetime():
+    """Expire a session a fixed period after authentication, however active.
+
+    The idle timeout is handled by PERMANENT_SESSION_LIFETIME, which Flask
+    refreshes on every request -- so on its own a user who keeps clicking is
+    never logged out. This is the second half of SEC-013: an absolute cap
+    measured from the moment of authentication, which activity cannot extend.
+
+    Sessions predating this change carry no auth_time. They are stamped on
+    first sight rather than rejected, so deploying it does not log everyone out;
+    they then expire normally from that point.
+    """
+    if _dev_auth_bypass_active() or _test_bypass_active():
+        return None
+    if "user" not in session:
+        return None
+
+    now = time.time()
+    started = session.get("auth_time")
+    if not started:
+        session["auth_time"] = now
+        return None
+
+    if now - float(started) > SESSION_ABSOLUTE_HOURS * 3600:
+        session.clear()
+        if request.path.startswith("/api/") or request.is_json:
+            return jsonify({"error": "Session expired. Please sign in again."}), 401
+        return redirect(url_for("login", next=request.url))
+    return None
+
+
+@APP.before_request
 def _inject_dev_user_for_localhost():
     if not DEV_AUTH_BYPASS:
         return None
@@ -426,10 +502,26 @@ def _is_safe_next(url):
         return False
 
 
+def _test_bypass_active() -> bool:
+    """True when an in-process test harness has enabled the test bypass.
+
+    Keyed on Flask's app config, which only a test harness sets, rather than on a
+    process environment variable. The previous form -- os.environ["TESTING"] == "1"
+    -- disabled authentication, CSRF and rate limiting for the whole process with
+    **no host restriction**, unlike DEV_AUTH_BYPASS which is confined to loopback.
+    A production host that happened to carry TESTING=1 served every @login_required
+    route unauthenticated.
+
+    Out-of-process tests (tests/e2e launches the app as a subprocess) cannot set
+    app config, and use DEV_AUTH_BYPASS instead -- which is host-restricted.
+    """
+    return bool(APP.config.get("TESTING"))
+
+
 def login_required(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if os.environ.get("TESTING") == "1" or _dev_auth_bypass_active():
+        if _test_bypass_active() or _dev_auth_bypass_active():
             return fn(*args, **kwargs)
         if "user" not in session:
             return redirect(url_for("login", next=request.url))
@@ -440,7 +532,31 @@ def login_required(fn):
 
 @APP.get("/health")
 def health():
-    return jsonify({"status": "ok", "service": "ui-app"})
+    """Liveness, plus whether the compute engines are actually being used.
+
+    The engine client falls back to in-process computation whenever an HTTP
+    call fails, so the application keeps working with a completely broken
+    engine -- just slower, and with no outward sign. Publishing the last
+    failure here means "are the engines being used?" can be answered without
+    reading stderr on the host, which is what it took on 10 August 2026.
+
+    status stays "ok" while the application is serving. A failed engine is
+    degradation, not an outage, and deploy.ps1 waits on this endpoint during
+    provisioning -- failing it here would block a deployment over a condition
+    the fallback is designed to survive.
+    """
+    body = {"status": "ok", "service": "ui-app"}
+    failures = engine_failures()
+    if failures:
+        body["engines"] = {
+            "degraded": True,
+            "detail": failures,
+            "note": (
+                "Engine calls are failing and falling back to in-process "
+                "computation. Results stay correct; runs are slower."
+            ),
+        }
+    return jsonify(body)
 
 
 @APP.route("/login")
@@ -453,9 +569,12 @@ def login():
         session["user"] = dict(DEV_BYPASS_USER)
         return redirect(session.pop("next_url", None) or "/")
 
-    # OIDC nonce (required by some Authlib versions)
+    # OIDC nonce. Authlib persists this against the OAuth state and checks it in
+    # authorize_access_token(); the application does not validate it itself.
+    # It is deliberately not stored in the session -- an unread session key here
+    # previously read as "the nonce is never validated" and produced an incorrect
+    # defect disclosure in the security questionnaire (control 5.04).
     nonce = secrets.token_urlsafe(16)
-    session["oidc_nonce"] = nonce
 
     # Use externally visible scheme so HTTP deployments work when PUBLIC_HOST is set.
     redirect_uri = url_for("callback", _external=True, _scheme=APP.config.get("PREFERRED_URL_SCHEME", "https"))
@@ -475,22 +594,73 @@ def callback():
 
     token = oauth.keycloak.authorize_access_token()
 
-    # Fetch user info from Keycloak (simplest; avoids parse_id_token nonce issues)
+    # authorize_access_token() has already validated the ID Token -- signature,
+    # issuer, audience, expiry and nonce -- and placed its claims here. These are
+    # the authoritative identity for the session; the UserInfo endpoint is a
+    # second, separate request and is not a substitute for them.
+    id_claims = token.get("userinfo") or {}
+    id_sub = id_claims.get("sub")
+    if not id_sub:
+        APP.logger.warning("OIDC callback rejected: no validated ID Token subject")
+        abort(401)
+
+    # UserInfo still supplies the profile fields, which the ID Token need not carry.
     userinfo = oauth.keycloak.get(f"{ISSUER}/protocol/openid-connect/userinfo").json()
+
+    # OIDC Core 5.3.2: the UserInfo subject MUST match the ID Token subject.
+    # Without this the session identity comes from an unvalidated response body.
+    if userinfo.get("sub") != id_sub:
+        APP.logger.warning("OIDC callback rejected: UserInfo subject does not match ID Token subject")
+        abort(401)
 
     # Derive a display username with fallback for null/empty values
     display_name = (userinfo.get("preferred_username") or userinfo.get("name") or "").strip()
     if not display_name:
         display_name = "Tetcos Local User"
 
-    session["token"] = token
+    # Idle timeout applies only to a permanent session; auth_time is the anchor
+    # for the absolute cap enforced in _enforce_absolute_session_lifetime().
+    session.permanent = True
+    session["auth_time"] = time.time()
+
+    # The OIDC token is NOT stored. Flask's session is a client-side signed
+    # cookie, so anything put here is serialised into Set-Cookie on every
+    # response. The full authlib token dict -- access_token, refresh_token,
+    # id_token and userinfo, three JWTs -- added several KB to every response
+    # and nothing ever read it back: logout clears the session and redirects
+    # rather than calling end-session, and no other route touched it.
+    #
+    # It broke coverage and footprint on 10 August 2026. Those modes redirect
+    # /globe -> /globe_loading carrying a ~1.7k query string in Location, and
+    # Location plus this cookie overflowed nginx's page-sized header buffer:
+    # "upstream sent too big header", surfacing as 502. Point analysis passes
+    # a handful of parameters, fit inside the buffer, and kept working --
+    # which is what made it look like an engine fault.
+    #
+    # SESSION_REFRESH_EACH_REQUEST (SEC-013) turned this from intermittent
+    # into constant, since Set-Cookie now rides every response rather than
+    # only the ones that modify the session. That flag has to stay for the
+    # idle timeout to be an idle timeout, so the cookie is what shrinks.
+    #
+    # nginx's buffers were raised as well. Both were needed: the buffer stops
+    # a long query string alone from overflowing, this stops the cookie from
+    # spending the budget before the query string arrives.
+    #
+    # If a future change needs the id_token -- RP-initiated logout is the
+    # likely one -- store that single field, as manage_server.py does, not
+    # the whole dict.
     session["user"] = {
-        "sub": userinfo.get("sub"),
+        # Bound to the validated ID Token, not to the UserInfo response.
+        "sub": id_sub,
         "preferred_username": userinfo.get("preferred_username"),
         "email": userinfo.get("email"),
         "name": userinfo.get("name"),
         "username": display_name,
     }
+
+    # Stamp the account record for the management console's user page
+    # (SEC-031). Best-effort by design -- see record_account_login.
+    record_account_login(session["user"])
 
     next_url = session.pop("next_url", None)
     if next_url and _is_safe_next(next_url):
@@ -531,8 +701,122 @@ PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 # Working folder name for unsaved/current outputs under each user's projects
 CURRENT_PROJECT_FOLDER = "Current"
 USER_SETTINGS_FILENAME = "UserSettings.json"
-RESERVED_PROJECT_NAMES = {CURRENT_PROJECT_FOLDER.lower()}
-RESERVED_PROJECT_NAMES = {CURRENT_PROJECT_FOLDER.lower()}
+
+# Account record read by the management console's user page (SEC-031). Written
+# at login so deprovisioning decisions can be made from real dates rather than
+# from Keycloak's event log, which expires after 30 days -- exactly the window
+# that makes a dormant account invisible.
+ACCOUNT_RECORD_FILENAME = "account.json"
+
+# Project folders are directories at the same level as these files, so a project
+# named "account.json" or "UserSettings.json" would collide with them. Reserved
+# so it cannot happen. (The duplicate assignment previously here was a no-op.)
+RESERVED_PROJECT_NAMES = {
+    CURRENT_PROJECT_FOLDER.lower(),
+    USER_SETTINGS_FILENAME.lower(),
+    ACCOUNT_RECORD_FILENAME.lower(),
+}
+
+
+def _filesystem_error(message: str, exc: BaseException, status: int = 500):
+    """Return a generic error carrying a correlation id, and log the detail.
+
+    OSError messages carry the path that failed -- for example
+    "[Errno 13] Permission denied: /app/ui/projects/<subject>/Mission/config.json".
+    Returning that to the browser discloses the server's directory layout, the
+    deployment root and another user's subject identifier, to anyone who can
+    provoke a file error (SEC-015, F-8).
+
+    The correlation id is the point: the user gets something to quote, and the
+    detail stays in the server log where it is useful and not disclosed.
+    """
+    ref = uuid.uuid4().hex[:12]
+    APP.logger.error("[%s] %s", ref, message, exc_info=exc)
+    return jsonify({"error": f"{message}. Reference: {ref}"}), status
+
+
+def summarise_user_data(user_id: str) -> dict:
+    """Return project count, file count and total bytes for one user's folder."""
+    base = PROJECTS_DIR / str(user_id)
+    if not base.is_dir():
+        return {"projects": 0, "files": 0, "bytes": 0}
+
+    total = 0
+    files = 0
+    for path in base.rglob("*"):
+        if path.is_file():
+            try:
+                total += path.stat().st_size
+                files += 1
+            except OSError:
+                # A file removed mid-walk should not fail the whole summary.
+                continue
+    projects = sum(1 for p in base.iterdir() if p.is_dir())
+    return {"projects": projects, "files": files, "bytes": total}
+
+
+def build_user_data_archive(user_id: str, *, redact_settings: bool) -> io.BytesIO:
+    """Zip one user's folder into memory and return the buffer.
+
+    Built in memory rather than to a temp file deliberately. On Windows
+    send_file still holds the handle when after_this_request fires, so the
+    temp-file version leaked one zip per export -- silently, into the system
+    temp directory, indefinitely. An in-memory buffer has nothing to clean up.
+
+    The cost is holding one compressed copy in RAM. Project folders are CSV and
+    JSON, so that is modest; if exports ever grow large enough to matter the fix
+    is a streaming zip, not a return to temp files.
+
+    redact_settings controls UserSettings.json, which holds third-party API
+    tokens in plaintext. A user exporting their own data gets their own tokens
+    back -- theirs to have. An administrator exporting someone else's data must
+    not, or a data-portability feature becomes a credential-harvesting one. The
+    file is replaced with a note rather than dropped, so the export does not
+    silently look complete when it is not.
+    """
+    base = PROJECTS_DIR / str(user_id)
+    buffer = io.BytesIO()
+
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        if base.is_dir():
+            for path in sorted(base.rglob("*")):
+                if not path.is_file():
+                    continue
+                arcname = path.relative_to(base).as_posix()
+                if redact_settings and path.name == USER_SETTINGS_FILENAME:
+                    archive.writestr(
+                        arcname + ".REDACTED.txt",
+                        "This file holds the user's own third-party API tokens and is "
+                        "deliberately excluded from an administrator-initiated export.\n"
+                        "The user can export it themselves from within the application.\n",
+                    )
+                    continue
+                try:
+                    archive.write(path, arcname)
+                except OSError:
+                    # A file removed mid-archive must not fail the whole export.
+                    APP.logger.warning("Skipped unreadable file in export: %s", arcname)
+
+    buffer.seek(0)
+    return buffer
+
+
+def delete_user_data(user_id: str) -> dict:
+    """Delete one user's project data. Returns what was removed.
+
+    Removes the contents of projects/<sub>/ and the directory itself. The
+    account is untouched: this is data deletion, not deprovisioning, so the user
+    can sign in again and start clean. Summarised before deletion so the audit
+    record can state what was actually destroyed rather than merely that a
+    delete was requested.
+    """
+    base = PROJECTS_DIR / str(user_id)
+    summary = summarise_user_data(user_id)
+    if base.is_dir():
+        shutil.rmtree(base, ignore_errors=False)
+    with _USER_STATES_LOCK:
+        _USER_STATES.pop(str(user_id), None)
+    return summary
 
 
 def get_user_state(user_id: str | None = None) -> UserState:
@@ -556,10 +840,22 @@ def get_user_id() -> str:
     Raises RuntimeError when no user in session (should be guarded by @login_required).
     """
     if "user" not in session or not session["user"].get("sub"):
-        if os.environ.get("TESTING") == "1":
+        if _test_bypass_active():
             return str(DEV_BYPASS_USER["sub"])
         raise RuntimeError("Unauthenticated")
     return str(session["user"]["sub"])
+
+
+def _current_user_id_or_none() -> str | None:
+    """Return the current user's subject identifier, or None when unauthenticated.
+
+    Used for ownership tagging where the caller must not raise -- the guard is
+    @login_required on the route, this is the binding of the record to the user.
+    """
+    try:
+        return get_user_id()
+    except RuntimeError:
+        return None
 
 
 def _last_run_config_path() -> Path:
@@ -585,6 +881,68 @@ def get_user_settings_path(user_id: str | None = None) -> Path:
     return get_user_projects_base(user_id) / USER_SETTINGS_FILENAME
 
 
+def get_account_record_path(user_id: str | None = None) -> Path:
+    """Return the per-user account-record path."""
+    return get_user_projects_base(user_id) / ACCOUNT_RECORD_FILENAME
+
+
+def record_account_login(user: dict) -> None:
+    """Stamp the user's account record at login. Never raises into the caller.
+
+    The management console's user page reads these to show who owns each project
+    folder and how long it has been dormant, so an administrator can decide what
+    to delete (SEC-031). Deletion is a human decision here; there is no
+    automatic expiry, which is why the dates have to be trustworthy.
+
+    Deliberately written by the application rather than read from Keycloak. The
+    realm expires login events after 30 days, so a user idle longer than that
+    has no login event left -- and dormant accounts are precisely the ones the
+    page exists to surface. A file on disk has no such horizon, and it keeps the
+    console free of any dependency on the identity provider, which matters once
+    a customer federates to their own (5.08).
+
+    Failure is logged and swallowed. A full disk or a permissions fault must not
+    stop anyone signing in.
+    """
+    sub = (user or {}).get("sub")
+    if not sub:
+        return
+
+    try:
+        path = get_account_record_path(str(sub))
+
+        existing = {}
+        if path.exists():
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8")) or {}
+            except (OSError, ValueError):
+                # A corrupt record is replaced rather than allowed to block the
+                # write; losing a login count matters less than losing the date.
+                existing = {}
+
+        now = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        record = {
+            "sub": str(sub),
+            "username": user.get("preferred_username") or user.get("username") or "",
+            "email": user.get("email") or "",
+            "name": user.get("name") or "",
+            # Timestamps live in the file, not in its mtime: a restore from
+            # backup or a file copy rewrites mtime and would silently make a
+            # dormant account look active.
+            "first_seen": existing.get("first_seen") or now,
+            "last_login": now,
+            "login_count": int(existing.get("login_count") or 0) + 1,
+        }
+
+        # Atomic: a crash mid-write must not leave truncated JSON for the
+        # console to parse on every page load.
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(record, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        APP.logger.warning("Failed to write account record for %s", sub, exc_info=True)
+
+
 def _custom_antenna_csrf_token() -> str:
     token = session.get(_CUSTOM_ANTENNA_CSRF_SESSION_KEY)
     if not isinstance(token, str) or not token:
@@ -596,7 +954,7 @@ def _custom_antenna_csrf_token() -> str:
 def custom_antenna_csrf_required(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if os.environ.get("TESTING") == "1" or _dev_auth_bypass_active():
+        if _test_bypass_active() or _dev_auth_bypass_active():
             return fn(*args, **kwargs)
         expected = session.get(_CUSTOM_ANTENNA_CSRF_SESSION_KEY)
         supplied = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token")
@@ -617,7 +975,7 @@ def _custom_antenna_rate_identity() -> str:
 def custom_antenna_rate_limited(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if os.environ.get("TESTING") == "1":
+        if _test_bypass_active():
             return fn(*args, **kwargs)
         now = time.monotonic()
         cutoff = now - CUSTOM_ANTENNA_RATE_LIMIT_WINDOW_S
@@ -777,7 +1135,11 @@ def _cleanup_custom_antenna_viewer_cache() -> None:
 def _store_custom_antenna_viewer_payload(payload: dict) -> str:
     normalized = normalize_custom_antenna(payload)
     handle = secrets.token_urlsafe(24)
-    record = {"created_at": time.time(), "custom_antenna": normalized}
+    record = {
+        "created_at": time.time(),
+        "owner": _current_user_id_or_none(),
+        "custom_antenna": normalized,
+    }
     CUSTOM_ANTENNA_VIEWER_CACHE[handle] = record
     CUSTOM_ANTENNA_VIEWER_CACHE.move_to_end(handle)
     try:
@@ -801,6 +1163,11 @@ def _get_custom_antenna_viewer_payload(handle: str | None) -> dict | None:
             return None
     if time.time() - float(record.get("created_at", 0.0)) > CUSTOM_ANTENNA_VIEWER_TTL_S:
         CUSTOM_ANTENNA_VIEWER_CACHE.pop(handle, None)
+        return None
+    # Ownership binding: an unguessable handle is not an access control. A record
+    # is readable only by the user who created it. Entries written before this
+    # check existed carry no owner and are rejected; they expire within the TTL.
+    if record.get("owner") != _current_user_id_or_none():
         return None
     CUSTOM_ANTENNA_VIEWER_CACHE[handle] = record
     CUSTOM_ANTENNA_VIEWER_CACHE.move_to_end(handle)
@@ -3509,9 +3876,14 @@ def view():
                     us.progress.complete = True
                     return jsonify({"ready": False, "error": str(e)})
                 source_name = "Celestrak" if tle_source == "celestrak" else "N2YO"
+                # Escaped: this exception wraps a live HTTP fetch from CelesTrak
+                # or N2YO, so the message can carry third-party response content
+                # into a page rendered for an authenticated user. The equivalent
+                # handler at :3503 already escapes; this one did not, and there
+                # is no CSP to contain the result (SEC-014).
                 return f"""<html><body style="background:#0c1220;color:#e8f0ff;padding:40px;font-family:Arial;">
                 <h3 style='color:#ff6b6b;'>Failed to fetch live satellites from {source_name}</h3>
-                <p>{str(e)}</p>
+                <p>{html.escape(str(e))}</p>
                 <p>Possible causes:</p>
                 <ul>
                     <li>Network connectivity issues</li>
@@ -4610,7 +4982,7 @@ def globe():
                 _mb_cf = rf.get("clutter_fallback")
 
                 def _mb_clutter(lat, lon):
-                    return clutter_loss_db(lat, lon, 0, loss_table=_mb_cv, fallback_db=_mb_cf)
+                    return clutter_loss_and_class(lat, lon, 0, loss_table=_mb_cv, fallback_db=_mb_cf)
             else:
                 _mb_clutter = None
 
@@ -5300,7 +5672,18 @@ def poll():
 @APP.route("/timestep/<int:index>")
 @login_required
 def get_timestep(index: int):
-    """Return a specific pre-computed timestep by index (for synthetic + coverage playback)."""
+    """Return a specific pre-computed timestep by index (for synthetic + coverage playback).
+
+    Note: the ?compact=1 variant was deliberately not merged. It emitted only rx and
+    cinr_db, silently dropping every PFD and click-panel field; it inverted the Rx alias
+    precedence (rx before rssi, where the client prefers rssi); and it required every
+    timestep to share timestep 0's geometry, which build_na_grid breaks when a timestep
+    has no visible satellites.
+
+    The successor design is a per-metric column endpoint -- one metric column for
+    rendering plus a full record fetched on demand for clicks, keyed by a geometry token.
+    See optimization-merge-plan.md section 9 (added by PR #47).
+    """
     us = get_user_state()
     _restore_new_live_run_from_request(us, "coverage")
 
@@ -5938,6 +6321,7 @@ def geo_preset_info(preset_key):
 
 
 @APP.route("/antenna_pattern")
+@login_required
 def antenna_pattern():
     """Render antenna pattern visualization."""
     params = _slim_loading_query_params(request.args)
@@ -6022,6 +6406,7 @@ def list_projects():
 
 
 @APP.route("/store_last_run_config", methods=["POST"])
+@login_required
 def store_last_run_config():
     """Persist the latest run configuration for later comparison."""
     data = request.get_json()
@@ -6045,7 +6430,7 @@ def store_last_run_config():
         return jsonify({"success": True})
     except OSError as exc:
         logging.warning("Failed to write LastRunConfig.json to %s: %s", target_path, exc)
-        return jsonify({"success": False, "warning": str(exc)})
+        return _filesystem_error("Could not complete the operation", exc, 200)
 
 
 def _do_save_project(data: dict, user_id: str | None = None) -> None:
@@ -6357,8 +6742,14 @@ def save_run_config():
     # marker out of the saved config.json.
     if data.pop("usage_event", None) == "run_simulation":
         try:
-            uname = (session.get("user") or {}).get("preferred_username") or "unknown"
-            usage_log.log_run(uname, data)
+            _sess_user = session.get("user") or {}
+            uname = _sess_user.get("preferred_username") or "unknown"
+            usage_log.log_run(
+                uname,
+                data,
+                source_ip=request.remote_addr or "",
+                user_sub=_sess_user.get("sub") or "",
+            )
         except Exception:
             pass
 
@@ -6381,8 +6772,7 @@ def save_run_config():
             json.dump(data, f, indent=2)
         return jsonify({"success": True})
     except OSError as e:
-        print(f"[Run Config] Failed to write config.json: {e}")
-        return jsonify({"error": str(e)}), 500
+        return _filesystem_error("Failed to write the run configuration", e)
 
 
 @APP.route("/save_project", methods=["POST"])
@@ -6515,7 +6905,7 @@ def import_project():
     try:
         raw_bytes = file.read()
     except Exception as exc:  # noqa: BLE001
-        return jsonify({"error": f"Failed to read upload: {exc}"}), 400
+        return _filesystem_error("Failed to read the uploaded file", exc, 400)
 
     if not raw_bytes:
         return jsonify({"error": "Empty config file"}), 400
@@ -6591,8 +6981,7 @@ def import_project():
             json.dump(payload, fp, indent=2)
         tmp_path.replace(config_path)
     except OSError as exc:
-        logging.exception("Failed to import project '%s'", safe_name)
-        return jsonify({"error": "Failed to create project", "details": str(exc)}), 500
+        return _filesystem_error(f"Failed to create project '{safe_name}'", exc)
 
     return jsonify({"success": True, "name": safe_name})
 
@@ -6706,7 +7095,7 @@ def load_project(name):
     except json.JSONDecodeError:
         return jsonify({"error": "Invalid project file format"}), 400
     except OSError as e:
-        return jsonify({"error": f"Failed to load: {str(e)}"}), 500
+        return _filesystem_error("Failed to load the project", e)
 
 
 @APP.route("/delete_project/<name>", methods=["DELETE", "POST"])
@@ -6756,7 +7145,7 @@ def delete_project(name):
 
         return jsonify({"success": True, "deleted_files": deleted_files, "deleted_folder": safe_name})
     except OSError as e:
-        return jsonify({"error": f"Failed to delete: {str(e)}"}), 500
+        return _filesystem_error("Failed to delete the project", e)
 
 
 @APP.route("/cesium/<path:filename>")
@@ -6795,7 +7184,7 @@ def clear_current():
                     logging.exception("Failed to delete file in Current folder: %s", p)
         return jsonify({"success": True, "deleted_files": deleted_files})
     except OSError as e:
-        return jsonify({"error": f"Failed to clear Current folder: {str(e)}"}), 500
+        return _filesystem_error("Failed to clear the Current folder", e)
 
 
 def _format_user_token_state_message(using_cesium: bool, using_n2yo: bool) -> str:
@@ -6864,6 +7253,108 @@ def _format_user_token_save_message(
     )
 
 
+# ---------------------------------------------------------------------------
+# Self-service data export and deletion (SEC-031)
+#
+# A user can take their own data out and remove it themselves, so a customer
+# who wants their data gone at the end of an evaluation or licence period does
+# not have to ask TETCOS and wait. That is also the honest answer to the
+# question an assessor asks about data at end of engagement.
+#
+# The subject is taken from the session on every one of these routes and never
+# from the request. Accepting a subject from a caller is exactly the defect
+# F-4 recorded, and here it would mean one user exporting or deleting another
+# user's data.
+# ---------------------------------------------------------------------------
+
+
+@APP.route("/api/my-data/summary", methods=["GET"])
+@login_required
+def my_data_summary():
+    """What the signed-in user currently has stored."""
+    user_id = get_user_id()
+    summary = summarise_user_data(user_id)
+    record_path = get_account_record_path(user_id)
+    account = {}
+    if record_path.exists():
+        try:
+            account = json.loads(record_path.read_text(encoding="utf-8")) or {}
+        except (OSError, ValueError):
+            account = {}
+    return jsonify(
+        {
+            "projects": summary["projects"],
+            "files": summary["files"],
+            "bytes": summary["bytes"],
+            "first_seen": account.get("first_seen"),
+            "last_login": account.get("last_login"),
+        }
+    )
+
+
+@APP.route("/api/my-data/export", methods=["GET"])
+@login_required
+def my_data_export():
+    """Download everything the signed-in user has stored, as a zip."""
+    user_id = get_user_id()
+    summary = summarise_user_data(user_id)
+    # Their own export includes their own API tokens; those are theirs to have.
+    archive = build_user_data_archive(user_id, redact_settings=False)
+
+    usage_log.log_event(
+        action="self_data_export",
+        user_name=(session.get("user") or {}).get("preferred_username") or "unknown",
+        user_sub=user_id,
+        source_ip=request.remote_addr or "",
+        detail={"projects": summary["projects"], "files": summary["files"], "bytes": summary["bytes"]},
+    )
+
+    return send_file(
+        archive,
+        as_attachment=True,
+        download_name=f"netsim-astra-data-{_dt.datetime.now(_dt.timezone.utc):%Y%m%d}.zip",
+        mimetype="application/zip",
+    )
+
+
+@APP.route("/api/my-data/delete", methods=["POST"])
+@login_required
+def my_data_delete():
+    """Delete everything the signed-in user has stored.
+
+    Requires the user to type their own username back, because this is
+    irreversible and there is no backup to restore from today (SEC-012).
+    """
+    user_id = get_user_id()
+    user = session.get("user") or {}
+    expected = (user.get("preferred_username") or user.get("username") or "").strip()
+    supplied = str((request.get_json(silent=True) or {}).get("confirm", "")).strip()
+
+    if not expected or supplied != expected:
+        return jsonify(
+            {
+                "error": "Type your username exactly to confirm. This cannot be undone.",
+                "expected_hint": "your username",
+            }
+        ), 400
+
+    try:
+        removed = delete_user_data(user_id)
+    except OSError as exc:
+        APP.logger.exception("Self-service delete failed for %s", user_id)
+        return _filesystem_error("Deletion failed", exc)
+
+    usage_log.log_event(
+        action="self_data_delete",
+        user_name=expected,
+        user_sub=user_id,
+        source_ip=request.remote_addr or "",
+        detail={"projects": removed["projects"], "files": removed["files"], "bytes": removed["bytes"]},
+    )
+
+    return jsonify({"deleted": removed, "message": "All of your stored data has been deleted."})
+
+
 @APP.route("/api/user-settings", methods=["GET"])
 @login_required
 def get_user_settings():
@@ -6929,8 +7420,9 @@ def save_user_settings():
             _write_user_settings(settings_data, user_id)
             _refresh_runtime_tokens()
         except OSError as exc:
-            logging.exception("Failed to save user settings")
-            return jsonify({"success": False, "error": f"Failed to save user settings: {exc}"}), 500
+            ref = uuid.uuid4().hex[:12]
+            APP.logger.error("[%s] Failed to save user settings", ref, exc_info=exc)
+            return jsonify({"success": False, "error": f"Failed to save user settings. Reference: {ref}"}), 500
 
     using_cesium = bool(settings_data.get("CESIUM_TOKEN"))
     using_n2yo = bool(settings_data.get("N2YO_TOKEN") or settings_data.get("N2YO_API_KEY"))
@@ -6973,8 +7465,7 @@ def reset_user_settings():
             path.unlink()
         _refresh_runtime_tokens()
     except OSError as exc:
-        logging.exception("Failed to reset user settings")
-        return jsonify({"success": False, "error": f"Failed to reset user settings: {exc}"}), 500
+        return _filesystem_error("Failed to reset user settings", exc)
 
     return jsonify({"success": True, "message": "Using default application tokens."})
 
@@ -7014,8 +7505,7 @@ def reset_user_setting_token(token_name: str):
             path.unlink()
         _refresh_runtime_tokens()
     except OSError as exc:
-        logging.exception("Failed to reset user token setting")
-        return jsonify({"success": False, "error": f"Failed to reset token setting: {exc}"}), 500
+        return _filesystem_error("Failed to reset the token setting", exc)
 
     settings_data = _load_user_settings(user_id)
     saved_cesium_token = str(settings_data.get("CESIUM_TOKEN") or "").strip()
@@ -7202,7 +7692,7 @@ def load_replay(name):
     except json.JSONDecodeError:
         return jsonify({"error": "Invalid replay file format"}), 400
     except OSError as e:
-        return jsonify({"error": f"Failed to load: {str(e)}"}), 500
+        return _filesystem_error("Failed to load the project", e)
 
 
 @APP.route("/load_footprint_replay/<name>", methods=["POST"])

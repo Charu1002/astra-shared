@@ -679,6 +679,7 @@ class TestEndToEnd:
             "fspl_db",
             "pattern_db",
             "clutter_db",
+            "clutter_class",
             "additional_losses_db",
             "polarization_loss_db",
             "received_power_dbm",

@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 from astra_shared.geo_math import ecef_to_geodetic, latlon_to_ecef, teme_to_ecef, teme_vel_to_ecef
 from astra_shared.param_parsing import _get_float, _get_int
-from astra_shared.worldcover import clutter_loss_db
+from astra_shared.worldcover import clutter_loss_and_class
 from sgp4.api import jday
 
 from cli_config import (
@@ -899,7 +899,7 @@ def run_multibeam_cinr(
     if rf_params.get("clutter_enable"):
         _cv = rf_params.get("clutter_values")
         _cf = rf_params.get("clutter_fallback")
-        clutter_func = lambda lat, lon: clutter_loss_db(lat, lon, 0, loss_table=_cv, fallback_db=_cf)  # noqa: E731
+        clutter_func = lambda lat, lon: clutter_loss_and_class(lat, lon, 0, loss_table=_cv, fallback_db=_cf)  # noqa: E731
     # Propagate — single timestep for GEO
     if state.constellation_params and state.constellation_params.get("mode") == "geo":
         p = state.constellation_params

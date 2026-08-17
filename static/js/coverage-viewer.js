@@ -11,6 +11,7 @@
     const ANIM_DEBUG = new URLSearchParams(window.location.search).get('debug') === 'animation';
 
     const METRICS_HISTORY_MAX = 500; // Ring buffer limit
+    const HEATMAP_SUPERSAMPLE = 2; // 4 = smoother but 4× slower canvas generation
 
     const debugMetrics = ANIM_DEBUG ? {
         // Fetch tracking
@@ -118,41 +119,17 @@
 
     function addDigitalLinkMetrics(lines, point) {
         addTextMetric(lines, 'Modulation', point.modulation);
-        addNumberMetric(lines, 'Code Rate', point.code_rate, 3, '');
         if (point.data_rate_bps !== null && point.data_rate_bps !== undefined) {
             lines.push(`<div class="coords">Data Rate: ${formatRate(point.data_rate_bps, 'bps')}</div>`);
         }
-        if (point.symbol_rate_baud !== null && point.symbol_rate_baud !== undefined) {
-            lines.push(`<div class="coords">Symbol Rate: ${formatRate(point.symbol_rate_baud, 'baud')}</div>`);
-        }
         addNumberMetric(lines, 'Eb/N0', point.eb_n0_db, 1, ' dB');
-        if (point.ber !== null && point.ber !== undefined) {
-            lines.push(`<div class="coords">BER: ${formatSci(point.ber)}</div>`);
-        }
-        const codedBer = point.ber_coded !== undefined ? point.ber_coded : point.ber_coded_approx;
-        if (codedBer !== null && codedBer !== undefined) {
-            lines.push(`<div class="coords">Coded BER: ${formatSci(codedBer)}</div>`);
-        }
     }
 
-    function addPfdMetrics(lines, point) {
-        const pfdLimitBand = point.pfd_limit_band;
-        if (pfdLimitBand !== 'none') {
-            addTextMetric(lines, 'PFD Limit Band', pfdLimitBand);
-        }
-        if (point.pfd_ref_bw_hz !== null && point.pfd_ref_bw_hz !== undefined) {
-            lines.push(`<div class="coords">PFD Ref BW: ${formatRate(point.pfd_ref_bw_hz, 'Hz')}</div>`);
-        }
-        addNumberMetric(lines, 'PFD', point.pfd_dbw_m2, 3, ' dBW/m\u00B2');
-        addNumberMetric(lines, 'Atmospheric PFD', point.pfd_atm_dbw_m2, 3, ' dBW/m\u00B2');
-        addNumberMetric(lines, 'Spectral PFD', point.pfd_ref_dbw_m2, 3, ' dBW/m\u00B2');
-        if (point.pfd_limit_dbw_m2 !== null && point.pfd_limit_dbw_m2 !== undefined) {
-            lines.push(`<div class="coords">PFD Limit: ${formatFixed(point.pfd_limit_dbw_m2, 3, ' dBW/m\u00B2')}</div>`);
-        } else if (point.pfd_dbw_m2 !== null && point.pfd_dbw_m2 !== undefined) {
-            lines.push('<div class="coords">PFD Limit: No limit selected</div>');
-        }
-        if (point.pfd_margin_db !== null && point.pfd_margin_db !== undefined) {
-            lines.push(`<div class="coords">PFD Margin: ${formatFixed(point.pfd_margin_db, 3, ' dB')}</div>`);
+    function hideClickInfo() {
+        const panel = document.getElementById('click-info');
+        if (panel) {
+            panel.style.display = 'none';
+            panel.innerHTML = '';
         }
     }
 
@@ -252,6 +229,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         infoBox: false,
         selectionIndicator: false,
         shouldAnimate: false,  // Start paused
+        requestRenderMode: true,
+        maximumRenderTimeChange: Infinity,
     });
     viewer.scene.globe.enableLighting = false;
     CesiumHelpers.fixLabelRendering(viewer);
@@ -274,6 +253,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     // Grid for click detection (2D arrays)
     let grid2D_lat = null;
     let grid2D_lon = null;
+    let grid2D_lonSteps = 0;
+    let grid2D_dense = false;   // false => grid is truncated/sparse, use exhaustive click search
     let grid2D_receivedPower = null;
     let grid2D_points = null;
 
@@ -307,14 +288,26 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
 
     // Heatmap layer (ImageryLayer with interpolated canvas)
     let imageryLayer = null;
+    let _activeProvider = null;         // CanvasImageryProvider currently in use
+    let _currentLayerBounds = null;     // raw bounds {west,south,east,north} of the active layer
+
+    function _boundsEqual(b1, b2) {
+        if (!b1 || !b2) return false;
+        return b1.west === b2.west && b1.south === b2.south &&
+               b1.east === b2.east && b1.north === b2.north;
+    }
 
     // Satellite entities (billboards)
     let satEntities = {};
 
     // Timestep caching for playback
     const timestepCache = {};           // {index: timestepData}
-    const pendingFetches = new Set();   // Track in-flight fetches
-    const MAX_CACHED_TIMESTEPS = 100;   // LRU limit for memory management
+    const pendingFetches = new Map();   // idx → Promise — stores in-flight fetches so callers can await them
+    // Dynamic LRU cap: target ≤25% of device memory, max 200 MB, assuming ~8 MB/timestep.
+    // navigator.deviceMemory is in GB (Chrome/Edge); fallback 4 GB on unsupported browsers.
+    const _estMbPerTimestep = 8;
+    const _targetMb = Math.min(200, (navigator.deviceMemory || 4) * 1024 * 0.25);
+    const MAX_CACHED_TIMESTEPS = Math.max(20, Math.floor(_targetMb / _estMbPerTimestep));
 
     // NOTE: Satellite trajectory interpolation has been disabled to keep satellites
     // synchronized with heatmap updates. Both now update at discrete timestep boundaries.
@@ -322,66 +315,119 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     // - satPositionProperties, trajectoriesLoaded, useInterpolatedSatellites
     // - initializeTrajectories(), createInterpolatedSatellites()
 
-    // Build heatmap layer from grid data using Canvas bilinear interpolation
-    function updateHeatmapLayer(grid, bounds) {
-        // Remove ALL existing heatmap imagery layers first
-        if (imageryLayer) {
-            try {
-                viewer.imageryLayers.remove(imageryLayer, true); // true = destroy
-            } catch (e) {
-                console.warn('[updateHeatmapLayer] Error removing old layer:', e);
+    // Bumped on every render start and on every display-mode change. An async render
+    // captures it before awaiting and drops its result if the value moved — otherwise a
+    // worker result for the previous mode can land after the user has switched and
+    // overwrite the newer render.
+    let _renderGeneration = 0;
+
+    // Single source of truth for "what does this display mode render, and how".
+    //
+    // Both the synchronous layer update and the async playback path need this mapping.
+    function displayModeSpec(mode) {
+        switch (mode) {
+            case 'cinr':
+                return {
+                    dataField: 'cinr_db',
+                    colorFunc: (v) => HeatmapGenerator.cinrToRgba(v, cinrFloorDb),
+                    workerMode: 'cinr',
+                };
+            default: // 'rx'
+                return {
+                    dataField: null,
+                    colorFunc: (v) => HeatmapGenerator.receivedPowerToRgba(v, scaleMin, scaleMax),
+                    workerMode: 'rx',
+                };
+        }
+    }
+
+    // Build heatmap layer from grid data using Canvas bilinear interpolation.
+    // Pass a pre-built `prebuiltCanvas` to skip regeneration (used by async animation path).
+    function updateHeatmapLayer(grid, bounds, prebuiltCanvas = null) {
+        const canvas = prebuiltCanvas || (() => {
+            if (!grid || grid.length === 0 || !bounds) return null;
+            if (typeof HeatmapGenerator === 'undefined') {
+                console.error('[updateHeatmapLayer] HeatmapGenerator not loaded');
+                return null;
             }
-            imageryLayer = null;
-        }
-
-        if (!grid || grid.length === 0 || !bounds) return;
-
-        // Check if HeatmapGenerator is available
-        if (typeof HeatmapGenerator === 'undefined') {
-            console.error('[updateHeatmapLayer] HeatmapGenerator not loaded');
-            return;
-        }
-
-        // Generate canvas with bilinear-interpolated heatmap using ALL grid points
-        // Pass boundary for masking (pixels outside boundary will be transparent)
-        let dataField = null;
-        let colorFunc = (v) => HeatmapGenerator.receivedPowerToRgba(v, scaleMin, scaleMax);
-        if (displayMode === 'cinr') {
-            dataField = 'cinr_db';
-            colorFunc = (v) => HeatmapGenerator.cinrToRgba(v, cinrFloorDb);
-        } else if (displayMode === 'pfd') {
-            dataField = 'pfd_dbw_m2';
-            colorFunc = (v) => HeatmapGenerator.pfdToRgba(v);
-        } else if (displayMode === 'pfd_margin') {
-            dataField = 'pfd_margin_db';
-            colorFunc = (v) => HeatmapGenerator.pfdMarginToRgba(v);
-        }
-        const canvas = HeatmapGenerator.generate(grid, bounds, 4, boundary, dataField, colorFunc);
-
+            // Generate canvas with bilinear-interpolated heatmap using ALL grid points
+            // Pass boundary for masking (pixels outside boundary will be transparent)
+            const spec = displayModeSpec(displayMode);
+            return HeatmapGenerator.generate(
+                grid, bounds, HEATMAP_SUPERSAMPLE, boundary, spec.dataField, spec.colorFunc
+            );
+        })();
         if (!canvas) {
             console.warn('[updateHeatmapLayer] Failed to generate heatmap canvas');
             return;
         }
 
-        // Create imagery provider from canvas
-        try {
-            const provider = new CanvasImageryProvider({
-                canvas: canvas,
-                rectangle: Cesium.Rectangle.fromDegrees(
-                    bounds.west,
-                    bounds.south,
-                    bounds.east,
-                    bounds.north
-                ),
-            });
-
-            // Add as imagery layer (draped on terrain) with lower alpha for better terrain visibility
-            imageryLayer = viewer.imageryLayers.addImageryProvider(provider);
-            imageryLayer.alpha = 0.65;
-
-        } catch (e) {
-            console.error('[updateHeatmapLayer] Failed to create imagery layer:', e);
+        if (imageryLayer && _activeProvider && _boundsEqual(_currentLayerBounds, bounds)) {
+            // Same bounds: reuse provider — skips CanvasImageryProvider + GeographicTilingScheme construction
+            // Remove without destroying so the provider (and its pooled objects) stay alive.
+            // Cesium will call requestImage() on re-add, picking up the updated _canvas.
+            try {
+                viewer.imageryLayers.remove(imageryLayer, false);
+                _activeProvider._canvas = canvas;
+                _activeProvider._tileWidth = canvas.width;
+                _activeProvider._tileHeight = canvas.height;
+                imageryLayer = viewer.imageryLayers.addImageryProvider(_activeProvider);
+                imageryLayer.alpha = 0.65;
+                viewer.scene.requestRender();
+            } catch (e) {
+                console.error('[updateHeatmapLayer] Error updating layer in-place:', e);
+                imageryLayer = null;
+                _activeProvider = null;
+                _currentLayerBounds = null;
+            }
+        } else {
+            // First render or bounds changed: destroy old layer and create fresh provider
+            if (imageryLayer) {
+                try {
+                    viewer.imageryLayers.remove(imageryLayer, true);
+                } catch (e) {
+                    console.warn('[updateHeatmapLayer] Error removing old layer:', e);
+                }
+                imageryLayer = null;
+                _activeProvider = null;
+            }
+            try {
+                const provider = new CanvasImageryProvider({
+                    canvas,
+                    rectangle: Cesium.Rectangle.fromDegrees(bounds.west, bounds.south, bounds.east, bounds.north),
+                });
+                // Add as imagery layer (draped on terrain) with lower alpha for better terrain visibility
+                imageryLayer = viewer.imageryLayers.addImageryProvider(provider);
+                imageryLayer.alpha = 0.65;
+                _activeProvider = provider;
+                _currentLayerBounds = { west: bounds.west, south: bounds.south, east: bounds.east, north: bounds.north };
+                viewer.scene.requestRender();
+            } catch (e) {
+                console.error('[updateHeatmapLayer] Failed to create imagery layer:', e);
+            }
         }
+    }
+
+    // Accept an already-rendered canvas and commit it to the Cesium imagery layer.
+    // Used by the async animation path to avoid re-running the pixel loop on the main thread.
+    function updateHeatmapLayerWithCanvas(canvas, bounds) {
+        if (!canvas) return;
+        if (imageryLayer && _activeProvider && _boundsEqual(_currentLayerBounds, bounds)) {
+            try {
+                viewer.imageryLayers.remove(imageryLayer, false);
+                _activeProvider._canvas = canvas;
+                _activeProvider._tileWidth = canvas.width;
+                _activeProvider._tileHeight = canvas.height;
+                imageryLayer = viewer.imageryLayers.addImageryProvider(_activeProvider);
+                imageryLayer.alpha = 0.65;
+                viewer.scene.requestRender();
+                return;
+            } catch (e) {
+                // fall through to rebuild
+            }
+        }
+        // Bounds changed or no existing layer — build fresh with the pre-rendered canvas
+        updateHeatmapLayer([], bounds, canvas);
     }
 
     // Build 2D arrays for click detection - O(n) optimized version
@@ -389,23 +435,46 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     function buildGrid2DArrays(grid, latSteps, lonSteps) {
         if (!grid || grid.length === 0) return;
 
-        // Store grid reference for click detection
+        // Store grid reference and dimensions for click detection
         grid2D_points = grid;
+        grid2D_lonSteps = lonSteps;
 
-        // Build lat/lon arrays from bounds (grid is ordered, so we can calculate from bounds)
-        grid2D_lat = new Float32Array(latSteps);
-        grid2D_lon = new Float32Array(lonSteps);
+        // Build the lat/lon search axes from the grid's ACTUAL coordinates.
+        //
+        // These used to be reconstructed by evenly dividing bounds:
+        //     latStep = (north - south) / (latSteps - 1)
+        // The engine does not generate coordinates that way. It uses
+        //     np.arange(lat_start, lat_end + step*0.5, step)
+        // so the last coordinate is lat_start + (latSteps-1)*step, which need not equal
+        // the advertised `north`. Whenever the span is not an exact multiple of the step,
+        // the reconstructed axis drifts — worst at the north/east edge — and the binary
+        // search below can select an adjacent point, so the click panel reports a
+        // neighbouring point's values as if they were the clicked location.
+        //
+        // Reading real coordinates is also cheap: one strided pass, no allocation beyond
+        // the two axes we need anyway.
+        const dense = grid.length >= latSteps * lonSteps;
+        grid2D_dense = dense;
 
-        if (currentBounds.south !== undefined && currentBounds.north !== undefined) {
-            const latStep = (currentBounds.north - currentBounds.south) / (latSteps - 1 || 1);
-            const lonStep = (currentBounds.east - currentBounds.west) / (lonSteps - 1 || 1);
-
+        if (dense) {
+            grid2D_lat = new Float32Array(latSteps);
+            grid2D_lon = new Float32Array(lonSteps);
+            // lat varies slowly (row start), lon varies fast (first row).
             for (let i = 0; i < latSteps; i++) {
-                grid2D_lat[i] = currentBounds.south + i * latStep;
+                grid2D_lat[i] = grid[i * lonSteps].lat;
             }
             for (let j = 0; j < lonSteps; j++) {
-                grid2D_lon[j] = currentBounds.west + j * lonStep;
+                grid2D_lon[j] = grid[j].lon;
             }
+        } else {
+            // Truncated or sparse grid (build_na_grid can return a mid-row MAX_GRID_POINTS
+            // cut while its bounds still advertise full dimensions). A positional axis
+            // would describe rows that were never sent, so fall back to the exhaustive
+            // nearest-point scan. Correct and slow beats fast and wrong on a click path.
+            grid2D_lat = null;
+            grid2D_lon = null;
+            console.warn(`[buildGrid2DArrays] Grid has ${grid.length} points but bounds `
+                + `advertise ${latSteps * lonSteps} — using exhaustive click search.`);
         }
 
         // Build received power 2D array using direct indexing (grid is ordered: lat slow, lon fast)
@@ -413,9 +482,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         grid2D_receivedPower.fill(NaN);
         const n = Math.min(grid.length, latSteps * lonSteps);
         for (let i = 0; i < n; i++) {
-            const pt = grid[i];
-            const receivedPower = pt.rssi !== undefined ? pt.rssi : (pt.rx !== undefined ? pt.rx : (pt.rx_dbm !== undefined ? pt.rx_dbm : -999));
-            grid2D_receivedPower[i] = receivedPower;
+            grid2D_receivedPower[i] = HeatmapGenerator.pointValue(grid[i], null);
         }
     }
 
@@ -435,16 +502,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             if (legendBar) legendBar.style.background = 'linear-gradient(to right, #0000ff, #00ffff, #00ff00, #ffff00, #ff0000)';
             if (legendLabel) legendLabel.textContent = 'CINR (dB)';
             if (legendRange) legendRange.textContent = `${cinrFloorDb} dB (blue) to 30 dB (red)`;
-            if (scaleControls) scaleControls.style.display = 'none';
-        } else if (displayMode === 'pfd') {
-            if (legendBar) legendBar.style.background = 'linear-gradient(to right, #ff0000, #ffff00, #00ff00)';
-            if (legendLabel) legendLabel.textContent = 'PFD (dBW/m\u00B2)';
-            if (legendRange) legendRange.textContent = '-150 dBW/m\u00B2 (low) to -80 dBW/m\u00B2 (high)';
-            if (scaleControls) scaleControls.style.display = 'none';
-        } else if (displayMode === 'pfd_margin') {
-            if (legendBar) legendBar.style.background = 'linear-gradient(to right, #dc2828, #ffaa00, #ffeb50, #28b45a)';
-            if (legendLabel) legendLabel.textContent = 'PFD Margin (dB)';
-            if (legendRange) legendRange.textContent = '< 0 dB exceeded, 0-3 low, 3-10 moderate, > 10 good';
             if (scaleControls) scaleControls.style.display = 'none';
         } else {
             if (legendBar) legendBar.style.background = 'linear-gradient(to right, #ff0000, #ffff00, #00ff00)';
@@ -467,14 +524,16 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         toggleDiv.innerHTML = `
             ${cinrOption}
             <label><input type="radio" name="display_mode" value="rx"${rxChecked}> <span>Rx Power (dBm)</span></label>
-            <label><input type="radio" name="display_mode" value="pfd"> <span>PFD (dBW/m\u00B2)</span></label>
-            <label><input type="radio" name="display_mode" value="pfd_margin"> <span>PFD Margin (dB)</span></label>
         `;
         document.body.appendChild(toggleDiv);
 
         toggleDiv.querySelectorAll('input[name="display_mode"]').forEach(radio => {
             radio.addEventListener('change', function() {
                 displayMode = this.value;
+                hideClickInfo();
+                // Invalidate any in-flight async render for the previous mode, so its
+                // result cannot land after this synchronous one and undo the switch.
+                _renderGeneration++;
                 updateHeatmapLayer(currentGrid, currentBounds);
                 updateLegendForDisplayMode();
             });
@@ -553,6 +612,26 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 delete satEntities[id];
             }
         });
+
+        // requestRenderMode is on, so the scene only repaints when asked. Entity
+        // position assignment above uses a constant Cartesian3, and whether Cesium
+        // auto-requests a render for that is version-dependent — so ask explicitly.
+        // This matters most on the live poll path, where satellites move while the
+        // coverage grid is unchanged and no heatmap update fires to request one.
+        viewer.scene.requestRender();
+    }
+
+    // Binary search in a sorted Float32Array — returns the index of the nearest value to target
+    function binarySearchNearest(arr, target) {
+        if (!arr || arr.length === 0) return 0;
+        let lo = 0, hi = arr.length - 1;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (arr[mid] < target) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo > 0 && Math.abs(arr[lo - 1] - target) < Math.abs(arr[lo] - target)) return lo - 1;
+        return lo;
     }
 
     // Click handler for grid info
@@ -562,7 +641,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     handler.setInputAction(function(movement) {
         const cartesian = viewer.camera.pickEllipsoid(movement.position, viewer.scene.globe.ellipsoid);
         if (!cartesian) {
-            clickInfo.style.display = 'none';
+            hideClickInfo();
             return;
         }
 
@@ -571,30 +650,42 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         const clickLon = Cesium.Math.toDegrees(cartographic.longitude);
 
         if (!grid2D_points || grid2D_points.length === 0) {
-            clickInfo.style.display = 'none';
+            hideClickInfo();
             return;
         }
 
+        // Dense grid: O(log N) binary search on the real coordinate axes.
+        // Truncated/sparse grid: exhaustive nearest-point scan, because a positional
+        // index would address rows the server never sent (see buildGrid2DArrays).
         let nearest = null;
-        let minDist = Infinity;
-        for (const pt of grid2D_points) {
-            const dlat = pt.lat - clickLat;
-            const dlon = pt.lon - clickLon;
-            const dist = dlat * dlat + dlon * dlon;
-            if (dist < minDist) {
-                minDist = dist;
-                nearest = pt;
+        if (grid2D_dense && grid2D_lat && grid2D_lon && grid2D_lonSteps > 0) {
+            const latIdx = binarySearchNearest(grid2D_lat, clickLat);
+            const lonIdx = binarySearchNearest(grid2D_lon, clickLon);
+            nearest = grid2D_points[latIdx * grid2D_lonSteps + lonIdx] || null;
+        } else {
+            let best = Infinity;
+            for (const pt of grid2D_points) {
+                const dy = pt.lat - clickLat;
+                const dx = pt.lon - clickLon;
+                const d = dy * dy + dx * dx;
+                if (d < best) { best = d; nearest = pt; }
             }
         }
+        const dlat = nearest ? nearest.lat - clickLat : Infinity;
+        const dlon = nearest ? nearest.lon - clickLon : Infinity;
+        const minDist = dlat * dlat + dlon * dlon;
 
         if (!nearest || minDist >= 0.5) {
-            clickInfo.style.display = 'none';
+            hideClickInfo();
             return;
         }
 
         const isSingleSat = constMode === 'fixed' || isMultibeam;
-        const rxPowerVal = nearest.rssi !== undefined ? nearest.rssi : (nearest.rx !== undefined ? nearest.rx : nearest.rx_dbm);
-        const hasValidRx = rxPowerVal !== null && rxPowerVal !== undefined && !isNaN(rxPowerVal);
+        // Same alias rules as the heatmap — this was the third copy of the expression and
+        // still tested `!== undefined`, so a point with `rssi: null, rx: -108` rendered
+        // -108 on the map but reported "N/A" in the panel.
+        const rxPowerVal = HeatmapGenerator.pointValue(nearest, null);
+        const hasValidRx = rxPowerVal > -900;   // -999 is the no-data sentinel
 
         // Build info panel HTML
         const lines = [];
@@ -603,7 +694,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             // Multibeam CINR click info
             const title = 'Multibeam CINR Analysis';
             const satelliteName = multibeamConfig?.satellite_name || multibeamConfig?.satellite_id || 'GEO-1';
-            lines.push(`<div class="metrics">${title}</div>`);
+            lines.push(`<div class="click-info-header"><div class="metrics">${title}</div><button type="button" class="click-info-close" aria-label="Close link analysis panel" title="Close">&times;</button></div>`);
             lines.push(`<div class="coords">Lat: ${nearest.lat.toFixed(4)}, Lon: ${nearest.lon.toFixed(4)}</div>`);
             lines.push(`<div class="coords">Satellite: ${satelliteName}</div>`);
             if (nearest.serving_beam) {
@@ -630,7 +721,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             // Standard coverage click info
             const title = isSingleSat ? 'Satellite Link Analysis' : 'Best Satellite Link Analysis';
             const satLabel = isSingleSat ? 'Satellite' : 'Best Sat';
-            lines.push(`<div class="metrics">${title}</div>`);
+            lines.push(`<div class="click-info-header"><div class="metrics">${title}</div><button type="button" class="click-info-close" aria-label="Close link analysis panel" title="Close">&times;</button></div>`);
             lines.push(`<div class="coords">Lat: ${nearest.lat.toFixed(4)}, Lon: ${nearest.lon.toFixed(4)}</div>`);
             if (nearest.sat_id) {
                 lines.push(`<div class="coords">${satLabel}: ${nearest.sat_id}</div>`);
@@ -649,34 +740,65 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         if (nearest.distance_km !== undefined) {
             lines.push(`<div class="coords">Distance: ${nearest.distance_km.toFixed(0)} km</div>`);
         }
-        if (nearest.pattern_db != null) {
-            lines.push(`<div class="coords">Antenna Gain: ${nearest.pattern_db.toFixed(1)} dB</div>`);
-        }
-        if (nearest.clutter != null && !isMultibeam) {
-            lines.push(`<div class="coords">Clutter: ${nearest.clutter.toFixed(1)} dB</div>`);
-        }
         // Loss metrics - only show if enabled (value > 0)
         if (nearest.atm_total_db > 0) {
             lines.push(`<div class="coords">Atmospheric: ${nearest.atm_total_db.toFixed(1)} dB</div>`);
         }
-        if (nearest.additional_losses_db > 0) {
-            lines.push(`<div class="coords">Additional Losses: ${nearest.additional_losses_db.toFixed(1)} dB</div>`);
-        }
         if (nearest.polarization_loss_db > 0) {
             lines.push(`<div class="coords">Polarization Loss: ${nearest.polarization_loss_db.toFixed(1)} dB</div>`);
         }
-        addPfdMetrics(lines, nearest);
 
         clickInfo.innerHTML = lines.join('');
+        const closeBtn = clickInfo.querySelector('.click-info-close');
+        if (closeBtn) {
+            closeBtn.addEventListener('click', function(e) {
+                e.preventDefault();
+                e.stopPropagation();
+                hideClickInfo();
+            });
+        }
         clickInfo.style.display = 'block';
     }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
 
-    // LRU cache eviction for timestep cache
-    function maybePruneCache() {
-        const keys = Object.keys(timestepCache).map(Number).sort((a, b) => a - b);
-        if (keys.length > MAX_CACHED_TIMESTEPS) {
-            const toRemove = keys.slice(0, keys.length - MAX_CACHED_TIMESTEPS);
-            toRemove.forEach(k => delete timestepCache[k]);
+    document.addEventListener('keydown', function(e) {
+        if (e.key === 'Escape') {
+            hideClickInfo();
+        }
+    });
+
+    document.addEventListener('pointerdown', function(e) {
+        const panel = document.getElementById('click-info');
+        if (!panel || panel.style.display === 'none' || panel.contains(e.target)) {
+            return;
+        }
+        hideClickInfo();
+    });
+
+    // Access-order (true LRU) eviction for the timestep cache.
+    //
+    // This used to sort by timestep NUMBER and evict the lowest non-zero index, which made
+    // backward scrubbing self-defeating: with the cache full around index 200, fetching
+    // index 5 inserted it and then immediately evicted it as the new lowest key, so
+    // fetchAndCacheTimestep returned undefined for a timestep it had just fetched. The
+    // display then never advanced and the next tick refetched it, looping. Special-casing
+    // index 0 hid the symptom only at index 0.
+    //
+    // Invariant: never evict what was just requested.
+    const _cacheAccessOrder = [];   // least-recently-used first
+
+    function touchCacheEntry(idx) {
+        const at = _cacheAccessOrder.indexOf(idx);
+        if (at !== -1) _cacheAccessOrder.splice(at, 1);
+        _cacheAccessOrder.push(idx);
+    }
+
+    function maybePruneCache(protectIdx = null) {
+        while (_cacheAccessOrder.length > MAX_CACHED_TIMESTEPS) {
+            // Find the least-recently-used entry that is not the one we just touched.
+            const victimAt = _cacheAccessOrder.findIndex(k => k !== protectIdx);
+            if (victimAt === -1) break;   // everything is protected; nothing to do
+            const victim = _cacheAccessOrder.splice(victimAt, 1)[0];
+            delete timestepCache[victim];
         }
     }
 
@@ -686,10 +808,12 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     async function fetchAndCacheTimestep(idx) {
         if (timestepCache[idx]) {
             if (ANIM_DEBUG) debugMetrics.cacheHits++;
+            touchCacheEntry(idx);   // a hit is an access — keeps hot entries alive
             return timestepCache[idx];
         }
+        // Return the in-progress promise so callers can await the same fetch — not stale undefined
         if (pendingFetches.has(idx)) {
-            return timestepCache[idx];
+            return pendingFetches.get(idx);
         }
         if (ANIM_DEBUG) {
             debugMetrics.cacheMisses++;
@@ -699,11 +823,18 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             }
             debugMetrics.fetchedIndices.add(idx);
         }
-        pendingFetches.add(idx);
-        if (ANIM_DEBUG && pendingFetches.size > debugMetrics.maxInFlight) {
-            debugMetrics.maxInFlight = pendingFetches.size;
+        if (ANIM_DEBUG && pendingFetches.size + 1 > debugMetrics.maxInFlight) {
+            debugMetrics.maxInFlight = pendingFetches.size + 1;
         }
+        const fetchPromise = (async () => {
         try {
+            // run_id is required: /timestep/ on the server calls
+            // _restore_new_live_run_from_request(), which rebuilds the entire user state
+            // (satrecs, epoch, AOI, cached RF params) from it. Dropping it makes a
+            // live/TLE-import run return an empty-timesteps 400 that looks like a cache bug.
+            //
+            // No compact=1: the compact payload is deferred to its own PR — it drops PFD
+            // and click-panel fields and assumes every timestep shares timestep 0's geometry.
             const runId = new URLSearchParams(window.location.search).get('run_id');
             const qs = new URLSearchParams();
             if (ANIM_DEBUG) qs.set('timing', '1');
@@ -715,7 +846,10 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             if (resp.ok) {
                 const data = await resp.json();
                 timestepCache[idx] = data;
-                maybePruneCache();
+                touchCacheEntry(idx);
+                // Protect the entry we just fetched — evicting it here is what broke
+                // backward scrubbing, since the function then returns undefined below.
+                maybePruneCache(idx);
                 if (ANIM_DEBUG) {
                     const fetchMs = performance.now() - t0;
                     debugMetrics.fetchCount++;
@@ -738,6 +872,9 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             pendingFetches.delete(idx);
         }
         return timestepCache[idx];
+        })(); // end fetchPromise IIFE
+        pendingFetches.set(idx, fetchPromise);
+        return fetchPromise;
     }
 
     /**
@@ -745,10 +882,20 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
      */
     async function ensureTimestepsCached(idx0, idx1) {
         const promises = [];
-        if (!timestepCache[idx0] && !pendingFetches.has(idx0)) {
+        // Mark the timesteps we are about to use as most-recently-used BEFORE awaiting.
+        // A cached hit never reaches fetchAndCacheTimestep, so without this it is never
+        // touched: it can sit at the LRU end and be evicted by the prune that runs when
+        // the adjacent fetch below lands — dropping the very frame being displayed and
+        // forcing an immediate refetch.
+        if (timestepCache[idx0]) touchCacheEntry(idx0);
+        if (idx1 !== idx0 && timestepCache[idx1]) touchCacheEntry(idx1);
+
+        // fetchAndCacheTimestep now returns the in-progress promise when already pending,
+        // so we don't need the !pendingFetches.has() guard here — dedup is handled inside.
+        if (!timestepCache[idx0]) {
             promises.push(fetchAndCacheTimestep(idx0));
         }
-        if (idx1 !== idx0 && !timestepCache[idx1] && !pendingFetches.has(idx1)) {
+        if (idx1 !== idx0 && !timestepCache[idx1]) {
             promises.push(fetchAndCacheTimestep(idx1));
         }
         // Prefetch next timestep (fire and forget)
@@ -783,6 +930,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             bounds: currentBounds,
             satellites: points,  // embedded "points" = timestep "satellites"
         };
+        touchCacheEntry(0);
     }
 
     // === MODE-SPECIFIC LOGIC ===
@@ -826,6 +974,9 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                     },
                 });
             });
+            // requestRenderMode: these markers are added once and would otherwise not
+            // appear until some other event happened to trigger a repaint.
+            viewer.scene.requestRender();
         }
 
     } else if (constMode === 'fixed') {
@@ -856,6 +1007,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 return;
             }
             isFetching = true;
+            let scheduledRaf = false;
+            let renderGen = -1;   // set once the render starts; -1 means "never started"
 
             try {
                 await ensureTimestepsCached(index, Math.min(index + 1, numTimesteps - 1));
@@ -869,67 +1022,84 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                     buildGrid2DArrays(currentGrid, latSteps, lonSteps);
 
                     const renderT0 = ANIM_DEBUG ? performance.now() : 0;
-                    updateHeatmapLayer(currentGrid, currentBounds);
-                    if (ANIM_DEBUG) {
-                        debugMetrics.lastRenderMs = performance.now() - renderT0;
+                    // Pre-render pixel loop off the main thread while we still have async context,
+                    // then commit the resulting canvas inside the RAF to keep GPU work on the frame boundary.
+                    const spec = displayModeSpec(displayMode);
+                    const workerOpts = spec.workerMode
+                        ? { mode: spec.workerMode, scaleMin, scaleMax, cinrFloorDb }
+                        : null;
+                    // Render-generation token: capture before awaiting, re-check after. A mode switch
+                    // (or a newer timestep) while the worker is busy must not be overwritten by the
+                    // result that was already in flight for the previous mode.
+                    renderGen = ++_renderGeneration;
+                    const prerenderedCanvas = await HeatmapGenerator.generateAsync(
+                        currentGrid, currentBounds, HEATMAP_SUPERSAMPLE, boundary,
+                        spec.dataField, spec.colorFunc, workerOpts
+                    );
+                    if (renderGen !== _renderGeneration) {
+                        // Superseded while awaiting — drop this result silently.
+                        return;
                     }
+                    scheduledRaf = true;
+                    requestAnimationFrame(() => {
+                        if (renderGen !== _renderGeneration) {
+                            isFetching = false;
+                            return;
+                        }
+                        if (prerenderedCanvas) {
+                            updateHeatmapLayerWithCanvas(prerenderedCanvas, currentBounds);
+                        } else {
+                            updateHeatmapLayer(currentGrid, currentBounds);
+                        }
+                        if (ANIM_DEBUG) {
+                            debugMetrics.lastRenderMs = performance.now() - renderT0;
+                        }
 
-                    // Update satellites from timestep data (synchronized with heatmap)
-                    if (ts.satellites && ts.satellites.length > 0) {
-                        updateAllSatellites(ts.satellites, null);
-                    }
+                        // Update satellites from timestep data (synchronized with heatmap)
+                        if (ts.satellites && ts.satellites.length > 0) {
+                            updateAllSatellites(ts.satellites, null);
+                        }
 
-                    if (ANIM_DEBUG) {
-                        debugMetrics.displayedCount++;
-                    }
+                        if (ANIM_DEBUG) {
+                            debugMetrics.displayedCount++;
+                        }
+                        lastDisplayedIndex = index;
+                        isFetching = false;
+                    });
                 }
             } finally {
-                lastDisplayedIndex = index;
-                isFetching = false;
+                // Only release lock here if no RAF was scheduled (error path, no grid data, or
+                // the render was superseded). Only advance lastDisplayedIndex if this render
+                // actually reached the screen — a superseded render must not claim the index,
+                // or the next tick will skip re-rendering it in the newly selected mode.
+                if (!scheduledRaf) {
+                    const superseded = renderGen !== -1 && renderGen !== _renderGeneration;
+                    if (!superseded && timestepCache[index] && timestepCache[index].grid) {
+                        lastDisplayedIndex = index;
+                    }
+                    isFetching = false;
+                }
             }
         }
 
-        // Background prefetcher: fetch all remaining timesteps in batches after initial render
-        function startBackgroundPrefetch() {
-            const BATCH_SIZE = 4;  // concurrent fetches per batch
-            let nextIdx = 1;       // timestep 0 already cached from initial payload
+        // Sliding-window prefetcher: keep the next PREFETCH_AHEAD timesteps cached ahead of
+        // the current playback position. Replaces the old eager full-prefetch which saturated
+        // CPU and consumed ~800 MB heap. Now caps at ~PREFETCH_AHEAD * payloadSize (~40 MB).
+        const PREFETCH_AHEAD = 5;
 
-            function prefetchBatch() {
-                if (nextIdx >= numTimesteps) {
-                    if (ANIM_DEBUG && !debugMetrics.prefetchDone) {
-                        debugMetrics.prefetchDone = true;
-                        debugLog('PREFETCH', `Complete: ${Object.keys(timestepCache).length}/${numTimesteps} cached`);
-                    }
-                    return;
-                }
-
-                const promises = [];
-                for (let i = 0; i < BATCH_SIZE && nextIdx < numTimesteps; i++, nextIdx++) {
-                    if (!timestepCache[nextIdx] && !pendingFetches.has(nextIdx)) {
-                        promises.push(fetchAndCacheTimestep(nextIdx));
-                    }
-                }
-
-                if (promises.length > 0) {
-                    Promise.all(promises).then(() => {
-                        if (window.requestIdleCallback) {
-                            requestIdleCallback(prefetchBatch);
-                        } else {
-                            setTimeout(prefetchBatch, 100);
-                        }
-                    });
-                } else {
-                    // All were already cached/pending, skip ahead
-                    if (window.requestIdleCallback) {
-                        requestIdleCallback(prefetchBatch);
-                    } else {
-                        setTimeout(prefetchBatch, 50);
-                    }
+        function prefetchWindow(currentIdx) {
+            const limit = Math.min(currentIdx + PREFETCH_AHEAD, numTimesteps - 1);
+            for (let i = currentIdx + 1; i <= limit; i++) {
+                if (!timestepCache[i] && !pendingFetches.has(i)) {
+                    fetchAndCacheTimestep(i); // fire-and-forget
                 }
             }
-
-            // Start after a short delay to let initial render complete
-            setTimeout(prefetchBatch, 500);
+            if (ANIM_DEBUG && !debugMetrics.prefetchDone) {
+                if (Object.keys(timestepCache).length >= numTimesteps) {
+                    debugMetrics.prefetchDone = true;
+                    debugLog('PREFETCH', `Window complete: ${Object.keys(timestepCache).length}/${numTimesteps} cached`);
+                }
+            }
         }
 
         // Initialize playback with discrete satellite updates (synchronized with heatmap)
@@ -988,6 +1158,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                     }
                     fetchAndDisplayTimestep(currentIndex);
                 }
+                // Always advance the prefetch window, even if this tick didn't change the display index
+                prefetchWindow(currentIndex);
             });
 
             // Timeline scrubbing prefetch
@@ -1007,8 +1179,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             // and pre-seeded in timestepCache[0]. Just mark it as displayed.
             lastDisplayedIndex = 0;
 
-            // Start background prefetch of all remaining timesteps
-            startBackgroundPrefetch();
+            // Seed the initial lookahead window (timesteps 1–PREFETCH_AHEAD)
+            prefetchWindow(0);
         })();
 
     } else {
@@ -1210,6 +1382,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
 
         scaleMin = minVal;
         scaleMax = maxVal;
+        hideClickInfo();
         updateHeatmapLayer(currentGrid, currentBounds);
 
         const legendRange = document.getElementById('legend-range');
@@ -1231,6 +1404,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         scaleResetBtn.addEventListener('click', function() {
             if (scaleMinInput) scaleMinInput.value = HeatmapGenerator.DEFAULT_RX_MIN;
             if (scaleMaxInput) scaleMaxInput.value = HeatmapGenerator.DEFAULT_RX_MAX;
+            hideClickInfo();
             applyScale();
         });
     }

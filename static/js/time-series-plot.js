@@ -269,21 +269,6 @@
         });
         svg.appendChild(svgEl("path", { d: pathFromPoints(linePoints), "class": lineClass }));
 
-        series.forEach(function (pt) {
-            var circle = svgEl("circle", {
-                cx: xScale(pt.time_frac),
-                cy: yScale(pt.value),
-                r: 2.4,
-                "class": lineClass + "-point"
-            });
-            var tt = svgEl("title");
-            tt.textContent = (pt.sat || "Satellite") + "\n" +
-                "Value: " + pt.value.toFixed(3) + " " + (seriesData.y_label || "") +
-                (pt.time_iso ? "\nTime: " + pt.time_iso : "");
-            circle.appendChild(tt);
-            svg.appendChild(circle);
-        });
-
         container.innerHTML = "";
         container.appendChild(svg);
     }

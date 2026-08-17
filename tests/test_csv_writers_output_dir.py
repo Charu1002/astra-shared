@@ -28,6 +28,7 @@ SAMPLE_GRID_POINT = {
     "fspl": 190.0,
     "pattern_db": -3.0,
     "clutter": 0.0,
+    "clutter_class": "Tree cover",
     "c_dbm": -80.0,
     "i_dbm": -100.0,
     "n_dbm": -110.0,
@@ -86,6 +87,7 @@ class TestMultibeamCinrOutputDir:
             row = next(csv.DictReader(f))
 
         assert row["received_power_dbm"] == "-85.00"
+        assert row["clutter_class"] == "Tree cover"
         assert row["cn0_db_hz"] == "92.500"
         assert row["cn_db"] == "17.100"
         assert row["g_over_t_db_per_k"] == "-24.600"
@@ -126,6 +128,7 @@ class TestMultibeamCinrOutputDir:
         with out_path.open(newline="", encoding="utf-8") as f:
             reader = csv.DictReader(f)
             assert "clutter_db" not in reader.fieldnames
+            assert "clutter_class" not in reader.fieldnames
             assert "atmospheric_loss_db" not in reader.fieldnames
             assert "pfd_atm_dbw_m2" in reader.fieldnames
             row = next(reader)
@@ -209,6 +212,7 @@ class TestCoverageGridCsv:
                             "lat": 12.0,
                             "lon": 77.0,
                             "rx_dbm": -88.25,
+                            "clutter_class": "Built-up",
                             "cn0_db_hz": 91.2,
                             "cn_db": None,
                             "g_over_t_db_per_k": -24.6,
@@ -225,9 +229,38 @@ class TestCoverageGridCsv:
             row = next(csv.DictReader(f))
 
         assert row["received_power_dbm"] == "-88.25"
+        assert row["clutter_class"] == "Built-up"
         assert row["cn0_db_hz"] == "91.200"
         assert row["cn_db"] == ""
         assert row["g_over_t_db_per_k"] == "-24.600"
+
+    def test_coverage_pfd_column_is_named_serving_sat_pfd(self, tmp_path):
+        out_path = tmp_path / "coverage_grid.csv"
+        write_coverage_grid_csv(
+            [
+                {
+                    "time_iso": "2025-01-01T00:00:00Z",
+                    "grid": [
+                        {
+                            "lat": 12.0,
+                            "lon": 77.0,
+                            "rx_dbm": -88.25,
+                            "serving_sat_pfd_dbw_m2": -95.734,
+                        }
+                    ],
+                }
+            ],
+            out_path,
+            include_doppler=False,
+        )
+
+        with out_path.open(newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            assert "serving_sat_pfd_dbw_m2" in reader.fieldnames
+            assert "pfd_dbw_m2" not in reader.fieldnames
+            row = next(reader)
+
+        assert row["serving_sat_pfd_dbw_m2"] == "-95.734"
 
 
 class TestMultibeamCinrCnBlankSentinel:

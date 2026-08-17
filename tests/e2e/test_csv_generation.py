@@ -50,6 +50,7 @@ COVERAGE_GRID_COLUMNS = [
     "fspl_db",
     "pattern_db",
     "clutter_db",
+    "clutter_class",
     "received_power_dbm",
 ]
 
