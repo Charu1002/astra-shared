@@ -250,8 +250,8 @@ def test_upload_routes_enforce_login_and_csrf_in_production_mode(monkeypatch):
     try:
         with APP.test_client() as client:
             unauthenticated = client.post("/api/custom_antenna/store_viewer_payload", json={})
-            assert unauthenticated.status_code == 302
-            assert "/login" in unauthenticated.headers["Location"]
+            assert unauthenticated.status_code == 401
+            assert unauthenticated.get_json()["error"] == "Session expired. Please sign in again."
 
             with client.session_transaction() as session:
                 session["user"] = {"sub": "production-test-user"}
