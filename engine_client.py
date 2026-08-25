@@ -144,9 +144,7 @@ def record_engine_failure(engine: str, operation: str, exc: BaseException) -> st
             "error": f"{type(exc).__name__}: {exc}"[:300],
             "status_code": status,
             "at": time.time(),
-            "consecutive": int(prior.get("consecutive", 0)) + 1
-            if prior.get("kind") == kind
-            else 1,
+            "consecutive": int(prior.get("consecutive", 0)) + 1 if prior.get("kind") == kind else 1,
         }
 
     remedy = _REMEDIATION.get(kind, "")
@@ -178,6 +176,7 @@ def engine_failures() -> dict:
     """Snapshot of the last failure per engine, for /health."""
     with _ENGINE_FAILURES_LOCK:
         return {k: dict(v) for k, v in _ENGINE_FAILURES.items()}
+
 
 # ---------------------------------------------------------------------------
 # Unified engine status — covers both connection retries and long poll waits.
@@ -666,6 +665,9 @@ def _rf_to_payload(rf_params: dict) -> dict:
         "pfd_ref_bw_hz": rf_params.get("pfd_ref_bw_hz", 1.0e6),
         "pfd_l0_dbw_m2": rf_params.get("pfd_l0_dbw_m2"),
         "pfd_l25_dbw_m2": rf_params.get("pfd_l25_dbw_m2"),
+        "min_el_deg": rf_params.get("min_el_deg", 5.0),
+        "atmospheric_mode": rf_params.get("atmospheric_mode", "disable"),
+        "availability_percent": rf_params.get("availability_percent", 99.0),
     }
     if antenna_model == "custom":
         payload["custom_antenna"] = custom_antenna
@@ -1310,7 +1312,7 @@ def radio_point_analysis_bulk(
             "satellites": satellites,
             "ground_lat_deg": float(ground_lat_deg),
             "ground_lon_deg": float(ground_lon_deg),
-            "rf_params": rf_params,
+            "rf_params": _rf_to_payload(rf_params),
         }
         return _post_sync(RADIO_ENGINE_URL, "/utils/point-analysis-bulk", payload)
     except Exception as exc:
@@ -1420,13 +1422,14 @@ def radio_rf_log(
             "detail": f"Could not reach {RADIO_ENGINE_URL}/health — start the radio engine and retry.",
         }
     try:
+        rf_payload = _rf_to_payload(rf_params)
         payload = {
             "satellites": sat_data,
             "ground_lat_deg": float(ground_lat_deg),
             "ground_lon_deg": float(ground_lon_deg),
-            "rf_params": rf_params,
-            "atmospheric_mode": rf_params.get("atmospheric_mode", "disable"),
-            "availability_percent": float(rf_params.get("availability_percent", 99.0)),
+            "rf_params": rf_payload,
+            "atmospheric_mode": rf_payload.get("atmospheric_mode", "disable"),
+            "availability_percent": float(rf_payload.get("availability_percent", 99.0)),
         }
         return _post_async(
             RADIO_ENGINE_URL,
