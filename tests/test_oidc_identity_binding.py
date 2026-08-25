@@ -51,8 +51,12 @@ def _drive_callback(monkeypatch, token, userinfo):
     fake = _FakeKeycloak(token, userinfo)
     monkeypatch.setattr(satellite_planner.oauth, "keycloak", fake, raising=False)
     monkeypatch.setattr(satellite_planner, "_dev_auth_bypass_active", lambda: False)
+    monkeypatch.setattr(satellite_planner, "DEV_AUTH_BYPASS", False)
+    monkeypatch.setitem(APP.config, "TESTING", False)
 
     with APP.test_client() as client:
+        with client.session_transaction() as sess:
+            sess.clear()
         response = client.get("/callback")
         session_user = None
         with client.session_transaction() as sess:
@@ -102,9 +106,7 @@ def test_callback_rejects_token_with_no_validated_id_token_claims(monkeypatch):
 
     assert response.status_code == 401
     assert session_user is None
-    assert fake.userinfo_calls == 0, (
-        "the UserInfo endpoint should not be called once the ID Token has already failed"
-    )
+    assert fake.userinfo_calls == 0, "the UserInfo endpoint should not be called once the ID Token has already failed"
 
 
 def test_userinfo_is_still_consulted_for_profile_fields(monkeypatch):
@@ -118,8 +120,11 @@ def test_userinfo_is_still_consulted_for_profile_fields(monkeypatch):
     by dropping the UserInfo call altogether, which would silently empty the
     display name and email on every session.
     """
-    token = {"userinfo": {"sub": "shared-subject", "preferred_username": "alice"},
-             "access_token": "at", "id_token": "it"}
+    token = {
+        "userinfo": {"sub": "shared-subject", "preferred_username": "alice"},
+        "access_token": "at",
+        "id_token": "it",
+    }
     userinfo = {"sub": "shared-subject", "preferred_username": "alice-display", "name": "Alice"}
 
     _, session_user, fake = _drive_callback(monkeypatch, token, userinfo)
