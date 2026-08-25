@@ -524,6 +524,8 @@ def login_required(fn):
         if _test_bypass_active() or _dev_auth_bypass_active():
             return fn(*args, **kwargs)
         if "user" not in session:
+            if request.path.startswith("/api/") or request.is_json:
+                return jsonify({"error": "Session expired. Please sign in again."}), 401
             return redirect(url_for("login", next=request.url))
         return fn(*args, **kwargs)
 

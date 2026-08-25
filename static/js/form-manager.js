@@ -1722,6 +1722,25 @@ function renderCustomAntennaUploadStatus(message, isError = false) {
     statusEl.style.color = isError ? '#d32f2f' : '#5a6478';
 }
 
+async function parseCustomAntennaJsonResponse(response) {
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+        return response.json();
+    }
+
+    const text = await response.text();
+    const detail = text.trim().startsWith('<')
+        ? 'Server returned an HTML page instead of JSON. Please sign in again and retry.'
+        : (text.trim() || `Request failed with HTTP ${response.status}.`);
+    return {
+        success: false,
+        error: {
+            code: response.status === 401 ? 'session_expired' : 'non_json_response',
+            message: response.status === 401 ? 'Session expired. Please sign in again.' : detail
+        }
+    };
+}
+
 function discardCustomAntennaPattern() {
     window.customAntennaData = null;
     window.customAntennaPatternId = null;
@@ -1755,10 +1774,10 @@ async function ensureCustomAntennaPatternId() {
         headers: customAntennaCsrfHeaders({'Content-Type': 'application/json'}),
         body: JSON.stringify({custom_antenna: window.customAntennaData})
     });
-    const data = await response.json();
+    const data = await parseCustomAntennaJsonResponse(response);
     if (!response.ok || !data.success || !data.custom_pattern_id) {
-        const code = data?.error?.code || 'store_failed';
-        throw new Error(code);
+        const err = data?.error;
+        throw new Error(err?.message || err?.code || 'store_failed');
     }
     window.customAntennaPatternId = data.custom_pattern_id;
     renderCustomAntennaUploadStatus('Custom pattern loaded and ready.');
@@ -1790,7 +1809,7 @@ async function uploadCustomAntennaPattern() {
     if (uploadBtn) uploadBtn.disabled = true;
     try {
         const response = await fetch(endpoint, {method: 'POST', headers: customAntennaCsrfHeaders(), body});
-        const data = await response.json();
+        const data = await parseCustomAntennaJsonResponse(response);
         if (!response.ok || !data.success) {
             const err = data?.error;
             discardCustomAntennaPattern();
