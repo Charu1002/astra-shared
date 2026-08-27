@@ -2011,10 +2011,6 @@ def _component_table_to_html(lines: list[str]) -> str:
 
     row_html = "".join(
         f"<tr><td>{html.escape(component, quote=True)}</td><td>{html.escape(licence, quote=True)}</td></tr>"
-        "<tr>"
-        f"<td>{html.escape(component, quote=True)}</td>"
-        f"<td>{html.escape(licence, quote=True)}</td>"
-        "</tr>"
         for component, licence in rows
     )
     return (
