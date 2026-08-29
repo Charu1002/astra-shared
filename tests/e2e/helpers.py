@@ -108,14 +108,13 @@ def run_synthetic_coverage(page, base_url: str, **kwargs):
         base_url: Server base URL
         **kwargs: Override defaults for constellation and coverage params
     """
-    # Use smaller constellation and larger grid step for faster test execution
-    # 18 sats (3x6) over Japan with 300km step completes faster than 132 sats with 100km
+    # Use smaller constellation and the largest valid grid step for faster test execution.
     defaults = {
         "num_planes": "3",
         "sats_per_plane": "6",
         "altitude_km": "550",
         "country_preset": "japan",
-        "grid_granularity_km": "300",
+        "grid_granularity_km": "100",
         "coverage_duration_h": "0.1",
         "coverage_step_s": "60",
     }

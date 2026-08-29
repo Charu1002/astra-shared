@@ -225,6 +225,30 @@ class TestLegalDocs:
         assert '<a href="https://example.com/"' in body
         assert "text/html" in resp.content_type
 
+    def test_third_party_attributions_component_table_does_not_duplicate_rows(self, production_client):
+        client, tmp_path = production_client
+        (tmp_path / "legal" / "Attributions.txt").write_text(
+            "\n".join(
+                [
+                    "1. Open-source software components",
+                    "==================================",
+                    "",
+                    "Component        Licence",
+                    "---------        -------",
+                    "Flask            BSD-3-Clause",
+                    "Flask-Cors       MIT",
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        resp = client.get("/docs/third-party-attributions")
+
+        assert resp.status_code == 200
+        body = resp.get_data(as_text=True)
+        assert body.count("<td>Flask</td>") == 1
+        assert body.count("<td>Flask-Cors</td>") == 1
+
     def test_third_party_attributions_raw_text_endpoint_supports_current_filename(self, production_client):
         client, tmp_path = production_client
         (tmp_path / "legal" / "Attributions.txt").write_text("Third-party notices", encoding="utf-8")

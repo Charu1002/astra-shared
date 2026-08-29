@@ -1003,6 +1003,74 @@ function validateNumberInRange(input, label, min, max) {
     return true;
 }
 
+function validateNativeInput(input) {
+    if (!input) return true;
+    input.setCustomValidity('');
+    if (input.checkValidity()) return true;
+    input.reportValidity();
+    input.focus();
+    return false;
+}
+
+function validateNativeInputs(selectors) {
+    for (const selector of selectors) {
+        if (!validateNativeInput(document.querySelector(selector))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function validateAntennaParameterInputs() {
+    const model = document.getElementById('antenna_model')?.value || 'gaussian';
+    const selectors = [
+        '[name="frequency_ghz"]',
+    ];
+
+    if (model !== 'custom') {
+        selectors.push('[name="beamwidth_deg"]');
+    }
+    if (model === 'bessel') {
+        selectors.push('[name="aperture_radius_wl"]');
+    } else if (model === 'itu_s672') {
+        selectors.push('[name="max_gain_dbi"]', '[name="ellipticity_ratio"]');
+    } else if (model === 'phased_array') {
+        selectors.push(
+            '[name="num_elements_x"]',
+            '[name="num_elements_y"]',
+            '[name="spacing_wl"]',
+            '[name="element_exponent"]'
+        );
+    }
+
+    return validateNativeInputs(selectors);
+}
+
+function validateAnalysisParameterInputs(analysisMode) {
+    if (analysisMode === 'point') {
+        return validateNativeInputs([
+            '[name="point_lat"]',
+            '[name="point_lon"]',
+            '[name="point_min_el"]',
+        ]);
+    }
+    if (analysisMode === 'coverage') {
+        return validateNativeInputs([
+            '[name="coverage_lat"]',
+            '[name="coverage_lon"]',
+            '[name="coverage_side_km"]',
+            '[name="grid_granularity_km"]',
+            '[name="coverage_min_el"]',
+        ]);
+    }
+    if (analysisMode === 'footprint') {
+        return validateNativeInputs([
+            '[name="rx_power_threshold_dbm"]',
+        ]);
+    }
+    return true;
+}
+
 function validateRfLossInputs() {
     const limits = getRfLossLimits();
 
@@ -1909,6 +1977,9 @@ document.getElementById('atmospheric_mode').addEventListener('change', (e) => {
 // Open antenna pattern viewer in new tab
 async function openPatternViewer() {
     const model = document.getElementById('antenna_model').value;
+    if (!validateAntennaParameterInputs()) {
+        return;
+    }
     if (model === 'custom' && !isCustomAntennaReady()) {
         renderCustomAntennaUploadStatus('Load a valid custom pattern before opening the viewer.', true);
         return;
@@ -2102,6 +2173,10 @@ if (runBtn) {
         const constMode = constModeEl.value;
         const analysisMode = analysisModeEl.value;
         console.log('[Form Manager] Mode:', constMode, '+', analysisMode);
+
+        if (!validateAntennaParameterInputs() || !validateAnalysisParameterInputs(analysisMode)) {
+            return;
+        }
 
         if (constMode === 'live' && getLiveSourceMode() === 'category' && isN2yoUnsupportedCategory(getCurrentLiveCategoryId())) {
             setLiveTleStatus(N2YO_UNSUPPORTED_OPERATOR_GEO_MESSAGE, true);

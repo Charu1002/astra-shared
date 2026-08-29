@@ -110,8 +110,8 @@ class TestCoverageGridParameters:
         assert "500 Internal Server Error" not in content
 
     def test_coarse_grid_step(self, page: Page, base_url: str):
-        """Test coarse grid step (200 km) - fewer grid points."""
-        result_page = run_synthetic_coverage(page, base_url, grid_granularity_km="200", coverage_duration_h="0.1")
+        """Test coarse grid step (100 km) - fewer grid points."""
+        result_page = run_synthetic_coverage(page, base_url, grid_granularity_km="100", coverage_duration_h="0.1")
         result_page.wait_for_load_state("networkidle", timeout=120000)
 
         content = result_page.content()

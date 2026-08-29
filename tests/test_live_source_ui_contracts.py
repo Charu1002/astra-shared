@@ -314,6 +314,16 @@ def test_live_viewers_send_run_id_to_stop_and_log_routes():
     )
 
 
+def test_coverage_playback_resets_to_start_after_forward_completion():
+    assert "const durationS = (numTimesteps - 1) * stepS;" in COVERAGE_VIEWER
+    assert "function resetPlaybackToStart(clock)" in COVERAGE_VIEWER
+    assert "clock.currentTime = clock.startTime.clone();" in COVERAGE_VIEWER
+    assert "clock.shouldAnimate = true;" in COVERAGE_VIEWER
+    assert "playbackResetAtEnd = true;" in COVERAGE_VIEWER
+    assert "fetchAndDisplayTimestep(0);" in COVERAGE_VIEWER
+    assert "Cesium.JulianDate.greaterThanOrEquals(clock.currentTime, clock.stopTime)" in COVERAGE_VIEWER
+
+
 def test_point_ready_page_uses_prepared_first_frame_not_wall_clock():
     cached_branch = SATELLITE_PLANNER.split("if use_cached_data:", 1)[1].split("else:", 1)[0]
     assert 'sat_data = cached["sat_data"]' in cached_branch

@@ -65,7 +65,7 @@ class TestLoadingTransitions:
         page.wait_for_timeout(500)
 
         # Use fast settings
-        page.fill("input[name='grid_granularity_km']", "200")
+        page.fill("input[name='grid_granularity_km']", "100")
         page.fill("input[name='coverage_duration_h']", "0.05")
         page.fill("input[name='coverage_step_s']", "120")
 
