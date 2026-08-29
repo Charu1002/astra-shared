@@ -1107,7 +1107,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             // Configure Cesium clock for timeline widget (without satellite interpolation)
             if (epochIso && numTimesteps > 1) {
                 const startTime = Cesium.JulianDate.fromIso8601(epochIso);
-                const durationS = numTimesteps * stepS;
+                const durationS = (numTimesteps - 1) * stepS;
                 const stopTime = Cesium.JulianDate.addSeconds(startTime, durationS, new Cesium.JulianDate());
 
                 viewer.clock.startTime = startTime.clone();
@@ -1124,6 +1124,21 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             }
 
             // Clock tick listener - updates heatmap AND satellites when timestep changes
+            let playbackResetAtEnd = false;
+
+            function resetPlaybackToStart(clock) {
+                clock.currentTime = clock.startTime.clone();
+                clock.shouldAnimate = true;
+                playbackResetAtEnd = true;
+                lastDisplayedIndex = -1;
+                const timestepEl = document.getElementById('timestep-display');
+                if (timestepEl) {
+                    timestepEl.textContent = `Step 1 / ${numTimesteps}`;
+                }
+                fetchAndDisplayTimestep(0);
+                prefetchWindow(0);
+            }
+
             viewer.clock.onTick.addEventListener(function(clock) {
                 if (!epochIso) return;
 
@@ -1140,6 +1155,10 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 const elapsed = Cesium.JulianDate.secondsDifference(clock.currentTime, startTime);
                 const clampedElapsed = Math.max(0, elapsed);
                 const currentIndex = Math.min(Math.floor(clampedElapsed / stepS), numTimesteps - 1);
+
+                if (currentIndex < numTimesteps - 1) {
+                    playbackResetAtEnd = false;
+                }
 
                 const timestepEl = document.getElementById('timestep-display');
                 if (timestepEl) {
@@ -1160,6 +1179,15 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 }
                 // Always advance the prefetch window, even if this tick didn't change the display index
                 prefetchWindow(currentIndex);
+
+                if (
+                    !playbackResetAtEnd &&
+                    clock.multiplier > 0 &&
+                    currentIndex === numTimesteps - 1 &&
+                    Cesium.JulianDate.greaterThanOrEquals(clock.currentTime, clock.stopTime)
+                ) {
+                    resetPlaybackToStart(clock);
+                }
             });
 
             // Timeline scrubbing prefetch

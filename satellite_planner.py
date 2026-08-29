@@ -2997,21 +2997,21 @@ def _render_antenna_pattern(params: dict) -> str:
 
     # Parse parameters
     model = (params.get("model") or "gaussian").lower()
-    beamwidth = max(0.1, float(params.get("beamwidth", 4.5) or 4.5))
-    aperture_wl = max(1.0, float(params.get("aperture_wl", 10.0) or 10.0))
+    beamwidth = _get_float(params, "beamwidth", 4.5, min_val=0.1, max_val=45.0)
+    aperture_wl = _get_float(params, "aperture_wl", 10.0, min_val=1.0, max_val=100.0)
     freq_ghz = max(0.001, float(params.get("freq", 12.0) or 12.0))
     freq_hz = freq_ghz * 1e9
 
     # ITU-R S.672 parameters
-    max_gain_dbi = float(params.get("max_gain_dbi", 30.0) or 30.0)
+    max_gain_dbi = _get_float(params, "max_gain_dbi", 30.0, min_val=10.0, max_val=60.0)
     ln_db = float(params.get("ln_db", -20.0) or -20.0)
-    ellipticity_ratio = max(1.0, float(params.get("ellipticity_ratio", 1.0) or 1.0))
+    ellipticity_ratio = _get_float(params, "ellipticity_ratio", 1.0, min_val=1.0, max_val=3.0)
 
     # Phased array parameters
-    num_elements_x = max(1, int(params.get("num_elements_x", 8) or 8))
-    num_elements_y = max(1, int(params.get("num_elements_y", 8) or 8))
-    spacing_wl = max(0.1, float(params.get("spacing_wl", 0.5) or 0.5))
-    element_exponent = max(0.0, float(params.get("element_exponent", 1.3) or 1.3))
+    num_elements_x = _get_int(params, "num_elements_x", 8, min_val=1, max_val=64)
+    num_elements_y = _get_int(params, "num_elements_y", 8, min_val=1, max_val=64)
+    spacing_wl = _get_float(params, "spacing_wl", 0.5, min_val=0.1, max_val=2.0)
+    element_exponent = _get_float(params, "element_exponent", 1.3, min_val=0.0, max_val=3.0)
     phi_deg = float(params.get("phi_deg", 0.0) or 0.0)
 
     # Convert aperture from wavelengths to meters
