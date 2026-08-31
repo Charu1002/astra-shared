@@ -154,6 +154,96 @@ COUNTRY_PRESETS: dict[str, dict] = {
 }
 
 # =============================================================================
+# City Presets
+# =============================================================================
+
+CITY_PRESET_GROUPS: list[dict] = [
+    {
+        "key": "india",
+        "label": "India",
+        "options": [
+            {"value": "india/delhi_ncr", "label": "Delhi NCR"},
+            {"value": "india/mumbai", "label": "Mumbai"},
+            {"value": "india/bengaluru", "label": "Bengaluru"},
+            {"value": "india/chennai", "label": "Chennai"},
+            {"value": "india/hyderabad", "label": "Hyderabad"},
+            {"value": "india/kolkata", "label": "Kolkata"},
+            {"value": "india/pune", "label": "Pune"},
+            {"value": "india/ahmedabad", "label": "Ahmedabad"},
+            {"value": "india/jaipur", "label": "Jaipur"},
+            {"value": "india/lucknow", "label": "Lucknow"},
+            {"value": "india/kochi", "label": "Kochi"},
+            {"value": "india/chandigarh", "label": "Chandigarh"},
+        ],
+    },
+    {
+        "key": "usa",
+        "label": "United States",
+        "options": [
+            {"value": "usa/new_york", "label": "New York"},
+            {"value": "usa/los_angeles", "label": "Los Angeles"},
+            {"value": "usa/chicago", "label": "Chicago"},
+            {"value": "usa/houston", "label": "Houston"},
+            {"value": "usa/dallas_fort_worth", "label": "Dallas-Fort Worth"},
+            {"value": "usa/san_francisco_bay", "label": "San Francisco Bay"},
+            {"value": "usa/washington_dc", "label": "Washington DC"},
+            {"value": "usa/seattle", "label": "Seattle"},
+            {"value": "usa/miami", "label": "Miami"},
+            {"value": "usa/atlanta", "label": "Atlanta"},
+            {"value": "usa/boston", "label": "Boston"},
+            {"value": "usa/denver", "label": "Denver"},
+        ],
+    },
+    {
+        "key": "japan",
+        "label": "Japan",
+        "options": [
+            {"value": "japan/tokyo", "label": "Tokyo"},
+            {"value": "japan/osaka", "label": "Osaka"},
+            {"value": "japan/Nagoya_city", "label": "Nagoya"},
+            {"value": "japan/Fukuoka_city", "label": "Fukuoka"},
+            {"value": "japan/Sapporo_city", "label": "Sapporo"},
+        ],
+    },
+    {
+        "key": "europe",
+        "label": "Europe",
+        "options": [
+            {"value": "europe/london", "label": "London"},
+            {"value": "europe/paris", "label": "Paris"},
+            {"value": "europe/berlin", "label": "Berlin"},
+            {"value": "europe/madrid", "label": "Madrid"},
+            {"value": "europe/rome", "label": "Rome"},
+            {"value": "europe/amsterdam", "label": "Amsterdam"},
+            {"value": "europe/munich", "label": "Munich"},
+            {"value": "europe/milan", "label": "Milan"},
+            {"value": "europe/warsaw", "label": "Warsaw"},
+            {"value": "europe/stockholm", "label": "Stockholm"},
+        ],
+    },
+    {
+        "key": "asia",
+        "label": "Asia",
+        "options": [
+            {"value": "asia/Singapore", "label": "Singapore"},
+            {"value": "asia/seoul", "label": "Seoul"},
+            {"value": "asia/dubai", "label": "Dubai"},
+            {"value": "asia/jakarta", "label": "Jakarta"},
+            {"value": "asia/bangkok", "label": "Bangkok"},
+            {"value": "asia/kuala_lumpur", "label": "Kuala Lumpur"},
+            {"value": "asia/manila", "label": "Manila"},
+            {"value": "asia/sydney", "label": "Sydney"},
+        ],
+    },
+]
+
+CITY_PRESETS: dict[str, dict] = {
+    option["value"]: {"name": option["label"], "group": group["key"], "group_label": group["label"]}
+    for group in CITY_PRESET_GROUPS
+    for option in group["options"]
+}
+
+# =============================================================================
 # Indian States and Union Territories Presets
 # =============================================================================
 

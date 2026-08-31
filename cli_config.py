@@ -15,9 +15,21 @@ from astra_shared.defaults import (
     VALID_CLUTTER_CLASS_IDS,
 )
 from astra_shared.param_parsing import parse_rf_params
-from astra_shared.worldcover import get_geojson_bounding_box, load_country_boundary
+from astra_shared.worldcover import get_geojson_bounding_box, load_city_boundary, load_country_boundary
 
-BOUNDARIES_DIR = Path(__file__).parent / "data" / "boundaries"
+REPO_ROOT = Path(__file__).resolve().parent
+BOUNDARIES_DIR = next(
+    (
+        p
+        for p in [
+            REPO_ROOT.parent / "astra-data" / "data" / "boundaries",
+            REPO_ROOT.parent / "data" / "data" / "boundaries",
+            REPO_ROOT / "data" / "boundaries",
+        ]
+        if p.exists()
+    ),
+    REPO_ROOT / "data" / "boundaries",
+)
 CUSTOM_ANTENNA_PROJECT_FILENAME = "custom_antenna.json"
 
 REQUIRED_SECTIONS = ("constellation", "rf", "analysis")
@@ -172,6 +184,14 @@ def validate_config(config: dict) -> list[str]:
             errors.append("analysis.mode is 'coverage' but no 'coverage' section")
         if amode == "footprint" and "footprint" not in a:
             errors.append("analysis.mode is 'footprint' but no 'footprint' section")
+
+        if amode == "coverage" and isinstance(a.get("coverage"), dict):
+            cov = a["coverage"]
+            preset_type = cov.get("preset_type", "country")
+            if preset_type not in ("country", "city"):
+                errors.append(f"analysis.coverage.preset_type must be one of: country, city (got '{preset_type}')")
+            if preset_type == "city" and not cov.get("city_preset"):
+                errors.append("analysis.coverage.city_preset is required when preset_type is 'city'")
 
         # Multibeam CINR validation (sub-mode of coverage)
         if amode == "coverage" and a.get("coverage", {}).get("multibeam_enabled"):
@@ -400,11 +420,10 @@ def resolve_bbox(
     analysis_params: dict,
     progress_cb: Any = None,
 ) -> tuple[float, float, float, float] | None:
-    """Resolve country/state preset to a bounding box.
+    """Resolve country/state or city preset to a bounding box.
 
-    Checks analysis_params for 'country_preset' and optionally 'state_preset',
-    loads the corresponding GeoJSON boundary, and returns (min_lon, min_lat,
-    max_lon, max_lat) or None if no country preset is configured.
+    Checks analysis_params for 'preset_type'. City mode uses 'city_preset';
+    country mode uses 'country_preset' and optionally 'state_preset'.
 
     Args:
         analysis_params: The analysis-mode-specific dict (e.g. config["analysis"]["coverage"]).
@@ -413,15 +432,22 @@ def resolve_bbox(
     Returns:
         Bounding box tuple or None.
     """
-    country = analysis_params.get("country_preset", "")
-    if not country or country == "none":
-        return None
+    preset_type = analysis_params.get("preset_type", "country")
+    if preset_type == "city":
+        city = analysis_params.get("city_preset", "")
+        if not city or city == "none":
+            return None
+        boundary = load_city_boundary(city, BOUNDARIES_DIR, progress_callback=progress_cb)
+    else:
+        country = analysis_params.get("country_preset", "")
+        if not country or country == "none":
+            return None
 
-    state = analysis_params.get("state_preset")
-    if state and state.lower() in ("none", ""):
-        state = None
+        state = analysis_params.get("state_preset")
+        if state and state.lower() in ("none", ""):
+            state = None
 
-    boundary = load_country_boundary(country, BOUNDARIES_DIR, progress_callback=progress_cb, state_code=state)
+        boundary = load_country_boundary(country, BOUNDARIES_DIR, progress_callback=progress_cb, state_code=state)
     if boundary is None:
         return None
 

@@ -253,8 +253,13 @@ function collectFormData() {
             coverage: {
                 lat: parseFloat(document.querySelector('[name="coverage_lat"]')?.value || 0),
                 lon: parseFloat(document.querySelector('[name="coverage_lon"]')?.value || 0),
+                preset_type: document.querySelector('input[name="coverage_preset_type"]:checked')?.value || 'country',
                 country_preset: document.getElementById('country_preset')?.value || '',
                 state_preset: document.getElementById('state_preset')?.value || '',
+                city_preset: document.getElementById('city_preset')?.value || 'india/bengaluru',
+                coverage_preset_values: typeof window.getCoveragePresetValues === 'function'
+                    ? window.getCoveragePresetValues()
+                    : undefined,
                 side_length_km: parseFloat(document.querySelector('[name="coverage_side_km"]')?.value || 500),
                 granularity_km: parseFloat(document.querySelector('[name="grid_granularity_km"]')?.value || 25),
                 min_el: parseFloat(document.querySelector('[name="coverage_min_el"]')?.value || 10),
@@ -613,6 +618,23 @@ function populateForm(data) {
     if (cov.lat !== undefined) document.querySelector('[name="coverage_lat"]').value = cov.lat;
     if (cov.lon !== undefined) document.querySelector('[name="coverage_lon"]').value = cov.lon;
     // Restore saved country/state. Prefer top-level keys if present in project config.
+    const presetType = cov.preset_type || data.preset_type || 'country';
+    const presetTypeRadio = document.querySelector(`input[name="coverage_preset_type"][value="${CSS.escape(String(presetType))}"]`);
+    if (presetTypeRadio) {
+        presetTypeRadio.checked = true;
+    }
+    if (typeof window.updateCoveragePresetTypeVisibility === 'function') {
+        window.updateCoveragePresetTypeVisibility();
+    }
+    const cityEl = document.getElementById('city_preset');
+    const savedCity = data.city || cov.city_preset || 'india/bengaluru';
+    if (presetType === 'city' && cityEl) {
+        cityEl.value = savedCity;
+        cityEl.dispatchEvent(new Event('change'));
+        if (typeof window.syncCityPresetPickerFromSelect === 'function') {
+            window.syncCityPresetPickerFromSelect(cityEl);
+        }
+    }
     const savedCountry = data.country || cov.country_preset || '';
     const savedState = data.state || cov.state_preset || '';
     const countryEl = document.getElementById('country_preset');
@@ -658,6 +680,9 @@ function populateForm(data) {
     }
     if (cov.granularity_km !== undefined) document.querySelector('[name="grid_granularity_km"]').value = cov.granularity_km;
     if (cov.min_el !== undefined) document.querySelector('[name="coverage_min_el"]').value = cov.min_el;
+    if (typeof window.setCoveragePresetValues === 'function') {
+        window.setCoveragePresetValues(cov.coverage_preset_values, presetType);
+    }
     if (cov.time_multiplier !== undefined) document.querySelector('[name="time_multiplier"]').value = cov.time_multiplier;
     if (cov.refresh_sec !== undefined) document.querySelector('[name="refresh_sec"]').value = cov.refresh_sec;
     if (cov.duration_h !== undefined) document.querySelector('[name="coverage_duration_h"]').value = cov.duration_h;
@@ -1187,6 +1212,25 @@ function resetFormToDefaults() {
     const countryPreset = document.getElementById('country_preset');
     if (countryPreset) {
         countryPreset.dispatchEvent(new Event('change'));
+    }
+
+    const countryPresetType = document.querySelector('input[name="coverage_preset_type"][value="country"]');
+    if (countryPresetType) {
+        countryPresetType.checked = true;
+    }
+    if (typeof window.resetCoveragePresetValues === 'function') {
+        window.resetCoveragePresetValues();
+    }
+    if (typeof window.updateCoveragePresetTypeVisibility === 'function') {
+        window.updateCoveragePresetTypeVisibility();
+    }
+    const cityPreset = document.getElementById('city_preset');
+    if (cityPreset) {
+        cityPreset.value = 'india/bengaluru';
+        cityPreset.dispatchEvent(new Event('change'));
+        if (typeof window.syncCityPresetPickerFromSelect === 'function') {
+            window.syncCityPresetPickerFromSelect(cityPreset);
+        }
     }
 
     const statePreset = document.getElementById('state_preset');
