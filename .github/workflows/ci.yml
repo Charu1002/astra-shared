@@ -21,7 +21,19 @@ jobs:
       # keyed on APP.config["TESTING"], set by conftest. Leaving the variable
       # here would imply an environment switch still exists. It does not.
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout astra-ui-app
+        uses: actions/checkout@v4
+
+      - name: Checkout astra-data
+        uses: actions/checkout@v4
+        with:
+          repository: NetsimAstra/astra-data
+          path: astra-data
+
+      - name: Copy city boundary data
+        run: |
+          mkdir -p data/boundaries
+          cp -r astra-data/data/boundaries/cities data/boundaries/
 
       - uses: actions/setup-python@v5
         with:

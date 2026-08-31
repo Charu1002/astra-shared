@@ -144,6 +144,15 @@ class TestCountryPresets(unittest.TestCase):
 class TestCityPresets(unittest.TestCase):
     """Tests for city coverage presets."""
 
+    @staticmethod
+    def _require_city_boundaries():
+        cities_dir = BOUNDARIES_DIR / "cities"
+        if not cities_dir.exists():
+            raise unittest.SkipTest(
+                f"City boundary data not available at {cities_dir}. "
+                "Checkout/copy astra-data to run city GeoJSON integration tests."
+            )
+
     def test_city_groups_keep_requested_order(self):
         labels = [group["label"] for group in CITY_PRESET_GROUPS]
         self.assertEqual(labels, ["India", "United States", "Japan", "Europe", "Asia"])
@@ -161,16 +170,19 @@ class TestCityPresets(unittest.TestCase):
         self.assertNotIn("Asia - Singapore", labels)
 
     def test_city_geojson_loader_uses_curated_ids(self):
+        self._require_city_boundaries()
         boundary = load_city_boundary("india/bengaluru", BOUNDARIES_DIR)
         self.assertIsInstance(boundary, dict)
         self.assertIn("type", boundary)
 
     def test_city_geojson_loader_is_case_insensitive(self):
+        self._require_city_boundaries()
         boundary = load_city_boundary("asia/singapore", BOUNDARIES_DIR)
         self.assertIsInstance(boundary, dict)
         self.assertIn("type", boundary)
 
     def test_cli_resolve_bbox_supports_city_preset(self):
+        self._require_city_boundaries()
         bbox = resolve_bbox({"preset_type": "city", "city_preset": "india/bengaluru"})
         self.assertIsNotNone(bbox)
         self.assertEqual(len(bbox), 4)
