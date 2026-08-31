@@ -158,6 +158,8 @@ from astra_shared.geo_math import (
 import usage_log
 from cli_config import normalize_config, validate_config
 from config_ui import (
+    CITY_PRESET_GROUPS,
+    CITY_PRESETS,
     DEFAULT_COVERAGE_DURATION_H,
     DEFAULT_COVERAGE_STEP_S,
     DEFAULT_EIRP_DBW,
@@ -223,6 +225,7 @@ from astra_shared.worldcover import (
     clutter_loss_and_class,
     clutter_loss_db,
     get_geojson_bounding_box,
+    load_city_boundary,
     load_country_boundary,
 )
 
@@ -1646,6 +1649,19 @@ COUNTRY_DISPLAY_NAMES = {
     "india": "India",
     "usa": "USA",
 }
+
+
+def _city_preset_label(city_preset: str | None) -> str:
+    if not city_preset:
+        return ""
+    preset = CITY_PRESETS.get(city_preset)
+    if preset:
+        return f"{preset['group_label']} - {preset['name']}"
+    parts = [p for p in str(city_preset).replace("\\", "/").split("/") if p]
+    if len(parts) == 2:
+        group, city = parts
+        return f"{group.replace('_', ' ').title()} - {city.replace('_', ' ').replace(' city', '').title()}"
+    return str(city_preset)
 
 
 # =============================================================================
@@ -3137,6 +3153,7 @@ def index():
     us.active_project_name = None
     return render_template(
         "form.html",
+        city_preset_groups=CITY_PRESET_GROUPS,
         live_source_selection_v2_enabled=get_live_source_selection_enabled(),
         custom_antenna_csrf_token=_custom_antenna_csrf_token(),
         config={
@@ -4493,7 +4510,7 @@ def globe():
     # If neither prepare nor ready, redirect to loading page
     if not prepare_mode and not ready_mode:
         query_params = {k: v for k, v in params.items() if k not in ["prepare", "ready"]}
-        query_string = "&".join(f"{k}={v}" for k, v in query_params.items())
+        query_string = "&".join(f"{k}={url_quote(str(v), safe='')}" for k, v in query_params.items())
         return redirect(f"/globe_loading?{query_string}")
 
     # Check if we can use cached data (skip computation in ready mode)
@@ -4506,7 +4523,11 @@ def globe():
         _remove_stale_last_run_config_from_current()
         us.progress.add_message("Starting coverage prediction...")
 
-    # Parse country/state for display names (needed in both cached and computed paths)
+    # Parse coverage preset for display names and boundary loading.
+    preset_type = _get_str(params, "preset_type", "country").lower()
+    if preset_type not in {"country", "city"}:
+        preset_type = "country"
+    city = _get_str(params, "city", "").strip()
     country = _get_str(params, "country", "").lower()
     state = _get_str(params, "state", "").lower()
 
@@ -4565,8 +4586,14 @@ def globe():
             )
             step_s = _get_int(params, "coverage_step_s", DEFAULT_COVERAGE_STEP_S, min_val=10, max_val=600)
 
-        # Load country or state boundary for masking
-        if country:
+        # Load country, state, or city boundary for masking
+        if preset_type == "city" and city:
+            boundary = load_city_boundary(city, BOUNDARIES_DIR, us.progress.add_message)
+            if boundary is None:
+                us.progress.error = f"City boundary not found: {city}"
+                us.progress.complete = True
+                return jsonify({"ready": False, "error": us.progress.error})
+        elif country:
             boundary = load_country_boundary(
                 country, BOUNDARIES_DIR, us.progress.add_message, state_code=state if state else None
             )
@@ -4882,6 +4909,8 @@ def globe():
             "constellation_name": constellation_name,
             "country": country,
             "state": state,
+            "preset_type": preset_type,
+            "city": city if preset_type == "city" else "",
             "duration_h": duration_h,
             "step_s": step_s,
             "tle_source": attribution_tle_source,
@@ -5106,8 +5135,8 @@ def globe():
                 us.progress.add_message("Ready! Loading visualization...")
                 return jsonify({"ready": True})
 
-            country_name = COUNTRY_DISPLAY_NAMES.get(country, "") if country else ""
-            state_name = INDIA_STATES.get(state, {}).get("name", "") if state else ""
+            country_name = _city_preset_label(city) if preset_type == "city" else COUNTRY_DISPLAY_NAMES.get(country, "")
+            state_name = "" if preset_type == "city" else INDIA_STATES.get(state, {}).get("name", "")
 
             return render_template(
                 "coverage_viewer.html",
@@ -5404,8 +5433,8 @@ def globe():
             return jsonify(response)
 
     # Get display names for overlay
-    country_name = COUNTRY_DISPLAY_NAMES.get(country, "") if country else ""
-    state_name = INDIA_STATES.get(state, {}).get("name", "") if state else ""
+    country_name = _city_preset_label(city) if preset_type == "city" else COUNTRY_DISPLAY_NAMES.get(country, "")
+    state_name = "" if preset_type == "city" else INDIA_STATES.get(state, {}).get("name", "")
 
     # Detect multibeam from payload (set by multibeam branch during prepare phase)
     is_multibeam = payload.get("multibeam", False) if payload else False
@@ -6510,7 +6539,10 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                 "step_s": us.cached_polling_interval,
                 "num_timesteps": num_timesteps,
                 "saved_at": now,
-                # Store country/state for boundary loading during replay
+                # Store coverage preset metadata for boundary loading during replay
+                "preset_type": us.coverage_aoi.get("preset_type") if us.coverage_aoi else None,
+                "city": us.coverage_aoi.get("city") if us.coverage_aoi else None,
+                "city_label": _city_preset_label(us.coverage_aoi.get("city")) if us.coverage_aoi else None,
                 "country": us.coverage_aoi.get("country") if us.coverage_aoi else None,
                 "state": us.coverage_aoi.get("state") if us.coverage_aoi else None,
                 "analysis_context": {
@@ -6837,9 +6869,11 @@ def save_project():
             _analysis_mode = _existing.get("analysis", {}).get("mode", "—")
             _country = ""
             if _analysis_mode == "coverage":
-                _country = _existing.get("country") or _existing.get("analysis", {}).get("coverage", {}).get(
-                    "country_preset", ""
-                )
+                _coverage = _existing.get("analysis", {}).get("coverage", {})
+                if (_existing.get("preset_type") or _coverage.get("preset_type")) == "city":
+                    _country = _city_preset_label(_existing.get("city") or _coverage.get("city_preset"))
+                else:
+                    _country = _existing.get("country") or _coverage.get("country_preset", "")
             existing_details = {
                 "analysis_mode": _analysis_mode,
                 "constellation_mode": _existing.get("constellation", {}).get("mode", "—"),
@@ -7657,11 +7691,23 @@ def load_replay(name):
         if epoch_str:
             us.constellation_epoch = _dt.datetime.fromisoformat(epoch_str.replace("Z", "+00:00"))
 
-        # Load boundary for masking based on saved country/state
+        # Load boundary for masking based on saved country/state/city preset
+        preset_type = str(data.get("preset_type") or "country").lower()
+        city = data.get("city")
         country = data.get("country")
         state = data.get("state")
         us.replay_boundary = None
-        if country:
+        if preset_type == "city" and city:
+            try:
+                us.replay_boundary = load_city_boundary(
+                    city,
+                    BOUNDARIES_DIR,
+                    lambda msg: print(f"[LoadReplay] {msg}"),
+                )
+                print(f"[LoadReplay] Loaded boundary for {_city_preset_label(city)}")
+            except Exception as e:
+                print(f"[LoadReplay] Warning: Could not load city boundary: {e}")
+        elif country:
             try:
                 us.replay_boundary = load_country_boundary(
                     country,
@@ -7683,6 +7729,8 @@ def load_replay(name):
                 "analysis_context": data.get("analysis_context", {}),
                 "epoch_iso": epoch_str,
                 "step_s": data.get("step_s"),
+                "preset_type": preset_type,
+                "city": city,
                 "country": country,
                 "state": state,
             }

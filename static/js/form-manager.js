@@ -151,6 +151,236 @@ function buildLiveCategoryPicker(select) {
     syncLiveCategoryPickerFromSelect(select);
 }
 
+function getCityPresetOptionRows(select) {
+    const rows = [];
+    select.querySelectorAll('optgroup').forEach(group => {
+        rows.push({ type: 'group', label: group.label });
+        group.querySelectorAll('option').forEach(option => {
+            rows.push({
+                type: 'option',
+                label: option.textContent,
+                value: option.value,
+                group: group.label,
+            });
+        });
+    });
+    return rows;
+}
+
+function syncCityPresetPickerFromSelect(select) {
+    const picker = document.getElementById('city_preset_picker');
+    if (!picker || !select) return;
+    const selected = select.selectedOptions[0];
+    const groupLabel = selected?.parentElement?.label || '';
+    const cityLabel = selected?.textContent || 'Select city';
+    const label = picker.querySelector('.city-preset-picker-label');
+    const meta = picker.querySelector('.city-preset-picker-meta');
+    if (label) label.textContent = groupLabel ? `${groupLabel} - ${cityLabel}` : cityLabel;
+    if (meta) meta.textContent = 'City Preset';
+
+    picker.querySelectorAll('[data-city-value]').forEach(item => {
+        const active = item.dataset.cityValue === select.value;
+        item.classList.toggle('active', active);
+        item.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+}
+
+function closeCityPresetPicker() {
+    const picker = document.getElementById('city_preset_picker');
+    if (!picker) return;
+    picker.classList.remove('open');
+    picker.querySelector('.city-preset-picker-button')?.setAttribute('aria-expanded', 'false');
+}
+
+function buildCityPresetPicker(select) {
+    const field = select.closest('.field');
+    if (!field || document.getElementById('city_preset_picker')) return;
+
+    const picker = document.createElement('div');
+    picker.className = 'city-preset-picker';
+    picker.id = 'city_preset_picker';
+    picker.innerHTML = `
+        <button type="button" class="city-preset-picker-button" aria-haspopup="listbox" aria-expanded="false">
+            <span>
+                <span class="city-preset-picker-label">Select city</span>
+                <span class="city-preset-picker-meta">City Preset</span>
+            </span>
+            <span class="city-preset-picker-chevron">⌄</span>
+        </button>
+        <div class="city-preset-picker-menu" role="listbox"></div>
+    `;
+
+    const menu = picker.querySelector('.city-preset-picker-menu');
+    getCityPresetOptionRows(select).forEach(row => {
+        if (row.type === 'group') {
+            const header = document.createElement('div');
+            header.className = 'city-preset-picker-group';
+            header.textContent = row.label;
+            menu.appendChild(header);
+            return;
+        }
+
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'city-preset-picker-option';
+        item.dataset.cityValue = row.value;
+        item.setAttribute('role', 'option');
+        item.textContent = row.label;
+        item.addEventListener('click', () => {
+            select.value = row.value;
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+            syncCityPresetPickerFromSelect(select);
+            closeCityPresetPicker();
+        });
+        menu.appendChild(item);
+    });
+
+    picker.querySelector('.city-preset-picker-button').addEventListener('click', () => {
+        const isOpen = picker.classList.toggle('open');
+        picker.querySelector('.city-preset-picker-button').setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    });
+
+    field.appendChild(picker);
+    select.addEventListener('change', () => syncCityPresetPickerFromSelect(select));
+    syncCityPresetPickerFromSelect(select);
+}
+
+function getCoveragePresetType() {
+    return normalizeCoveragePresetType(document.querySelector('input[name="coverage_preset_type"]:checked')?.value);
+}
+
+const COVERAGE_PRESET_DEFAULTS = {
+    country: { gridGranularityKm: '25', minElevationDeg: '10' },
+    city: { gridGranularityKm: '2', minElevationDeg: '10' },
+};
+const coveragePresetValues = {
+    country: { ...COVERAGE_PRESET_DEFAULTS.country },
+    city: { ...COVERAGE_PRESET_DEFAULTS.city },
+};
+let activeCoveragePresetType = 'country';
+let coveragePresetValuesInitialized = false;
+
+function normalizeCoveragePresetType(type) {
+    return type === 'city' ? 'city' : 'country';
+}
+
+function getCoverageGridGranularityInput() {
+    return document.querySelector('[name="grid_granularity_km"]');
+}
+
+function getCoverageMinElevationInput() {
+    return document.querySelector('[name="coverage_min_el"]');
+}
+
+function applyCoveragePresetGranularity(value) {
+    const gridInput = getCoverageGridGranularityInput();
+    if (gridInput && value !== undefined && value !== null && value !== '') {
+        gridInput.value = value;
+        captureCoveragePresetValues(getCoveragePresetType());
+    }
+}
+
+function captureCoveragePresetValues(type = activeCoveragePresetType) {
+    const presetType = normalizeCoveragePresetType(type);
+    const gridInput = getCoverageGridGranularityInput();
+    const minElevationInput = getCoverageMinElevationInput();
+    if (gridInput && gridInput.value !== '') {
+        coveragePresetValues[presetType].gridGranularityKm = gridInput.value;
+    }
+    if (minElevationInput && minElevationInput.value !== '') {
+        coveragePresetValues[presetType].minElevationDeg = minElevationInput.value;
+    }
+}
+
+function restoreCoveragePresetValues(type) {
+    const presetType = normalizeCoveragePresetType(type);
+    const values = coveragePresetValues[presetType] || COVERAGE_PRESET_DEFAULTS[presetType];
+    const gridInput = getCoverageGridGranularityInput();
+    const minElevationInput = getCoverageMinElevationInput();
+    if (gridInput) {
+        gridInput.value = values.gridGranularityKm || COVERAGE_PRESET_DEFAULTS[presetType].gridGranularityKm;
+    }
+    if (minElevationInput) {
+        minElevationInput.value = values.minElevationDeg || COVERAGE_PRESET_DEFAULTS[presetType].minElevationDeg;
+    }
+}
+
+function readCoveragePresetValue(source, ...keys) {
+    if (!source || typeof source !== 'object') return undefined;
+    for (const key of keys) {
+        if (source[key] !== undefined && source[key] !== null && source[key] !== '') {
+            return String(source[key]);
+        }
+    }
+    return undefined;
+}
+
+function setCoveragePresetValues(values, activeType = getCoveragePresetType()) {
+    if (values && typeof values === 'object') {
+        ['country', 'city'].forEach(type => {
+            const source = values[type];
+            const grid = readCoveragePresetValue(source, 'gridGranularityKm', 'grid_granularity_km', 'granularity_km');
+            const minEl = readCoveragePresetValue(source, 'minElevationDeg', 'min_elevation_deg', 'min_el');
+            if (grid !== undefined) coveragePresetValues[type].gridGranularityKm = grid;
+            if (minEl !== undefined) coveragePresetValues[type].minElevationDeg = minEl;
+        });
+    }
+
+    activeCoveragePresetType = normalizeCoveragePresetType(activeType);
+    coveragePresetValuesInitialized = true;
+    captureCoveragePresetValues(activeCoveragePresetType);
+}
+
+function getCoveragePresetValues() {
+    captureCoveragePresetValues(getCoveragePresetType());
+    return {
+        country: { ...coveragePresetValues.country },
+        city: { ...coveragePresetValues.city },
+    };
+}
+
+function resetCoveragePresetValues() {
+    coveragePresetValues.country = { ...COVERAGE_PRESET_DEFAULTS.country };
+    coveragePresetValues.city = { ...COVERAGE_PRESET_DEFAULTS.city };
+    activeCoveragePresetType = getCoveragePresetType();
+    coveragePresetValuesInitialized = true;
+    restoreCoveragePresetValues(activeCoveragePresetType);
+}
+
+function updateCoveragePresetTypeVisibility() {
+    const presetType = getCoveragePresetType();
+    if (!coveragePresetValuesInitialized) {
+        activeCoveragePresetType = presetType;
+        coveragePresetValuesInitialized = true;
+        captureCoveragePresetValues(presetType);
+        if (presetType === 'city') {
+            restoreCoveragePresetValues('city');
+        }
+    } else if (presetType !== activeCoveragePresetType) {
+        captureCoveragePresetValues(activeCoveragePresetType);
+        restoreCoveragePresetValues(presetType);
+        activeCoveragePresetType = presetType;
+    }
+
+    const countryFields = document.getElementById('country-preset-fields');
+    const cityFields = document.getElementById('city-preset-fields');
+    if (countryFields) countryFields.style.display = presetType === 'country' ? '' : 'none';
+    if (cityFields) cityFields.style.display = presetType === 'city' ? '' : 'none';
+
+    document.querySelectorAll('#country-preset-fields input, #country-preset-fields select').forEach(input => {
+        input.disabled = presetType !== 'country';
+    });
+    document.querySelectorAll('#city-preset-fields input, #city-preset-fields select').forEach(input => {
+        input.disabled = presetType !== 'city';
+    });
+}
+
+window.syncCityPresetPickerFromSelect = syncCityPresetPickerFromSelect;
+window.updateCoveragePresetTypeVisibility = updateCoveragePresetTypeVisibility;
+window.getCoveragePresetValues = getCoveragePresetValues;
+window.setCoveragePresetValues = setCoveragePresetValues;
+window.resetCoveragePresetValues = resetCoveragePresetValues;
+
 async function loadLiveCategories() {
     const select = document.getElementById('live_constellation_select');
     if (!select) return;
@@ -201,12 +431,26 @@ document.addEventListener('DOMContentLoaded', () => {
     if (window.LIVE_SOURCE_SELECTION_V2_ENABLED) {
         loadLiveCategories();
     }
+    const citySelect = document.getElementById('city_preset');
+    if (citySelect) buildCityPresetPicker(citySelect);
+    document.querySelectorAll('input[name="coverage_preset_type"]').forEach(radio => {
+        radio.addEventListener('change', updateCoveragePresetTypeVisibility);
+    });
+    [getCoverageGridGranularityInput(), getCoverageMinElevationInput()].forEach(input => {
+        input?.addEventListener('input', () => captureCoveragePresetValues(getCoveragePresetType()));
+        input?.addEventListener('change', () => captureCoveragePresetValues(getCoveragePresetType()));
+    });
+    updateCoveragePresetTypeVisibility();
 });
 
 document.addEventListener('click', (event) => {
     const picker = document.getElementById('live_category_picker');
     if (picker && !picker.contains(event.target)) {
         closeLiveCategoryPicker();
+    }
+    const cityPicker = document.getElementById('city_preset_picker');
+    if (cityPicker && !cityPicker.contains(event.target)) {
+        closeCityPresetPicker();
     }
 });
 
@@ -2085,7 +2329,9 @@ document.getElementById('country_preset').addEventListener('change', (e) => {
             .then(data => {
                 if (data.lat) document.querySelector('[name="coverage_lat"]').value = data.lat;
                 if (data.lon) document.querySelector('[name="coverage_lon"]').value = data.lon;
-                if (data.granularity_km) document.querySelector('[name="grid_granularity_km"]').value = data.granularity_km;
+                if (getCoveragePresetType() === 'country') {
+                    applyCoveragePresetGranularity(data.granularity_km ?? data.step_km);
+                }
             });
     }
 });
@@ -2099,7 +2345,9 @@ document.getElementById('state_preset').addEventListener('change', (e) => {
             .then(data => {
                 if (data.lat) document.querySelector('[name="coverage_lat"]').value = data.lat;
                 if (data.lon) document.querySelector('[name="coverage_lon"]').value = data.lon;
-                if (data.granularity_km) document.querySelector('[name="grid_granularity_km"]').value = data.granularity_km;
+                if (getCoveragePresetType() === 'country') {
+                    applyCoveragePresetGranularity(data.granularity_km ?? data.step_km);
+                }
             });
     }
 });
@@ -2449,11 +2697,17 @@ if (runBtn) {
                 // Live mode: recording duration
                 params.set('live_recording_duration_h', document.querySelector('[name="live_recording_duration_h"]').value);
             }
-            const countryVal = document.getElementById('country_preset').value;
-            params.set('country', countryVal);
-            // Include state parameter for countries that support state presets (India, USA)
-            if (countryVal === 'india' || countryVal === 'usa') {
-                params.set('state', document.getElementById('state_preset').value);
+            const presetType = getCoveragePresetType();
+            params.set('preset_type', presetType);
+            if (presetType === 'city') {
+                params.set('city', document.getElementById('city_preset')?.value || 'india/bengaluru');
+            } else {
+                const countryVal = document.getElementById('country_preset').value;
+                params.set('country', countryVal);
+                // Include state parameter for countries that support state presets (India, USA)
+                if (countryVal === 'india' || countryVal === 'usa') {
+                    params.set('state', document.getElementById('state_preset').value);
+                }
             }
         } else if (analysisMode === 'footprint') {
         // Footprint mode parameters
