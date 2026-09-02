@@ -4,6 +4,8 @@ import time
 from collections import deque
 from io import BytesIO
 
+import pytest
+
 import satellite_planner
 from satellite_planner import (
     _CUSTOM_ANTENNA_CSRF_SESSION_KEY,
@@ -239,6 +241,43 @@ def test_globe_loading_redirect_keeps_custom_pattern_id_out_of_expanded_url():
     assert f"custom_pattern_id={handle}" in location
     assert "custom_antenna" not in location
     assert len(location) < 500
+
+
+def test_globe_prepare_resolves_custom_pattern_id_before_rf_parse(monkeypatch):
+    payload = {
+        "enabled": True,
+        "source_format": "csv",
+        "frequency_hz": 12_000_000_000,
+        "filename": "large.csv",
+        "psi_deg": [0, 30],
+        "phi_deg": [0, 90],
+        "gain_dbi": [[10, 9], [8, 7]],
+        "validation": {"is_valid": True, "errors": [], "warnings": []},
+    }
+    captured = {}
+
+    def capture_parse_rf_params(params):
+        captured.update(params)
+        raise RuntimeError("stop after rf parse")
+
+    monkeypatch.setattr(satellite_planner, "parse_rf_params", capture_parse_rf_params)
+
+    with APP.test_client() as client:
+        store = client.post("/api/custom_antenna/store_viewer_payload", json={"custom_antenna": payload})
+        handle = store.get_json()["custom_pattern_id"]
+        with pytest.raises(RuntimeError, match="stop after rf parse"):
+            client.get(
+                "/globe"
+                "?prepare=1"
+                "&const_mode=geo"
+                "&analysis_mode=coverage"
+                "&antenna_model=custom"
+                f"&custom_pattern_id={handle}"
+            )
+
+    assert "custom_pattern_id" not in captured
+    assert captured["custom_antenna"]["filename"] == "large.csv"
+    assert captured["custom_antenna"]["validation"]["is_valid"] is True
 
 
 def test_upload_routes_enforce_login_and_csrf_in_production_mode(monkeypatch):
