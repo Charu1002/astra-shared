@@ -2751,11 +2751,6 @@ if (runBtn) {
                 }
             }
 
-            const countryVal = document.getElementById('country_preset').value;
-            params.set('country', countryVal);
-            // Include state parameter for countries that support state presets (India, USA)
-            if (countryVal === 'india' || countryVal === 'usa') {
-                params.set('state', document.getElementById('state_preset').value);
             const presetType = getCoveragePresetType();
             params.set('preset_type', presetType);
             if (presetType === 'city') {
