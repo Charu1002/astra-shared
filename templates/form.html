@@ -1156,6 +1156,23 @@
                         </div>
                     </div>
                 </div>
+                <div id="city-preset-fields" style="display: none;">
+                    <div class="form-grid form-grid-1">
+                        <div class="field">
+                            <label>City Preset</label>
+                            <select name="city_preset" id="city_preset" class="native-city-preset-select">
+                                {% for group in city_preset_groups %}
+                                <optgroup label="{{ group.label }}">
+                                    {% for option in group.options %}
+                                    <option value="{{ option.value }}" {% if option.value == 'india/bengaluru' %}selected{% endif %}>{{ option.label }}</option>
+                                    {% endfor %}
+                                </optgroup>
+                                {% endfor %}
+                            </select>
+                        </div>
+                    </div>
+                </div>
+                </div>
 
                 <!-- Polygon-Based Coverage Prediction: Draw/Import a custom Area of Interest -->
                 <div id="polygon-aoi-section" class="aoi-sub-fields">
@@ -1192,19 +1209,6 @@
                             named polygons; a single MultiPolygon becomes one polygon. KML/KMZ support is coming in a
                             later release. The imported shape is shown read-only on the globe for confirmation before
                             you run the simulation.
-                <div id="city-preset-fields" style="display: none;">
-                    <div class="form-grid form-grid-1">
-                        <div class="field">
-                            <label>City Preset</label>
-                            <select name="city_preset" id="city_preset" class="native-city-preset-select">
-                                {% for group in city_preset_groups %}
-                                <optgroup label="{{ group.label }}">
-                                    {% for option in group.options %}
-                                    <option value="{{ option.value }}" {% if option.value == 'india/bengaluru' %}selected{% endif %}>{{ option.label }}</option>
-                                    {% endfor %}
-                                </optgroup>
-                                {% endfor %}
-                            </select>
                         </div>
                     </div>
 

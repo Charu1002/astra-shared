@@ -367,10 +367,36 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     let grid2D_receivedPower = null;
     let grid2D_points = null;
 
-    // Fly to coverage area
-    const lat = aoi.lat || 0;
-    const lon = aoi.lon || 0;
-    const sideLengthKm = aoi.side_length_km || 1000;
+    // Fly to coverage area. Polygon-Based Coverage Prediction has no single
+    // lat/lon/side_length_km (aoi is empty for it) — derive the fly-to target
+    // from the union bounding box of every drawn/imported polygon (and each
+    // MultiPolygon part) instead, or the camera would fly to (0,0) / "null
+    // island" for every polygon run.
+    let lat = aoi.lat || 0;
+    let lon = aoi.lon || 0;
+    let sideLengthKm = aoi.side_length_km || 1000;
+    if (polygonsMeta && polygonsMeta.length > 0) {
+        let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
+        polygonsMeta.forEach((p) => {
+            const boundsList = (p.components && p.components.length)
+                ? p.components.map((c) => c.bounds).filter(Boolean)
+                : [p.bounds].filter(Boolean);
+            boundsList.forEach((b) => {
+                if (b.west === undefined) return;
+                west = Math.min(west, b.west);
+                south = Math.min(south, b.south);
+                east = Math.max(east, b.east);
+                north = Math.max(north, b.north);
+            });
+        });
+        if (west !== Infinity) {
+            lat = (north + south) / 2;
+            lon = (west + east) / 2;
+            const latSpanKm = (north - south) * 111;
+            const lonSpanKm = (east - west) * 111 * Math.cos(lat * Math.PI / 180);
+            sideLengthKm = Math.max(latSpanKm, lonSpanKm, 50);
+        }
+    }
     // Calculate viewing altitude based on satellite altitude and coverage size
     const altKm = data.altKm || 550;  // Default to 550km if not set
     let flyAltitude;
@@ -448,22 +474,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         return HeatmapGenerator.generate(grid, bounds, 4, boundaryGeoJson, dataField, colorFunc);
     }
 
-    // Build heatmap layer from grid data using Canvas bilinear interpolation
-    // (single-region path: country/state preset mode, and legacy callers).
-    function updateHeatmapLayer(grid, bounds) {
-        // Remove ALL existing heatmap imagery layers first
-        if (imageryLayer) {
-            try {
-                viewer.imageryLayers.remove(imageryLayer, true); // true = destroy
-            } catch (e) {
-                console.warn('[updateHeatmapLayer] Error removing old layer:', e);
-            }
-            imageryLayer = null;
-        }
-
-        if (!grid || grid.length === 0 || !bounds) return;
-
-        const canvas = buildHeatmapCanvas(grid, bounds, boundary);
     // Bumped on every render start and on every display-mode change. An async render
     // captures it before awaiting and drops its result if the value moved — otherwise a
     // worker result for the previous mode can land after the user has switched and
@@ -1188,49 +1198,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                     if (ts.polygons) {
                         latestPolygonBuckets = ts.polygons;
                         renderAllPolygonHeatmaps();
-                    } else {
-                        currentGrid = ts.grid;
-                        currentBounds = ts.bounds || currentBounds;
-                        const latSteps = currentBounds.latSteps || Math.sqrt(currentGrid.length);
-                        const lonSteps = currentBounds.lonSteps || latSteps;
-                        buildGrid2DArrays(currentGrid, latSteps, lonSteps);
-                        updateHeatmapLayer(currentGrid, currentBounds);
-                    }
-
-                    if (ANIM_DEBUG) {
-                        debugMetrics.lastRenderMs = performance.now() - renderT0;
-                    // Pre-render pixel loop off the main thread while we still have async context,
-                    // then commit the resulting canvas inside the RAF to keep GPU work on the frame boundary.
-                    const spec = displayModeSpec(displayMode);
-                    const workerOpts = spec.workerMode
-                        ? { mode: spec.workerMode, scaleMin, scaleMax, cinrFloorDb }
-                        : null;
-                    // Render-generation token: capture before awaiting, re-check after. A mode switch
-                    // (or a newer timestep) while the worker is busy must not be overwritten by the
-                    // result that was already in flight for the previous mode.
-                    renderGen = ++_renderGeneration;
-                    const prerenderedCanvas = await HeatmapGenerator.generateAsync(
-                        currentGrid, currentBounds, HEATMAP_SUPERSAMPLE, boundary,
-                        spec.dataField, spec.colorFunc, workerOpts
-                    );
-                    if (renderGen !== _renderGeneration) {
-                        // Superseded while awaiting — drop this result silently.
-                        return;
-                    }
-                    scheduledRaf = true;
-                    requestAnimationFrame(() => {
-                        if (renderGen !== _renderGeneration) {
-                            isFetching = false;
-                            return;
-                        }
-                        if (prerenderedCanvas) {
-                            updateHeatmapLayerWithCanvas(prerenderedCanvas, currentBounds);
-                        } else {
-                            updateHeatmapLayer(currentGrid, currentBounds);
-                        }
-                        if (ANIM_DEBUG) {
-                            debugMetrics.lastRenderMs = performance.now() - renderT0;
-                        }
 
                         // Update satellites from timestep data (synchronized with heatmap)
                         if (ts.satellites && ts.satellites.length > 0) {
@@ -1238,11 +1205,60 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                         }
 
                         if (ANIM_DEBUG) {
+                            debugMetrics.lastRenderMs = performance.now() - renderT0;
                             debugMetrics.displayedCount++;
                         }
-                        lastDisplayedIndex = index;
-                        isFetching = false;
-                    });
+                    } else {
+                        currentGrid = ts.grid;
+                        currentBounds = ts.bounds || currentBounds;
+                        const latSteps = currentBounds.latSteps || Math.sqrt(currentGrid.length);
+                        const lonSteps = currentBounds.lonSteps || latSteps;
+                        buildGrid2DArrays(currentGrid, latSteps, lonSteps);
+                        // Pre-render pixel loop off the main thread while we still have async context,
+                        // then commit the resulting canvas inside the RAF to keep GPU work on the frame boundary.
+                        const spec = displayModeSpec(displayMode);
+                        const workerOpts = spec.workerMode
+                            ? { mode: spec.workerMode, scaleMin, scaleMax, cinrFloorDb }
+                            : null;
+                        // Render-generation token: capture before awaiting, re-check after. A mode switch
+                        // (or a newer timestep) while the worker is busy must not be overwritten by the
+                        // result that was already in flight for the previous mode.
+                        renderGen = ++_renderGeneration;
+                        const prerenderedCanvas = await HeatmapGenerator.generateAsync(
+                            currentGrid, currentBounds, HEATMAP_SUPERSAMPLE, boundary,
+                            spec.dataField, spec.colorFunc, workerOpts
+                        );
+                        if (renderGen !== _renderGeneration) {
+                            // Superseded while awaiting — drop this result silently.
+                            return;
+                        }
+                        scheduledRaf = true;
+                        requestAnimationFrame(() => {
+                            if (renderGen !== _renderGeneration) {
+                                isFetching = false;
+                                return;
+                            }
+                            if (prerenderedCanvas) {
+                                updateHeatmapLayerWithCanvas(prerenderedCanvas, currentBounds);
+                            } else {
+                                updateHeatmapLayer(currentGrid, currentBounds);
+                            }
+                            if (ANIM_DEBUG) {
+                                debugMetrics.lastRenderMs = performance.now() - renderT0;
+                            }
+
+                            // Update satellites from timestep data (synchronized with heatmap)
+                            if (ts.satellites && ts.satellites.length > 0) {
+                                updateAllSatellites(ts.satellites, null);
+                            }
+
+                            if (ANIM_DEBUG) {
+                                debugMetrics.displayedCount++;
+                            }
+                            lastDisplayedIndex = index;
+                            isFetching = false;
+                        });
+                    }
                 }
             } finally {
                 // Only release lock here if no RAF was scheduled (error path, no grid data, or
@@ -1251,7 +1267,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 // or the next tick will skip re-rendering it in the newly selected mode.
                 if (!scheduledRaf) {
                     const superseded = renderGen !== -1 && renderGen !== _renderGeneration;
-                    if (!superseded && timestepCache[index] && timestepCache[index].grid) {
+                    if (!superseded && timestepCache[index] && (timestepCache[index].grid || timestepCache[index].polygons)) {
                         lastDisplayedIndex = index;
                     }
                     isFetching = false;
