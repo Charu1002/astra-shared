@@ -477,7 +477,8 @@ def _enforce_absolute_session_lifetime():
 
     if now - float(started) > SESSION_ABSOLUTE_HOURS * 3600:
         session.clear()
-        if request.path.startswith("/api/") or request.is_json:
+        is_ajax = request.headers.get("X-Requested-With") == "XMLHttpRequest"
+        if request.path.startswith("/api/") or request.is_json or is_ajax:
             return jsonify({"error": "Session expired. Please sign in again."}), 401
         return redirect(url_for("login", next=request.url))
     return None
@@ -527,7 +528,8 @@ def login_required(fn):
         if _test_bypass_active() or _dev_auth_bypass_active():
             return fn(*args, **kwargs)
         if "user" not in session:
-            if request.path.startswith("/api/") or request.is_json:
+            is_ajax = request.headers.get("X-Requested-With") == "XMLHttpRequest"
+            if request.path.startswith("/api/") or request.is_json or is_ajax:
                 return jsonify({"error": "Session expired. Please sign in again."}), 401
             return redirect(url_for("login", next=request.url))
         return fn(*args, **kwargs)
@@ -676,6 +678,7 @@ def callback():
 @APP.route("/logout")
 def logout():
     user_id = session.get("user", {}).get("sub")
+    next_url = request.args.get("next")
     if user_id:
         with _USER_STATES_LOCK:
             _USER_STATES.pop(str(user_id), None)
@@ -690,6 +693,8 @@ def logout():
     # flow again. The login() route will call Keycloak with
     # prompt="login", so the user is forced to re-enter credentials.
     session.clear()
+    if _is_safe_next(next_url):
+        return redirect(url_for("login", next=next_url))
     return redirect(url_for("login"))
 
 

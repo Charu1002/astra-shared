@@ -1709,6 +1709,30 @@ refreshProjectList();
         return `${formatted} ${unit}`;
     }
 
+    function redirectAfterSessionExpired() {
+        window.alert("Your session has expired. Please sign in again.");
+        const next = encodeURIComponent(window.location.href);
+        window.location.href = `/logout?next=${next}`;
+    }
+
+    function fetchJson(url, options = {}) {
+        const headers = {
+            "X-Requested-With": "XMLHttpRequest",
+            ...(options.headers || {}),
+        };
+        return fetch(url, {
+            cache: "no-store",
+            ...options,
+            headers,
+        }).then((resp) => {
+            if (resp.status === 401) {
+                redirectAfterSessionExpired();
+                throw new Error("Session expired");
+            }
+            return resp;
+        });
+    }
+
     function initPanel() {
         const table = document.getElementById("pmProjectTable");
         if (!table) {
@@ -1877,8 +1901,7 @@ refreshProjectList();
     function updateProjectCount() {
         const countEl = document.getElementById("pmProjectCount");
         if (!countEl) return;
-        const rows = getRows();
-        countEl.textContent = String(rows.length);
+        countEl.textContent = String(Array.isArray(pmProjects) ? pmProjects.length : 0);
     }
 
     function computeStorageUsage() {
@@ -2019,7 +2042,7 @@ refreshProjectList();
     }
 
     function loadProjects() {
-        fetch("/list_projects", { method: "GET" })
+        fetchJson("/list_projects", { method: "GET" })
             .then((resp) => resp.ok ? resp.json() : Promise.reject(new Error("HTTP " + resp.status)))
             .then((data) => {
                 if (!data || !Array.isArray(data.projects)) {
@@ -2032,7 +2055,10 @@ refreshProjectList();
                 }
                 renderProjects();
             })
-            .catch(() => {
+            .catch((err) => {
+                if (err && err.message === "Session expired") {
+                    return;
+                }
                 pmProjects = [];
                 renderProjects();
             });
@@ -2407,14 +2433,15 @@ refreshProjectList();
         button.disabled = true;
         button.textContent = "Preparing...";
 
-        fetch(`/user_files/${encodeURIComponent(projectName)}/download_zip`, {
+        fetchJson(`/user_files/${encodeURIComponent(projectName)}/download_zip`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ filenames }),
         })
-            .then((resp) => {
+            .then(async (resp) => {
                 if (!resp.ok) {
-                    throw new Error("Zip download failed");
+                    const data = await resp.json().catch(() => ({}));
+                    throw new Error(data.error || "Zip download failed");
                 }
                 return resp.blob();
             })
@@ -2429,8 +2456,11 @@ refreshProjectList();
                 URL.revokeObjectURL(url);
             })
             .catch((err) => {
+                if (err && err.message === "Session expired") {
+                    return;
+                }
                 console.error("[ProjectManagerPanel] Zip download failed:", err);
-                window.alert("Unable to download selected files as ZIP.");
+                window.alert(err.message || "Unable to download selected files as ZIP.");
             })
             .finally(() => {
                 button.textContent = previousText;
