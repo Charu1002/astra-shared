@@ -78,6 +78,15 @@ class UserState:
 
     # Coverage
     coverage_aoi: dict | None = None
+    # Polygon-Based Coverage Prediction: session-scoped list of polygon metadata
+    # entries (id, name, source, geojson_file, granularity_km, area_km2, ...).
+    # Deliberately its own field rather than a key inside coverage_aoi, since
+    # coverage_aoi is only populated once a run starts (see satellite_planner.py
+    # around the AOI-parsing block) — polygons must be drawable/saveable on the
+    # form page before any run has happened. The actual GeoJSON geometry is never
+    # stored here; it lives on disk (see get_polygon_geojson_path in
+    # satellite_planner.py) and is loaded on demand.
+    coverage_polygons: list = field(default_factory=list)
     sim_start_time: _dt.datetime | None = None
     precomputed_timesteps: list = field(default_factory=list)
     replay_boundary: dict | None = None

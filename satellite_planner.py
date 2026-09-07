@@ -177,6 +177,37 @@ from config_ui import (
     WORLDCOVER_DIR,
 )
 from csv_writers import write_coverage_grid_csv
+import usage_log
+from polygon_geometry import (
+    MAX_GRANULARITY_KM,
+    MAX_POLYGON_LIST_SIZE,
+    MIN_GRANULARITY_KM,
+    MIN_POLYGON_AREA_KM2,
+    aggregate_polygon_stats,
+    area_km2_multipart,
+    buffered_multipart_shape,
+    clip_against_existing,
+    coarsen_polygons_to_budget,
+    component_area_ratio,
+    dedupe_polygon_name,
+    estimate_point_count,
+    filter_points_to_shape,
+    find_all_overlapping_polygon_ids,
+    find_overlapping_polygon,
+    fix_winding_order_multipart,
+    geometry_from_parts as _geometry_from_parts,
+    is_safe_polygon_filename_component,
+    refine_for_min_points,
+    repair_self_intersections_multipart,
+    rewrite_geometry_coordinates as _rewrite_geometry_coordinates,
+    sanitize_imported_polygon_name,
+    suggest_grid_granularity_km,
+    validate_multipart_polygon,
+    validate_polygon_geometry,
+    validate_polygon_name,
+)
+from polygon_import import MAX_UPLOAD_BYTES, PolygonImportError, parse_geojson_upload, polygon_parts_lonlat
+from engine_client import bind_engine_cancel_event, get_retry_status
 from engine_client import bind_engine_cancel_event, engine_failures, get_retry_status
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
@@ -1488,6 +1519,53 @@ def ensure_project_folder(project_name: str, user_id: str | None = None) -> Path
     return folder
 
 
+def get_polygon_geojson_path(
+    polygon_id: str, project_name: str = CURRENT_PROJECT_FOLDER, user_id: str | None = None
+) -> Path:
+    """Path to a polygon's GeoJSON file: projects/{user_id}/{project_name}/{polygon_id}.geojson.
+
+    Polygon-Based Coverage Prediction stores each polygon's geometry as its own
+    file rather than inline in config.json (same treatment as coverage_grid.csv,
+    replay.json etc.) — see get_project_dir/ensure_project_folder above for the
+    established convention this follows.
+    """
+    return get_project_dir(project_name, user_id=user_id) / f"{polygon_id}.geojson"
+
+
+def save_polygon_geojson(
+    polygon_id: str, geojson: dict, project_name: str = CURRENT_PROJECT_FOLDER, user_id: str | None = None
+) -> Path:
+    """Write a polygon's GeoJSON to disk, creating the containing folder if needed."""
+    path = get_polygon_geojson_path(polygon_id, project_name=project_name, user_id=user_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(geojson, f)
+    return path
+
+
+def load_polygon_geojson(
+    polygon_id: str, project_name: str = CURRENT_PROJECT_FOLDER, user_id: str | None = None
+) -> dict | None:
+    """Read a polygon's GeoJSON back from disk. Returns None if the file is missing/unreadable."""
+    path = get_polygon_geojson_path(polygon_id, project_name=project_name, user_id=user_id)
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def delete_polygon_geojson(
+    polygon_id: str, project_name: str = CURRENT_PROJECT_FOLDER, user_id: str | None = None
+) -> None:
+    """Remove a polygon's GeoJSON file, if present. Silent no-op if already gone."""
+    path = get_polygon_geojson_path(polygon_id, project_name=project_name, user_id=user_id)
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 def resolve_output_dir(project_name: str | None = None) -> Path | None:
     """Return an output directory Path for given project name scoped to current user.
 
@@ -2716,6 +2794,7 @@ def compute_temporal_coverage_grid(
     satellites: list[dict] | None = None,
     progress_cb: callable | None = None,
     user_id: str | None = None,
+    precomputed_sat_snapshots: list[list[dict]] | None = None,
 ) -> list[dict]:
     """
     Pre-compute coverage grid across multiple timesteps (synthetic mode).
@@ -2739,6 +2818,14 @@ def compute_temporal_coverage_grid(
             If None, falls back to global CONSTELLATION_SATS via propagate_satellite_positions().
         progress_cb: Callback for progress messages (takes a single str argument).
             If None, falls back to global PROGRESS.add_message().
+        precomputed_sat_snapshots: Optional pre-propagated per-timestep satellite
+            positions (same shape step 3 below would produce), for a caller that
+            needs to run this function multiple times against the same sim_times
+            (e.g. once per polygon component) — satellite positions don't depend
+            on which AOI is being sampled, so propagating/fetching them once and
+            passing the result here avoids redundant engine round-trips per call.
+            Must correspond to the exact same start_time/duration_h/step_s this
+            call would otherwise compute sim_times from.
 
     Returns:
         List of timestep dicts:
@@ -2794,13 +2881,16 @@ def compute_temporal_coverage_grid(
     # 3. Propagate all satellite snapshots up front. Engine-backed synthetic/GEO/live
     # modes can do this in one request instead of one request per timestep.
     sim_times = [start_time + _dt.timedelta(seconds=step_s * i) for i in range(total_steps)]
-    _progress(f"Propagating satellite positions for {total_steps} timestep(s)...")
-    sat_snapshots = _propagate_satellite_positions_batch(
-        sim_times,
-        satellites=satellites,
-        progress_cb=lambda msg: _progress(f"Propagating satellite positions: {msg}"),
-        user_id=user_id,
-    )
+    if precomputed_sat_snapshots is not None:
+        sat_snapshots = precomputed_sat_snapshots
+    else:
+        _progress(f"Propagating satellite positions for {total_steps} timestep(s)...")
+        sat_snapshots = _propagate_satellite_positions_batch(
+            sim_times,
+            satellites=satellites,
+            progress_cb=lambda msg: _progress(f"Propagating satellite positions: {msg}"),
+            user_id=user_id,
+        )
 
     # 4. Compute RF coverage for each timestep in parallel. Each timestep is
     # independent and the radio engine already runs the heavy RF work out of process.
@@ -3161,6 +3251,8 @@ def index():
         city_preset_groups=CITY_PRESET_GROUPS,
         live_source_selection_v2_enabled=get_live_source_selection_enabled(),
         custom_antenna_csrf_token=_custom_antenna_csrf_token(),
+        cesium_base_url="/cesium/",
+        cesium_token=_current_cesium_token(),
         config={
             "CLUTTER_LOSS_DB": CLUTTER_LOSS_DB,
             "CLUTTER_CLASS_LABELS": CLUTTER_CLASS_LABELS,
@@ -4440,6 +4532,672 @@ def view_loading():
     )
 
 
+def _as_boundary_feature_collection(geojson: dict) -> dict:
+    """Normalize a stored polygon's GeoJSON (always a single Feature on disk —
+    see save_polygon_geojson/polygon_import.py) into the FeatureCollection shape
+    applyBoundaryMask() in heatmap-generator.js requires (it reads
+    boundary.features and returns early — a no-op, not an error — for anything
+    else, e.g. a bare Feature). Without this, the heatmap silently renders the
+    full bbox rectangle instead of being clipped to the drawn shape.
+    """
+    if geojson.get("type") == "FeatureCollection":
+        return geojson
+    return {"type": "FeatureCollection", "features": [geojson]}
+
+
+def _build_polygon_regions(us, user_id: str | None, emit_progress: bool = True) -> tuple[list[dict], str | None]:
+    """Load + bbox + coarsen the current session's polygon list into the
+    per-region dicts (id, name, geojson, bbox, center_lat, center_lon,
+    step_km, requested_step_km — the latter is the pre-coarsening value,
+    step_km is post-coarsening/effective, see V2-04) every polygon-mode
+    compute path needs. Factored out of globe_loading()'s
+    inline setup so poll() (Live mode) can rebuild the same regions on every
+    poll cycle without duplicating this logic — the work here is cheap
+    (small-file I/O + arithmetic), unlike the RF grid computation itself, so
+    recomputing it per poll is fine.
+
+    Each region also carries "components", used by grid generation and the
+    combined MAX_GRID_POINTS budget — the exact shape depends on the
+    polygon's source:
+
+    - Drawn polygons: one dict per connected part (len 1 for a plain Polygon
+      or a compact MultiPolygon whose parts all fit one grid; len >1 for a
+      MultiPolygon produced by overlap-clipping), each with its own
+      bbox/center_lat/center_lon/step_km/requested_step_km — see
+      _compute_polygon_snapshot()/_compute_polygon_coverage() for why:
+      sampling a MultiPolygon of scattered parts (e.g. distant islands) over
+      ONE enclosing bbox wastes the point budget on the empty space between
+      parts and can under-sample small ones (V2-05).
+    - Imported polygons: always exactly one component spanning the whole
+      polygon's own bbox, regardless of how many connected parts the
+      underlying geometry actually has — computes like a country preset (one
+      pass, not one per part). A real-world imported boundary can have many
+      parts (e.g. a country file with island/exclave chains), and V2-05's
+      per-part accuracy tradeoff made those imports re-run the full temporal
+      computation once per part, which was too slow in practice. Requested
+      explicitly, trading V2-05's accuracy benefit for imports back for
+      speed; drawn polygons keep the per-part behavior since the draw tool
+      only ever produces small, simple shapes.
+
+    Either way, the region's own top-level bbox/step_km/requested_step_km
+    stay as whole-polygon values (bbox: for _polygon_regions_union_bbox()'s
+    camera framing; step_km: a single representative value for the
+    requested_granularity_km/effective_granularity_km fields exposed to
+    callers, since granularity is a per-polygon UI setting, not a
+    per-component one — all of one polygon's components end up at the same
+    effective step_km regardless, since coarsen_polygons_to_budget() applies
+    one uniform scale factor).
+
+    Returns (polygon_regions, error_message). error_message is None on success;
+    callers should surface it and stop rather than proceed with an empty list.
+    """
+    polygon_entries = list(us.coverage_polygons)
+    if not polygon_entries:
+        return [], "No polygons defined. Draw or import at least one polygon before running."
+
+    progress_cb = us.progress.add_message if emit_progress else None
+
+    polygon_regions: list[dict] = []
+    for entry in polygon_entries:
+        geojson = load_polygon_geojson(entry["id"], user_id=user_id)
+        if geojson is None:
+            continue
+        p_bbox = get_geojson_bounding_box(geojson)
+        p_center_lat = (p_bbox[1] + p_bbox[3]) / 2.0
+        p_center_lon = (p_bbox[0] + p_bbox[2]) / 2.0
+        p_step_km = entry.get("granularity_km") or suggest_grid_granularity_km(entry.get("area_km2") or 1.0)
+
+        parts = polygon_parts_lonlat(geojson)
+        components = []
+        if entry.get("source") == "import":
+            # Imported polygons compute like a country preset: ONE pass over
+            # the whole (possibly multi-part) shape's bounding box, not one
+            # per connected part. Requested by Veeresh after V2-05's
+            # per-component split turned out to make an imported multi-part
+            # boundary (e.g. a country file with many islands/exclaves)
+            # re-run the full temporal computation once per part — correct
+            # per V2-05's own reasoning (avoids wasting budget on empty space
+            # between distant parts, avoids under-sampling small ones), but
+            # too slow in practice for real-world imports with many parts.
+            # Drawn polygons are unaffected — the draw tool only ever
+            # produces a single ring per polygon anyway (aside from
+            # overlap-clipping, which can still split one into a
+            # MultiPolygon), so this only changes behavior for the case it's
+            # meant to change.
+            components.append(
+                {
+                    "bbox": p_bbox,
+                    "center_lat": p_center_lat,
+                    "center_lon": p_center_lon,
+                    "step_km": p_step_km,
+                    "requested_step_km": p_step_km,
+                    # N1: this component's bbox spans the WHOLE (possibly
+                    # scattered multi-part) shape, so the >=3-points check
+                    # below needs the real parts to know how much of that
+                    # bbox is actually land — see component_area_ratio().
+                    "parts": parts,
+                }
+            )
+        else:
+            for part in parts:
+                c_bbox = get_geojson_bounding_box(_geometry_from_parts([part]))
+                components.append(
+                    {
+                        "bbox": c_bbox,
+                        "center_lat": (c_bbox[1] + c_bbox[3]) / 2.0,
+                        "center_lon": (c_bbox[0] + c_bbox[2]) / 2.0,
+                        "step_km": p_step_km,
+                        "requested_step_km": p_step_km,
+                        "parts": [part],
+                    }
+                )
+
+        polygon_regions.append(
+            {
+                "id": entry["id"],
+                "name": entry["name"],
+                "geojson": geojson,
+                "bbox": p_bbox,
+                "center_lat": p_center_lat,
+                "center_lon": p_center_lon,
+                "step_km": p_step_km,
+                # V2-04: kept alongside "step_km" (which coarsen_polygons_to_budget()
+                # below may scale up) so callers can expose both the requested and
+                # actual/effective granularity used for this run, rather than only
+                # ever seeing the coarsened value with no way to tell it changed.
+                "requested_step_km": p_step_km,
+                "components": components,
+            }
+        )
+
+    if not polygon_regions:
+        return [], "None of the defined polygons have valid saved geometry. Redraw or re-import them."
+
+    # V2-05: combined-total budget across every COMPONENT of every region
+    # together, not one entry per region — coarsen_polygons_to_budget() needs
+    # no changes for this, it's already generic over "a list of things with
+    # bbox/step_km/center_lat." Flattening to per-component means an island
+    # nation's budget is driven by its actual islands, not the ocean between
+    # them. A separate per-polygon cap at the same MAX_GRID_POINTS value was
+    # removed as dead logic: the combined budget already guarantees no single
+    # polygon can exceed it either, since any one polygon's count is always
+    # <= the sum across all of them.
+    flat_components = [
+        {**comp, "_region_idx": region_idx}
+        for region_idx, region in enumerate(polygon_regions)
+        for comp in region["components"]
+    ]
+    flat_components = coarsen_polygons_to_budget(flat_components, MAX_GRID_POINTS, progress_callback=progress_cb)
+    idx = 0
+    for region in polygon_regions:
+        n = len(region["components"])
+        region["components"] = [
+            {k: v for k, v in c.items() if k != "_region_idx"} for c in flat_components[idx : idx + n]
+        ]
+        idx += n
+        # Representative value — matches every one of this region's own
+        # components, since coarsen_polygons_to_budget() applies one uniform
+        # scale factor across the whole flattened list.
+        region["step_km"] = region["components"][0]["step_km"]
+
+    # H6/V2-05: guarantee at least 3 sample points per COMPONENT, not just per
+    # polygon — a small island could otherwise be coarsened down to 0-2
+    # points despite refine_for_min_points() existing for exactly this
+    # (previously imported but never actually called anywhere in the compute
+    # path). Applied last/after coarsening: the spec promise ("at least three
+    # sampling points") is unconditional, so it must win over the combined-
+    # budget target, not be undone by it. A polygon's own top-level step_km
+    # is deliberately NOT updated here — it stays the post-coarsening,
+    # pre-refine representative value; a component-level refinement is a
+    # component-level detail, not surfaced in the per-polygon summary fields.
+    refined_names: list[str] = []
+    still_sparse_names: list[str] = []
+    for region in polygon_regions:
+        region_refined = False
+        region_still_sparse = False
+        for comp in region["components"]:
+            # N1: ratio the estimate/refine target down to the component's
+            # real land area, not its raw bbox — otherwise an imported
+            # multi-part shape's one whole-bbox component always looks like
+            # it has plenty of points (most of the bbox can be empty space),
+            # this check never fires, and filter_points_to_shape() later
+            # silently drops every point outside the actual land, leaving
+            # 0-2 real sample points with no warning.
+            area_ratio = component_area_ratio(comp["bbox"], comp["parts"])
+            if estimate_point_count(comp["bbox"], comp["step_km"], comp["center_lat"], area_ratio) < 3:
+                # max_raw_points bounds how far this can shrink the step: a
+                # near-zero area_ratio (a tiny island inside a whole-country
+                # bbox) would otherwise chase the ratio-scaled target down to
+                # a multi-million-point raw grid before ever reaching it —
+                # trading N1's silent under-sampling for a compute-cost/hang
+                # regression. Capped at MAX_GRID_POINTS, matching the scale
+                # the combined budget already treats as this run's ceiling.
+                comp["step_km"] = refine_for_min_points(
+                    comp["bbox"],
+                    comp["step_km"],
+                    comp["center_lat"],
+                    min_points=3,
+                    area_ratio=area_ratio,
+                    max_raw_points=MAX_GRID_POINTS,
+                )
+                region_refined = True
+                if estimate_point_count(comp["bbox"], comp["step_km"], comp["center_lat"], area_ratio) < 3:
+                    region_still_sparse = True
+        if region_refined:
+            refined_names.append(region["name"])
+            # CODE-10: region["step_km"] (-> effective_granularity_km) was set
+            # above from components[0]'s post-coarsening, pre-refine value.
+            # When refinement kicks in for ANY component, that representative
+            # value can now be coarser than what was actually sampled for the
+            # refined component(s), understating the resolution used and
+            # breaking V2-04 reproducibility. Report the finest (smallest)
+            # step_km actually used across this region's components instead —
+            # still a single representative number for a per-component mix
+            # (documented limitation, see this function's comment above), but
+            # one that never claims coarser-than-actual for any part of it.
+            region["step_km"] = min(c["step_km"] for c in region["components"])
+        if region_still_sparse:
+            still_sparse_names.append(region["name"])
+    if refined_names and progress_cb:
+        progress_cb(
+            "Grid refined to ensure at least 3 sampling points for polygon(s) "
+            + ", ".join(f"'{n}'" for n in refined_names)
+            + "."
+        )
+    if still_sparse_names and progress_cb:
+        # N1: honest fallback for the pathological case max_raw_points caps —
+        # a shape so sparse relative to its own bbox that even the finest
+        # grid this budget allows can't guarantee 3 real sample points. Was
+        # previously silent (coverage would just read near-0%); now at least
+        # surfaced so the result isn't mistaken for "correctly computed."
+        progress_cb(
+            "Polygon(s) "
+            + ", ".join(f"'{n}'" for n in still_sparse_names)
+            + " have very little area relative to their bounding box; coverage "
+            "results for these may be based on fewer than 3 sample points and "
+            "could be unreliable."
+        )
+
+    # GAP-V4-01: the >=3-points refine above runs AFTER
+    # coarsen_polygons_to_budget() and is intentionally allowed to push any
+    # given component's step back down (more points) to honor that
+    # unconditional spec promise — refinement winning is correct (H6), but
+    # nothing previously re-checked the COMBINED total afterward, so
+    # refinement could silently push a run back over MAX_GRID_POINTS with no
+    # enforcement and no disclosure (distinct from coarsen_polygons_to_budget's
+    # own "clamped at MAX_GRANULARITY_KM but still over budget" message, which
+    # only covers the pre-refine figure). Soft-cap-by-design stays soft (the
+    # min-points guarantee must win), but the final total is now always
+    # disclosed when refinement is what pushed it over.
+    if refined_names:
+        final_total_points = sum(
+            estimate_point_count(comp["bbox"], comp["step_km"], comp["center_lat"])
+            for region in polygon_regions
+            for comp in region["components"]
+        )
+        if final_total_points > MAX_GRID_POINTS and progress_cb:
+            progress_cb(
+                f"After refining for minimum sample points, the combined grid is "
+                f"{final_total_points:,} points — back over the {MAX_GRID_POINTS:,}-point "
+                f"target. This is expected when guaranteeing at least 3 points for a "
+                f"small or sparse polygon; reduce the number/size of such polygons to "
+                f"bring the total back under budget."
+            )
+
+    # V3-02: the requested granularity_km round-trips through project save/
+    # load already, but the ACTUAL spacing used for this run (after
+    # coarsen_polygons_to_budget()/refine_for_min_points() above may have
+    # changed it) previously only ever appeared in live progress/response
+    # payloads — reopening a saved project or CSV later couldn't tell what
+    # spacing actually produced those results. Written back onto the live
+    # us.coverage_polygons entry (same dict objects as polygon_entries above,
+    # not a copy) so /polygon/list, Save Project, and the CSV export can all
+    # read it from one authoritative place.
+    entries_by_id = {e["id"]: e for e in us.coverage_polygons}
+    for region in polygon_regions:
+        entry = entries_by_id.get(region["id"])
+        if entry is not None:
+            entry["effective_granularity_km"] = region["step_km"]
+
+    return polygon_regions, None
+
+
+def _union_bounds(bounds_list: list[dict]) -> dict:
+    """Envelope of west/south/east/north across several component bounds
+    dicts — used only for a polygon-level "grid"/"bounds" field kept for
+    backward compatibility with non-polygon-aware code (see
+    _compute_polygon_snapshot()'s docstring) and legacy single-region payload
+    fields. Rendering itself never uses this — see each polygon bucket's own
+    "components" list, where every component's bounds are real and
+    individually correct. latSteps/lonSteps aren't meaningful for a union
+    spanning a gap between disjoint parts, so they're omitted."""
+    if not bounds_list:
+        return {}
+    return {
+        "west": min(b.get("west", 0) for b in bounds_list),
+        "south": min(b.get("south", 0) for b in bounds_list),
+        "east": max(b.get("east", 0) for b in bounds_list),
+        "north": max(b.get("north", 0) for b in bounds_list),
+    }
+
+
+def _slim_polygon_components(components: list[dict], *, slim: bool = True) -> list[dict]:
+    """V2-05: shared shape for the "components" list every response-building
+    call site attaches to a polygon bucket entry — one raw grid+bounds+
+    granularity dict per connected component, for the renderer to draw as
+    independent imagery layers (see renderAllPolygonHeatmaps() in
+    coverage-viewer.js). slim=True applies the same _slim_grid() field
+    trimming the top-level "grid" already gets at wire-response call sites;
+    slim=False (server-side storage, e.g. live_session_timesteps) keeps full
+    fidelity, matching whatever the caller already does for its own
+    top-level grid."""
+    grid_fn = _slim_grid if slim else (lambda g: g)
+    return [
+        {
+            "grid": grid_fn(c.get("grid", [])),
+            "bounds": c.get("bounds", {}),
+            "requested_granularity_km": c.get("requested_granularity_km"),
+            "effective_granularity_km": c.get("effective_granularity_km"),
+        }
+        for c in (components or [])
+    ]
+
+
+def _mark_polygons_clean(us, polygon_regions: list[dict]) -> None:
+    """H9: clear results_stale on every polygon a coverage run just actually
+    computed against. results_stale is set True whenever a polygon is
+    created, has its geometry edited, or has its granularity_km changed (see
+    /polygon/save, /polygon/import, PUT /polygon/<id>) — a save that copies a
+    stale coverage_grid.csv alongside a polygon still marked stale means that
+    CSV was computed against a since-changed shape or granularity (see
+    _do_save_project's stale-polygon warning)."""
+    region_ids = {r["id"] for r in polygon_regions}
+    for entry in us.coverage_polygons:
+        if entry["id"] in region_ids:
+            entry["results_stale"] = False
+
+
+def _polygon_regions_union_bbox(polygon_regions: list[dict]) -> tuple[float, float, float, float, float, float]:
+    """(union_bbox, center_lat, center_lon, side_length_km) derived from every
+    region's own bbox — used for camera fly-to/display span in globe_loading().
+    """
+    all_lons = [r["bbox"][0] for r in polygon_regions] + [r["bbox"][2] for r in polygon_regions]
+    all_lats = [r["bbox"][1] for r in polygon_regions] + [r["bbox"][3] for r in polygon_regions]
+    union_bbox = (min(all_lons), min(all_lats), max(all_lons), max(all_lats))
+    center_lat = (union_bbox[1] + union_bbox[3]) / 2.0
+    center_lon = (union_bbox[0] + union_bbox[2]) / 2.0
+    lat_span_km = (union_bbox[3] - union_bbox[1]) * 110.574
+    lon_span_km = (union_bbox[2] - union_bbox[0]) * 111.320 * math.cos(math.radians(center_lat))
+    side_length_km = max(lat_span_km, lon_span_km, 20.0)
+    return union_bbox, center_lat, center_lon, side_length_km
+
+
+def _compute_polygon_snapshot(
+    polygon_regions: list[dict],
+    satellites: list[dict],
+    grid_kwargs: dict,
+    min_el_deg: float,
+    user_id: str | None = None,
+) -> tuple[list[dict], list[dict], dict]:
+    """Single-snapshot (one point in time) per-region grid computation — the
+    Fixed/Live/poll() counterpart to _compute_polygon_coverage()'s temporal
+    loop below. Calls build_coverage_grid() once per region with whatever
+    satellites are currently visible, rather than compute_temporal_coverage_grid()'s
+    per-timestep propagation.
+
+    Returns (polygons_bucket, flat_grid, aggregate_stats) — same shapes
+    _compute_polygon_coverage() produces per timestep, so the exact same
+    frontend rendering path (renderAllPolygonHeatmaps) and CSV writer
+    (polygon_id/polygon_name columns) work unchanged regardless of which
+    constellation mode produced them.
+
+    V2-05: grid generation runs once per CONNECTED COMPONENT of each region
+    (region["components"], see _build_polygon_regions()), not once per
+    region — a MultiPolygon's parts are sampled against their own tight
+    bboxes instead of one bbox enclosing the whole thing (which would waste
+    the point budget on empty space between distant parts and risk
+    under-sampling small ones). Each polygon's components are merged back
+    into ONE flat grid for that polygon (polygons_bucket[i]["grid"]) so CSV
+    tagging/aggregate stats/the legacy single-region fallback fields all stay
+    unchanged in shape — only the render-facing payload also gets a new
+    "components" list (one raw grid+bounds pair per part), which the
+    frontend renders as independent imagery layers (see
+    renderAllPolygonHeatmaps() in coverage-viewer.js).
+
+    flat_grid (and therefore CSV rows and aggregate_stats) is filtered to each
+    region's actual polygon shape via filter_points_to_shape() — the radio
+    engine only knows about each component's rectangular bbox (see
+    engine_client.radio_coverage()), so the raw grid always includes
+    bbox-corner points outside the drawn boundary. Each component's OWN raw
+    grid (polygons_bucket[i]["components"][j]["grid"]) is deliberately left
+    unfiltered for the same reason the old single-bbox grid was: the heatmap
+    renderer derives its row/column index from the *distinct* lat/lon values
+    actually present in the grid it's given, and filtering here could drop an
+    entire row/column and silently misalign every point after it. The
+    renderer already clips the *display* to the true shape client-side via
+    applyBoundaryMask(), so each component's raw grid is exactly what it
+    expects — and since each component is now its own independent
+    rectangle, there's no cross-component gap for the renderer to
+    misinterpret the way a single all-parts bbox grid used to risk.
+    """
+    polygons_bucket: list[dict] = []
+    flat_grid: list[dict] = []
+    per_polygon_stats: list[dict] = []
+
+    for region in polygon_regions:
+        region_parts = polygon_parts_lonlat(region["geojson"])
+        components_out = []
+        merged_region_grid = []
+        for comp in region["components"]:
+            comp_bbox = comp["bbox"]
+            if satellites:
+                grid, bounds = build_coverage_grid(
+                    comp["center_lat"],
+                    comp["center_lon"],
+                    comp["step_km"],
+                    satellites=satellites,
+                    bbox=comp_bbox,
+                    min_el_deg=min_el_deg,
+                    user_id=user_id,
+                    **grid_kwargs,
+                )
+            else:
+                grid, bounds = build_na_grid(
+                    comp["center_lat"],
+                    comp["center_lon"],
+                    comp["step_km"],
+                    bbox=comp_bbox,
+                    user_id=user_id,
+                )
+            for pt in grid:
+                pt["polygon_id"] = region["id"]
+                pt["polygon_name"] = region["name"]
+                pt["effective_granularity_km"] = comp["step_km"]
+            components_out.append(
+                {
+                    "grid": grid,
+                    "bounds": bounds,
+                    "requested_granularity_km": comp.get("requested_step_km"),
+                    "effective_granularity_km": comp["step_km"],
+                }
+            )
+            merged_region_grid.extend(grid)
+
+        polygons_bucket.append(
+            {
+                "id": region["id"],
+                "name": region["name"],
+                "boundary": _as_boundary_feature_collection(region["geojson"]),
+                "grid": merged_region_grid,
+                "bounds": _union_bounds([c["bounds"] for c in components_out]),
+                # V2-04: requested vs effective granularity — differ only
+                # when coarsen_polygons_to_budget() scaled this polygon's
+                # step up to fit the combined MAX_GRID_POINTS budget.
+                "requested_granularity_km": region.get("requested_step_km"),
+                "effective_granularity_km": region["step_km"],
+                "components": components_out,
+            }
+        )
+        region_points = filter_points_to_shape(merged_region_grid, region_parts)
+        flat_grid.extend(region_points)
+        # H4: area-weighted, not sample-count-weighted — see aggregate_polygon_stats().
+        per_polygon_stats.append(
+            {
+                "area_km2": area_km2_multipart(region_parts),
+                "total_points": len(region_points),
+                "valid_rx": [
+                    pt.get("rx")
+                    for pt in region_points
+                    if pt.get("rx") is not None and pt.get("sat_id") != "NO_VISIBLE_SAT"
+                ],
+            }
+        )
+
+    aggregate = aggregate_polygon_stats(per_polygon_stats)
+    return polygons_bucket, flat_grid, aggregate
+
+
+def _compute_polygon_coverage(
+    polygon_regions: list[dict],
+    start_time: _dt.datetime,
+    duration_h: float,
+    step_s: float,
+    min_el_deg: float,
+    grid_kwargs: dict,
+    user_id: str | None = None,
+) -> tuple[list[dict], dict]:
+    """Run compute_temporal_coverage_grid() once per polygon-component and merge
+    the results into a single list of global timesteps, each holding a
+    "polygons" bucket (one entry per region: id, name, boundary, grid, bounds,
+    components) alongside a flattened "grid" (all regions' points
+    concatenated, each tagged with polygon_id/polygon_name) so
+    write_coverage_grid_csv() and the legacy single-region payload fields
+    keep working unchanged.
+
+    V2-05: the RF/grid COMPUTATION runs once per CONNECTED COMPONENT of each
+    region (region["components"], see _build_polygon_regions()), not once per
+    region — see _compute_polygon_snapshot()'s matching docstring for why.
+    Each region's components' per-timestep grids are merged back into one
+    flat grid for that region (CSV/aggregate stats unaffected in shape), plus
+    a new per-timestep "components" list (one raw grid+bounds pair per part)
+    for the renderer.
+
+    Satellite PROPAGATION, unlike the grid computation, does not depend on
+    which component/region is being sampled — the same satellites are in the
+    same places at a given timestep regardless of AOI. It used to be re-run
+    once per component (a real, previously-flagged bottleneck: a 34-part
+    imported MultiPolygon meant 34 redundant propagation round-trips to the
+    constellation engine for identical positions). Now propagated once up
+    front for the whole run and passed to every component call via
+    compute_temporal_coverage_grid()'s precomputed_sat_snapshots.
+
+    Args:
+        polygon_regions: list of dicts with id, name, geojson, bbox, center_lat,
+            center_lon, step_km, components (see _build_polygon_regions()).
+        grid_kwargs: RF/antenna/link parameters shared across all polygons,
+            passed straight through to compute_temporal_coverage_grid() (same
+            kwargs as the existing single-region call).
+
+    Returns:
+        (merged_timesteps, aggregate_stats). Empty list/dict if no polygon
+        produced any timesteps (e.g. no visible satellites).
+
+    Each timestep's flattened "grid" (and therefore CSV rows and
+    aggregate_stats) is filtered per-region to that region's actual polygon
+    shape via filter_points_to_shape() — see _compute_polygon_snapshot()'s
+    docstring for why each component's own raw grid is deliberately left
+    unfiltered instead (heatmap render-index safety).
+    """
+    us = get_user_state(user_id)
+
+    # Propagate satellite positions ONCE for the whole run — every component of
+    # every region samples the exact same sim_times, and satellite positions
+    # don't depend on the AOI being sampled. See this function's docstring.
+    total_steps = int(math.ceil(duration_h * 3600 / step_s))
+    if total_steps > MAX_TIMESTEPS:
+        raise ValueError(f"Too many timesteps ({total_steps}). Max: {MAX_TIMESTEPS}")
+    sim_times = [start_time + _dt.timedelta(seconds=step_s * i) for i in range(total_steps)]
+    us.progress.add_message(f"Propagating satellite positions for {total_steps} timestep(s)...")
+    sat_snapshots = _propagate_satellite_positions_batch(
+        sim_times,
+        satellites=None,
+        progress_cb=lambda msg: us.progress.add_message(f"Propagating satellite positions: {msg}"),
+        user_id=user_id,
+    )
+
+    # (region, component, ts_list) — one compute call per component, not per
+    # region. ts_list's own points carry the PARENT region's polygon_id/name
+    # (components aren't separately identified downstream; they're a
+    # render/budget-only concept, merged back into one region per timestep
+    # immediately below).
+    per_component_timesteps: list[tuple[dict, dict, list[dict]]] = []
+
+    for region in polygon_regions:
+        n_parts = len(region["components"])
+        label = f"'{region['name']}'" + (f" ({n_parts} parts)" if n_parts > 1 else "")
+        us.progress.add_message(f"Computing coverage grid for polygon {label}...")
+        for comp in region["components"]:
+            ts_list = compute_temporal_coverage_grid(
+                start_time=start_time,
+                duration_h=duration_h,
+                step_s=step_s,
+                center_lat=comp["center_lat"],
+                center_lon=comp["center_lon"],
+                radius_km=None,
+                bbox=comp["bbox"],
+                step_km=comp["step_km"],
+                min_el_deg=min_el_deg,
+                user_id=user_id,
+                precomputed_sat_snapshots=sat_snapshots,
+                **grid_kwargs,
+            )
+            for ts in ts_list:
+                for pt in ts.get("grid", []):
+                    pt["polygon_id"] = region["id"]
+                    pt["polygon_name"] = region["name"]
+                    pt["effective_granularity_km"] = comp["step_km"]
+            per_component_timesteps.append((region, comp, ts_list))
+
+    if not per_component_timesteps or not per_component_timesteps[0][2]:
+        return [], {}
+
+    region_parts = {region["id"]: polygon_parts_lonlat(region["geojson"]) for region in polygon_regions}
+    # N12: each region's shape is identical across every timestep of this
+    # temporal run — built once here instead of inside the per-timestep loop
+    # below, which used to pay for _multipart_shape()+buffer() again on every
+    # one of num_steps iterations for no reason (T redundant rebuilds).
+    region_shapes = {
+        region_id: buffered_multipart_shape(parts) for region_id, parts in region_parts.items()
+    }
+
+    num_steps = len(per_component_timesteps[0][2])
+    merged: list[dict] = []
+    # H4: area-weighted aggregate is computed from the first timestep only
+    # (same "snapshot" scope the old un-weighted aggregate used — this
+    # doesn't change which timestep is summarized, only how it's combined
+    # across polygons). See aggregate_polygon_stats().
+    first_timestep_per_polygon_stats: list[dict] = []
+    for i in range(num_steps):
+        time_iso = per_component_timesteps[0][2][i].get("time_iso")
+        # Group this timestep's per-component results back under each
+        # region, preserving region order (dicts keep insertion order, and
+        # a region's first component is always inserted at its original
+        # position in per_component_timesteps).
+        region_components: dict[str, list[dict]] = {}
+        region_lookup: dict[str, dict] = {}
+        for region, comp, ts_list in per_component_timesteps:
+            ts = ts_list[i] if i < len(ts_list) else {"grid": [], "bounds": {}}
+            region_components.setdefault(region["id"], []).append(
+                {
+                    "grid": ts.get("grid", []),
+                    "bounds": ts.get("bounds", {}),
+                    "requested_granularity_km": comp.get("requested_step_km"),
+                    "effective_granularity_km": comp["step_km"],
+                }
+            )
+            region_lookup[region["id"]] = region
+
+        polygons_bucket = []
+        flat_grid = []
+        for region_id, comps in region_components.items():
+            region = region_lookup[region_id]
+            merged_region_grid = [pt for c in comps for pt in c["grid"]]
+            region_points = filter_points_to_shape(
+                merged_region_grid, region_parts[region_id], shape=region_shapes[region_id]
+            )
+            flat_grid.extend(region_points)
+            polygons_bucket.append(
+                {
+                    "id": region["id"],
+                    "name": region["name"],
+                    "boundary": _as_boundary_feature_collection(region["geojson"]),
+                    "grid": merged_region_grid,
+                    "bounds": _union_bounds([c["bounds"] for c in comps]),
+                    # V2-04: requested vs effective granularity — see
+                    # _compute_polygon_snapshot()'s matching field for why.
+                    "requested_granularity_km": region.get("requested_step_km"),
+                    "effective_granularity_km": region["step_km"],
+                    "components": comps,
+                }
+            )
+            if i == 0:
+                first_timestep_per_polygon_stats.append(
+                    {
+                        "area_km2": area_km2_multipart(region_parts[region_id]),
+                        "total_points": len(region_points),
+                        "valid_rx": [
+                            pt.get("rx")
+                            for pt in region_points
+                            if pt.get("rx") is not None and pt.get("sat_id") != "NO_VISIBLE_SAT"
+                        ],
+                    }
+                )
+        merged.append({"time_iso": time_iso, "grid": flat_grid, "polygons": polygons_bucket})
+
+    aggregate = aggregate_polygon_stats(first_timestep_per_polygon_stats)
+    return merged, aggregate
+
+
 @APP.route("/globe")
 @login_required
 def globe():
@@ -4486,6 +5244,62 @@ def globe():
             "step_s": step_s,
             "num_timesteps": len(us.precomputed_timesteps),
         }
+
+        # Polygon-Based Coverage Prediction: a replayed live session's
+        # timesteps carry a "polygons" bucket per poll() (boundary omitted
+        # there to save memory across a long session, same as /timestep/<idx>)
+        # — re-attach each region's boundary here from its saved .geojson file
+        # so the initial payload has it (the frontend caches it client-side
+        # from here for every later timestep, same pattern as a normal run).
+        replay_polygons = first_ts.get("polygons") or []
+        if replay_polygons:
+            payload["areaOfInterestMode"] = "polygon"
+            payload["polygons"] = []
+            per_polygon_stats: list[dict] = []
+            for p in replay_polygons:
+                geojson = load_polygon_geojson(p["id"], user_id=get_user_id())
+                boundary = _as_boundary_feature_collection(geojson) if geojson else None
+                raw_grid = p.get("grid", [])
+                payload["polygons"].append(
+                    {
+                        "id": p["id"],
+                        "name": p["name"],
+                        "boundary": boundary,
+                        "grid": raw_grid,
+                        "bounds": p.get("bounds", {}),
+                        # V2-04/V2-05: carried through from the live session's
+                        # saved per-tick data, if it has it (older sessions
+                        # saved before these fields existed won't — falls
+                        # back to None/[]).
+                        "requested_granularity_km": p.get("requested_granularity_km"),
+                        "effective_granularity_km": p.get("effective_granularity_km"),
+                        "components": _slim_polygon_components(p.get("components"), slim=False),
+                    }
+                )
+                # H4/H4-de-dup: raw_grid is the unfiltered bbox grid (same
+                # convention as elsewhere — see _compute_polygon_snapshot's
+                # docstring), so it must be filtered to this polygon's true
+                # shape before feeding the aggregate, same as the live/
+                # temporal paths already do. This block previously aggregated
+                # over the raw, unfiltered points directly — a second bug
+                # alongside the un-weighted combine below.
+                if geojson:
+                    parts = polygon_parts_lonlat(geojson)
+                    filtered_points = filter_points_to_shape(raw_grid, parts)
+                    per_polygon_stats.append(
+                        {
+                            "area_km2": area_km2_multipart(parts),
+                            "total_points": len(filtered_points),
+                            "valid_rx": [
+                                pt.get("rx")
+                                for pt in filtered_points
+                                if pt.get("rx") is not None and pt.get("sat_id") != "NO_VISIBLE_SAT"
+                            ],
+                        }
+                    )
+            if payload["polygons"]:
+                payload["boundary"] = payload["polygons"][0]["boundary"]
+            payload["aggregate"] = aggregate_polygon_stats(per_polygon_stats)
 
         print(
             f"[Globe] Replay mode: {len(us.precomputed_timesteps)} timesteps loaded, "
@@ -4554,6 +5368,12 @@ def globe():
         attribution_tle_source = us.coverage_aoi.get("tle_source") if us.coverage_aoi else None
         # Get duration_h from COVERAGE_AOI for live session tracking
         duration_h = us.coverage_aoi.get("duration_h", 1.0) if us.coverage_aoi else 1.0
+        # Polygon-Based Coverage Prediction: recover display-only state from the
+        # cached payload (the heavy polygon_regions list itself is not cached —
+        # only needed during fresh computation — so len() comes from the cached
+        # polygons metadata instead).
+        area_mode = payload.get("areaOfInterestMode", "country_preset") if payload else "country_preset"
+        polygon_regions = payload.get("polygons", []) if (payload and area_mode == "polygon") else []
     else:
         # Full computation path
         const_mode = _get_str(params, "const_mode", "synthetic").lower()
@@ -4591,6 +5411,51 @@ def globe():
             )
             step_s = _get_int(params, "coverage_step_s", DEFAULT_COVERAGE_STEP_S, min_val=10, max_val=600)
 
+        # Polygon-Based Coverage Prediction: area_of_interest_mode selects between
+        # the legacy country/state boundary below and a list of user-drawn/imported
+        # polygon regions, each computed independently (see _compute_polygon_coverage).
+        area_mode = _get_str(params, "area_of_interest_mode", "country_preset")
+        polygon_regions: list[dict] = []
+
+        if area_mode == "polygon":
+            polygon_regions, region_error = _build_polygon_regions(us, user_id)
+            if region_error:
+                us.progress.error = region_error
+                us.progress.complete = True
+                return jsonify({"ready": False, "error": us.progress.error})
+
+            boundary = None  # legacy single-boundary field unused in polygon mode
+            coverage_bbox = None
+            _union_bbox, center_lat, center_lon, side_length_km = _polygon_regions_union_bbox(polygon_regions)
+            step_km = polygon_regions[0]["step_km"]  # fallback default; each region uses its own step internally
+        else:
+            # Load country or state boundary for masking (unchanged legacy behavior)
+            if country:
+                boundary = load_country_boundary(
+                    country, BOUNDARIES_DIR, us.progress.add_message, state_code=state if state else None
+                )
+            else:
+                boundary = None
+
+            # Set active bounding box for clutter tile optimization and grid generation
+            coverage_bbox = None  # Will be set if boundary is loaded
+            if boundary:
+                bbox = get_geojson_bounding_box(boundary)
+                # Add 5% padding to bbox
+                padding_lat = (bbox[3] - bbox[1]) * 0.05
+                padding_lon = (bbox[2] - bbox[0]) * 0.05
+                coverage_bbox = (
+                    bbox[0] - padding_lon,  # min_lon
+                    bbox[1] - padding_lat,  # min_lat
+                    bbox[2] + padding_lon,  # max_lon
+                    bbox[3] + padding_lat,  # max_lat
+                )
+                # Calculate center from bbox
+                center_lat = (coverage_bbox[1] + coverage_bbox[3]) / 2.0
+                center_lon = (coverage_bbox[0] + coverage_bbox[2]) / 2.0
+                us.progress.add_message(
+                    f"Using boundary bbox: {bbox[1]:.2f}Â°N to {bbox[3]:.2f}Â°N, {bbox[0]:.2f}Â°E to {bbox[2]:.2f}Â°E"
+                )
         # Load country, state, or city boundary for masking
         if preset_type == "city" and city:
             boundary = load_city_boundary(city, BOUNDARIES_DIR, us.progress.add_message)
@@ -4775,6 +5640,15 @@ def globe():
             multibeam_enabled = _get_str(params, "multibeam_enabled", "0") == "1"
             multibeam_beams = _parse_multibeam_beams(params) if multibeam_enabled else []
 
+            if area_mode == "polygon" and multibeam_enabled and multibeam_beams:
+                us.progress.error = (
+                    "Polygon-based coverage prediction does not support Multibeam CINR mode — "
+                    "multibeam targets explicit beam pointing positions, not an area of interest. "
+                    "Switch back to Country Preset, or disable Multibeam."
+                )
+                us.progress.complete = True
+                return jsonify({"ready": False, "error": us.progress.error})
+
             if geo_source == "preset":
                 preset_key = _get_str(params, "geo_preset", "india_insat")
                 preset = GEO_PRESETS.get(preset_key)
@@ -4892,6 +5766,10 @@ def globe():
             "lon": center_lon,
             "side_length_km": side_length_km,
             "bbox": coverage_bbox,  # None for manual mode, (min_lon, min_lat, max_lon, max_lat) for boundary mode
+            # Polygon-Based Coverage Prediction: lets poll() (Live mode's ongoing
+            # updates) know to rebuild polygon_regions and compute per-region
+            # instead of the single legacy bbox above.
+            "area_of_interest_mode": area_mode,
             "step_km": step_km,
             "min_el_deg": min_el_deg,
             "time_multiplier": time_multiplier,
@@ -5171,6 +6049,47 @@ def globe():
                 ),
             )
 
+        # Shared RF/antenna/link kwargs for the polygon-mode single-snapshot path
+        # (_compute_polygon_snapshot) — same parameter set the non-polygon
+        # build_coverage_grid() calls below pass inline, factored out once here
+        # since Fixed and Live modes both need it.
+        _snapshot_grid_kwargs = dict(
+            eirp_dbw=eirp_dbw,
+            rx_gain_dbi=rx_gain_dbi,
+            beamwidth_deg=beamwidth_deg,
+            frequency_hz=frequency_hz,
+            aperture_radius_m=aperture_radius_m,
+            antenna_model=antenna_model,
+            max_gain_dbi=max_gain_dbi,
+            ln_db=ln_db,
+            ellipticity_ratio=ellipticity_ratio,
+            clutter_enable=clutter_enable,
+            clutter_values=rf.get("clutter_values"),
+            clutter_fallback=rf.get("clutter_fallback"),
+            atmospheric_mode=atmospheric_mode,
+            availability_percent=availability_percent,
+            aperture_radius_wl=aperture_radius_wl,
+            num_elements_x=num_elements_x,
+            num_elements_y=num_elements_y,
+            spacing_wl=spacing_wl,
+            element_exponent=element_exponent,
+            additional_losses_db=additional_losses_db,
+            polarization_loss_db=polarization_loss_db,
+            system_noise_temp_k=system_noise_temp_k,
+            bandwidth_hz=bandwidth_hz,
+            modulation=modulation,
+            data_rate_bps=data_rate_bps,
+            code_rate=code_rate,
+            compute_pfd=compute_pfd,
+            pfd_limit_band=pfd_limit_band,
+            pfd_ref_bw_hz=pfd_ref_bw_hz,
+            pfd_l0_dbw_m2=pfd_l0_dbw_m2,
+            pfd_l25_dbw_m2=pfd_l25_dbw_m2,
+            custom_antenna=rf.get("custom_antenna"),
+        )
+        polygons_bucket: list[dict] = []
+        aggregate_stats: dict = {}
+
         # Initial satellite positions and grid
         if const_mode == "fixed":
             # Fixed satellite mode: single satellite at specified position (deterministic testing)
@@ -5178,51 +6097,38 @@ def globe():
             us.progress.add_message(
                 f"Using fixed satellite at ({fixed_sat['lat']:.4f}, {fixed_sat['lon']:.4f}, {fixed_sat['alt_km']:.0f} km)"
             )
-            us.progress.add_message(f"Building coverage grid ({side_length_km:.0f} km side, {step_km:.0f} km step)...")
 
-            # Build coverage grid with the fixed satellite
-            grid, bounds = build_coverage_grid(
-                center_lat,
-                center_lon,
-                step_km,
-                satellites=all_sats,
-                eirp_dbw=eirp_dbw,
-                rx_gain_dbi=rx_gain_dbi,
-                beamwidth_deg=beamwidth_deg,
-                frequency_hz=frequency_hz,
-                radius_km=span_km if not coverage_bbox else None,
-                bbox=coverage_bbox,
-                aperture_radius_m=aperture_radius_m,
-                min_el_deg=min_el_deg,
-                antenna_model=antenna_model,
-                max_gain_dbi=max_gain_dbi,
-                ln_db=ln_db,
-                ellipticity_ratio=ellipticity_ratio,
-                clutter_enable=clutter_enable,
-                clutter_values=rf.get("clutter_values"),
-                clutter_fallback=rf.get("clutter_fallback"),
-                atmospheric_mode=atmospheric_mode,
-                availability_percent=availability_percent,
-                aperture_radius_wl=aperture_radius_wl,
-                num_elements_x=num_elements_x,
-                num_elements_y=num_elements_y,
-                spacing_wl=spacing_wl,
-                element_exponent=element_exponent,
-                additional_losses_db=additional_losses_db,
-                polarization_loss_db=polarization_loss_db,
-                system_noise_temp_k=system_noise_temp_k,
-                bandwidth_hz=bandwidth_hz,
-                modulation=modulation,
-                data_rate_bps=data_rate_bps,
-                code_rate=code_rate,
-                compute_pfd=compute_pfd,
-                pfd_limit_band=pfd_limit_band,
-                pfd_ref_bw_hz=pfd_ref_bw_hz,
-                pfd_l0_dbw_m2=pfd_l0_dbw_m2,
-                pfd_l25_dbw_m2=pfd_l25_dbw_m2,
-                custom_antenna=rf.get("custom_antenna"),
-                user_id=user_id,
-            )
+            if area_mode == "polygon":
+                us.progress.add_message(f"Building coverage grid(s) for {len(polygon_regions)} polygon region(s)...")
+                # V2-06: any failure computing any one of the polygons (e.g.
+                # the well-known "Coverage grid requires the radio engine"
+                # RuntimeError, not a ValueError) must surface the app's
+                # normal clean progress-error response, not an unhandled 500
+                # — no partial CSV is ever at risk either way, since nothing
+                # is written until every polygon's compute succeeds.
+                try:
+                    polygons_bucket, grid, aggregate_stats = _compute_polygon_snapshot(
+                        polygon_regions, all_sats, _snapshot_grid_kwargs, min_el_deg, user_id=user_id
+                    )
+                except Exception as e:
+                    us.progress.error = str(e)
+                    return jsonify({"ready": False, "error": str(e)})
+                bounds = polygons_bucket[0]["bounds"] if polygons_bucket else {}
+            else:
+                us.progress.add_message(
+                    f"Building coverage grid ({side_length_km:.0f} km side, {step_km:.0f} km step)..."
+                )
+                grid, bounds = build_coverage_grid(
+                    center_lat,
+                    center_lon,
+                    step_km,
+                    satellites=all_sats,
+                    radius_km=span_km if not coverage_bbox else None,
+                    bbox=coverage_bbox,
+                    min_el_deg=min_el_deg,
+                    user_id=user_id,
+                    **_snapshot_grid_kwargs,
+                )
 
             us.progress.add_message(f"Grid complete: {len(grid)} points calculated")
             # Debug logging
@@ -5237,6 +6143,8 @@ def globe():
             out_dir = resolve_output_dir()
             write_coverage_grid_csv(timesteps, BASE_DIR / "coverage_grid.csv", include_doppler=True, output_dir=out_dir)
             us.progress.add_message("Wrote coverage_grid.csv (single snapshot for fixed satellite)")
+            if area_mode == "polygon":
+                _mark_polygons_clean(us, polygon_regions)
 
         elif const_mode == "live":
             # Propagate TLE-based satellites to appropriate time
@@ -5260,7 +6168,18 @@ def globe():
                     f"Building coverage grid ({side_length_km:.0f} km side, {step_km:.0f} km step)..."
                 )
 
-            if not all_sats:
+            if area_mode == "polygon":
+                us.progress.add_message(f"Building coverage grid(s) for {len(polygon_regions)} polygon region(s)...")
+                # V2-06: see the matching comment on the Fixed-mode branch above.
+                try:
+                    polygons_bucket, grid, aggregate_stats = _compute_polygon_snapshot(
+                        polygon_regions, all_sats, _snapshot_grid_kwargs, min_el_deg, user_id=user_id
+                    )
+                except Exception as e:
+                    us.progress.error = str(e)
+                    return jsonify({"ready": False, "error": str(e)})
+                bounds = polygons_bucket[0]["bounds"] if polygons_bucket else {}
+            elif not all_sats:
                 # No visible satellites - write N/A grid
                 us.progress.add_message("WARNING: No satellites visible above minimum elevation, writing N/A values")
                 grid, bounds = build_na_grid(
@@ -5278,41 +6197,11 @@ def globe():
                     center_lon,
                     step_km,
                     satellites=all_sats,
-                    eirp_dbw=eirp_dbw,
-                    rx_gain_dbi=rx_gain_dbi,
-                    beamwidth_deg=beamwidth_deg,
-                    frequency_hz=frequency_hz,
                     radius_km=span_km if not coverage_bbox else None,
                     bbox=coverage_bbox,
                     min_el_deg=min_el_deg,
-                    antenna_model=antenna_model,
-                    max_gain_dbi=max_gain_dbi,
-                    ln_db=ln_db,
-                    ellipticity_ratio=ellipticity_ratio,
-                    clutter_enable=clutter_enable,
-                    clutter_values=rf.get("clutter_values"),
-                    clutter_fallback=rf.get("clutter_fallback"),
-                    atmospheric_mode=atmospheric_mode,
-                    availability_percent=availability_percent,
-                    aperture_radius_wl=aperture_radius_wl,
-                    num_elements_x=num_elements_x,
-                    num_elements_y=num_elements_y,
-                    spacing_wl=spacing_wl,
-                    element_exponent=element_exponent,
-                    additional_losses_db=additional_losses_db,
-                    polarization_loss_db=polarization_loss_db,
-                    system_noise_temp_k=system_noise_temp_k,
-                    bandwidth_hz=bandwidth_hz,
-                    modulation=modulation,
-                    data_rate_bps=data_rate_bps,
-                    code_rate=code_rate,
-                    compute_pfd=compute_pfd,
-                    pfd_limit_band=pfd_limit_band,
-                    pfd_ref_bw_hz=pfd_ref_bw_hz,
-                    pfd_l0_dbw_m2=pfd_l0_dbw_m2,
-                    pfd_l25_dbw_m2=pfd_l25_dbw_m2,
-                    custom_antenna=rf.get("custom_antenna"),
                     user_id=user_id,
+                    **_snapshot_grid_kwargs,
                 )
 
             us.progress.add_message(f"Grid complete: {len(grid)} points calculated")
@@ -5330,6 +6219,97 @@ def globe():
             out_dir = resolve_output_dir()
             write_coverage_grid_csv(timesteps, BASE_DIR / "coverage_grid.csv", include_doppler=True, output_dir=out_dir)
             us.progress.add_message("Started coverage_grid.csv (continuous logging enabled)")
+            if area_mode == "polygon":
+                _mark_polygons_clean(us, polygon_regions)
+
+        elif area_mode == "polygon":
+            # Polygon-Based Coverage Prediction: compute each region independently
+            # and merge into global timesteps carrying a per-polygon "polygons"
+            # bucket (see _compute_polygon_coverage).
+            us.progress.add_message(
+                f"Computing temporal coverage grid ({len(polygon_regions)} polygon region(s))..."
+            )
+            grid_kwargs = dict(
+                eirp_dbw=eirp_dbw,
+                rx_gain_dbi=rx_gain_dbi,
+                beamwidth_deg=beamwidth_deg,
+                frequency_hz=frequency_hz,
+                aperture_radius_m=aperture_radius_m,
+                antenna_model=antenna_model,
+                max_gain_dbi=max_gain_dbi,
+                ln_db=ln_db,
+                ellipticity_ratio=ellipticity_ratio,
+                atmospheric_mode=atmospheric_mode,
+                availability_percent=availability_percent,
+                aperture_radius_wl=aperture_radius_wl,
+                clutter_enable=clutter_enable,
+                clutter_values=rf.get("clutter_values"),
+                clutter_fallback=rf.get("clutter_fallback"),
+                num_elements_x=num_elements_x,
+                num_elements_y=num_elements_y,
+                spacing_wl=spacing_wl,
+                element_exponent=element_exponent,
+                additional_losses_db=additional_losses_db,
+                polarization_loss_db=polarization_loss_db,
+                system_noise_temp_k=system_noise_temp_k,
+                bandwidth_hz=bandwidth_hz,
+                modulation=modulation,
+                data_rate_bps=data_rate_bps,
+                code_rate=code_rate,
+                compute_pfd=compute_pfd,
+                pfd_limit_band=pfd_limit_band,
+                pfd_ref_bw_hz=pfd_ref_bw_hz,
+                pfd_l0_dbw_m2=pfd_l0_dbw_m2,
+                pfd_l25_dbw_m2=pfd_l25_dbw_m2,
+                custom_antenna=rf.get("custom_antenna"),
+            )
+            # V2-06: broadened from except ValueError — a per-polygon compute
+            # failure isn't guaranteed to be a ValueError (e.g. the radio
+            # engine's own RuntimeError), and the narrower catch let those
+            # slip through as an unhandled 500 instead of this same clean
+            # progress-error response. No partial CSV is at risk either way
+            # (write_coverage_grid_csv() only runs after this call returns).
+            try:
+                timesteps, aggregate_stats = _compute_polygon_coverage(
+                    polygon_regions=polygon_regions,
+                    start_time=us.constellation_epoch,
+                    duration_h=duration_h,
+                    step_s=step_s,
+                    min_el_deg=min_el_deg,
+                    grid_kwargs=grid_kwargs,
+                    user_id=user_id,
+                )
+            except Exception as e:
+                us.progress.error = str(e)
+                return jsonify({"ready": False, "error": str(e)})
+
+            if not timesteps:
+                us.progress.error = "No visible satellites during specified time range"
+                return jsonify({"ready": False, "error": us.progress.error})
+
+            us.progress.add_message("Writing coverage data to CSV...")
+            out_dir = resolve_output_dir()
+            write_coverage_grid_csv(timesteps, BASE_DIR / "coverage_grid.csv", output_dir=out_dir)
+            total_rows = sum(len(ts.get("grid", [])) for ts in timesteps)
+            us.progress.add_message(f"Wrote {len(timesteps)} timesteps ({total_rows:,} rows) to coverage_grid.csv")
+            _mark_polygons_clean(us, polygon_regions)
+
+            first_ts = timesteps[0]
+            total_points_first_ts = len(first_ts.get("grid", []))
+            # Legacy flat grid/bounds fields must stay paired (same region) for any
+            # code path that isn't polygon-aware — use the FIRST polygon's own
+            # grid+bounds here, not the flattened all-polygons grid (which would
+            # mismatch against a single-region bounds rectangle).
+            polygons_bucket = first_ts.get("polygons", [])
+            grid = polygons_bucket[0]["grid"] if polygons_bucket else []
+            bounds = polygons_bucket[0]["bounds"] if polygons_bucket else {}
+
+            us.progress.add_message("Preparing satellite positions...")
+            all_sats = propagate_satellite_positions(us.constellation_epoch, user_id=user_id)
+
+            us.progress.add_message(
+                f"Grid complete: {total_points_first_ts} points calculated across {len(polygon_regions)} polygon(s) (first timestep)"
+            )
 
         else:
             # Synthetic mode: Pre-compute temporal coverage grid
@@ -5417,6 +6397,26 @@ def globe():
             "altKm": alt_km,  # Satellite altitude for camera positioning
         }
 
+        if area_mode == "polygon" and polygons_bucket:
+            payload["areaOfInterestMode"] = "polygon"
+            payload["polygons"] = [
+                {
+                    "id": p["id"],
+                    "name": p["name"],
+                    "boundary": p["boundary"],
+                    "grid": _slim_grid(p["grid"]),
+                    "bounds": p["bounds"],
+                    # V2-04: requested vs effective granularity.
+                    "requested_granularity_km": p.get("requested_granularity_km"),
+                    "effective_granularity_km": p.get("effective_granularity_km"),
+                    # V2-05: per-component grid+bounds for the renderer.
+                    "components": _slim_polygon_components(p.get("components")),
+                }
+                for p in polygons_bucket
+            ]
+            payload["boundary"] = polygons_bucket[0]["boundary"]
+            payload["aggregate"] = aggregate_stats
+
         # For synthetic mode: store timesteps globally for lazy loading (NOT in payload - too large!)
         if const_mode == "synthetic" and timesteps and len(timesteps) > 1:
             us.precomputed_timesteps = timesteps  # Store for /timestep/<index> endpoint
@@ -5438,6 +6438,12 @@ def globe():
             return jsonify(response)
 
     # Get display names for overlay
+    if area_mode == "polygon" and polygon_regions:
+        country_name = f"{len(polygon_regions)} Polygon Region(s)"
+        state_name = ""
+    else:
+        country_name = COUNTRY_DISPLAY_NAMES.get(country, "") if country else ""
+        state_name = INDIA_STATES.get(state, {}).get("name", "") if state else ""
     country_name = _city_preset_label(city) if preset_type == "city" else COUNTRY_DISPLAY_NAMES.get(country, "")
     state_name = "" if preset_type == "city" else INDIA_STATES.get(state, {}).get("name", "")
 
@@ -5525,6 +6531,7 @@ def poll():
         ln_db = float(us.coverage_aoi.get("ln_db", -20.0))
         ellipticity_ratio = float(us.coverage_aoi.get("ellipticity_ratio", 1.0))
         const_mode = us.coverage_aoi.get("const_mode", "synthetic")
+        area_of_interest_mode = us.coverage_aoi.get("area_of_interest_mode", "country_preset")
         _category_id = int(us.coverage_aoi.get("category_id", 52))  # noqa: F841
         # ITU-R P.618 atmospheric loss parameters
         atmospheric_mode = us.coverage_aoi.get("atmospheric_mode", "disable")
@@ -5604,49 +6611,109 @@ def poll():
                 f"[Poll] GEO Sat: name={sat.get('name')}, lat={sat.get('lat'):.2f}, lon={sat.get('lon'):.2f}, alt={sat.get('alt_km'):.0f}km"
             )
 
-    # Build coverage grid with per-point satellite selection
-    grid, bounds = build_coverage_grid(
-        lat,
-        lon,
-        step_km,
-        satellites=all_sats,  # Pass all satellites for per-point selection
-        eirp_dbw=eirp_dbw,
-        rx_gain_dbi=rx_gain_dbi,
-        beamwidth_deg=beamwidth_deg,
-        frequency_hz=frequency_hz,
-        radius_km=span_km if not coverage_bbox else None,
-        bbox=coverage_bbox,
-        min_el_deg=min_el_deg,
-        antenna_model=antenna_model,
-        aperture_radius_m=aperture_radius_m,
-        max_gain_dbi=max_gain_dbi,
-        ln_db=ln_db,
-        ellipticity_ratio=ellipticity_ratio,
-        clutter_enable=clutter_enable,
-        clutter_values=clutter_values,
-        clutter_fallback=clutter_fallback,
-        atmospheric_mode=atmospheric_mode,
-        availability_percent=availability_percent,
-        aperture_radius_wl=aperture_radius_wl,
-        num_elements_x=num_elements_x,
-        num_elements_y=num_elements_y,
-        spacing_wl=spacing_wl,
-        element_exponent=element_exponent,
-        additional_losses_db=additional_losses_db,
-        polarization_loss_db=polarization_loss_db,
-        system_noise_temp_k=system_noise_temp_k,
-        bandwidth_hz=bandwidth_hz,
-        modulation=modulation,
-        data_rate_bps=data_rate_bps,
-        code_rate=code_rate,
-        compute_pfd=compute_pfd,
-        pfd_limit_band=pfd_limit_band,
-        pfd_ref_bw_hz=pfd_ref_bw_hz,
-        pfd_l0_dbw_m2=pfd_l0_dbw_m2,
-        pfd_l25_dbw_m2=pfd_l25_dbw_m2,
-        custom_antenna=us.coverage_aoi.get("custom_antenna"),
-        user_id=user_id,
-    )
+    polygons_bucket: list[dict] = []
+    aggregate_stats: dict = {}
+
+    if area_of_interest_mode == "polygon":
+        # Polygon-Based Coverage Prediction: rebuild the region list fresh on
+        # every poll (cheap — file I/O + arithmetic, not RF computation, see
+        # _build_polygon_regions) and compute one snapshot per region, mirroring
+        # _compute_polygon_snapshot's use in Fixed/Live's initial payload.
+        polygon_regions, region_error = _build_polygon_regions(us, user_id, emit_progress=False)
+        if region_error:
+            return jsonify({"points": [], "grid": [], "bounds": {}, "error": region_error})
+        grid_kwargs = dict(
+            eirp_dbw=eirp_dbw,
+            rx_gain_dbi=rx_gain_dbi,
+            beamwidth_deg=beamwidth_deg,
+            frequency_hz=frequency_hz,
+            antenna_model=antenna_model,
+            aperture_radius_m=aperture_radius_m,
+            max_gain_dbi=max_gain_dbi,
+            ln_db=ln_db,
+            ellipticity_ratio=ellipticity_ratio,
+            clutter_enable=clutter_enable,
+            clutter_values=clutter_values,
+            clutter_fallback=clutter_fallback,
+            atmospheric_mode=atmospheric_mode,
+            availability_percent=availability_percent,
+            aperture_radius_wl=aperture_radius_wl,
+            num_elements_x=num_elements_x,
+            num_elements_y=num_elements_y,
+            spacing_wl=spacing_wl,
+            element_exponent=element_exponent,
+            additional_losses_db=additional_losses_db,
+            polarization_loss_db=polarization_loss_db,
+            system_noise_temp_k=system_noise_temp_k,
+            bandwidth_hz=bandwidth_hz,
+            modulation=modulation,
+            data_rate_bps=data_rate_bps,
+            code_rate=code_rate,
+            compute_pfd=compute_pfd,
+            pfd_limit_band=pfd_limit_band,
+            pfd_ref_bw_hz=pfd_ref_bw_hz,
+            pfd_l0_dbw_m2=pfd_l0_dbw_m2,
+            pfd_l25_dbw_m2=pfd_l25_dbw_m2,
+            custom_antenna=us.coverage_aoi.get("custom_antenna"),
+        )
+        # V2-06: same clean-error pattern already used for region_error just
+        # above — a poll() failure that instead raised uncaught here would
+        # 500 the fetch, which the frontend's poll loop can't distinguish
+        # from a transient network blip, so it would just keep retrying the
+        # same broken request every tick rather than stopping (see the
+        # existing "error" field handling in coverage-viewer.js, which stops
+        # the session cleanly when it's present).
+        try:
+            polygons_bucket, grid, aggregate_stats = _compute_polygon_snapshot(
+                polygon_regions, all_sats, grid_kwargs, min_el_deg, user_id=user_id
+            )
+        except Exception as e:
+            return jsonify({"points": [], "grid": [], "bounds": {}, "error": str(e)})
+        bounds = polygons_bucket[0]["bounds"] if polygons_bucket else {}
+    else:
+        # Build coverage grid with per-point satellite selection
+        grid, bounds = build_coverage_grid(
+            lat,
+            lon,
+            step_km,
+            satellites=all_sats,  # Pass all satellites for per-point selection
+            eirp_dbw=eirp_dbw,
+            rx_gain_dbi=rx_gain_dbi,
+            beamwidth_deg=beamwidth_deg,
+            frequency_hz=frequency_hz,
+            radius_km=span_km if not coverage_bbox else None,
+            bbox=coverage_bbox,
+            min_el_deg=min_el_deg,
+            antenna_model=antenna_model,
+            aperture_radius_m=aperture_radius_m,
+            max_gain_dbi=max_gain_dbi,
+            ln_db=ln_db,
+            ellipticity_ratio=ellipticity_ratio,
+            clutter_enable=clutter_enable,
+            clutter_values=clutter_values,
+            clutter_fallback=clutter_fallback,
+            atmospheric_mode=atmospheric_mode,
+            availability_percent=availability_percent,
+            aperture_radius_wl=aperture_radius_wl,
+            num_elements_x=num_elements_x,
+            num_elements_y=num_elements_y,
+            spacing_wl=spacing_wl,
+            element_exponent=element_exponent,
+            additional_losses_db=additional_losses_db,
+            polarization_loss_db=polarization_loss_db,
+            system_noise_temp_k=system_noise_temp_k,
+            bandwidth_hz=bandwidth_hz,
+            modulation=modulation,
+            data_rate_bps=data_rate_bps,
+            code_rate=code_rate,
+            compute_pfd=compute_pfd,
+            pfd_limit_band=pfd_limit_band,
+            pfd_ref_bw_hz=pfd_ref_bw_hz,
+            pfd_l0_dbw_m2=pfd_l0_dbw_m2,
+            pfd_l25_dbw_m2=pfd_l25_dbw_m2,
+            custom_antenna=us.coverage_aoi.get("custom_antenna"),
+            user_id=user_id,
+        )
 
     # Append to CSV if live session is active (now includes doppler since we use TLE propagation)
     # Use sim_time for CSV timestamp (matches propagation time for reproducibility)
@@ -5664,41 +6731,76 @@ def poll():
             us.live_session_active = False
             write_error = f"Cannot write to CSV (file may be open in another application): {e}"
             print(f"[Poll] Write error, session stopped: {e}")
+        else:
+            if area_of_interest_mode == "polygon":
+                _mark_polygons_clean(us, polygon_regions)
 
         # Accumulate timestep for replay (use /timestep field names for compatibility)
         # Note: 'satellites' matches /timestep/<idx> response format, 'points' is /poll format
-        us.live_session_timesteps.append(
-            {
-                "time_iso": sim_time_iso,
-                "grid": grid,
-                "bounds": {
-                    "west": bounds.get("west", bounds.get("minLon")),
-                    "south": bounds.get("south", bounds.get("minLat")),
-                    "east": bounds.get("east", bounds.get("maxLon")),
-                    "north": bounds.get("north", bounds.get("maxLat")),
-                    "latSteps": bounds.get("latSteps"),
-                    "lonSteps": bounds.get("lonSteps"),
-                },
-                "satellites": all_sats,  # Use 'satellites' to match /timestep format
-            }
-        )
+        live_timestep = {
+            "time_iso": sim_time_iso,
+            "grid": grid,
+            "bounds": {
+                "west": bounds.get("west", bounds.get("minLon")),
+                "south": bounds.get("south", bounds.get("minLat")),
+                "east": bounds.get("east", bounds.get("maxLon")),
+                "north": bounds.get("north", bounds.get("maxLat")),
+                "latSteps": bounds.get("latSteps"),
+                "lonSteps": bounds.get("lonSteps"),
+            },
+            "satellites": all_sats,  # Use 'satellites' to match /timestep format
+        }
+        if area_of_interest_mode == "polygon" and polygons_bucket:
+            # So a replayed live session still renders every region — /timestep/<idx>
+            # deliberately omits "boundary" per bucket (see get_timestep()); the
+            # frontend caches each region's boundary client-side from the initial
+            # payload instead (polygonBoundariesById in coverage-viewer.js).
+            live_timestep["polygons"] = [
+                {
+                    "id": p["id"],
+                    "name": p["name"],
+                    "grid": p["grid"],
+                    "bounds": p["bounds"],
+                    # V2-04: carried through so a later replay can still show
+                    # what granularity actually produced this timestep's grid.
+                    "requested_granularity_km": p.get("requested_granularity_km"),
+                    "effective_granularity_km": p.get("effective_granularity_km"),
+                    # V2-05: full-fidelity (not slimmed) — server-side storage.
+                    "components": _slim_polygon_components(p.get("components"), slim=False),
+                }
+                for p in polygons_bucket
+            ]
+        us.live_session_timesteps.append(live_timestep)
 
     params_payload = _run_params_payload(run)
     if params_payload[0] is not None:
         _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "coverage")
 
-    return jsonify(
-        {
-            "points": all_sats,
-            "grid": _slim_grid(grid),
-            "bounds": bounds,
-            "sim_time_iso": sim_time.isoformat(),
-            "session_active": us.live_session_active if const_mode == "live" else None,
-            "elapsed_seconds": elapsed_seconds if const_mode == "live" else None,
-            "duration_seconds": us.live_session_duration if const_mode == "live" else None,
-            "error": write_error,
-        }
-    )
+    response = {
+        "points": all_sats,
+        "grid": _slim_grid(grid),
+        "bounds": bounds,
+        "sim_time_iso": sim_time.isoformat(),
+        "session_active": us.live_session_active if const_mode == "live" else None,
+        "elapsed_seconds": elapsed_seconds if const_mode == "live" else None,
+        "duration_seconds": us.live_session_duration if const_mode == "live" else None,
+        "error": write_error,
+    }
+    if area_of_interest_mode == "polygon" and polygons_bucket:
+        response["polygons"] = [
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "grid": _slim_grid(p["grid"]),
+                "bounds": p["bounds"],
+                "requested_granularity_km": p.get("requested_granularity_km"),
+                "effective_granularity_km": p.get("effective_granularity_km"),
+                "components": _slim_polygon_components(p.get("components")),
+            }
+            for p in polygons_bucket
+        ]
+        response["aggregate"] = aggregate_stats
+    return jsonify(response)
 
 
 @APP.route("/timestep/<int:index>")
@@ -5737,6 +6839,22 @@ def get_timestep(index: int):
         "bounds": ts.get("bounds", {}),
         "satellites": ts.get("satellites", []),
     }
+    # Polygon-Based Coverage Prediction: also include the per-polygon bucket
+    # (boundary omitted here — it's static and already sent once in the initial
+    # payload, same treatment as the legacy single-boundary field).
+    if ts.get("polygons"):
+        result["polygons"] = [
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "grid": _slim_grid(p.get("grid", [])),
+                "bounds": p.get("bounds", {}),
+                "requested_granularity_km": p.get("requested_granularity_km"),
+                "effective_granularity_km": p.get("effective_granularity_km"),
+                "components": _slim_polygon_components(p.get("components")),
+            }
+            for p in ts["polygons"]
+        ]
     if want_timing:
         result["_server_time_ms"] = round((time.perf_counter() - t0) * 1000, 2)
         result["_grid_points"] = len(grid)
@@ -6308,6 +7426,717 @@ def multibeam_log():
     return ("Multibeam CINR data not available. Run multibeam analysis first.", 404)
 
 
+def _polygon_entry_public(entry: dict) -> dict:
+    """Metadata-only view of a polygon entry (no geometry blob) for list/summary
+    responses. Includes geojson_file (a filename, not the geometry itself) so the
+    frontend can round-trip this exact shape straight into
+    analysis.coverage.polygons[] on Save Project (see _do_save_project's polygon
+    copy step, which reads poly["id"]/poly["geojson_file"] from that submitted
+    config) without needing to know the backend's <id>.geojson naming convention.
+    """
+    return {
+        "id": entry["id"],
+        "name": entry["name"],
+        "source": entry["source"],
+        "geojson_file": entry.get("geojson_file"),
+        "granularity_km": entry.get("granularity_km"),
+        "granularity_auto_suggested": entry.get("granularity_auto_suggested", True),
+        "area_km2": entry.get("area_km2"),
+        # V3-02: the step_km actually used by the most recent run that built
+        # this polygon's regions (_build_polygon_regions) — can differ from
+        # granularity_km above after budget-coarsening/min-points-refinement.
+        # None until at least one run has computed it this session.
+        "effective_granularity_km": entry.get("effective_granularity_km"),
+    }
+
+
+def _find_polygon_entry(us, polygon_id: str) -> dict | None:
+    return next((p for p in us.coverage_polygons if p["id"] == polygon_id), None)
+
+
+def _live_polygon_session_active(us) -> bool:
+    """True while a Live session is actively polling polygon-mode coverage.
+
+    poll() (H8) rebuilds every saved polygon's regions from disk on every
+    single tick for as long as this is true (_build_polygon_regions(),
+    called from poll() via the "area_of_interest_mode" == "polygon" branch)
+    — deleting a polygon's .geojson or overwriting it with new geometry out
+    from under that loop is a real race (and, for delete, a silent one:
+    _build_polygon_regions() just drops the now-missing region instead of
+    erroring). granularity_km changes are ALSO gated by this (V2-03,
+    2026-08-10) — _build_polygon_regions() feeds every polygon's step_km into
+    one shared coarsen_polygons_to_budget() call, so editing one polygon's
+    granularity mid-session can silently re-scale every OTHER polygon's step
+    size on the very next tick too, not just this one's. Renaming is NOT
+    gated: a polygon's id never changes on rename and every CSV row is keyed
+    by polygon_id (not just polygon_name), so poll() picking up a new name
+    fresh next tick is a real but minor display-label wrinkle, not a broken
+    series — locking it would be needlessly restrictive.
+    """
+    return bool(us.live_session_active) and bool(us.coverage_aoi) and us.coverage_aoi.get("area_of_interest_mode") == "polygon"
+
+
+def _load_existing_polygon_parts(
+    us, user_id: str | None, exclude_id: str | None = None
+) -> list[tuple[str, str, list[list[tuple[float, float]]]]]:
+    """(id, name, part_rings) for every saved polygon except exclude_id (used
+    when editing a polygon in place, so it isn't checked against its own
+    prior geometry) — the candidate set find_overlapping_polygon()/
+    find_all_overlapping_polygon_ids() check a new or edited polygon
+    against. id is included alongside name (not just name) so H8's
+    clipped_against tracking can record stable polygon ids rather than
+    names, which can be renamed later."""
+    result = []
+    for entry in us.coverage_polygons:
+        if entry["id"] == exclude_id:
+            continue
+        geojson = load_polygon_geojson(entry["id"], user_id=user_id)
+        if geojson is None:
+            continue
+        result.append((entry["id"], entry["name"], polygon_parts_lonlat(geojson)))
+    return result
+
+
+def _resolve_overlap_or_error(
+    parts: list[list[list[tuple[float, float]]]],
+    existing: list[tuple[str, str, list[list[list[tuple[float, float]]]]]],
+    *,
+    is_import: bool,
+) -> tuple[list[list[list[tuple[float, float]]]] | None, str | None, list[str], tuple | None]:
+    """Check a candidate polygon's parts against every other saved polygon.
+    Returns (final_parts, warning, clipped_against_ids, error_response) —
+    exactly one of (final_parts, error_response) is non-None.
+
+    No overlap: passes the candidate through unchanged (final_parts=parts,
+    warning=None, clipped_against_ids=[]). On overlap, clips the candidate to
+    its non-overlapping remainder rather than rejecting outright —
+    "first-saved wins" (C1/H4): whichever polygon already existed keeps its
+    full shape, and this candidate keeps only the area nothing else already
+    covers. Only a fully-consumed or now-too-small-to-be-useful remainder is
+    still a hard error.
+
+    clipped_against_ids (H8, warn-only reclaim-on-delete) records the id of
+    EVERY existing polygon this candidate actually overlapped/lost area to —
+    not just the one named in the warning message — so the caller can save
+    it on the entry and later warn if any of those polygons gets deleted.
+    """
+    named_existing = [(name, p) for _, name, p in existing]
+    overlap_name = find_overlapping_polygon(parts, named_existing)
+    if overlap_name is None:
+        return parts, None, [], None
+
+    noun = "imported polygon" if is_import else "polygon"
+    id_existing = [(poly_id, p) for poly_id, _, p in existing]
+    clipped_against_ids = find_all_overlapping_polygon_ids(parts, id_existing)
+    clipped = clip_against_existing(parts, [p for _, p in named_existing])
+    if clipped is None:
+        return None, None, [], (
+            jsonify(
+                {
+                    "errors": [
+                        f"This {noun} is entirely contained within the already-saved polygon "
+                        f"'{overlap_name}'. There is no non-overlapping area left to save."
+                    ]
+                }
+            ),
+            400,
+        )
+
+    if MIN_POLYGON_AREA_KM2 is not None and area_km2_multipart(clipped) < MIN_POLYGON_AREA_KM2:
+        return None, None, [], (
+            jsonify(
+                {
+                    "errors": [
+                        f"After excluding the area already covered by '{overlap_name}', the remaining "
+                        f"{noun} is too small for coverage analysis. Please draw a larger polygon."
+                    ]
+                }
+            ),
+            400,
+        )
+
+    errors = validate_multipart_polygon(clipped, is_import=is_import)
+    if errors:
+        return None, None, [], (jsonify({"errors": errors}), 400)
+
+    warning = (
+        f"This {noun} overlaps with '{overlap_name}'. The overlapping area has been excluded — "
+        f"'{overlap_name}' keeps that area, and this {noun} now covers only its non-overlapping region."
+    )
+    return clipped, warning, clipped_against_ids, None
+
+
+@APP.route("/polygon/validate", methods=["POST"])
+@login_required
+def polygon_validate():
+    """Validate a vertex ring for the Draw/Edit-on-Globe panel or a single
+    imported feature. Body: {"coords": [[lon, lat], ...], "is_import": bool}.
+    Returns {"valid": bool, "errors": [str, ...]}."""
+    body = request.get_json(silent=True) or {}
+    try:
+        coords = [(float(c[0]), float(c[1])) for c in body.get("coords", [])]
+    except (TypeError, ValueError, IndexError):
+        return jsonify({"valid": False, "errors": ["One or more vertices contain invalid geographic coordinates."]})
+
+    errors = validate_polygon_geometry(coords, is_import=bool(body.get("is_import", False)))
+    return jsonify({"valid": not errors, "errors": errors})
+
+
+@APP.route("/polygon/save", methods=["POST"])
+@login_required
+def polygon_save():
+    """Persist a drawn polygon: validate, write its GeoJSON to the user's Current
+    folder as <id>.geojson (see get_polygon_geojson_path), and add a metadata-only
+    entry to the session's polygon list. Body: {"name": str, "coords": [[lon,lat],...]}."""
+    try:
+        user_id = get_user_id()
+    except RuntimeError:
+        return jsonify({"error": "Unauthenticated"}), 401
+
+    us = get_user_state(user_id)
+    body = request.get_json(silent=True) or {}
+
+    name = str(body.get("name", "")).strip()
+    name_errors = validate_polygon_name(name)
+    if name_errors:
+        return jsonify({"errors": name_errors}), 400
+    name = dedupe_polygon_name(name, [p["name"] for p in us.coverage_polygons])
+
+    try:
+        coords = [(float(c[0]), float(c[1])) for c in body.get("coords", [])]
+    except (TypeError, ValueError, IndexError):
+        return jsonify({"errors": ["One or more vertices contain invalid geographic coordinates."]}), 400
+
+    errors = validate_polygon_geometry(coords, is_import=False)
+    if errors:
+        return jsonify({"errors": errors}), 400
+
+    # Soft, non-blocking cap (2026-08-09 decision): 50 is a usability guideline
+    # for the polygon list UI, not a hard simulation limit (that's the
+    # MAX_GRID_POINTS sampling budget, enforced separately via
+    # coarsen_polygons_to_budget) — warn and still allow, don't reject.
+    warnings: list[str] = []
+    if len(us.coverage_polygons) >= MAX_POLYGON_LIST_SIZE:
+        warnings.append(
+            f"This simulation now has more than the recommended maximum of "
+            f"{MAX_POLYGON_LIST_SIZE} polygons. The polygon list and per-run outputs may "
+            f"become harder to manage."
+        )
+
+    parts, overlap_warning, clipped_against, error_response = _resolve_overlap_or_error(
+        [[coords]], _load_existing_polygon_parts(us, user_id), is_import=False
+    )
+    if error_response is not None:
+        return error_response
+    if overlap_warning:
+        warnings.append(overlap_warning)
+
+    poly_id = str(uuid.uuid4())
+    geojson = {
+        "type": "Feature",
+        "properties": {"name": name},
+        "geometry": _geometry_from_parts(parts),
+    }
+    save_polygon_geojson(poly_id, geojson, user_id=user_id)
+
+    area = area_km2_multipart(parts)
+    entry = {
+        "id": poly_id,
+        "name": name,
+        "source": "draw",
+        "geojson_file": f"{poly_id}.geojson",
+        "granularity_km": suggest_grid_granularity_km(area),
+        "granularity_auto_suggested": True,
+        "area_km2": area,
+        "results_stale": True,
+        # H8 (warn-only reclaim-on-delete): every existing polygon this one
+        # was clipped against — see _resolve_overlap_or_error()'s docstring.
+        "clipped_against": clipped_against,
+    }
+    us.coverage_polygons.append(entry)
+
+    response = {"id": poly_id, "geojson": geojson, "polygon": _polygon_entry_public(entry)}
+    if warnings:
+        response["warnings"] = warnings
+    return jsonify(response)
+
+
+@APP.route("/polygon/import", methods=["POST"])
+@login_required
+def polygon_import():
+    """Import polygon(s) from an uploaded GeoJSON file (multipart, field name "file").
+    Phase 1 supports GeoJSON only (.geojson/.json) — KML/KMZ are a later phase.
+
+    Whole-file-becomes-one-entry (Veeresh, 2026-08-26 — supersedes the
+    2026-08-09 review decision that a FeatureCollection's features each became
+    their own separately-named entry): every feature in the uploaded file is
+    now merged into a single MultiPolygon and saved as ONE polygon-list entry,
+    the same way a country preset is one region regardless of how many
+    islands/exclaves it has. This was prompted by a real-world country
+    boundary file (e.g. Japan, with its own tiny islands/rocks split out as
+    separate features) failing to import at all: the old per-feature semantics
+    rejected the ENTIRE import if even one individual feature's own area was
+    below MIN_POLYGON_AREA_KM2, even though the country as a whole obviously
+    isn't "too small". Merging first means the area check (and every other
+    validation check) runs once against the combined whole, and it also
+    means _build_polygon_regions() only ever needs a single whole-bbox
+    component for this entry (see its docstring), instead of one pass per
+    feature. The tradeoff (explicitly accepted): a multi-district file like
+    data/boundaries/india/goa.geojson's 2 features now imports as ONE "Goa"
+    region instead of 2 individually-renameable ones — split it into separate
+    files first if per-part management is needed.
+    """
+    try:
+        user_id = get_user_id()
+    except RuntimeError:
+        return jsonify({"error": "Unauthenticated"}), 401
+
+    us = get_user_state(user_id)
+
+    # Reject an oversized upload before Werkzeug buffers the multipart body
+    # into request.files — request.content_length is the whole request's
+    # Content-Length header, a reliable early signal (unlike a FileStorage
+    # part's own content_length, which browsers don't always set).
+    if request.content_length and request.content_length > MAX_UPLOAD_BYTES:
+        return jsonify(
+            {"errors": [f"The uploaded file is too large. The maximum supported size is "
+                        f"{MAX_UPLOAD_BYTES // (1024 * 1024)} MB."]}
+        ), 400
+
+    upload = request.files.get("file")
+    if upload is None or not upload.filename:
+        # CODE-09: this endpoint only ever accepts GeoJSON (.geojson/.json) —
+        # KML/KMZ get their own distinct rejection below, not accepted here —
+        # so pointing users at "GeoJSON, KML, or KMZ" was misleading.
+        return jsonify({"errors": ["Unsupported file format. Please import a valid GeoJSON file."]}), 400
+
+    filename = upload.filename.lower()
+    if not (filename.endswith(".geojson") or filename.endswith(".json")):
+        if filename.endswith(".kml") or filename.endswith(".kmz"):
+            return jsonify({"errors": ["KML/KMZ import is not yet supported. Please import a GeoJSON file."]}), 400
+        return jsonify({"errors": ["Unsupported file format. Please import a valid GeoJSON file."]}), 400
+
+    try:
+        parsed = parse_geojson_upload(upload.read())
+    except PolygonImportError as exc:
+        return jsonify({"errors": [str(exc)]}), 400
+    except (TypeError, ValueError, IndexError):
+        # CODE-06: malformed coordinate/ring structure (e.g. a ring entry
+        # that isn't a [lon, lat] pair) can reach _count_geometry_rings_and_
+        # vertices()/ring-counting inside parse_geojson_upload before any
+        # PolygonImportError-wrapped check — treat it the same as any other
+        # unparseable file rather than letting it 500.
+        return jsonify({"errors": ["Unsupported file format."]}), 400
+
+    if not parsed:
+        return jsonify({"errors": ["No valid polygon geometry found in the selected file."]}), 400
+
+    warnings: list[str] = []
+
+    # Every feature's parts are validated and overlap-resolved individually
+    # (below), then merged into one combined ring-group list for the single
+    # final entry this route now saves (see its docstring). A ring-group's
+    # index 0 is its outer boundary, index 1+ are its interior rings (holes).
+    #
+    # Each feature is still checked/clipped against base_existing PLUS every
+    # feature already processed earlier in this same batch (sibling_candidates
+    # below) — two overlapping sibling features in one file must clip against
+    # each other (earlier-in-file wins, same "first wins" precedence used
+    # everywhere else — see _resolve_overlap_or_error) even though they'll end
+    # up merged into the same final entry, otherwise both would keep their
+    # full, mutually-overlapping shapes in the merged result.
+    #
+    # Per-feature validation runs with check_area=False: an individual
+    # feature (e.g. one tiny islet in a real-world country boundary file) can
+    # be well under MIN_POLYGON_AREA_KM2 on its own without the merged whole
+    # being anywhere near "too small" — see validate_multipart_polygon's
+    # docstring. The area check runs once, directly, on the final merged
+    # shape instead, below.
+    base_existing = _load_existing_polygon_parts(us, user_id)
+    base_existing_ids = {poly_id for poly_id, _, _ in base_existing}
+    sibling_candidates: list[tuple[str, str, list[list[list[tuple[float, float]]]]]] = []
+    any_self_intersection_repaired = False
+    total_self_intersection_discarded_km2 = 0.0
+    all_parts: list[list[list[tuple[float, float]]]] = []
+    combined_clipped_against: set[str] = set()
+    first_name: str | None = None
+    for idx, item in enumerate(parsed):
+        feature = item["geojson"]
+        try:
+            parts = polygon_parts_lonlat(feature)
+        except (TypeError, ValueError, IndexError):
+            # CR-04: a non-numeric or wrong-arity coordinate (e.g. a 1-element
+            # or string coordinate pair) raises out of the float(c[0])/float(c[1])
+            # conversion — /polygon/save and /polygon/validate already catch
+            # this for their own coordinate parsing; the import path needs the
+            # same clean 400 instead of an uncaught 500.
+            return jsonify({"errors": ["One or more vertices in the imported file contain invalid geographic coordinates."]}), 400
+
+        # Repair minor self-intersections BEFORE winding-order correction and
+        # validation — real boundary data (shapefile-to-GeoJSON conversions)
+        # occasionally has a single near-zero-area "spike" self-intersection
+        # from coordinate-precision snapping during digitization, not a
+        # genuinely malformed shape. Auto-repairing this (rather than hard-
+        # rejecting) matches the existing winding-order-correction precedent
+        # below. A ring's winding direction is meaningless while it's still
+        # self-intersecting, so this must run first.
+        repaired_parts, was_repaired, discarded_km2 = (
+            repair_self_intersections_multipart(parts) if parts else (parts, False, 0.0)
+        )
+        if was_repaired:
+            any_self_intersection_repaired = True
+            total_self_intersection_discarded_km2 += discarded_km2
+        parts = repaired_parts
+
+        # Winding order is corrected silently (Veeresh, 2026-08-26) — not
+        # surfaced as a warning, since it's a purely internal coordinate-order
+        # fix with nothing about the shape itself worth a user's attention.
+        corrected_parts, _was_corrected = fix_winding_order_multipart(parts) if parts else (parts, False)
+        parts = corrected_parts
+
+        errors = validate_multipart_polygon(parts, is_import=True, check_area=False)
+        if errors:
+            return jsonify({"errors": errors}), 400
+
+        parts, overlap_warning, clipped_ids, error_response = _resolve_overlap_or_error(
+            parts, base_existing + sibling_candidates, is_import=True
+        )
+        if error_response is not None:
+            return error_response
+        if overlap_warning:
+            warnings.append(overlap_warning)
+        # Only clips against a genuinely separate, already-saved polygon are
+        # worth H8's reclaim-on-delete tracking — a clip against another
+        # sibling in this same batch isn't a clip against a separate entry
+        # anymore, since every sibling ends up merged into this one entry.
+        combined_clipped_against.update(cid for cid in clipped_ids if cid in base_existing_ids)
+
+        sibling_candidates.append((f"__import_sibling_{idx}__", item["name"], parts))
+        all_parts.extend(parts)
+        if first_name is None:
+            first_name = item["name"]
+
+    if any_self_intersection_repaired:
+        # CODE-05: quantify what was actually discarded rather than a
+        # generic "repaired automatically" — the common shapefile-precision
+        # "spike" case discards a negligible sliver (shows as ~0.00 km^2,
+        # itself a useful confirmation that nothing real was lost), but a
+        # genuinely multi-lobed self-intersecting ring (corrupt data, a
+        # figure-8) silently loses a real second lobe the exact same way,
+        # and this is the only signal that would ever surface that.
+        warnings.append(
+            "Self-intersecting edges were detected in the imported polygon and repaired automatically "
+            f"(discarded {total_self_intersection_discarded_km2:.2f} km² of geometry — review the "
+            "imported shape if this seems larger than expected)."
+        )
+
+    if MIN_POLYGON_AREA_KM2 is not None and area_km2_multipart(all_parts) < MIN_POLYGON_AREA_KM2:
+        return jsonify(
+            {"errors": ["The selected polygon is too small for coverage analysis. Please draw a larger polygon."]}
+        ), 400
+
+    # A single feature (or a bare Polygon/MultiPolygon) keeps its own name,
+    # same as before. Multiple features merging into one entry fall back to
+    # the uploaded filename instead — no single feature's own name represents
+    # the combined whole (e.g. a per-prefecture name would be misleading for
+    # a whole-country shape).
+    raw_name = first_name if len(parsed) == 1 else Path(upload.filename).stem
+    name = sanitize_imported_polygon_name(raw_name)
+    name = dedupe_polygon_name(name, [p["name"] for p in us.coverage_polygons])
+
+    poly_id = str(uuid.uuid4())
+    feature = {"type": "Feature", "properties": {"name": name}, "geometry": _geometry_from_parts(all_parts)}
+    validated: list[
+        tuple[str, str, dict, list[list[list[tuple[float, float]]]], list[str]]
+    ] = [(poly_id, name, feature, all_parts, sorted(combined_clipped_against))]
+
+    # CR-11: gate the SAVE phase behind an explicit confirmation once every
+    # candidate has already passed full validation (repair/winding-order/
+    # overlap-clip) — this is the real, final count an import would add, not
+    # an upper bound validation might still shrink. Previously this cap
+    # (2026-08-09 decision: 50 is a usability guideline, not a hard limit)
+    # was only ever a post-hoc warning shown AFTER the import had already
+    # committed — nothing stopped a large FeatureCollection from silently
+    # blowing past it. Nothing is written to disk on this response; the
+    # client re-submits the identical file with confirm=1 to actually commit.
+    projected_total = len(us.coverage_polygons) + len(validated)
+    confirm_large_import = request.form.get("confirm") in ("1", "true", "True")
+    if projected_total > MAX_POLYGON_LIST_SIZE and not confirm_large_import:
+        return jsonify(
+            {
+                "needs_confirmation": True,
+                "import_count": len(validated),
+                "current_total": len(us.coverage_polygons),
+                "projected_total": projected_total,
+                "max_recommended": MAX_POLYGON_LIST_SIZE,
+                "warnings": warnings,
+            }
+        )
+
+    # CR-03: the validate-then-save two-phase design (see the block comment
+    # above) only protects against a VALIDATION failure — every feature in
+    # `validated` has already passed. A WRITE failure partway through (disk
+    # full, permissions, OSError from save_polygon_geojson) previously left
+    # files 1..k-1 committed to disk with no matching us.coverage_polygons
+    # entries yet, orphaned. Track what's been written so a mid-batch failure
+    # can be rolled back (delete the orphaned files, append nothing, return a
+    # clean error) rather than leaving a silent partial import — the client
+    # saw a 500 either way, but /polygon/list must not show a partial batch.
+    saved_entries = []
+    new_entries = []
+    written_ids: list[str] = []
+    try:
+        for poly_id, name, feature, parts, clipped_against in validated:
+            feature = dict(feature)
+            feature.setdefault("properties", {})
+            feature["properties"] = {**feature["properties"], "name": name}
+            # N8: recorded BEFORE the write, not after — save_polygon_geojson()
+            # opens the file in "w" mode (truncate/create) before writing its
+            # content, so a failure partway through json.dump() (e.g. disk
+            # full) still leaves a partially-written file on disk. Appending
+            # only on a successful return meant the rollback loop below never
+            # saw this specific id, so its partial file was never cleaned up —
+            # every OTHER already-written file got rolled back, but the one
+            # that actually failed was the one left orphaned. delete_polygon_
+            # geojson() is a silent no-op if nothing was ever created, so
+            # recording it unconditionally here is always safe.
+            written_ids.append(poly_id)
+            save_polygon_geojson(poly_id, feature, user_id=user_id)
+
+            area = area_km2_multipart(parts)
+            entry = {
+                "id": poly_id,
+                "name": name,
+                "source": "import",
+                "geojson_file": f"{poly_id}.geojson",
+                "granularity_km": suggest_grid_granularity_km(area),
+                "granularity_auto_suggested": True,
+                "area_km2": area,
+                "results_stale": True,
+                # H8 (warn-only reclaim-on-delete): every already-saved
+                # polygon this import's merged shape overlapped/lost area to.
+                "clipped_against": clipped_against,
+            }
+            new_entries.append(entry)
+            saved_entries.append({"polygon": _polygon_entry_public(entry), "geojson": feature})
+    except OSError:
+        logging.exception("Polygon import write phase failed partway through; rolling back")
+        for written_id in written_ids:
+            delete_polygon_geojson(written_id, user_id=user_id)
+        return jsonify({"errors": ["Failed to save the imported polygon(s). Please try again."]}), 500
+
+    us.coverage_polygons.extend(new_entries)
+    return jsonify({"polygons": saved_entries, "warnings": warnings})
+
+
+@APP.route("/polygon/cesium_config")
+@login_required
+def polygon_cesium_config():
+    """Fresh Cesium base URL/token for the draw panel, resolved at request time.
+
+    form.html renders its own data-cesium-token once, at initial page load —
+    that copy goes stale if the effective token changes later (e.g. a Settings
+    save) without a full page reload, since the draw panel never re-navigates.
+    The post-simulation globe routes don't have this problem because they're
+    freshly rendered on every navigation; this route gives the draw panel the
+    same request-time freshness by re-fetching just before Cesium is loaded.
+    """
+    return jsonify({"cesiumBaseUrl": "/cesium/", "cesiumToken": _current_cesium_token()})
+
+
+@APP.route("/polygon/list")
+@login_required
+def polygon_list():
+    """List the current session's polygons (metadata only, no geometry)."""
+    us = get_user_state()
+    return jsonify({"polygons": [_polygon_entry_public(p) for p in us.coverage_polygons]})
+
+
+@APP.route("/polygon/<polygon_id>", methods=["GET", "PUT", "DELETE"])
+@login_required
+def polygon_detail(polygon_id):
+    """GET: fetch a polygon's full GeoJSON (e.g. to load it into edit mode or
+    render an import preview). PUT: rename / update granularity_km / replace the
+    vertex geometry (re-validates and overwrites the .geojson file in place, same
+    id). DELETE: remove the polygon and its GeoJSON file."""
+    try:
+        user_id = get_user_id()
+    except RuntimeError:
+        return jsonify({"error": "Unauthenticated"}), 401
+
+    us = get_user_state(user_id)
+    entry = _find_polygon_entry(us, polygon_id)
+    if entry is None:
+        return jsonify({"error": "Polygon not found"}), 404
+
+    if request.method == "GET":
+        geojson = load_polygon_geojson(polygon_id, user_id=user_id)
+        if geojson is None:
+            return jsonify({"error": "Polygon geometry file missing"}), 404
+        return jsonify({"polygon": _polygon_entry_public(entry), "geojson": geojson})
+
+    if request.method == "DELETE":
+        if _live_polygon_session_active(us):
+            return jsonify(
+                {"error": "Cannot delete polygons while a Live session is actively polling them. Stop the Live session first."}
+            ), 409
+        # H8, warn-only reclaim-on-delete: clipping is destructive — only the
+        # clipped remainder of an overlapping polygon is ever saved, so
+        # deleting the polygon it was clipped against does NOT automatically
+        # restore that trimmed area (that would need dual raw/effective
+        # geometry storage plus recompute-on-delete, a materially bigger
+        # feature — see the doc's open-items list). Warn instead, so the loss
+        # isn't silent; the user can re-draw/re-import the affected
+        # polygon(s) manually to reclaim the area if they want it back.
+        reclaim_affected = [
+            p["name"]
+            for p in us.coverage_polygons
+            if p["id"] != polygon_id and polygon_id in p.get("clipped_against", [])
+        ]
+        us.coverage_polygons = [p for p in us.coverage_polygons if p["id"] != polygon_id]
+        delete_polygon_geojson(polygon_id, user_id=user_id)
+        response = {"deleted": True}
+        if reclaim_affected:
+            response["warnings"] = [
+                "Deleting this polygon does not restore area to "
+                + ", ".join(f"'{n}'" for n in reclaim_affected)
+                + " — they were previously trimmed to avoid overlapping it. Re-draw or re-import "
+                "them if you want that area back."
+            ]
+        return jsonify(response)
+
+    # PUT: rename, update granularity_km, and/or replace the vertex geometry
+    # (Load-for-edit mode in the Draw/Edit-on-Globe panel — same polygon id,
+    # the .geojson file on disk is re-validated and overwritten in place).
+    body = request.get_json(silent=True) or {}
+    warnings: list[str] = []
+    geojson: dict | None = None
+
+    if "coords" in body:
+        if entry["source"] == "import":
+            return jsonify({"errors": ["Imported polygons cannot have their geometry edited. Delete and re-import instead."]}), 400
+        if _live_polygon_session_active(us):
+            return jsonify(
+                {"errors": ["Cannot edit polygon geometry while a Live session is actively polling them. Stop the Live session first."]}
+            ), 409
+        try:
+            coords = [(float(c[0]), float(c[1])) for c in body["coords"]]
+        except (TypeError, ValueError, IndexError):
+            return jsonify({"errors": ["One or more vertices contain invalid geographic coordinates."]}), 400
+
+        errors = validate_polygon_geometry(coords, is_import=False)
+        if errors:
+            return jsonify({"errors": errors}), 400
+
+        parts, overlap_warning, clipped_against, error_response = _resolve_overlap_or_error(
+            [[coords]], _load_existing_polygon_parts(us, user_id, exclude_id=polygon_id), is_import=False
+        )
+        if error_response is not None:
+            return error_response
+        if overlap_warning:
+            warnings.append(overlap_warning)
+
+        geojson = {
+            "type": "Feature",
+            "properties": {"name": entry["name"]},
+            "geometry": _geometry_from_parts(parts),
+        }
+        save_polygon_geojson(polygon_id, geojson, user_id=user_id)
+        entry["area_km2"] = area_km2_multipart(parts)
+        entry["results_stale"] = True
+        # H8 (warn-only reclaim-on-delete): fully replaced, not merged — an
+        # edit re-checks overlap against the CURRENT full set of other
+        # polygons, so the prior clipped_against list (based on the old
+        # shape) is no longer accurate either way.
+        entry["clipped_against"] = clipped_against
+        if entry.get("granularity_auto_suggested", True):
+            entry["granularity_km"] = suggest_grid_granularity_km(entry["area_km2"])
+
+    if "name" in body:
+        # CR-07/V3-03: renaming used to be considered harmless mid-Live
+        # (CSV rows are keyed by polygon_id, not name) — but A1's CSV
+        # contract puts polygon_name on every row too, so a rename between
+        # poll ticks writes two different names against one id within a
+        # single Live series, which splits one region into two for any
+        # name-grouping consumer. Same 409 treatment as geometry/granularity.
+        if _live_polygon_session_active(us):
+            return jsonify(
+                {"errors": ["Cannot rename a polygon while a Live session is actively polling them. Stop the Live session first."]}
+            ), 409
+        new_name = str(body["name"]).strip()
+        name_errors = validate_polygon_name(new_name)
+        if name_errors:
+            return jsonify({"errors": name_errors}), 400
+        other_names = [p["name"] for p in us.coverage_polygons if p["id"] != polygon_id]
+        entry["name"] = dedupe_polygon_name(new_name, other_names)
+        # CODE-01 / GAP-V4-03: keep the saved .geojson's properties.name in
+        # sync with the entry — otherwise a renamed polygon's exported/
+        # re-loaded geometry (GET .../geojson, project export, a later
+        # import round-trip) still carries the old name, disagreeing with
+        # the list/CSV. The entry (which drives the UI/CSV) is the canonical
+        # source and is already updated above regardless of what happens
+        # below — this is a genuine best-effort, not a silent one: a missing/
+        # unreadable file or a write failure (disk full, permissions, file
+        # locked by another program) is caught and reported back as a
+        # warning instead of either silently leaving the file's name stale
+        # with no indication, or crashing the whole request with an
+        # unhandled 500 after the rename already took effect in memory.
+        try:
+            renamed_geojson = load_polygon_geojson(polygon_id, user_id=user_id)
+            if renamed_geojson is None:
+                raise OSError("geometry file missing or unreadable")
+            renamed_geojson.setdefault("properties", {})
+            renamed_geojson["properties"] = {**renamed_geojson["properties"], "name": entry["name"]}
+            save_polygon_geojson(polygon_id, renamed_geojson, user_id=user_id)
+        except OSError:
+            warnings.append(
+                f"Polygon renamed to '{entry['name']}', but its saved geometry file could not be updated "
+                "to match — an exported or re-imported copy of this polygon may still show the old name."
+            )
+    if "granularity_km" in body:
+        if _live_polygon_session_active(us):
+            # V2-03: unlike rename, this is NOT harmless mid-Live-session —
+            # poll() rebuilds every polygon's regions from disk on every tick
+            # via _build_polygon_regions(), which recomputes the *combined*
+            # coarsen_polygons_to_budget() scale across every polygon in the
+            # session together. A granularity edit to one polygon can
+            # therefore silently re-scale every OTHER polygon's step size on
+            # the very next tick too, not just this one's.
+            return jsonify(
+                {"error": "Cannot change polygon grid granularity while a Live session is actively polling them. Stop the Live session first."}
+            ), 409
+        try:
+            step = float(body["granularity_km"])
+        except (TypeError, ValueError):
+            return jsonify({"error": "granularity_km must be a number."}), 400
+        step = max(MIN_GRANULARITY_KM, min(MAX_GRANULARITY_KM, step))
+        # H9/V2-02: a granularity change alters the next run's sample
+        # coordinates/point count exactly like a geometry edit does, so it
+        # must mark results stale too — this branch used to be silent here,
+        # the one concrete gap H9's original fix missed.
+        entry["results_stale"] = True
+        entry["granularity_km"] = step
+        entry["granularity_auto_suggested"] = False
+
+    response = {"polygon": _polygon_entry_public(entry)}
+    if geojson is not None:
+        response["geojson"] = geojson
+    if warnings:
+        response["warnings"] = warnings
+    return jsonify(response)
+
+
+@APP.route("/polygon/suggest_grid/<polygon_id>")
+@login_required
+def polygon_suggest_grid(polygon_id):
+    """Return the spec's area-based suggested grid granularity for a saved polygon."""
+    us = get_user_state()
+    entry = _find_polygon_entry(us, polygon_id)
+    if entry is None:
+        return jsonify({"error": "Polygon not found"}), 404
+    return jsonify({"suggested_granularity_km": suggest_grid_granularity_km(entry.get("area_km2", 0.0))})
+
+
 @APP.route("/country_preset/<name>")
 def country_preset(name):
     """Get country preset coordinates."""
@@ -6666,6 +8495,71 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                     csv_files_copied.append(csv_name)
                 except OSError as e:
                     print(f"Warning: Failed to copy {csv_name}: {e}")
+
+        # Polygon-Based Coverage Prediction: copy each polygon's <id>.geojson from
+        # the user's Current folder into the saved project folder, same treatment
+        # as the CSV copy loop above. config.json only ever holds the filename
+        # (polygons[].geojson_file) — the geometry itself always lives in this
+        # sibling file, in Current during the session and in the project folder
+        # once saved.
+        #
+        # CR-01/CODE-08: `data` here is the request body — client-submitted,
+        # not read back from us.coverage_polygons — so poly_id/geojson_file
+        # are just as attacker-controlled on this path as on project load.
+        # Same fix: reject anything that isn't a bare id
+        # (is_safe_polygon_filename_component), and derive the filename as
+        # "{id}.geojson" from the validated id rather than trusting the
+        # request's own geojson_file string for either the copy source
+        # (get_polygon_geojson_path, already id-keyed) or destination.
+        server_polygons_by_id = {p["id"]: p for p in us.coverage_polygons}
+        polygons_meta = data.get("analysis", {}).get("coverage", {}).get("polygons", [])
+        for poly in polygons_meta:
+            poly_id = poly.get("id")
+            if not is_safe_polygon_filename_component(poly_id):
+                continue
+            geojson_name = f"{poly_id}.geojson"
+            # Keep the persisted config.json's geojson_file truthful even if
+            # the client submitted something else — this is what actually
+            # gets written below, so the saved record shouldn't disagree.
+            poly["geojson_file"] = geojson_name
+            # V3-02: same treatment for effective_granularity_km — read from
+            # server state (us.coverage_polygons, set by
+            # _build_polygon_regions() the last time this polygon's regions
+            # were actually built) rather than trusting whatever the client's
+            # in-memory polygon list happened to submit, which may be stale
+            # if the form tab hasn't refreshed its list since the last run.
+            server_entry = server_polygons_by_id.get(poly_id)
+            if server_entry is not None:
+                poly["effective_granularity_km"] = server_entry.get("effective_granularity_km")
+            try:
+                src_geojson = get_polygon_geojson_path(poly_id, project_name=CURRENT_PROJECT_FOLDER, user_id=user_id)
+            except Exception:
+                src_geojson = None
+            if src_geojson is not None and src_geojson.exists():
+                update_progress(f"Copying polygon geometry: {geojson_name}...")
+                try:
+                    shutil.copy2(str(src_geojson), str(project_dir / geojson_name))
+                except OSError as e:
+                    print(f"Warning: Failed to copy {geojson_name}: {e}")
+            else:
+                print(f"Warning: Polygon geometry file not found in Current for save: {geojson_name}")
+
+        # H9: a copied coverage_grid.csv reflects whatever polygon shapes and
+        # granularity_km were current the last time a simulation actually ran
+        # — if any polygon's geometry or granularity has since been edited
+        # (results_stale, set by PUT /polygon/<id> and cleared by
+        # _mark_polygons_clean on a successful run), that CSV no longer
+        # matches the configuration now being saved alongside it. Warn rather
+        # than block: this is the same non-blocking pattern C1/H4's overlap
+        # warnings already use.
+        if "coverage_grid.csv" in csv_files_copied:
+            stale_names = [p["name"] for p in us.coverage_polygons if p.get("results_stale")]
+            if stale_names:
+                update_progress(
+                    "Warning: geometry or grid granularity has changed since the last simulation run for polygon(s) "
+                    + ", ".join(f"'{n}'" for n in stale_names)
+                    + " — the saved coverage_grid.csv may not reflect the current configuration. Re-run before relying on these results."
+                )
 
         # Also copy LastRunConfig.json from Current (or global) if present
         try:
@@ -7054,6 +8948,109 @@ def load_project(name):
             data = json.load(f)
         _normalize_project_custom_antenna_payload(data, hydrate=True, project_dir=project_dir)
 
+        # Polygon-Based Coverage Prediction: config.json only ever stores each
+        # polygon's geojson_file name (see _do_save_project's copy step). Loading
+        # a project must do two things, not just one: confirm the sibling file
+        # is present (for the "geojson_available" display flag below), AND copy
+        # each geojson into the user's Current folder + repopulate
+        # us.coverage_polygons — the actual server-side session state
+        # _build_polygon_regions() reads at run time. Without the latter, the
+        # Polygon List UI showed the loaded project's polygons (cosmetic only,
+        # from this response's data) while Run Simulation silently used whatever
+        # was ALREADY in us.coverage_polygons from earlier in the session (empty,
+        # or leftover polygons from a different project) — the exact mismatch
+        # that let a much-larger-than-expected polygon slip through the
+        # MAX_GRID_POINTS budget check undetected, and made the granularity_km
+        # actually used impossible to predict from what the UI displayed.
+        polygons_meta = data.get("analysis", {}).get("coverage", {}).get("polygons", [])
+        restored_polygons = []
+        # V2-12 (2026-08-10): tracked by id, not just poly["geojson_available"]
+        # — that flag is only True when the *file* exists, but restoration
+        # can still fail afterward (missing "id" in a malformed config, or
+        # the copy itself raising OSError), so it alone would under-report
+        # failures. Comparing "made it into restored_polygons" against
+        # "was in polygons_meta at all" catches every failure mode, not just
+        # the missing-file one.
+        #
+        # CR-01/CODE-08: polygons_meta comes straight from this project's
+        # config.json, which is attacker-controlled on the
+        # import-a-project(-config)-then-load-it path (/import_project
+        # accepts an uploaded config.json). is_safe_polygon_filename_component
+        # rejects any id containing path separators/"..", so a malicious id
+        # like "../../../evil" is skipped (treated as a restore failure, same
+        # as a missing file) rather than escaping the project/Current
+        # directory as either a copy source or destination. The on-disk
+        # filename is always derived as "{id}.geojson" from the *validated*
+        # id — the config's own geojson_file string is never trusted for the
+        # actual copy, closing both the read primitive (arbitrary source) and
+        # the write primitive (arbitrary destination, suffix pinned to
+        # ".geojson") in one place. Duplicate ids within one config (CR-09)
+        # are likewise rejected past the first occurrence, so two entries can
+        # never silently collide on one destination file.
+        seen_ids: set[str] = set()
+        # N7: tracked per-entry (by list position), not by id-value
+        # membership in restored_ids — with a duplicate id, the FIRST
+        # entry's success already puts that id-value in restored_ids, so a
+        # membership check alone can't tell the SECOND (rejected, per CR-09)
+        # entry apart from a real success and silently drops it from the
+        # "could not be restored" warning below.
+        restore_succeeded: list[bool] = []
+        for poly in polygons_meta:
+            poly_id = poly.get("id")
+            if not is_safe_polygon_filename_component(poly_id) or poly_id in seen_ids:
+                poly["geojson_available"] = False
+                restore_succeeded.append(False)
+                continue
+            seen_ids.add(poly_id)
+            geojson_name = f"{poly_id}.geojson"
+            src = project_dir / geojson_name
+            poly["geojson_available"] = src.exists()
+            if not poly["geojson_available"]:
+                restore_succeeded.append(False)
+                continue
+            try:
+                dst = get_polygon_geojson_path(
+                    poly_id, project_name=CURRENT_PROJECT_FOLDER, user_id=get_user_id()
+                )
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(src), str(dst))
+                restored_polygons.append(
+                    {
+                        "id": poly_id,
+                        "name": poly.get("name", "Polygon"),
+                        "source": poly.get("source", "draw"),
+                        "geojson_file": geojson_name,
+                        "granularity_km": poly.get("granularity_km"),
+                        "granularity_auto_suggested": poly.get("granularity_auto_suggested", True),
+                        "area_km2": poly.get("area_km2"),
+                        # V3-02: carry the saved effective spacing through on
+                        # load too — it's the value the CSV was actually
+                        # produced with, not just what a future run would
+                        # request. Cleared by the next run's own
+                        # _build_polygon_regions() call once one happens.
+                        "effective_granularity_km": poly.get("effective_granularity_km"),
+                    }
+                )
+                restore_succeeded.append(True)
+            except OSError:
+                logging.exception("Failed to restore polygon geometry on project load: %s", geojson_name)
+                restore_succeeded.append(False)
+        failed_polygon_names = [
+            poly.get("name", "Polygon")
+            for poly, succeeded in zip(polygons_meta, restore_succeeded)
+            if not succeeded
+        ]
+        if failed_polygon_names:
+            data["polygon_restore_warning"] = (
+                "The following polygon(s) could not be restored (missing or unreadable geometry file) "
+                "and will not be included if you run a simulation: "
+                + ", ".join(f"'{n}'" for n in failed_polygon_names)
+            )
+        # Replace, not merge — a loaded project's polygon set is authoritative
+        # for the session going forward, same as how openViewerWithConfig()
+        # clears Current/ of stale CSV/JSON before every run.
+        us.coverage_polygons = restored_polygons
+
         # Check if replay file exists in project folder
         replay_path = project_dir / "replay.json"
 
@@ -7196,13 +9193,26 @@ def serve_cesium(filename):
 def clear_current():
     """Clear CSV/JSON output files from the current working folder for the logged-in user.
 
-    This deletes only files with .csv or .json extensions inside the user's
-    `projects/<user_id>/Current/` folder and returns a list of deleted files.
+    This deletes files with .csv or .json extensions inside the user's
+    `projects/<user_id>/Current/` folder, plus (H8) any *.geojson file there
+    that isn't backing one of this user's currently-saved polygons — a
+    self-heal for orphaned polygon geometry (e.g. left behind by a crashed
+    request between save-to-disk and append-to-session-list, or by an evicted
+    session that never got a chance to clean up after itself; see
+    _evict_user_states_locked — eviction itself deliberately does NOT delete
+    files, since idle-timeout isn't the same as "abandoned for good"). Scoped
+    to Current/ only, and only ever removes files this user's own live
+    polygon list doesn't reference, so it can never touch a polygon they can
+    currently see or use. Returns a list of deleted files.
     """
     try:
         user_id = get_user_id()
     except RuntimeError:
         return jsonify({"error": "Unauthenticated"}), 403
+
+    us = get_user_state(user_id)
+
+    active_polygon_ids = {entry["id"] for entry in us.coverage_polygons}
 
     current_dir = get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id)
     # Ensure directory exists
@@ -7213,7 +9223,10 @@ def clear_current():
         for p in current_dir.iterdir():
             if not p.is_file():
                 continue
-            if p.suffix.lower() in {".csv", ".json"}:
+            should_delete = p.suffix.lower() in {".csv", ".json"} or (
+                p.suffix.lower() == ".geojson" and p.stem not in active_polygon_ids
+            )
+            if should_delete:
                 try:
                     p.unlink()
                     deleted_files.append(p.name)

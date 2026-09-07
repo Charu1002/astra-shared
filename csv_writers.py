@@ -70,6 +70,52 @@ MULTIBEAM_PFD_COLUMNS = [
 ]
 
 
+# Excel/Sheets treat a cell starting with one of these as a formula, not text.
+# polygon_name/polygon_id are user/import-controlled and land directly in a
+# CSV column, so neutralize them here (defense in depth — this runs
+# regardless of whatever validation happened upstream in
+# polygon_geometry.validate_polygon_name / sanitize_imported_polygon_name).
+#
+# N15: OWASP's CSV-injection guidance also lists a leading TAB (0x09) and CR
+# (0x0D) alongside = + - @ -- both missing here originally. This guard is the
+# LAST line of defense for these two specifically: polygon_geometry's own
+# _CONTROL_CHAR_RE (validate_polygon_name / is_safe_polygon_filename_component)
+# deliberately allows TAB/LF/CR through upstream (they're not filesystem- or
+# display-unsafe the way other control characters are), so nothing before
+# this point would ever catch a leading TAB/CR either.
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_field(value: str) -> str:
+    text = str(value) if value is not None else ""
+    if text.startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + text
+    return text
+
+
+def _fmt_or_default(value, default, fmt: str) -> str:
+    """Format `value` (falling back to `default` when it's None), same
+    contract as the f"{pt.get(key, default):.2f}" pattern this replaces —
+    N6: that pattern's fallback only ever applied when the key was MISSING;
+    an explicit None (pt.get(key, default) returns None straight through
+    when the key IS present but set to None) raised a TypeError out of the
+    f-string's :.2f formatting instead. Not currently reachable (every real
+    caller sets these numeric fields to an actual number or a sentinel like
+    -999, never None), but latent, and the adjacent cn0_db_hz/cn_db/
+    g_over_t_db_per_k columns already guard the identical case — this aligns
+    the rest of the row with that same protection instead of leaving it as
+    the odd one out.
+
+    Also falls back to `default` for NaN/Infinity — format(float('nan'), fmt)
+    doesn't raise, it silently writes the literal string "nan"/"inf" into the
+    CSV cell instead of a plausible-looking number. Not currently reachable
+    from any known call site (same caveat as the None case above), but a
+    degenerate upstream RF computation could produce one."""
+    if value is None or (isinstance(value, float) and not math.isfinite(value)):
+        value = default
+    return format(value, fmt)
+
+
 def _format_optional_number(value, fmt: str) -> str:
     if value is None or value == "":
         return ""
@@ -178,6 +224,29 @@ def write_coverage_grid_csv(
     Each grid point contains its own satellite info (sat_id, sat_lat, sat_lon, sat_alt)
     since each point independently selects the best satellite.
 
+    Polygon-Based Coverage Prediction: each grid point dict may carry
+    "polygon_id", "polygon_name", and "effective_granularity_km" (set by the
+    multi-polygon computation loop when area_of_interest_mode == "polygon").
+    These are written out as their own columns, empty for non-polygon
+    (country/state/custom-area) runs. Per veeresh's clarification, this is
+    deliberately a column addition to the single existing CSV rather than a
+    per-polygon file/writer.
+
+    N2 (2026-08-28): these columns are appended at the END of the row, after
+    every RF/PFD/digital-link column — not inserted mid-row. polygon_id/
+    polygon_name originally sat right after "timestamp", shifting every
+    existing column (sat_id onward) right by two positions for every run,
+    polygon or not. Any script reading this CSV positionally (by column
+    index rather than header name) would silently misread every column from
+    that point on. Appending preserves every pre-existing column's index
+    unconditionally.
+
+    V3-02 (2026-08-28): effective_granularity_km is the step_km this point's
+    polygon was ACTUALLY sampled at, which can differ from the polygon's
+    requested granularity_km after budget-coarsening/min-points-refinement
+    (see _build_polygon_regions()) — without it, a saved CSV had no record
+    of the spacing that actually produced its own data.
+
     Args:
         timesteps: List of timestep dicts, each containing:
             - time_iso: ISO 8601 timestamp string
@@ -222,6 +291,14 @@ def write_coverage_grid_csv(
     if include_doppler:
         headers.append("doppler_hz")
     headers.extend(DIGITAL_LINK_COLUMNS)
+    headers.extend(PFD_COLUMNS)
+    # N2: appended at the end, not inserted after "timestamp" — see the
+    # docstring above for why.
+    # V3-02: effective_granularity_km is the step_km actually used to sample
+    # this point — can differ from the polygon's requested granularity_km
+    # after budget-coarsening/min-points-refinement. Appended alongside
+    # polygon_id/polygon_name for the same reason (N2): never insert mid-row.
+    headers.extend(["polygon_id", "polygon_name", "effective_granularity_km"])
     headers.extend(COVERAGE_PFD_COLUMNS)
 
     final_path = Path(out_path)
@@ -237,17 +314,45 @@ def write_coverage_grid_csv(
 
             for pt in grid:
                 sat_id = pt.get("sat_id", "UNKNOWN")
-                sat_lat = pt.get("sat_lat", 0.0)
-                sat_lon = pt.get("sat_lon", 0.0)
-                sat_alt = pt.get("sat_alt", 0.0)
+                sat_lat = pt.get("sat_lat")
+                sat_lon = pt.get("sat_lon")
+                sat_alt = pt.get("sat_alt")
 
-                rx_dbm = pt.get("rx", pt.get("rx_dbm", 0))
+                rx_dbm = pt.get("rx")
+                if rx_dbm is None:
+                    rx_dbm = pt.get("rx_dbm")
                 cn0_db_hz = pt.get("cn0_db_hz")
                 cn_db = pt.get("cn_db")
                 g_over_t = pt.get("g_over_t_db_per_k")
+                lat = pt.get("grid_lat")
+                if lat is None:
+                    lat = pt.get("lat")
+                lon = pt.get("grid_lon")
+                if lon is None:
+                    lon = pt.get("lon")
                 row = [
                     time_iso,
                     sat_id,
+                    _fmt_or_default(lat, 0, ".6f"),
+                    _fmt_or_default(lon, 0, ".6f"),
+                    _fmt_or_default(sat_lat, 0.0, ".6f"),
+                    _fmt_or_default(sat_lon, 0.0, ".6f"),
+                    _fmt_or_default(sat_alt, 0.0, ".2f"),
+                    _fmt_or_default(pt.get("distance_km"), 0, ".2f"),
+                    _fmt_or_default(pt.get("elevation_deg"), 0, ".2f"),
+                    _fmt_or_default(pt.get("azimuth_deg"), 0, ".2f"),
+                    _fmt_or_default(pt.get("off_axis_deg"), 0, ".2f"),
+                    _fmt_or_default(pt.get("fspl"), 0, ".2f"),
+                    _fmt_or_default(pt.get("pattern_db"), 0, ".2f"),
+                    _fmt_or_default(pt.get("clutter"), 0, ".2f"),
+                    _fmt_or_default(pt.get("atm_total_db"), 0, ".2f"),
+                    _fmt_or_default(pt.get("atm_rain_db"), 0, ".2f"),
+                    _fmt_or_default(pt.get("atm_gas_db"), 0, ".2f"),
+                    _fmt_or_default(pt.get("atm_cloud_db"), 0, ".2f"),
+                    _fmt_or_default(pt.get("atm_scint_db"), 0, ".2f"),
+                    _fmt_or_default(pt.get("additional_losses_db"), 0, ".2f"),
+                    _fmt_or_default(pt.get("polarization_loss_db"), 0, ".2f"),
+                    _fmt_or_default(rx_dbm, 0, ".2f"),
                     f"{pt.get('grid_lat', pt.get('lat', 0)):.6f}",
                     f"{pt.get('grid_lon', pt.get('lon', 0)):.6f}",
                     f"{sat_lat:.6f}",
@@ -274,8 +379,18 @@ def write_coverage_grid_csv(
                     f"{g_over_t:.3f}" if g_over_t is not None else "",
                 ]
                 if include_doppler:
-                    row.append(f"{pt.get('doppler_hz', 0):.2f}")
+                    row.append(_fmt_or_default(pt.get("doppler_hz"), 0, ".2f"))
                 _append_digital_link_cells(row, pt)
+                _append_pfd_cells(row, pt)
+                # N2/N3: appended at the end (not mid-row) and both fields
+                # sanitized against spreadsheet-formula injection —
+                # polygon_id previously bypassed the guard polygon_name
+                # already had, even though it's just as attacker-reachable
+                # (e.g. via an imported config.json).
+                row.append(_sanitize_csv_field(pt.get("polygon_id", "")))
+                row.append(_sanitize_csv_field(pt.get("polygon_name", "")))
+                effective_granularity_km = pt.get("effective_granularity_km")
+                row.append(f"{effective_granularity_km:.4f}" if effective_granularity_km is not None else "")
                 _append_coverage_pfd_cells(row, pt)
                 writer.writerow(row)
 

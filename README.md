@@ -16,6 +16,57 @@ python satellite_planner.py
 
 ---
 
+## CLI (batch mode)
+
+`cli.py` runs a single analysis from a JSON config file, without the web UI:
+
+```bash
+python cli.py run <config.json> [--output-dir DIR] [--set key.path=value] [--mode point|coverage|footprint]
+```
+
+A config has three top-level sections: `constellation` (`synthetic`/`live`/`fixed`/`geo`), `rf`,
+and `analysis` (`mode` + a mode-specific section — `point`, `coverage`, or `footprint`). See
+`tests/configs/cli/*.json` for worked examples. `--set` overrides a value via a dotted path, e.g.
+`--set rf.frequency_ghz=14`.
+
+### Coverage AOI: rectangular vs. polygon
+
+`analysis.coverage` accepts one of three ways to define the area of interest:
+
+- **Rectangular** — `lat`, `lon`, `side_length_km`, `granularity_km` (a square grid centered on a point).
+- **Country/state preset** — `country_preset` (+ optional `state_preset`), resolved to a bounding box.
+- **Polygon(s)** — `polygon_files`: a list of `.geojson` file paths, resolved relative to the config
+  file's own directory. Takes precedence over the rectangular/preset options when present.
+
+```json
+"analysis": {
+    "mode": "coverage",
+    "coverage": {
+        "polygon_files": ["aoi/service_area.geojson", "aoi/exclusion_zone.geojson"],
+        "min_el": 10,
+        "duration_h": 0.25,
+        "step_s": 30
+    }
+}
+```
+
+Each polygon file is parsed the same way the GUI's polygon import does: a `FeatureCollection`
+imports one polygon per feature (not merged), self-intersections are auto-repaired, winding order
+is corrected, and a polygon that overlaps an earlier one in the same `polygon_files` list is clipped
+to its non-overlapping remainder ("first wins") — a malformed or invalid polygon fails at config-load
+time with a clear error, before any engine call. Every polygon gets its own row-level tagging in the
+output CSV (`polygon_id`, `polygon_name` columns) and, unless overridden, its own auto-suggested grid
+granularity based on its area; set `coverage.granularity_km` to apply one granularity to every
+polygon in the run instead. Grid points are sampled per connected component and clipped to the
+polygon's true shape (not just its bounding box), and every polygon's point budget is coarsened
+together against a single combined cap, so one large AOI doesn't starve a smaller one in the same run.
+
+Polygon AOI is not supported together with `multibeam_enabled` (multibeam's grid is keyed off a
+single rectangular center/span, not a polygon shape) — `cli.py run` rejects that combination at
+config-validation time.
+
+---
+
 ## Environment variables
 
 | Variable | Default | Description |

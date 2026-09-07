@@ -204,26 +204,33 @@ const HeatmapGenerator = {
             }
 
             for (const poly of polygons) {
-                const ring = poly[0]; // Outer ring
-                if (!ring || ring.length < 3) continue;
+                if (!poly || !poly[0] || poly[0].length < 3) continue;
 
+                // Add every ring (poly[0] = outer boundary, poly[1+] = interior
+                // rings / holes) as its own subpath within ONE path, then fill
+                // with the 'evenodd' rule — this punches a real hole for each
+                // interior ring regardless of its winding direction, instead of
+                // silently ignoring every ring but the outer one.
                 maskCtx.beginPath();
-                let first = true;
-                for (const coord of ring) {
-                    const lon = coord[0];
-                    const lat = coord[1];
-                    // Convert geo coords to pixel coords
-                    const px = ((lon - bounds.west) / lonRange) * (width - 1);
-                    const py = ((bounds.north - lat) / latRange) * (height - 1);
-                    if (first) {
-                        maskCtx.moveTo(px, py);
-                        first = false;
-                    } else {
-                        maskCtx.lineTo(px, py);
+                for (const ring of poly) {
+                    if (!ring || ring.length < 3) continue;
+                    let first = true;
+                    for (const coord of ring) {
+                        const lon = coord[0];
+                        const lat = coord[1];
+                        // Convert geo coords to pixel coords
+                        const px = ((lon - bounds.west) / lonRange) * (width - 1);
+                        const py = ((bounds.north - lat) / latRange) * (height - 1);
+                        if (first) {
+                            maskCtx.moveTo(px, py);
+                            first = false;
+                        } else {
+                            maskCtx.lineTo(px, py);
+                        }
                     }
+                    maskCtx.closePath();
                 }
-                maskCtx.closePath();
-                maskCtx.fill();
+                maskCtx.fill('evenodd');
             }
         }
 
@@ -298,6 +305,53 @@ const HeatmapGenerator = {
         const receivedPowerGrid = new Float32Array(latSteps * lonSteps);
         receivedPowerGrid.fill(NaN);
 
+        // Reuse cached grid index if dimensions AND geographic extent match (grid
+        // positions are stable across timesteps for the SAME region). Keying only
+        // on latSteps/lonSteps (dimensions alone, as this used to) is not enough:
+        // Polygon-Based Coverage Prediction can call generate() for several
+        // DIFFERENT regions back to back in one renderAllPolygonHeatmaps() pass,
+        // and two different regions very commonly share the same grid dimensions
+        // (same granularity / similarly-sized draws). A dimensions-only cache hit
+        // then reuses region A's lat/lon->index map for region B's coordinates,
+        // every lookup misses (region B's coordinates aren't keys in region A's
+        // map), the whole grid stays NaN, and region B silently renders as "no
+        // coverage" — this was the root cause of "only the first polygon renders,
+        // the others disappear" (2026-07-14).
+        const gridIndexKey = `${latSteps}x${lonSteps}@${bounds.west},${bounds.south},${bounds.east},${bounds.north}`;
+        let latIndex, lonIndex;
+        let gridIndexCached = false;
+        if (this.cachedGridIndex && this.cachedGridIndex.key === gridIndexKey) {
+            latIndex = this.cachedGridIndex.latIndex;
+            lonIndex = this.cachedGridIndex.lonIndex;
+            gridIndexCached = true;
+        } else {
+            // Sort grid points and build index mapping
+            const latValues = [...new Set(grid.map(p => p.lat))].sort((a, b) => a - b);
+            const lonValues = [...new Set(grid.map(p => p.lon))].sort((a, b) => a - b);
+
+            // Create lookup maps for fast indexing
+            latIndex = new Map(latValues.map((v, i) => [v.toFixed(6), i]));
+            lonIndex = new Map(lonValues.map((v, i) => [v.toFixed(6), i]));
+
+            this.cachedGridIndex = { key: gridIndexKey, latIndex, lonIndex };
+        }
+
+        // Populate the 2D array
+        for (const pt of grid) {
+            const latIdx = latIndex.get(pt.lat.toFixed(6));
+            const lonIdx = lonIndex.get(pt.lon.toFixed(6));
+            if (latIdx !== undefined && lonIdx !== undefined) {
+                // Named metrics must not fall back to Rx; missing metric data is no coverage.
+                const fieldValue = dataField ? pt[dataField] : undefined;
+                const receivedPower = dataField
+                    ? (
+                        fieldValue !== undefined && fieldValue !== null && !isNaN(fieldValue)
+                            ? fieldValue
+                            : -999
+                    )
+                    : (pt.rssi !== undefined ? pt.rssi : (pt.rx !== undefined ? pt.rx : pt.rx_dbm));
+                receivedPowerGrid[latIdx * lonSteps + lonIdx] = receivedPower;
+            }
         // Grid is ordered: lat varies slowly (outer index), lon varies fast (inner index).
         // Direct integer index — no Map lookups, no toFixed string allocations.
         for (let i = 0; i < grid.length && i < latSteps * lonSteps; i++) {
@@ -469,6 +523,34 @@ const HeatmapGenerator = {
         cinrValues.fill(NaN);
         beamValues.fill(-1);
 
+        // Reuse cached grid index if dimensions AND geographic extent match — see
+        // the matching note in generate() above for why dimensions alone aren't
+        // a safe cache key across different regions.
+        const gridIndexKey = `${latSteps}x${lonSteps}@${bounds.west},${bounds.south},${bounds.east},${bounds.north}`;
+        let latIndex, lonIndex;
+        if (this.cachedGridIndex && this.cachedGridIndex.key === gridIndexKey) {
+            latIndex = this.cachedGridIndex.latIndex;
+            lonIndex = this.cachedGridIndex.lonIndex;
+        } else {
+            // Sort and index grid points
+            const latValues = [...new Set(grid.map(p => p.lat))].sort((a, b) => a - b);
+            const lonValues = [...new Set(grid.map(p => p.lon))].sort((a, b) => a - b);
+            latIndex = new Map(latValues.map((v, i) => [v.toFixed(6), i]));
+            lonIndex = new Map(lonValues.map((v, i) => [v.toFixed(6), i]));
+
+            this.cachedGridIndex = { key: gridIndexKey, latIndex, lonIndex };
+        }
+
+        for (const pt of grid) {
+            const latIdx = latIndex.get(pt.lat.toFixed(6));
+            const lonIdx = lonIndex.get(pt.lon.toFixed(6));
+            if (latIdx !== undefined && lonIdx !== undefined) {
+                const idx = latIdx * lonSteps + lonIdx;
+                if (idx >= 0 && idx < latSteps * lonSteps) {
+                    cinrValues[idx] = pt.cinr_db !== undefined ? pt.cinr_db : NaN;
+                    beamValues[idx] = pt.serving_beam_idx !== undefined ? pt.serving_beam_idx : -1;
+                }
+            }
         // Grid is ordered: lat varies slowly (outer index), lon varies fast (inner index).
         for (let i = 0; i < grid.length && i < latSteps * lonSteps; i++) {
             const pt = grid[i];
