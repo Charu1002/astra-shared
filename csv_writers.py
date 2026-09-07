@@ -40,7 +40,7 @@ DIGITAL_LINK_COLUMNS = [
     "modulation",
     "eb_n0_db",
     "ber",
-    "ber_coded_approx",
+    "ber_coded",
     "symbol_rate_baud",
 ]
 
@@ -48,6 +48,16 @@ PFD_COLUMNS = [
     "pfd_limit_band",
     "pfd_ref_bw_hz",
     "pfd_dbw_m2",
+    "pfd_atm_dbw_m2",
+    "pfd_ref_dbw_m2",
+    "pfd_limit_dbw_m2",
+    "pfd_margin_db",
+]
+
+COVERAGE_PFD_COLUMNS = [
+    "pfd_limit_band",
+    "pfd_ref_bw_hz",
+    "serving_sat_pfd_dbw_m2",
     "pfd_atm_dbw_m2",
     "pfd_ref_dbw_m2",
     "pfd_limit_dbw_m2",
@@ -120,8 +130,6 @@ def _format_optional_number(value, fmt: str) -> str:
 
 def _append_digital_link_cells(row: list, data: dict) -> None:
     ber_coded = data.get("ber_coded")
-    if ber_coded is None:
-        ber_coded = data.get("ber_coded_approx")
     modulation = data.get("modulation")
     row.extend(
         [
@@ -142,7 +150,11 @@ def _format_optional_number_list(values, fmt: str) -> str:
     return ";".join(_format_optional_number(value, fmt) for value in values)
 
 
-def _append_pfd_cells(row: list, data: dict, include_multibeam: bool = False) -> None:
+def _append_pfd_cells(
+    row: list,
+    data: dict,
+    include_multibeam: bool = False,
+) -> None:
     band = data.get("pfd_limit_band")
     row.extend(
         [
@@ -162,6 +174,21 @@ def _append_pfd_cells(row: list, data: dict, include_multibeam: bool = False) ->
                 _format_optional_number_list(data.get("per_beam_pfd_dbw_m2"), ".3f"),
             ]
         )
+
+
+def _append_coverage_pfd_cells(row: list, data: dict) -> None:
+    band = data.get("pfd_limit_band")
+    row.extend(
+        [
+            "" if band is None else str(band),
+            _format_optional_number(data.get("pfd_ref_bw_hz"), ".3f"),
+            _format_optional_number(data.get("serving_sat_pfd_dbw_m2"), ".3f"),
+            _format_optional_number(data.get("pfd_atm_dbw_m2"), ".3f"),
+            _format_optional_number(data.get("pfd_ref_dbw_m2"), ".3f"),
+            _format_optional_number(data.get("pfd_limit_dbw_m2"), ".3f"),
+            _format_optional_number(data.get("pfd_margin_db"), ".3f"),
+        ]
+    )
 
 
 def _footprint_headers(include_cn_columns: bool = False) -> list[str]:
@@ -248,6 +275,7 @@ def write_coverage_grid_csv(
         "fspl_db",
         "pattern_db",
         "clutter_db",
+        "clutter_class",
         "atm_total_db",
         "atm_rain_db",
         "atm_gas_db",
@@ -271,6 +299,7 @@ def write_coverage_grid_csv(
     # after budget-coarsening/min-points-refinement. Appended alongside
     # polygon_id/polygon_name for the same reason (N2): never insert mid-row.
     headers.extend(["polygon_id", "polygon_name", "effective_granularity_km"])
+    headers.extend(COVERAGE_PFD_COLUMNS)
 
     final_path = Path(out_path)
     if output_dir is not None:
@@ -324,6 +353,27 @@ def write_coverage_grid_csv(
                     _fmt_or_default(pt.get("additional_losses_db"), 0, ".2f"),
                     _fmt_or_default(pt.get("polarization_loss_db"), 0, ".2f"),
                     _fmt_or_default(rx_dbm, 0, ".2f"),
+                    f"{pt.get('grid_lat', pt.get('lat', 0)):.6f}",
+                    f"{pt.get('grid_lon', pt.get('lon', 0)):.6f}",
+                    f"{sat_lat:.6f}",
+                    f"{sat_lon:.6f}",
+                    f"{sat_alt:.2f}",
+                    f"{pt.get('distance_km', 0):.2f}",
+                    f"{pt.get('elevation_deg', 0):.2f}",
+                    f"{pt.get('azimuth_deg', 0):.2f}",
+                    f"{pt.get('off_axis_deg', 0):.2f}",
+                    f"{pt.get('fspl', 0):.2f}",
+                    f"{pt.get('pattern_db', 0):.2f}",
+                    f"{pt.get('clutter', 0):.2f}",
+                    "" if pt.get("clutter_class") is None else str(pt["clutter_class"]),
+                    f"{pt.get('atm_total_db', 0):.2f}",
+                    f"{pt.get('atm_rain_db', 0):.2f}",
+                    f"{pt.get('atm_gas_db', 0):.2f}",
+                    f"{pt.get('atm_cloud_db', 0):.2f}",
+                    f"{pt.get('atm_scint_db', 0):.2f}",
+                    f"{pt.get('additional_losses_db', 0):.2f}",
+                    f"{pt.get('polarization_loss_db', 0):.2f}",
+                    f"{rx_dbm:.2f}",
                     f"{cn0_db_hz:.3f}" if cn0_db_hz is not None else "",
                     f"{cn_db:.3f}" if cn_db is not None else "",
                     f"{g_over_t:.3f}" if g_over_t is not None else "",
@@ -341,6 +391,7 @@ def write_coverage_grid_csv(
                 row.append(_sanitize_csv_field(pt.get("polygon_name", "")))
                 effective_granularity_km = pt.get("effective_granularity_km")
                 row.append(f"{effective_granularity_km:.4f}" if effective_granularity_km is not None else "")
+                _append_coverage_pfd_cells(row, pt)
                 writer.writerow(row)
 
     if append:
@@ -430,6 +481,7 @@ def write_multibeam_cinr_csv(
     bandwidth_mhz: float,
     out_path: Path,
     output_dir: Path | None = None,
+    include_clutter_column: bool = True,
 ) -> None:
     """
     Write multibeam CINR grid data to CSV.
@@ -458,7 +510,6 @@ def write_multibeam_cinr_csv(
         "off_axis_deg",
         "fspl_db",
         "pattern_db",
-        "clutter_db",
         "c_dbm",
         "i_dbm",
         "n_dbm",
@@ -468,6 +519,9 @@ def write_multibeam_cinr_csv(
         "cn_db",
         "g_over_t_db_per_k",
     ]
+    if include_clutter_column:
+        headers.insert(headers.index("c_dbm"), "clutter_db")
+        headers.insert(headers.index("c_dbm"), "clutter_class")
     headers.extend(DIGITAL_LINK_COLUMNS)
     headers.extend(PFD_COLUMNS)
     headers.extend(MULTIBEAM_PFD_COLUMNS)
@@ -505,7 +559,6 @@ def write_multibeam_cinr_csv(
                 f"{pt.get('off_axis_deg', 0):.2f}",
                 f"{pt.get('fspl', 0):.2f}",
                 f"{pt.get('pattern_db', 0):.2f}",
-                f"{pt.get('clutter', 0):.2f}",
                 f"{pt.get('c_dbm', 0):.2f}",
                 f"{pt.get('i_dbm', 0):.2f}",
                 f"{pt.get('n_dbm', 0):.2f}",
@@ -515,6 +568,12 @@ def write_multibeam_cinr_csv(
                 f"{cn_db:.3f}" if cn_db is not None else "",
                 f"{g_over_t:.3f}" if g_over_t is not None else "",
             ]
+            if include_clutter_column:
+                row.insert(headers.index("clutter_db"), f"{pt.get('clutter', 0):.2f}")
+                row.insert(
+                    headers.index("clutter_class"),
+                    "" if pt.get("clutter_class") is None else str(pt["clutter_class"]),
+                )
             _append_digital_link_cells(row, pt)
             _append_pfd_cells(row, pt, include_multibeam=True)
             writer.writerow(row)

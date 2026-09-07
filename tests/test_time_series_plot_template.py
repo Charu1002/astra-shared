@@ -1,6 +1,5 @@
 from pathlib import Path
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -36,3 +35,11 @@ def test_time_series_plot_renders_rf_and_pfd_charts():
     assert "data-cn-series" in template
     assert "time-series-plot.js" in template
     assert "time-series-plot.css" in template
+
+
+def test_time_series_plot_js_draws_time_axis_ticks():
+    script = (PROJECT_ROOT / "static" / "js" / "time-series-plot.js").read_text(encoding="utf-8")
+
+    assert "function buildTimeTicks" in script
+    assert "formatTimeTickLabel" in script
+    assert "buildTimeTicks(series, 8)" in script

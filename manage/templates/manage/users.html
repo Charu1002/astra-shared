@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <title>NetSim Astra &mdash; User Data</title>
+  <link rel="stylesheet" href="/static/manage/manage.css">
+  <style>
+    .users-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .users-table th, .users-table td { padding: 8px 10px; text-align: left; border-bottom: 1px solid rgba(255,255,255,.08); }
+    .users-table th { font-weight: 600; white-space: nowrap; cursor: pointer; }
+    .users-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .sub { font-family: ui-monospace, Consolas, monospace; font-size: 11px; opacity: .65; }
+    .dormant-warn { color: #ffb454; font-weight: 600; }
+    .dormant-bad  { color: #ff6b6b; font-weight: 600; }
+    .orphan-tag { font-size: 10px; padding: 1px 6px; border-radius: 8px; background: rgba(255,107,107,.18); color: #ff6b6b; margin-left: 6px; }
+    .row-actions { display: flex; gap: 6px; }
+    .totals { margin: 10px 0 16px; opacity: .8; font-size: 13px; }
+    .notice { border-left: 3px solid #26c6da; padding: 10px 14px; margin-bottom: 16px; background: rgba(38,198,218,.07); font-size: 13px; line-height: 1.55; }
+  </style>
+</head>
+<body>
+
+<header class="header">
+  <div class="header-title">
+    <span class="logo-dot"></span>
+    NetSim Astra &mdash; User Data
+  </div>
+  <div class="user-strip">
+    <a href="/manage" class="btn-logout">&larr; Dashboard</a>
+    <span>Logged in as <span class="username">{{ session.user.username }}</span> (deploy-admin)</span>
+    <a href="/manage/logout" class="btn-logout">Logout</a>
+  </div>
+</header>
+
+<main class="page page-wide">
+
+  <div class="notice">
+    <strong>Deletion removes stored data only.</strong> The user's account is untouched and they can
+    sign in again and start clean. There is no automatic expiry &mdash; retention is your judgement,
+    so a user who may return can simply be left alone.
+    <br>
+    <strong>There is no backup to restore from.</strong> Deletion is final. Export first if in any doubt.
+    <br>
+    Administrator exports withhold each user's saved third-party API tokens. Every view, export and
+    deletion on this page is written to the activity log.
+  </div>
+
+  <div class="logs-controls">
+    <button id="btn-refresh" class="btn btn-secondary btn-sm"><span class="btn-label">Refresh</span></button>
+    <label class="logs-option">
+      <input type="checkbox" id="only-dormant"> Only dormant (90+ days)
+    </label>
+  </div>
+
+  <div class="totals" id="totals">Loading&hellip;</div>
+
+  <table class="users-table" id="users-table">
+    <thead>
+      <tr>
+        <th data-sort="username">User</th>
+        <th data-sort="last_login">Last login</th>
+        <th data-sort="days_since" class="num">Days idle</th>
+        <th data-sort="login_count" class="num">Logins</th>
+        <th data-sort="projects" class="num">Projects</th>
+        <th data-sort="bytes" class="num">Size</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody id="users-body"></tbody>
+  </table>
+</main>
+
+<script>
+const CSRF = document.querySelector('meta[name="csrf-token"]').content;
+let rows = [], sortKey = 'days_since', sortDesc = true;
+
+function fmtBytes(n) {
+  if (!n) return '0 B';
+  const u = ['B','KB','MB','GB','TB'];
+  let i = 0, v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v.toFixed(i === 0 ? 0 : 1) + ' ' + u[i];
+}
+
+function fmtDate(iso) { return iso ? iso.replace('T', ' ').replace('Z', '') : '—'; }
+
+function idleCell(d) {
+  if (d === null || d === undefined) return '<span class="sub">unknown</span>';
+  const cls = d >= 180 ? 'dormant-bad' : d >= 90 ? 'dormant-warn' : '';
+  return '<span class="' + cls + '">' + d + '</span>';
+}
+
+function render() {
+  const onlyDormant = document.getElementById('only-dormant').checked;
+  let view = rows.slice();
+  if (onlyDormant) view = view.filter(r => r.days_since !== null && r.days_since >= 90);
+
+  view.sort((a, b) => {
+    let x = a[sortKey], y = b[sortKey];
+    if (x === null || x === undefined) x = sortDesc ? -1 : Infinity;
+    if (y === null || y === undefined) y = sortDesc ? -1 : Infinity;
+    if (typeof x === 'string') return sortDesc ? y.localeCompare(x) : x.localeCompare(y);
+    return sortDesc ? y - x : x - y;
+  });
+
+  document.getElementById('users-body').innerHTML = view.map(r => {
+    const label = r.username ? r.username : '<em>unknown</em>';
+    const orphan = r.orphaned ? '<span class="orphan-tag">no record</span>' : '';
+    const email = r.email ? '<div class="sub">' + r.email + '</div>' : '';
+    return '<tr>' +
+      '<td>' + label + orphan + email + '<div class="sub">' + r.sub + '</div></td>' +
+      '<td>' + fmtDate(r.last_activity) + '</td>' +
+      '<td class="num">' + idleCell(r.days_since) + '</td>' +
+      '<td class="num">' + (r.login_count || 0) + '</td>' +
+      '<td class="num">' + r.projects + '</td>' +
+      '<td class="num">' + fmtBytes(r.bytes) + '</td>' +
+      '<td><div class="row-actions">' +
+        '<button class="btn btn-secondary btn-sm" onclick="exportUser(' + JSON.stringify(r.sub).replace(/"/g, '&quot;') + ')">Export</button>' +
+        '<button class="btn btn-danger btn-sm" onclick="deleteUser(' + JSON.stringify(r.sub).replace(/"/g, '&quot;') + ',' + JSON.stringify(r.username || '').replace(/"/g, '&quot;') + ')">Delete</button>' +
+      '</div></td>' +
+    '</tr>';
+  }).join('') || '<tr><td colspan="7">No user data folders found.</td></tr>';
+
+  const bytes = view.reduce((s, r) => s + r.bytes, 0);
+  document.getElementById('totals').textContent =
+    view.length + ' user' + (view.length === 1 ? '' : 's') + ' · ' + fmtBytes(bytes) + ' total';
+}
+
+async function load() {
+  document.getElementById('totals').textContent = 'Loading…';
+  const res = await fetch('/manage/api/users');
+  if (!res.ok) { document.getElementById('totals').textContent = 'Failed to load users.'; return; }
+  rows = (await res.json()).users;
+  render();
+}
+
+function exportUser(sub) { window.location = '/manage/api/users/' + encodeURIComponent(sub) + '/export'; }
+
+async function deleteUser(sub, username) {
+  const who = username ? username + ' (' + sub + ')' : sub;
+  // The id must be typed back: this is irreversible and there is no backup.
+  const typed = prompt(
+    'Permanently delete all stored data for ' + who + '?\n\n' +
+    'This cannot be undone and there is no backup to restore from.\n' +
+    'The account itself is not removed.\n\n' +
+    'Type the user id to confirm:\n' + sub
+  );
+  if (typed === null) return;
+
+  const res = await fetch('/manage/api/users/' + encodeURIComponent(sub) + '/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': CSRF },
+    body: JSON.stringify({ confirm: typed.trim(), username: username || '' })
+  });
+  const body = await res.json();
+  if (!res.ok) { alert(body.error || 'Deletion failed.'); return; }
+  alert('Deleted ' + body.deleted.files + ' file(s), ' + fmtBytes(body.deleted.bytes) + '.');
+  load();
+}
+
+document.getElementById('btn-refresh').addEventListener('click', load);
+document.getElementById('only-dormant').addEventListener('change', render);
+document.querySelectorAll('th[data-sort]').forEach(th => {
+  th.addEventListener('click', () => {
+    const key = th.dataset.sort;
+    if (key === sortKey) { sortDesc = !sortDesc; } else { sortKey = key; sortDesc = true; }
+    render();
+  });
+});
+load();
+</script>
+</body>
+</html>

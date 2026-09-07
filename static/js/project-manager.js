@@ -262,8 +262,13 @@ function collectFormData() {
                 polygons: JSON.parse(document.getElementById('coverage_polygons_json')?.value || '[]'),
                 lat: parseFloat(document.querySelector('[name="coverage_lat"]')?.value || 0),
                 lon: parseFloat(document.querySelector('[name="coverage_lon"]')?.value || 0),
+                preset_type: document.querySelector('input[name="coverage_preset_type"]:checked')?.value || 'country',
                 country_preset: document.getElementById('country_preset')?.value || '',
                 state_preset: document.getElementById('state_preset')?.value || '',
+                city_preset: document.getElementById('city_preset')?.value || 'india/bengaluru',
+                coverage_preset_values: typeof window.getCoveragePresetValues === 'function'
+                    ? window.getCoveragePresetValues()
+                    : undefined,
                 side_length_km: parseFloat(document.querySelector('[name="coverage_side_km"]')?.value || 500),
                 granularity_km: parseFloat(document.querySelector('[name="grid_granularity_km"]')?.value || 25),
                 min_el: parseFloat(document.querySelector('[name="coverage_min_el"]')?.value || 10),
@@ -639,6 +644,23 @@ function populateForm(data) {
     if (cov.lat !== undefined) document.querySelector('[name="coverage_lat"]').value = cov.lat;
     if (cov.lon !== undefined) document.querySelector('[name="coverage_lon"]').value = cov.lon;
     // Restore saved country/state. Prefer top-level keys if present in project config.
+    const presetType = cov.preset_type || data.preset_type || 'country';
+    const presetTypeRadio = document.querySelector(`input[name="coverage_preset_type"][value="${CSS.escape(String(presetType))}"]`);
+    if (presetTypeRadio) {
+        presetTypeRadio.checked = true;
+    }
+    if (typeof window.updateCoveragePresetTypeVisibility === 'function') {
+        window.updateCoveragePresetTypeVisibility();
+    }
+    const cityEl = document.getElementById('city_preset');
+    const savedCity = data.city || cov.city_preset || 'india/bengaluru';
+    if (presetType === 'city' && cityEl) {
+        cityEl.value = savedCity;
+        cityEl.dispatchEvent(new Event('change'));
+        if (typeof window.syncCityPresetPickerFromSelect === 'function') {
+            window.syncCityPresetPickerFromSelect(cityEl);
+        }
+    }
     const savedCountry = data.country || cov.country_preset || '';
     const savedState = data.state || cov.state_preset || '';
     const countryEl = document.getElementById('country_preset');
@@ -684,6 +706,9 @@ function populateForm(data) {
     }
     if (cov.granularity_km !== undefined) document.querySelector('[name="grid_granularity_km"]').value = cov.granularity_km;
     if (cov.min_el !== undefined) document.querySelector('[name="coverage_min_el"]').value = cov.min_el;
+    if (typeof window.setCoveragePresetValues === 'function') {
+        window.setCoveragePresetValues(cov.coverage_preset_values, presetType);
+    }
     if (cov.time_multiplier !== undefined) document.querySelector('[name="time_multiplier"]').value = cov.time_multiplier;
     if (cov.refresh_sec !== undefined) document.querySelector('[name="refresh_sec"]').value = cov.refresh_sec;
     if (cov.duration_h !== undefined) document.querySelector('[name="coverage_duration_h"]').value = cov.duration_h;
@@ -1032,7 +1057,7 @@ function loadProject(filename) {
 }
 
 /**
- * Delete a project and its replay file
+ * Delete a project and any associated project files.
  * @param {string} filename - Project filename
  * @param {string} displayName - Display name for confirmation dialog
  */
@@ -1048,7 +1073,7 @@ async function deleteProject(filename, displayName) {
     // Show confirmation dialog
     const confirmed = await showConfirm(
         'Delete Project',
-        `Delete "${displayName}"?\n\nThis will also delete any associated replay recording.`,
+        `Delete "${displayName}"?\n\nThis will also delete any associated project files.`,
         'Delete', 'Cancel', true
     );
     if (!confirmed) {
@@ -1160,6 +1185,11 @@ async function newProject(skipConfirmation = false) {
     document.getElementById('saveInputWrapper').classList.remove('show');
     document.getElementById('projectDropdown').classList.remove('show');
 
+    const analysisNav = document.querySelector('.nav-item[data-tab="analysis"]');
+    if (analysisNav) {
+        analysisNav.click();
+    }
+
     showProjectMessage('New project created');
 }
 
@@ -1170,6 +1200,7 @@ async function newProject(skipConfirmation = false) {
 function resetFormToDefaults() {
     // Reset all inputs to their HTML default values
     document.querySelectorAll('input, select, textarea').forEach(el => {
+        if (el.closest('#tab-user-settings')) return;
         if (el.type === 'radio' || el.type === 'checkbox') {
             el.checked = el.defaultChecked;
         } else if (el.tagName === 'SELECT') {
@@ -1218,9 +1249,34 @@ function resetFormToDefaults() {
         countryPreset.dispatchEvent(new Event('change'));
     }
 
+    const countryPresetType = document.querySelector('input[name="coverage_preset_type"][value="country"]');
+    if (countryPresetType) {
+        countryPresetType.checked = true;
+    }
+    if (typeof window.resetCoveragePresetValues === 'function') {
+        window.resetCoveragePresetValues();
+    }
+    if (typeof window.updateCoveragePresetTypeVisibility === 'function') {
+        window.updateCoveragePresetTypeVisibility();
+    }
+    const cityPreset = document.getElementById('city_preset');
+    if (cityPreset) {
+        cityPreset.value = 'india/bengaluru';
+        cityPreset.dispatchEvent(new Event('change'));
+        if (typeof window.syncCityPresetPickerFromSelect === 'function') {
+            window.syncCityPresetPickerFromSelect(cityPreset);
+        }
+    }
+
     const statePreset = document.getElementById('state_preset');
     if (statePreset) {
         statePreset.dispatchEvent(new Event('change'));
+    }
+
+    // Reset GEO source sections and dependent controls after restoring defaults.
+    const geoSourceRadio = document.querySelector('input[name="geo_source"]:checked');
+    if (geoSourceRadio) {
+        geoSourceRadio.dispatchEvent(new Event('change'));
     }
 
     // Trigger constellation mode change to update UI sections
@@ -1233,6 +1289,23 @@ function resetFormToDefaults() {
     const analysisModeRadio = document.querySelector('input[name="analysis_mode"]:checked');
     if (analysisModeRadio) {
         analysisModeRadio.dispatchEvent(new Event('change'));
+    }
+
+    if (typeof updateLiveSourceUi === 'function') {
+        updateLiveSourceUi({resetState: true});
+    }
+
+    const multibeamEnabled = document.getElementById('multibeam_enabled');
+    if (multibeamEnabled) {
+        multibeamEnabled.checked = false;
+    }
+    const multibeamConfig = document.getElementById('multibeam-config');
+    if (multibeamConfig) {
+        multibeamConfig.style.display = 'none';
+    }
+
+    if (typeof updateSettingsVisibility === 'function') {
+        updateSettingsVisibility();
     }
 
     // Update EIRP calculation
@@ -1671,6 +1744,30 @@ refreshProjectList();
         return `${formatted} ${unit}`;
     }
 
+    function redirectAfterSessionExpired() {
+        window.alert("Your session has expired. Please sign in again.");
+        const next = encodeURIComponent(window.location.href);
+        window.location.href = `/logout?next=${next}`;
+    }
+
+    function fetchJson(url, options = {}) {
+        const headers = {
+            "X-Requested-With": "XMLHttpRequest",
+            ...(options.headers || {}),
+        };
+        return fetch(url, {
+            cache: "no-store",
+            ...options,
+            headers,
+        }).then((resp) => {
+            if (resp.status === 401) {
+                redirectAfterSessionExpired();
+                throw new Error("Session expired");
+            }
+            return resp;
+        });
+    }
+
     function initPanel() {
         const table = document.getElementById("pmProjectTable");
         if (!table) {
@@ -1839,8 +1936,7 @@ refreshProjectList();
     function updateProjectCount() {
         const countEl = document.getElementById("pmProjectCount");
         if (!countEl) return;
-        const rows = getRows();
-        countEl.textContent = String(rows.length);
+        countEl.textContent = String(Array.isArray(pmProjects) ? pmProjects.length : 0);
     }
 
     function computeStorageUsage() {
@@ -1981,7 +2077,7 @@ refreshProjectList();
     }
 
     function loadProjects() {
-        fetch("/list_projects", { method: "GET" })
+        fetchJson("/list_projects", { method: "GET" })
             .then((resp) => resp.ok ? resp.json() : Promise.reject(new Error("HTTP " + resp.status)))
             .then((data) => {
                 if (!data || !Array.isArray(data.projects)) {
@@ -1994,7 +2090,10 @@ refreshProjectList();
                 }
                 renderProjects();
             })
-            .catch(() => {
+            .catch((err) => {
+                if (err && err.message === "Session expired") {
+                    return;
+                }
                 pmProjects = [];
                 renderProjects();
             });
@@ -2369,14 +2468,15 @@ refreshProjectList();
         button.disabled = true;
         button.textContent = "Preparing...";
 
-        fetch(`/user_files/${encodeURIComponent(projectName)}/download_zip`, {
+        fetchJson(`/user_files/${encodeURIComponent(projectName)}/download_zip`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ filenames }),
         })
-            .then((resp) => {
+            .then(async (resp) => {
                 if (!resp.ok) {
-                    throw new Error("Zip download failed");
+                    const data = await resp.json().catch(() => ({}));
+                    throw new Error(data.error || "Zip download failed");
                 }
                 return resp.blob();
             })
@@ -2391,8 +2491,11 @@ refreshProjectList();
                 URL.revokeObjectURL(url);
             })
             .catch((err) => {
+                if (err && err.message === "Session expired") {
+                    return;
+                }
                 console.error("[ProjectManagerPanel] Zip download failed:", err);
-                window.alert("Unable to download selected files as ZIP.");
+                window.alert(err.message || "Unable to download selected files as ZIP.");
             })
             .finally(() => {
                 button.textContent = previousText;
@@ -2447,6 +2550,17 @@ function updateTleStatusDisplay(savedTles) {
     // Show options (use saved vs fetch fresh)
     if (optionsEl) {
         optionsEl.style.display = '';
+        const source = savedTles.source || window.currentProjectTles?.source || document.getElementById('live_source_select')?.value || 'category';
+        const savedLabel = document.querySelector('label[for="use_saved_tles"] span') || document.querySelector('#use_saved_tles')?.closest('label')?.querySelector('span');
+        const freshLabel = document.querySelector('label[for="use_fresh_tles"]') || document.querySelector('#use_fresh_tles')?.closest('label');
+        if (savedLabel) {
+            savedLabel.textContent = source === 'tle_list'
+                ? 'Use saved uploaded TLE file'
+                : 'Use saved TLEs (for exact reproducibility)';
+        }
+        if (freshLabel) {
+            freshLabel.style.display = source === 'tle_list' ? 'none' : '';
+        }
         // Default to using saved TLEs
         const useSavedRadio = document.getElementById('use_saved_tles');
         if (useSavedRadio) useSavedRadio.checked = true;

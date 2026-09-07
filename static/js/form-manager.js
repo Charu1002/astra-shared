@@ -151,6 +151,236 @@ function buildLiveCategoryPicker(select) {
     syncLiveCategoryPickerFromSelect(select);
 }
 
+function getCityPresetOptionRows(select) {
+    const rows = [];
+    select.querySelectorAll('optgroup').forEach(group => {
+        rows.push({ type: 'group', label: group.label });
+        group.querySelectorAll('option').forEach(option => {
+            rows.push({
+                type: 'option',
+                label: option.textContent,
+                value: option.value,
+                group: group.label,
+            });
+        });
+    });
+    return rows;
+}
+
+function syncCityPresetPickerFromSelect(select) {
+    const picker = document.getElementById('city_preset_picker');
+    if (!picker || !select) return;
+    const selected = select.selectedOptions[0];
+    const groupLabel = selected?.parentElement?.label || '';
+    const cityLabel = selected?.textContent || 'Select city';
+    const label = picker.querySelector('.city-preset-picker-label');
+    const meta = picker.querySelector('.city-preset-picker-meta');
+    if (label) label.textContent = groupLabel ? `${groupLabel} - ${cityLabel}` : cityLabel;
+    if (meta) meta.textContent = 'City Preset';
+
+    picker.querySelectorAll('[data-city-value]').forEach(item => {
+        const active = item.dataset.cityValue === select.value;
+        item.classList.toggle('active', active);
+        item.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+}
+
+function closeCityPresetPicker() {
+    const picker = document.getElementById('city_preset_picker');
+    if (!picker) return;
+    picker.classList.remove('open');
+    picker.querySelector('.city-preset-picker-button')?.setAttribute('aria-expanded', 'false');
+}
+
+function buildCityPresetPicker(select) {
+    const field = select.closest('.field');
+    if (!field || document.getElementById('city_preset_picker')) return;
+
+    const picker = document.createElement('div');
+    picker.className = 'city-preset-picker';
+    picker.id = 'city_preset_picker';
+    picker.innerHTML = `
+        <button type="button" class="city-preset-picker-button" aria-haspopup="listbox" aria-expanded="false">
+            <span>
+                <span class="city-preset-picker-label">Select city</span>
+                <span class="city-preset-picker-meta">City Preset</span>
+            </span>
+            <span class="city-preset-picker-chevron">⌄</span>
+        </button>
+        <div class="city-preset-picker-menu" role="listbox"></div>
+    `;
+
+    const menu = picker.querySelector('.city-preset-picker-menu');
+    getCityPresetOptionRows(select).forEach(row => {
+        if (row.type === 'group') {
+            const header = document.createElement('div');
+            header.className = 'city-preset-picker-group';
+            header.textContent = row.label;
+            menu.appendChild(header);
+            return;
+        }
+
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'city-preset-picker-option';
+        item.dataset.cityValue = row.value;
+        item.setAttribute('role', 'option');
+        item.textContent = row.label;
+        item.addEventListener('click', () => {
+            select.value = row.value;
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+            syncCityPresetPickerFromSelect(select);
+            closeCityPresetPicker();
+        });
+        menu.appendChild(item);
+    });
+
+    picker.querySelector('.city-preset-picker-button').addEventListener('click', () => {
+        const isOpen = picker.classList.toggle('open');
+        picker.querySelector('.city-preset-picker-button').setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    });
+
+    field.appendChild(picker);
+    select.addEventListener('change', () => syncCityPresetPickerFromSelect(select));
+    syncCityPresetPickerFromSelect(select);
+}
+
+function getCoveragePresetType() {
+    return normalizeCoveragePresetType(document.querySelector('input[name="coverage_preset_type"]:checked')?.value);
+}
+
+const COVERAGE_PRESET_DEFAULTS = {
+    country: { gridGranularityKm: '25', minElevationDeg: '10' },
+    city: { gridGranularityKm: '2', minElevationDeg: '10' },
+};
+const coveragePresetValues = {
+    country: { ...COVERAGE_PRESET_DEFAULTS.country },
+    city: { ...COVERAGE_PRESET_DEFAULTS.city },
+};
+let activeCoveragePresetType = 'country';
+let coveragePresetValuesInitialized = false;
+
+function normalizeCoveragePresetType(type) {
+    return type === 'city' ? 'city' : 'country';
+}
+
+function getCoverageGridGranularityInput() {
+    return document.querySelector('[name="grid_granularity_km"]');
+}
+
+function getCoverageMinElevationInput() {
+    return document.querySelector('[name="coverage_min_el"]');
+}
+
+function applyCoveragePresetGranularity(value) {
+    const gridInput = getCoverageGridGranularityInput();
+    if (gridInput && value !== undefined && value !== null && value !== '') {
+        gridInput.value = value;
+        captureCoveragePresetValues(getCoveragePresetType());
+    }
+}
+
+function captureCoveragePresetValues(type = activeCoveragePresetType) {
+    const presetType = normalizeCoveragePresetType(type);
+    const gridInput = getCoverageGridGranularityInput();
+    const minElevationInput = getCoverageMinElevationInput();
+    if (gridInput && gridInput.value !== '') {
+        coveragePresetValues[presetType].gridGranularityKm = gridInput.value;
+    }
+    if (minElevationInput && minElevationInput.value !== '') {
+        coveragePresetValues[presetType].minElevationDeg = minElevationInput.value;
+    }
+}
+
+function restoreCoveragePresetValues(type) {
+    const presetType = normalizeCoveragePresetType(type);
+    const values = coveragePresetValues[presetType] || COVERAGE_PRESET_DEFAULTS[presetType];
+    const gridInput = getCoverageGridGranularityInput();
+    const minElevationInput = getCoverageMinElevationInput();
+    if (gridInput) {
+        gridInput.value = values.gridGranularityKm || COVERAGE_PRESET_DEFAULTS[presetType].gridGranularityKm;
+    }
+    if (minElevationInput) {
+        minElevationInput.value = values.minElevationDeg || COVERAGE_PRESET_DEFAULTS[presetType].minElevationDeg;
+    }
+}
+
+function readCoveragePresetValue(source, ...keys) {
+    if (!source || typeof source !== 'object') return undefined;
+    for (const key of keys) {
+        if (source[key] !== undefined && source[key] !== null && source[key] !== '') {
+            return String(source[key]);
+        }
+    }
+    return undefined;
+}
+
+function setCoveragePresetValues(values, activeType = getCoveragePresetType()) {
+    if (values && typeof values === 'object') {
+        ['country', 'city'].forEach(type => {
+            const source = values[type];
+            const grid = readCoveragePresetValue(source, 'gridGranularityKm', 'grid_granularity_km', 'granularity_km');
+            const minEl = readCoveragePresetValue(source, 'minElevationDeg', 'min_elevation_deg', 'min_el');
+            if (grid !== undefined) coveragePresetValues[type].gridGranularityKm = grid;
+            if (minEl !== undefined) coveragePresetValues[type].minElevationDeg = minEl;
+        });
+    }
+
+    activeCoveragePresetType = normalizeCoveragePresetType(activeType);
+    coveragePresetValuesInitialized = true;
+    captureCoveragePresetValues(activeCoveragePresetType);
+}
+
+function getCoveragePresetValues() {
+    captureCoveragePresetValues(getCoveragePresetType());
+    return {
+        country: { ...coveragePresetValues.country },
+        city: { ...coveragePresetValues.city },
+    };
+}
+
+function resetCoveragePresetValues() {
+    coveragePresetValues.country = { ...COVERAGE_PRESET_DEFAULTS.country };
+    coveragePresetValues.city = { ...COVERAGE_PRESET_DEFAULTS.city };
+    activeCoveragePresetType = getCoveragePresetType();
+    coveragePresetValuesInitialized = true;
+    restoreCoveragePresetValues(activeCoveragePresetType);
+}
+
+function updateCoveragePresetTypeVisibility() {
+    const presetType = getCoveragePresetType();
+    if (!coveragePresetValuesInitialized) {
+        activeCoveragePresetType = presetType;
+        coveragePresetValuesInitialized = true;
+        captureCoveragePresetValues(presetType);
+        if (presetType === 'city') {
+            restoreCoveragePresetValues('city');
+        }
+    } else if (presetType !== activeCoveragePresetType) {
+        captureCoveragePresetValues(activeCoveragePresetType);
+        restoreCoveragePresetValues(presetType);
+        activeCoveragePresetType = presetType;
+    }
+
+    const countryFields = document.getElementById('country-preset-fields');
+    const cityFields = document.getElementById('city-preset-fields');
+    if (countryFields) countryFields.style.display = presetType === 'country' ? '' : 'none';
+    if (cityFields) cityFields.style.display = presetType === 'city' ? '' : 'none';
+
+    document.querySelectorAll('#country-preset-fields input, #country-preset-fields select').forEach(input => {
+        input.disabled = presetType !== 'country';
+    });
+    document.querySelectorAll('#city-preset-fields input, #city-preset-fields select').forEach(input => {
+        input.disabled = presetType !== 'city';
+    });
+}
+
+window.syncCityPresetPickerFromSelect = syncCityPresetPickerFromSelect;
+window.updateCoveragePresetTypeVisibility = updateCoveragePresetTypeVisibility;
+window.getCoveragePresetValues = getCoveragePresetValues;
+window.setCoveragePresetValues = setCoveragePresetValues;
+window.resetCoveragePresetValues = resetCoveragePresetValues;
+
 async function loadLiveCategories() {
     const select = document.getElementById('live_constellation_select');
     if (!select) return;
@@ -201,12 +431,26 @@ document.addEventListener('DOMContentLoaded', () => {
     if (window.LIVE_SOURCE_SELECTION_V2_ENABLED) {
         loadLiveCategories();
     }
+    const citySelect = document.getElementById('city_preset');
+    if (citySelect) buildCityPresetPicker(citySelect);
+    document.querySelectorAll('input[name="coverage_preset_type"]').forEach(radio => {
+        radio.addEventListener('change', updateCoveragePresetTypeVisibility);
+    });
+    [getCoverageGridGranularityInput(), getCoverageMinElevationInput()].forEach(input => {
+        input?.addEventListener('input', () => captureCoveragePresetValues(getCoveragePresetType()));
+        input?.addEventListener('change', () => captureCoveragePresetValues(getCoveragePresetType()));
+    });
+    updateCoveragePresetTypeVisibility();
 });
 
 document.addEventListener('click', (event) => {
     const picker = document.getElementById('live_category_picker');
     if (picker && !picker.contains(event.target)) {
         closeLiveCategoryPicker();
+    }
+    const cityPicker = document.getElementById('city_preset_picker');
+    if (cityPicker && !cityPicker.contains(event.target)) {
+        closeCityPresetPicker();
     }
 });
 
@@ -382,6 +626,18 @@ function formatTleValidationStatus(data) {
     const validCount = data.summary?.valid_count || data.satellites?.length || 0;
     const skipped = data.skipped || [];
     const skippedCount = data.summary?.skipped_count || skipped.length || 0;
+    const limitReached = Boolean(data.summary?.limit_reached);
+    const maxRecords = data.summary?.max_records || 500;
+    if (limitReached && validCount >= maxRecords) {
+        let message = `${maxRecords} satellites validated successfully.`;
+        if (skippedCount > 0) {
+            message += ` ${skippedCount} ${skippedCount === 1 ? 'record was' : 'records were'} skipped before reaching the limit.`;
+            const issueSummary = summarizeTleSkippedByIssue(skipped);
+            if (issueSummary) message += ` Reasons: ${issueSummary}`;
+        }
+        message += ` Validation stopped after ${maxRecords} valid satellites because that is the maximum supported. Any remaining TLE records in the file were not checked.`;
+        return message;
+    }
     let message = `Validated ${validCount} satellites${skippedCount ? `, ${skippedCount} skipped` : ''}.`;
     if (skippedCount > 0) {
         const issueSummary = summarizeTleSkippedByIssue(skipped);
@@ -573,6 +829,9 @@ function updateLiveSourceUi({resetState = true} = {}) {
             getLiveStateBucket('ProjectTles')[source] = currentTles;
         }
         window.currentProjectTles = getLiveStateBucket('ProjectTles')[source] || null;
+        if (window.currentProjectTles?.satellites?.length && typeof updateTleStatusDisplay === 'function') {
+            updateTleStatusDisplay(window.currentProjectTles);
+        }
         setLiveTleStatus(restoreFinalValidationStatus(source));
         clearLiveAmbiguityPanel();
     } else if (source === 'category') {
@@ -712,11 +971,11 @@ async function validateTleListInput({forRun = false, params = null} = {}) {
     return true;
 }
 
-async function resolveIdsNamesInput({forRun = false, params = null} = {}) {
+async function resolveIdsNamesInput({forRun = false, params = null, forceRefresh = false} = {}) {
     const source = 'ids_names';
     const inputKey = liveSourceInputKey(source);
     const cachedPayload = getValidatedLivePayload(source);
-    if (cachedPayload?.input_key === inputKey && cachedPayload.payload_id) {
+    if (!forceRefresh && cachedPayload?.input_key === inputKey && cachedPayload.payload_id) {
         if (params) params.set('payload_id', cachedPayload.payload_id);
         if (!forRun) {
             const finalStatus = getFinalValidationStatus(source);
@@ -740,7 +999,7 @@ async function resolveIdsNamesInput({forRun = false, params = null} = {}) {
         return false;
     }
     const cachedDraft = getLiveResolvedDraft(source);
-    if (cachedDraft?.input_key === inputKey) {
+    if (!forceRefresh && cachedDraft?.input_key === inputKey) {
         const confirmResponse = await fetch('/api/live-tles/confirm', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
@@ -855,6 +1114,10 @@ async function ensureLivePayloadForRun(params) {
     const saved = getCurrentProjectTlesForSource(source);
     const inputKey = liveSourceInputKey(source);
     const hasUserInput = inputKey !== `${source}:`;
+    const useFreshTles = document.getElementById('use_fresh_tles')?.checked;
+    if (source === 'ids_names' && useFreshTles) {
+        return resolveIdsNamesInput({forRun: true, params, forceRefresh: true});
+    }
     const canRestoreSavedExactSet = saved?.satellites?.length
         && saved.source === source
         && (!hasUserInput || !saved.input_key || saved.input_key === inputKey);
@@ -980,6 +1243,74 @@ function validateNumberInRange(input, label, min, max) {
         input.reportValidity();
         input.focus();
         return false;
+    }
+    return true;
+}
+
+function validateNativeInput(input) {
+    if (!input) return true;
+    input.setCustomValidity('');
+    if (input.checkValidity()) return true;
+    input.reportValidity();
+    input.focus();
+    return false;
+}
+
+function validateNativeInputs(selectors) {
+    for (const selector of selectors) {
+        if (!validateNativeInput(document.querySelector(selector))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function validateAntennaParameterInputs() {
+    const model = document.getElementById('antenna_model')?.value || 'gaussian';
+    const selectors = [
+        '[name="frequency_ghz"]',
+    ];
+
+    if (model !== 'custom') {
+        selectors.push('[name="beamwidth_deg"]');
+    }
+    if (model === 'bessel') {
+        selectors.push('[name="aperture_radius_wl"]');
+    } else if (model === 'itu_s672') {
+        selectors.push('[name="max_gain_dbi"]', '[name="ellipticity_ratio"]');
+    } else if (model === 'phased_array') {
+        selectors.push(
+            '[name="num_elements_x"]',
+            '[name="num_elements_y"]',
+            '[name="spacing_wl"]',
+            '[name="element_exponent"]'
+        );
+    }
+
+    return validateNativeInputs(selectors);
+}
+
+function validateAnalysisParameterInputs(analysisMode) {
+    if (analysisMode === 'point') {
+        return validateNativeInputs([
+            '[name="point_lat"]',
+            '[name="point_lon"]',
+            '[name="point_min_el"]',
+        ]);
+    }
+    if (analysisMode === 'coverage') {
+        return validateNativeInputs([
+            '[name="coverage_lat"]',
+            '[name="coverage_lon"]',
+            '[name="coverage_side_km"]',
+            '[name="grid_granularity_km"]',
+            '[name="coverage_min_el"]',
+        ]);
+    }
+    if (analysisMode === 'footprint') {
+        return validateNativeInputs([
+            '[name="rx_power_threshold_dbm"]',
+        ]);
     }
     return true;
 }
@@ -1142,64 +1473,25 @@ function updateDigitalLinkVisibility() {
 }
 
 const PFD_LIMIT_PRESETS = {
-    'S-2496MHz': {
-        refBwHz: 4000, l0: -144, l25: -131, minGhz: 2.496, maxGhz: 2.5,
-        auto: true, orbitClasses: ['NGSO'], label: 'S-band 2.496-2.500 GHz'
-    },
-    'C-4GHz': {
-        refBwHz: 4000, l0: -152, l25: -142, minGhz: 3.65, maxGhz: 4.2,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 3.65-4.2 GHz'
-    },
-    'C-6700MHz': {
-        refBwHz: 1000000, l0: -137, l25: -127, minGhz: 6.7, maxGhz: 6.825,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 6.700-6.825 GHz'
-    },
-    'C-6825MHz-4k': {
-        refBwHz: 4000, l0: -154, l25: -144, minGhz: 6.825, maxGhz: 7.075,
-        auto: false, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 6.825-7.075 GHz (4 kHz)'
-    },
-    'C-6825MHz-1M': {
-        refBwHz: 1000000, l0: -134, l25: -124, minGhz: 6.825, maxGhz: 7.075,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 6.825-7.075 GHz (1 MHz)'
-    },
-    'XKu-11GHz-4k': {
-        refBwHz: 4000, l0: -150, l25: -140, minGhz: 10.7, maxGhz: 11.7,
-        auto: false, orbitClasses: ['GSO', 'NGSO'], label: 'X/Ku 10.7-11.7 GHz (4 kHz)'
-    },
-    'XKu-11GHz-1M': {
-        refBwHz: 1000000, l0: -126, l25: -116, minGhz: 10.7, maxGhz: 11.7,
-        auto: true,
-        orbitClasses: ['GSO', 'NGSO'],
-        matchRanges: {
-            GSO: [{ minGhz: 10.95, maxGhz: 11.2 }, { minGhz: 11.45, maxGhz: 11.7 }],
-            NGSO: [{ minGhz: 10.7, maxGhz: 11.7 }],
-        },
-        label: 'X/Ku 10.7-11.7 GHz (1 MHz)'
-    },
-    'K-18GHz': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 17.7, maxGhz: 19.7,
-        auto: true, orbitClasses: ['GSO'], label: 'K-band 17.7-19.7 GHz'
-    },
-    'K-23GHz': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 22.55, maxGhz: 23.55,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'K-band 22.55-23.55 GHz'
-    },
-    'K-24GHz': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 24.45, maxGhz: 24.75,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'K-band 24.45-24.75 GHz'
-    },
-    'K-26GHz': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 25.25, maxGhz: 27.5,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'K-band 25.25-27.5 GHz'
-    },
-    'QV-40GHz': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 40.0, maxGhz: 40.5,
-        auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'Q/V-band 40.0-40.5 GHz'
-    },
-    'QV-40500MHz-NGSO': {
-        refBwHz: 1000000, l0: -115, l25: -105, minGhz: 40.5, maxGhz: 42.0,
-        auto: true, orbitClasses: ['NGSO'], label: 'Q/V-band 40.5-42.0 GHz NGSO'
-    },
+    'S-2500-2690-FSS': { refBwHz: 1000000, l0: -136, l25: -125, minGhz: 2.5, maxGhz: 2.69, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'S-band 2.500-2.690 GHz FSS' },
+    'C-3400-4200-GSO': { refBwHz: 4000, l0: -152, l25: -142, minGhz: 3.4, maxGhz: 4.2, auto: true, orbitClasses: ['GSO'], label: 'C-band 3.400-4.200 GHz GSO FSS' },
+    'C-4500-4800-FSS': { refBwHz: 4000, l0: -152, l25: -142, minGhz: 4.5, maxGhz: 4.8, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 4.500-4.800 GHz FSS' },
+    'C-5150-5216-FSS': { refBwHz: 4000, l0: -164, l25: -164, minGhz: 5.15, maxGhz: 5.216, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 5.150-5.216 GHz FSS' },
+    'C-6700-6825-FSS': { refBwHz: 1000000, l0: -137, l25: -127, minGhz: 6.7, maxGhz: 6.825, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'C-band 6.700-6.825 GHz FSS' },
+    'C-6825-7075-FSS': { refBwHz: 4000, l0: -154, l25: -144, minGhz: 6.825, maxGhz: 7.075, auto: true, orbitClasses: ['GSO', 'NGSO'], conjunctive: [{ l0: -154, l25: -144, refBwHz: 4000 }, { l0: -134, l25: -124, refBwHz: 1000000 }], label: 'C-band 6.825-7.075 GHz FSS' },
+    'X-7250-7900-FSS': { refBwHz: 4000, l0: -152, l25: -142, minGhz: 7.25, maxGhz: 7.9, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'X-band 7.250-7.900 GHz FSS' },
+    'Ku-10700-11700-GSO': { refBwHz: 4000, l0: -150, l25: -140, minGhz: 10.7, maxGhz: 11.7, auto: true, orbitClasses: ['GSO'], label: 'Ku-band 10.700-11.700 GHz GSO FSS' },
+    'Ku-10700-11700-NGSO-normal': { refBwHz: 1000000, l0: -126, l25: -116, minGhz: 10.7, maxGhz: 11.7, auto: true, orbitClasses: ['NGSO'], label: 'Ku-band 10.700-11.700 GHz NGSO FSS' },
+    'Ka-17700-19300-GSO-or-old-NGSO': { refBwHz: 1000000, l0: -115, l25: -105, minGhz: 17.7, maxGhz: 19.3, auto: true, orbitClasses: ['GSO'], label: 'Ka-band 17.700-19.300 GHz GSO / old NGSO FSS' },
+    'Ka-19300-19700-FSS': { refBwHz: 1000000, l0: -115, l25: -105, minGhz: 19.3, maxGhz: 19.7, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'Ka-band 19.300-19.700 GHz FSS' },
+    'Ka-27500-27501-FSS': { refBwHz: 1000000, l0: -115, l25: -105, minGhz: 27.5, maxGhz: 27.501, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'Ka-band 27.500-27.501 GHz FSS' },
+    'Q-37500-40000-NGSO': { refBwHz: 1000000, l0: -120, l25: -105, slope: 0.75, minGhz: 37.5, maxGhz: 40.0, auto: true, orbitClasses: ['NGSO'], label: 'Q-band 37.500-40.000 GHz NGSO FSS' },
+    'Q-37500-40000-GSO': { refBwHz: 1000000, l0: -127, l25: -105, shape: 'q_gso_127', minGhz: 37.5, maxGhz: 40.0, auto: true, orbitClasses: ['GSO'], label: 'Q-band 37.500-40.000 GHz GSO FSS' },
+    'Q-40000-40500-FSS': { refBwHz: 1000000, l0: -115, l25: -105, minGhz: 40.0, maxGhz: 40.5, auto: true, orbitClasses: ['GSO', 'NGSO'], label: 'Q-band 40.000-40.500 GHz FSS' },
+    'Q-40500-42000-NGSO': { refBwHz: 1000000, l0: -115, l25: -105, minGhz: 40.5, maxGhz: 42.0, auto: true, orbitClasses: ['NGSO'], label: 'Q-band 40.500-42.000 GHz NGSO FSS' },
+    'Q-40500-42000-GSO': { refBwHz: 1000000, l0: -120, l25: -105, shape: 'q_gso_120', minGhz: 40.5, maxGhz: 42.0, auto: true, orbitClasses: ['GSO'], label: 'Q-band 40.500-42.000 GHz GSO FSS' },
+    'Q-42000-42500-NGSO': { refBwHz: 1000000, l0: -120, l25: -105, slope: 0.75, minGhz: 42.0, maxGhz: 42.5, auto: true, orbitClasses: ['NGSO'], label: 'Q-band 42.000-42.500 GHz NGSO FSS' },
+    'Q-42000-42500-GSO': { refBwHz: 1000000, l0: -127, l25: -105, shape: 'q_gso_127', minGhz: 42.0, maxGhz: 42.5, auto: true, orbitClasses: ['GSO'], label: 'Q-band 42.000-42.500 GHz GSO FSS' },
 };
 
 function hzToMhz(valueHz) {
@@ -1270,10 +1562,7 @@ function setPfdMaskOptions(bandSelect, hasAutoMask, selectedValue) {
     if (!bandSelect) return;
     const options = hasAutoMask
         ? [{ value: 'auto', label: 'Auto' }]
-        : [
-            { value: 'auto', label: 'Auto' },
-            { value: 'custom', label: 'Custom' },
-        ];
+        : [{ value: 'custom', label: 'Custom' }];
     const signature = options.map(opt => opt.value).join('|');
     if (bandSelect.dataset.optionSignature !== signature) {
         bandSelect.innerHTML = '';
@@ -1383,6 +1672,8 @@ function parsePfdParams() {
     const refRaw = refInput?.value?.trim() || '';
     const refBwMhz = refRaw === '' ? 1 : Number(refRaw);
     const refBwHz = refBwMhz * 1.0e6;
+    const customPfdMin = -200;
+    const customPfdMax = 0;
 
     [refInput, l0Input, l25Input].forEach(input => input?.setCustomValidity(''));
 
@@ -1425,9 +1716,25 @@ function parsePfdParams() {
             }
             return null;
         }
+        if (pfdL0 < customPfdMin || pfdL0 > customPfdMax) {
+            if (l0Input) {
+                l0Input.setCustomValidity('Custom L0 limit must be between -200 and 0 dBW/m².');
+                l0Input.reportValidity();
+                l0Input.focus();
+            }
+            return null;
+        }
         if (!Number.isFinite(pfdL25)) {
             if (l25Input) {
                 l25Input.setCustomValidity('Custom L25 limit is required.');
+                l25Input.reportValidity();
+                l25Input.focus();
+            }
+            return null;
+        }
+        if (pfdL25 < customPfdMin || pfdL25 > customPfdMax) {
+            if (l25Input) {
+                l25Input.setCustomValidity('Custom L25 limit must be between -200 and 0 dBW/m².');
                 l25Input.reportValidity();
                 l25Input.focus();
             }
@@ -1535,12 +1842,44 @@ function updateSettingsVisibility() {
 
     updateCnReceiverVisibility();
 
-    // Atmospheric loss settings (not available for Live mode - too slow for real-time polling)
+    // Footprint uses theoretical maximum coverage, so these loss controls do
+    // not apply in that mode.
+    const clutterModeField = document.getElementById('clutter-mode-field');
+    const atmosphericModeField = document.getElementById('atmospheric-mode-field');
+    const clutterSelect = document.getElementById('clutter_mode');
     const atmSelect = document.getElementById('atmospheric_mode');
+    if (clutterModeField) clutterModeField.style.display = '';
+    if (atmosphericModeField) atmosphericModeField.style.display = '';
+    if (clutterSelect) {
+        if (isFootprint) clutterSelect.value = 'disable';
+        clutterSelect.disabled = isFootprint;
+        clutterSelect.style.opacity = isFootprint ? '0.5' : '';
+        clutterSelect.style.cursor = isFootprint ? 'not-allowed' : '';
+    }
+    if (atmSelect && isFootprint) {
+        atmSelect.value = 'disable';
+    }
+
+    // Atmospheric loss settings (not available for Live mode - too slow for real-time polling)
     const atmNotice = document.getElementById('atmospheric-disabled-notice');
+    const footprintLossesNotice = document.getElementById('footprint-losses-disabled-notice');
     const availField = document.getElementById('availability_percent');
+    if (footprintLossesNotice) {
+        footprintLossesNotice.style.display = isFootprint ? '' : 'none';
+    }
     if (atmSelect && atmNotice) {
-        if (isLive) {
+        if (isFootprint) {
+            atmSelect.disabled = true;
+            atmSelect.value = 'disable';
+            atmSelect.style.opacity = '0.5';
+            atmSelect.style.cursor = 'not-allowed';
+            if (availField) {
+                availField.disabled = true;
+                availField.style.opacity = '';
+            }
+            document.getElementById('availability-field').style.display = 'none';
+            atmNotice.style.display = 'none';
+        } else if (isLive) {
             // Disable controls and show notice
             atmSelect.disabled = true;
             atmSelect.value = 'disable';
@@ -1569,7 +1908,7 @@ function updateSettingsVisibility() {
     const clutterSection = document.getElementById('clutter-values-section');
     if (clutterSection) {
         const clutterMode = document.getElementById('clutter_mode')?.value;
-        clutterSection.style.display = clutterMode === 'enable' ? '' : 'none';
+        clutterSection.style.display = !isFootprint && clutterMode === 'enable' ? '' : 'none';
     }
 }
 
@@ -1577,7 +1916,8 @@ function updateSettingsVisibility() {
 document.getElementById('clutter_mode')?.addEventListener('change', (e) => {
     const clutterSection = document.getElementById('clutter-values-section');
     if (clutterSection) {
-        clutterSection.style.display = e.target.value === 'enable' ? '' : 'none';
+        const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
+        clutterSection.style.display = analysisMode !== 'footprint' && e.target.value === 'enable' ? '' : 'none';
     }
 });
 
@@ -1694,6 +2034,25 @@ function renderCustomAntennaUploadStatus(message, isError = false) {
     statusEl.style.color = isError ? '#d32f2f' : '#5a6478';
 }
 
+async function parseCustomAntennaJsonResponse(response) {
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+        return response.json();
+    }
+
+    const text = await response.text();
+    const detail = text.trim().startsWith('<')
+        ? 'Server returned an HTML page instead of JSON. Please sign in again and retry.'
+        : (text.trim() || `Request failed with HTTP ${response.status}.`);
+    return {
+        success: false,
+        error: {
+            code: response.status === 401 ? 'session_expired' : 'non_json_response',
+            message: response.status === 401 ? 'Session expired. Please sign in again.' : detail
+        }
+    };
+}
+
 function discardCustomAntennaPattern() {
     window.customAntennaData = null;
     window.customAntennaPatternId = null;
@@ -1727,10 +2086,10 @@ async function ensureCustomAntennaPatternId() {
         headers: customAntennaCsrfHeaders({'Content-Type': 'application/json'}),
         body: JSON.stringify({custom_antenna: window.customAntennaData})
     });
-    const data = await response.json();
+    const data = await parseCustomAntennaJsonResponse(response);
     if (!response.ok || !data.success || !data.custom_pattern_id) {
-        const code = data?.error?.code || 'store_failed';
-        throw new Error(code);
+        const err = data?.error;
+        throw new Error(err?.message || err?.code || 'store_failed');
     }
     window.customAntennaPatternId = data.custom_pattern_id;
     renderCustomAntennaUploadStatus('Custom pattern loaded and ready.');
@@ -1762,7 +2121,7 @@ async function uploadCustomAntennaPattern() {
     if (uploadBtn) uploadBtn.disabled = true;
     try {
         const response = await fetch(endpoint, {method: 'POST', headers: customAntennaCsrfHeaders(), body});
-        const data = await response.json();
+        const data = await parseCustomAntennaJsonResponse(response);
         if (!response.ok || !data.success) {
             const err = data?.error;
             discardCustomAntennaPattern();
@@ -1849,6 +2208,12 @@ updateEirp();
 
 // Atmospheric mode toggle - show/hide availability field
 document.getElementById('atmospheric_mode').addEventListener('change', (e) => {
+    const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
+    if (analysisMode === 'footprint') {
+        e.target.value = 'disable';
+        document.getElementById('availability-field').style.display = 'none';
+        return;
+    }
     const isEnabled = e.target.value === 'enable';
     document.getElementById('availability-field').style.display = isEnabled ? '' : 'none';
 });
@@ -1856,6 +2221,9 @@ document.getElementById('atmospheric_mode').addEventListener('change', (e) => {
 // Open antenna pattern viewer in new tab
 async function openPatternViewer() {
     const model = document.getElementById('antenna_model').value;
+    if (!validateAntennaParameterInputs()) {
+        return;
+    }
     if (model === 'custom' && !isCustomAntennaReady()) {
         renderCustomAntennaUploadStatus('Load a valid custom pattern before opening the viewer.', true);
         return;
@@ -1961,7 +2329,9 @@ document.getElementById('country_preset').addEventListener('change', (e) => {
             .then(data => {
                 if (data.lat) document.querySelector('[name="coverage_lat"]').value = data.lat;
                 if (data.lon) document.querySelector('[name="coverage_lon"]').value = data.lon;
-                if (data.granularity_km) document.querySelector('[name="grid_granularity_km"]').value = data.granularity_km;
+                if (getCoveragePresetType() === 'country') {
+                    applyCoveragePresetGranularity(data.granularity_km ?? data.step_km);
+                }
             });
     }
 });
@@ -1997,7 +2367,9 @@ document.getElementById('state_preset').addEventListener('change', (e) => {
             .then(data => {
                 if (data.lat) document.querySelector('[name="coverage_lat"]').value = data.lat;
                 if (data.lon) document.querySelector('[name="coverage_lon"]').value = data.lon;
-                if (data.granularity_km) document.querySelector('[name="grid_granularity_km"]').value = data.granularity_km;
+                if (getCoveragePresetType() === 'country') {
+                    applyCoveragePresetGranularity(data.granularity_km ?? data.step_km);
+                }
             });
     }
 });
@@ -2079,6 +2451,10 @@ if (runBtn) {
         const constMode = constModeEl.value;
         const analysisMode = analysisModeEl.value;
         console.log('[Form Manager] Mode:', constMode, '+', analysisMode);
+
+        if (!validateAntennaParameterInputs() || !validateAnalysisParameterInputs(analysisMode)) {
+            return;
+        }
 
         if (constMode === 'live' && getLiveSourceMode() === 'category' && isN2yoUnsupportedCategory(getCurrentLiveCategoryId())) {
             setLiveTleStatus(N2YO_UNSUPPORTED_OPERATOR_GEO_MESSAGE, true);
@@ -2300,7 +2676,7 @@ if (runBtn) {
         params.set('num_elements_y', document.querySelector('[name="num_elements_y"]')?.value || '8');
         params.set('spacing_wl', document.querySelector('[name="spacing_wl"]')?.value || '0.5');
         params.set('element_exponent', document.querySelector('[name="element_exponent"]')?.value || '1.3');
-        params.set('clutter_mode', document.querySelector('[name="clutter_mode"]').value);
+        params.set('clutter_mode', analysisMode === 'footprint' ? 'disable' : document.querySelector('[name="clutter_mode"]').value);
         // Custom clutter values (serialize as JSON)
         const clutterInputs = document.querySelectorAll('#clutter-table-body input[data-class-id]');
         if (clutterInputs.length > 0) {
@@ -2315,7 +2691,7 @@ if (runBtn) {
             params.set('clutter_fallback', clutterFallback.value);
         }
         // ITU-R P.618 atmospheric loss parameters
-        params.set('atmospheric_mode', document.querySelector('[name="atmospheric_mode"]').value);
+        params.set('atmospheric_mode', analysisMode === 'footprint' ? 'disable' : document.querySelector('[name="atmospheric_mode"]').value);
         params.set('availability_percent', document.querySelector('[name="availability_percent"]').value);
         // Additional losses
         params.set('additional_losses_db', document.querySelector('[name="additional_losses_db"]')?.value || '2.0');
@@ -2380,6 +2756,17 @@ if (runBtn) {
             // Include state parameter for countries that support state presets (India, USA)
             if (countryVal === 'india' || countryVal === 'usa') {
                 params.set('state', document.getElementById('state_preset').value);
+            const presetType = getCoveragePresetType();
+            params.set('preset_type', presetType);
+            if (presetType === 'city') {
+                params.set('city', document.getElementById('city_preset')?.value || 'india/bengaluru');
+            } else {
+                const countryVal = document.getElementById('country_preset').value;
+                params.set('country', countryVal);
+                // Include state parameter for countries that support state presets (India, USA)
+                if (countryVal === 'india' || countryVal === 'usa') {
+                    params.set('state', document.getElementById('state_preset').value);
+                }
             }
         } else if (analysisMode === 'footprint') {
         // Footprint mode parameters

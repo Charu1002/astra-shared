@@ -15,14 +15,34 @@ jobs:
     runs-on: ubuntu-latest
     env:
       FLASK_SECRET: test-secret
-      TESTING: "1"
+      # TESTING is deliberately NOT set here. It used to switch off
+      # login_required, CSRF and rate limiting via os.environ, with no host
+      # restriction -- removed in b47a440 (SEC-008). The test bypass is now
+      # keyed on APP.config["TESTING"], set by conftest. Leaving the variable
+      # here would imply an environment switch still exists. It does not.
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout astra-ui-app
+        uses: actions/checkout@v4
+
+      - name: Checkout astra-data
+        uses: actions/checkout@v4
+        with:
+          repository: NetsimAstra/astra-data
+          path: astra-data
+
+      - name: Copy city boundary data
+        run: |
+          mkdir -p data/boundaries
+          cp -r astra-data/data/boundaries/cities data/boundaries/
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
 
       - name: Install astra-shared
         run: pip install "git+https://github.com/NetsimAstra/astra-shared.git"
@@ -33,8 +53,126 @@ jobs:
       - name: Run unit tests
         run: python -m pytest tests/ --ignore=tests/e2e --ignore=tests/integration -v
 
+      # The coverage viewer is entirely JavaScript and pytest covers none of it.
+      # These are dependency-free node scripts — no package.json, no install step.
+      - name: Check JS syntax
+        run: |
+          for f in static/js/coverage-viewer.js static/js/heatmap-generator.js static/js/heatmap-worker.js; do
+            node --check "$f"
+          done
+
+      - name: Run JS unit tests
+        run: |
+          node tests/js/test_point_value.js
+          node tests/js/test_cache_lru.js
+
       - name: Run integration tests
         run: python -m pytest tests/integration/ -v 2>/dev/null || echo "No integration tests yet"
+
+      # SBOM for control 10.02 (SEC-016). Generated here rather than by hand
+      # because this runner has exactly requirements.txt plus astra-shared
+      # installed -- the real dependency set. Generating it on a developer
+      # machine captures that developer's tooling too: a first attempt on 4 Aug
+      # reported chardet (LGPL-2.1) as a component, which turned out to be a
+      # dependency of the SBOM generator itself, not of this application. That
+      # is precisely the kind of false finding a licence review must not produce.
+      #
+      # Note the generator is installed AFTER the SBOM would otherwise be taken,
+      # into the same environment, so it appears in its own output. It is
+      # excluded below by name for that reason.
+      - name: Generate CycloneDX SBOM
+        run: |
+          pip install cyclonedx-bom
+          python -m cyclonedx_py environment --output-format JSON -o sbom-raw.json
+          python - <<'PY'
+          import json
+
+          TOOLING = {"cyclonedx-bom", "cyclonedx-python-lib", "chardet",
+                     "packageurl-python", "py-serializable", "sortedcontainers",
+                     "license-expression", "boolean-py"}
+
+          sbom = json.load(open("sbom-raw.json", encoding="utf-8"))
+          before = len(sbom.get("components", []))
+          sbom["components"] = [
+              c for c in sbom.get("components", []) if c["name"].lower() not in TOOLING
+          ]
+          json.dump(sbom, open("sbom.json", "w", encoding="utf-8"), indent=2)
+
+          comps = sbom["components"]
+          print(f"components: {len(comps)} (excluded {before - len(comps)} SBOM-tool packages)")
+          print(f"with a version: {sum(1 for c in comps if c.get('version'))}/{len(comps)}")
+
+          copyleft = sorted(
+              c["name"] for c in comps
+              if any(k in json.dumps(c.get("licenses", [])).upper() for k in ("GPL", "AGPL", "LGPL"))
+          )
+          print(f"GPL/LGPL/AGPL components: {copyleft or 'none'}")
+          if copyleft:
+              print("::warning::Copyleft-licensed components present. Control 10.02 "
+                    "states no direct component carries a GPL-family primary licence. "
+                    "Confirm whether these are direct or transitive before submitting.")
+          PY
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cyclonedx
+          path: sbom.json
+          retention-days: 90
+
+      # Vulnerability discovery for control 7.03 (SEC-028). The answer commits
+      # to patching or mitigating within ninety days of *discovery* -- which
+      # requires a discovery mechanism. There was none: nothing scanned
+      # dependencies, so "discovery" had no defined moment and the ninety-day
+      # clock could not start.
+      #
+      # Deliberately non-blocking. The commitment is a ninety-day remediation
+      # window, not zero known vulnerabilities, so a new advisory must not stop
+      # unrelated work the day it publishes. It reports, annotates and keeps a
+      # dated artefact -- which is what makes "discovered on" answerable.
+      - name: Dependency vulnerability scan
+        continue-on-error: true
+        run: |
+          pip install pip-audit
+          set +e
+          python -m pip_audit --progress-spinner off --format json --output audit.json
+          set -e
+          python - <<'PY'
+          import json, os, pathlib
+
+          path = pathlib.Path("audit.json")
+          if not path.exists():
+              print("::warning::pip-audit produced no report")
+              raise SystemExit(0)
+
+          data = json.loads(path.read_text(encoding="utf-8"))
+          findings = []
+          for dep in data.get("dependencies", []):
+              for vuln in dep.get("vulns", []):
+                  findings.append((dep["name"], dep.get("version", "?"), vuln["id"],
+                                   ", ".join(vuln.get("fix_versions", [])) or "none"))
+
+          if not findings:
+              print("No known vulnerabilities in the deployed dependency set.")
+              raise SystemExit(0)
+
+          print(f"{len(findings)} known vulnerabilities:")
+          for name, version, vid, fix in sorted(findings):
+              print(f"  {name} {version}  {vid}  fixed in: {fix}")
+
+          print(f"::warning::{len(findings)} known dependency vulnerabilities. "
+                "Control 7.03 commits to patch or mitigate within 90 days of discovery -- "
+                "this run is the discovery date. Assess and record a decision for each.")
+          PY
+
+      - name: Upload vulnerability report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-audit
+          path: audit.json
+          retention-days: 90
+          if-no-files-found: warn
 
   build:
     needs: test

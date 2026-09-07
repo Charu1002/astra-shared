@@ -25,6 +25,8 @@ from engine_client import (
     radio_footprint,
     radio_multibeam_cinr,
     radio_point_analysis,
+    radio_point_analysis_bulk,
+    radio_rf_log,
 )
 
 # ---------------------------------------------------------------------------
@@ -409,6 +411,7 @@ class TestRfToPayload:
         assert payload["polarization_loss_db"] == 0.5
         assert payload["system_noise_temp_k"] == 333.0
         assert payload["bandwidth_hz"] == 123_000_000.0
+        assert payload["min_el_deg"] == 5.0
 
     def test_rf_to_payload_defaults(self):
         """Empty rf_params should produce sensible defaults."""
@@ -454,6 +457,90 @@ class TestRfToPayload:
 
         assert payload["antenna_model"] == "custom"
         assert payload["custom_antenna"] == custom_antenna
+
+    def test_rf_to_payload_preserves_point_analysis_boundary_values(self):
+        payload = _rf_to_payload(
+            {
+                "freq_hz": 42e9,
+                "min_el_deg": 30.0,
+                "atmospheric_mode": "itu_p618",
+                "availability_percent": 99.9,
+            }
+        )
+
+        assert payload["frequency_ghz"] == 42.0
+        assert payload["min_el_deg"] == 30.0
+        assert payload["atmospheric_mode"] == "itu_p618"
+        assert payload["availability_percent"] == 99.9
+
+
+# ---------------------------------------------------------------------------
+# Tests: point analysis / RF log RF payload conversion
+# ---------------------------------------------------------------------------
+
+
+class TestPointAnalysisRfPayloadConversion:
+    def test_point_analysis_bulk_sends_frequency_ghz_not_canonical_freq_hz(self, monkeypatch):
+        monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+
+        captured_payload = {}
+
+        def fake_post(url, json=None, **kw):
+            captured_payload.update(json or {})
+            return _mock_response({"columns": [], "rows": []})
+
+        health_resp = _mock_response({"status": "ok"})
+        with (
+            patch.object(requests.Session, "get", return_value=health_resp),
+            patch.object(requests.Session, "post", side_effect=fake_post),
+        ):
+            radio_point_analysis_bulk(
+                satellites=[],
+                ground_lat_deg=12.0,
+                ground_lon_deg=77.0,
+                rf_params={"freq_hz": 42e9, "min_el_deg": 25.0},
+            )
+
+        rf_payload = captured_payload["rf_params"]
+        assert rf_payload["frequency_ghz"] == 42.0
+        assert "freq_hz" not in rf_payload
+        assert rf_payload["min_el_deg"] == 25.0
+
+    def test_rf_log_sends_frequency_ghz_not_canonical_freq_hz(self, monkeypatch):
+        monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+        monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
+
+        captured_payload = {}
+
+        def fake_post(url, json=None, **kw):
+            captured_payload.update(json or {})
+            return _mock_response({"id": "rf-log-job"})
+
+        health_resp = _mock_response({"status": "ok"})
+        status_resp = _mock_response({"status": "COMPLETED", "result_ready": True, "progress_percent": 100})
+        result_resp = _mock_response({"columns": [], "rows": []})
+        with (
+            patch.object(requests.Session, "get", side_effect=[health_resp, status_resp, result_resp]),
+            patch.object(requests.Session, "post", side_effect=fake_post),
+        ):
+            radio_rf_log(
+                sat_data=[],
+                ground_lat_deg=12.0,
+                ground_lon_deg=77.0,
+                rf_params={
+                    "freq_hz": 42e9,
+                    "min_el_deg": 25.0,
+                    "atmospheric_mode": "itu_p618",
+                    "availability_percent": 99.9,
+                },
+            )
+
+        rf_payload = captured_payload["rf_params"]
+        assert rf_payload["frequency_ghz"] == 42.0
+        assert "freq_hz" not in rf_payload
+        assert rf_payload["min_el_deg"] == 25.0
+        assert rf_payload["atmospheric_mode"] == "itu_p618"
+        assert captured_payload["availability_percent"] == 99.9
 
 
 # ---------------------------------------------------------------------------

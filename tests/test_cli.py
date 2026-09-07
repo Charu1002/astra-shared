@@ -196,6 +196,15 @@ def _mock_multibeam_cinr_http(sat_lat, sat_lon, sat_alt_km, beams, rf_params, **
     return points, bounds
 
 
+def _rf_params_without_multibeam_min_el(config):
+    """Match run_multibeam_cinr's expectation that coverage min_el owns min_el_deg."""
+    from cli_config import extract_rf_params
+
+    rf_params = extract_rf_params(config)
+    rf_params.pop("min_el_deg", None)
+    return rf_params
+
+
 COVERAGE_COLUMNS = [
     "timestamp",
     "sat_id",
@@ -211,6 +220,7 @@ COVERAGE_COLUMNS = [
     "fspl_db",
     "pattern_db",
     "clutter_db",
+    "clutter_class",
     "atm_total_db",
     "atm_rain_db",
     "atm_gas_db",
@@ -226,11 +236,11 @@ COVERAGE_COLUMNS = [
     "modulation",
     "eb_n0_db",
     "ber",
-    "ber_coded_approx",
+    "ber_coded",
     "symbol_rate_baud",
     "pfd_limit_band",
     "pfd_ref_bw_hz",
-    "pfd_dbw_m2",
+    "serving_sat_pfd_dbw_m2",
     "pfd_atm_dbw_m2",
     "pfd_ref_dbw_m2",
     "pfd_limit_dbw_m2",
@@ -258,6 +268,7 @@ POINT_COLUMNS = [
     "fspl_db",
     "pattern_db",
     "clutter_db",
+    "clutter_class",
     "additional_losses_db",
     "polarization_loss_db",
     "received_power_dbm",
@@ -697,6 +708,7 @@ MULTIBEAM_CINR_COLUMNS = [
     "fspl_db",
     "pattern_db",
     "clutter_db",
+    "clutter_class",
     "c_dbm",
     "i_dbm",
     "n_dbm",
@@ -708,7 +720,7 @@ MULTIBEAM_CINR_COLUMNS = [
     "modulation",
     "eb_n0_db",
     "ber",
-    "ber_coded_approx",
+    "ber_coded",
     "symbol_rate_baud",
     "pfd_limit_band",
     "pfd_ref_bw_hz",
@@ -855,6 +867,7 @@ class TestCliMultibeamBatchRun:
 
         config = _make_multibeam_config()
         with (
+            patch("cli_engine.extract_rf_params", side_effect=_rf_params_without_multibeam_min_el),
             patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
             patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
         ):
@@ -880,6 +893,7 @@ class TestCliMultibeamBatchRun:
 
         config = _make_multibeam_config()
         with (
+            patch("cli_engine.extract_rf_params", side_effect=_rf_params_without_multibeam_min_el),
             patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
             patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
         ):
@@ -924,6 +938,7 @@ class TestCliMultibeamBatchRun:
 
         config = _make_multibeam_config()
         with (
+            patch("cli_engine.extract_rf_params", side_effect=_rf_params_without_multibeam_min_el),
             patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
             patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
         ):
@@ -1256,6 +1271,7 @@ class TestCliGuiConfigCompat:
         out_dir = tmp_path / "output"
         runner = CliRunner()
         with (
+            patch("cli_engine.extract_rf_params", side_effect=_rf_params_without_multibeam_min_el),
             patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
             patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
         ):

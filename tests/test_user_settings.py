@@ -153,6 +153,13 @@ def test_user_settings_js_keeps_saved_user_tokens_visible_as_password_fields():
     assert "User tokens are stored locally in your workspace." not in script
 
 
+def test_new_project_reset_does_not_clear_user_settings_token_fields():
+    script = (Path(APP.root_path) / "static" / "js" / "project-manager.js").read_text(encoding="utf-8")
+    reset_body = script.split("function resetFormToDefaults()", 1)[1].split("function saveProject", 1)[0]
+
+    assert "if (el.closest('#tab-user-settings')) return;" in reset_body
+
+
 def test_user_settings_js_badges_use_backend_effective_state_only():
     script = (Path(APP.root_path) / "static" / "js" / "user-settings.js").read_text(encoding="utf-8")
 
@@ -180,6 +187,13 @@ def test_user_settings_js_keeps_normal_status_messages_neutral():
     assert "setStatus(data.message || 'Token reset to default.', 'success')" not in script
     assert "setStatus(err.message || 'Failed to save settings', 'error')" in script
     assert "setStatus(err.message || 'Failed to reset token setting', 'error')" in script
+
+
+def test_user_settings_js_prefers_backend_message_for_invalid_replacement():
+    script = (Path(APP.root_path) / "static" / "js" / "user-settings.js").read_text(encoding="utf-8")
+
+    assert "throw new Error(data.message || details || data.error || 'Failed to save settings');" in script
+    assert "throw new Error(details || data.error || 'Failed to save settings');" not in script
 
 
 def test_coverage_viewer_uses_request_time_cesium_token(monkeypatch):
@@ -287,6 +301,91 @@ def test_user_settings_api_saves_valid_token_when_other_token_is_invalid(monkeyp
         "N2YO API key was rejected: Invalid API Key."
     )
     assert json.loads(path.read_text(encoding="utf-8")) == {"CESIUM_TOKEN": valid_cesium}
+
+
+def test_invalid_cesium_replacement_keeps_previous_saved_token(monkeypatch):
+    user_id = "user-settings-invalid-cesium-replacement"
+    path = get_user_settings_path(user_id)
+    if path.exists():
+        path.unlink()
+    previous_cesium = "old.valid.cesium"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"CESIUM_TOKEN": previous_cesium}), encoding="utf-8")
+
+    monkeypatch.setattr(
+        satellite_planner,
+        "_validate_user_tokens",
+        lambda cesium, n2yo: {"CESIUM_TOKEN": "Invalid Cesium token."},
+    )
+
+    with APP.test_client() as client:
+        _login(client, user_id)
+        response = client.post("/api/user-settings", json={"CESIUM_TOKEN": "bad-token", "N2YO_TOKEN": ""})
+
+    body = response.get_json()
+    assert response.status_code == 400
+    assert body["settings"]["CESIUM_TOKEN"] == previous_cesium
+    assert body["effective"]["using_user_cesium_token"] is True
+    assert body["message"] == (
+        "Invalid Cesium token. The new token was not saved. Your previous saved Cesium token is still active."
+    )
+    assert json.loads(path.read_text(encoding="utf-8")) == {"CESIUM_TOKEN": previous_cesium}
+
+
+def test_invalid_n2yo_replacement_keeps_previous_saved_key(monkeypatch):
+    user_id = "user-settings-invalid-n2yo-replacement"
+    path = get_user_settings_path(user_id)
+    if path.exists():
+        path.unlink()
+    previous_n2yo = "OLDN2Y-VALID1-TOKEN2-KEY3"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"N2YO_TOKEN": previous_n2yo}), encoding="utf-8")
+
+    monkeypatch.setattr(
+        satellite_planner,
+        "_validate_user_tokens",
+        lambda cesium, n2yo: {"N2YO_TOKEN": "Invalid API Key."},
+    )
+
+    with APP.test_client() as client:
+        _login(client, user_id)
+        response = client.post("/api/user-settings", json={"CESIUM_TOKEN": "", "N2YO_TOKEN": "BAD-N2YO-KEY"})
+
+    body = response.get_json()
+    assert response.status_code == 400
+    assert body["settings"]["N2YO_TOKEN"] == previous_n2yo
+    assert body["effective"]["using_user_n2yo_token"] is True
+    assert body["message"] == (
+        "Invalid N2YO API key. The new key was not saved. Your previous saved N2YO API key is still active."
+    )
+    assert json.loads(path.read_text(encoding="utf-8")) == {"N2YO_TOKEN": previous_n2yo}
+
+
+def test_invalid_replacement_for_both_tokens_uses_combined_message(monkeypatch):
+    user_id = "user-settings-invalid-both-replacement"
+    path = get_user_settings_path(user_id)
+    if path.exists():
+        path.unlink()
+    previous = {"CESIUM_TOKEN": "old.valid.cesium", "N2YO_TOKEN": "OLDN2Y-VALID1-TOKEN2-KEY3"}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(previous), encoding="utf-8")
+
+    monkeypatch.setattr(
+        satellite_planner,
+        "_validate_user_tokens",
+        lambda cesium, n2yo: {"CESIUM_TOKEN": "Invalid Cesium token.", "N2YO_TOKEN": "Invalid API Key."},
+    )
+
+    with APP.test_client() as client:
+        _login(client, user_id)
+        response = client.post("/api/user-settings", json={"CESIUM_TOKEN": "bad-token", "N2YO_TOKEN": "bad-key"})
+
+    body = response.get_json()
+    assert response.status_code == 400
+    assert body["message"] == (
+        "Invalid Cesium token and N2YO API key. New values were not saved. Your previous saved tokens are still active."
+    )
+    assert json.loads(path.read_text(encoding="utf-8")) == previous
 
 
 def test_token_format_validation_messages_are_user_friendly():

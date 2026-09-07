@@ -50,6 +50,7 @@ COVERAGE_GRID_COLUMNS = [
     "fspl_db",
     "pattern_db",
     "clutter_db",
+    "clutter_class",
     "received_power_dbm",
 ]
 
@@ -200,14 +201,14 @@ class TestCsvDataValidity:
 
     def test_coverage_csv_coordinates_in_range(self, page: Page, base_url: str, project_root: Path, csv_cleanup):
         """Verify coverage grid coordinates are within expected bounds."""
-        # Use smaller constellation and larger grid step for faster execution
+        # Use smaller constellation and the largest valid grid step for faster execution.
         result_page = run_synthetic_coverage(
             page,
             base_url,
             country_preset="japan",
             num_planes="3",
             sats_per_plane="6",
-            grid_granularity_km="300",
+            grid_granularity_km="100",
         )
         # Wait for Cesium animation widget to appear (indicates viewer is ready)
         # Don't use networkidle - coverage viewer has continuous polling

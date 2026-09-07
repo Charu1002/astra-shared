@@ -22,6 +22,7 @@ def build_time_series_context(csv_path: Path, base_dir: Path) -> dict:
     if df.empty:
         return {"error": "No satellites were visible during the simulation."}
 
+    df = _rank_one_rows(df)
     config = _load_config_metadata(csv_path, base_dir)
     return {
         "received_power_series": build_metric_time_series_data(
@@ -49,7 +50,7 @@ def build_metric_time_series_data(
     if df.empty or column not in df.columns:
         return _empty_metric_series(title, y_label, unavailable_message)
 
-    work = df.copy()
+    work = _rank_one_rows(df)
     work[column] = pd.to_numeric(work[column], errors="coerce")
     work = work[work[column].notna()].copy()
     if work.empty:
@@ -122,7 +123,7 @@ def build_pfd_analysis_data(df: pd.DataFrame, config: dict | None = None) -> dic
     if df.empty or "pfd_dbw_m2" not in df.columns:
         return _empty_pfd_analysis()
 
-    work = df.copy()
+    work = _rank_one_rows(df)
     numeric_cols = [
         "pfd_dbw_m2",
         "pfd_ref_dbw_m2",
@@ -208,6 +209,17 @@ def _empty_pfd_analysis() -> dict:
     }
 
 
+def _rank_one_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Keep the best satellite row per timestamp when rank data is present."""
+    if df.empty or "rank" not in df.columns:
+        return df.copy()
+
+    work = df.copy()
+    rank = pd.to_numeric(work["rank"], errors="coerce")
+    work = work[rank == 1].copy()
+    return work
+
+
 def _num_or_none(value) -> float | None:
     if pd.isna(value):
         return None
@@ -224,19 +236,25 @@ def _pfd_limit_values(df: pd.DataFrame, config: dict) -> tuple[float | None, flo
     band = band or rf.get("pfd_limit_band")
 
     presets = {
-        "S-2496MHz": (-144.0, -131.0),
-        "C-4GHz": (-152.0, -142.0),
-        "C-6700MHz": (-137.0, -127.0),
-        "C-6825MHz-4k": (-154.0, -144.0),
-        "C-6825MHz-1M": (-134.0, -124.0),
-        "XKu-11GHz-4k": (-150.0, -140.0),
-        "XKu-11GHz-1M": (-126.0, -116.0),
-        "K-18GHz": (-115.0, -105.0),
-        "K-23GHz": (-115.0, -105.0),
-        "K-24GHz": (-115.0, -105.0),
-        "K-26GHz": (-115.0, -105.0),
-        "QV-40GHz": (-115.0, -105.0),
-        "QV-40500MHz-NGSO": (-115.0, -105.0),
+        "S-2500-2690-FSS": (-136.0, -125.0),
+        "C-3400-4200-GSO": (-152.0, -142.0),
+        "C-4500-4800-FSS": (-152.0, -142.0),
+        "C-5150-5216-FSS": (-164.0, -164.0),
+        "C-6700-6825-FSS": (-137.0, -127.0),
+        "C-6825-7075-FSS": (-154.0, -144.0),
+        "X-7250-7900-FSS": (-152.0, -142.0),
+        "Ku-10700-11700-GSO": (-150.0, -140.0),
+        "Ku-10700-11700-NGSO-normal": (-126.0, -116.0),
+        "Ka-17700-19300-GSO-or-old-NGSO": (-115.0, -105.0),
+        "Ka-19300-19700-FSS": (-115.0, -105.0),
+        "Ka-27500-27501-FSS": (-115.0, -105.0),
+        "Q-37500-40000-NGSO": (-120.0, -105.0),
+        "Q-37500-40000-GSO": (-127.0, -105.0),
+        "Q-40000-40500-FSS": (-115.0, -105.0),
+        "Q-40500-42000-NGSO": (-115.0, -105.0),
+        "Q-40500-42000-GSO": (-120.0, -105.0),
+        "Q-42000-42500-NGSO": (-120.0, -105.0),
+        "Q-42000-42500-GSO": (-127.0, -105.0),
     }
     if band in presets:
         return presets[band]

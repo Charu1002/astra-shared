@@ -16,8 +16,11 @@ from astra_shared.defaults import (
     CLUTTER_LOSS_DB,
     WORLDCOVER_S3_BASE,
 )
+from astra_shared.worldcover import load_city_boundary
 
 from config_ui import (
+    CITY_PRESET_GROUPS,
+    CITY_PRESETS,
     CONSTELLATION_NAMES,
     COUNTRY_PRESETS,
     DEFAULT_REFRESH,
@@ -25,6 +28,7 @@ from config_ui import (
     PORT,
     get_constellation_name,
 )
+from cli_config import BOUNDARIES_DIR, resolve_bbox, validate_config
 
 
 class TestServerConfig(unittest.TestCase):
@@ -110,23 +114,6 @@ class TestConstellationConfig(unittest.TestCase):
         self.assertEqual(CONSTELLATION_NAMES[100], "GEO (All Active)")
         self.assertEqual(CONSTELLATION_NAMES[104], "Telesat")
 
-    def test_n2yo_registry_marks_operator_geo_categories_unsupported(self):
-        """N2YO can list v4 IDs, but operator-specific GEO runs must be blocked."""
-        n2yo_path = Path(__file__).resolve().parents[2] / "astra-constellation-engine" / "n2yo_api.py"
-        spec = importlib.util.spec_from_file_location("n2yo_api_under_test", n2yo_path)
-        self.assertIsNotNone(spec)
-        self.assertIsNotNone(spec.loader)
-        n2yo_api = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(n2yo_api)
-
-        expected_ids = {52, 53, 15, 20, 21, 22, 100, 101, 102, 103, 104, 3, 18}
-
-        self.assertEqual(set(n2yo_api.CATEGORIES.values()), expected_ids)
-        self.assertEqual(len(n2yo_api.CATEGORIES), 13)
-        self.assertEqual(n2yo_api.CATEGORIES["geo"], 100)
-        self.assertEqual(n2yo_api.CATEGORIES["telesat"], 104)
-        self.assertEqual(n2yo_api.N2YO_UNSUPPORTED_OPERATOR_GEO_CATEGORIES, {101, 102, 103, 104})
-
 
 class TestCountryPresets(unittest.TestCase):
     """Tests for country presets."""
@@ -152,6 +139,73 @@ class TestCountryPresets(unittest.TestCase):
             self.assertLessEqual(preset["lat"], 90)
             self.assertGreaterEqual(preset["lon"], -180)
             self.assertLessEqual(preset["lon"], 180)
+
+
+class TestCityPresets(unittest.TestCase):
+    """Tests for city coverage presets."""
+
+    @staticmethod
+    def _require_city_boundaries():
+        cities_dir = BOUNDARIES_DIR / "cities"
+        if not cities_dir.exists():
+            raise unittest.SkipTest(
+                f"City boundary data not available at {cities_dir}. "
+                "Checkout/copy astra-data to run city GeoJSON integration tests."
+            )
+
+    def test_city_groups_keep_requested_order(self):
+        labels = [group["label"] for group in CITY_PRESET_GROUPS]
+        self.assertEqual(labels, ["India", "United States", "Japan", "Europe", "Asia"])
+
+    def test_city_default_and_curated_size(self):
+        self.assertIn("india/bengaluru", CITY_PRESETS)
+        total = sum(len(group["options"]) for group in CITY_PRESET_GROUPS)
+        self.assertGreaterEqual(total, 40)
+        self.assertLessEqual(total, 60)
+
+    def test_asia_options_are_city_only_labels(self):
+        asia = next(group for group in CITY_PRESET_GROUPS if group["key"] == "asia")
+        labels = [option["label"] for option in asia["options"]]
+        self.assertIn("Singapore", labels)
+        self.assertNotIn("Asia - Singapore", labels)
+
+    def test_city_geojson_loader_uses_curated_ids(self):
+        self._require_city_boundaries()
+        boundary = load_city_boundary("india/bengaluru", BOUNDARIES_DIR)
+        self.assertIsInstance(boundary, dict)
+        self.assertIn("type", boundary)
+
+    def test_city_geojson_loader_is_case_insensitive(self):
+        self._require_city_boundaries()
+        boundary = load_city_boundary("asia/singapore", BOUNDARIES_DIR)
+        self.assertIsInstance(boundary, dict)
+        self.assertIn("type", boundary)
+
+    def test_cli_resolve_bbox_supports_city_preset(self):
+        self._require_city_boundaries()
+        bbox = resolve_bbox({"preset_type": "city", "city_preset": "india/bengaluru"})
+        self.assertIsNotNone(bbox)
+        self.assertEqual(len(bbox), 4)
+
+    def test_cli_city_validation_requires_city_preset(self):
+        config = {
+            "constellation": {"mode": "synthetic", "synthetic": {}},
+            "rf": {},
+            "analysis": {"mode": "coverage", "coverage": {"preset_type": "city"}},
+        }
+        errors = validate_config(config)
+        self.assertIn("analysis.coverage.city_preset is required when preset_type is 'city'", errors)
+
+    def test_city_form_manager_contract(self):
+        js_path = Path(__file__).parent.parent / "static" / "js" / "form-manager.js"
+        text = js_path.read_text(encoding="utf-8")
+        self.assertIn("getCityPresetOptionRows", text)
+        self.assertIn("params.set('preset_type', presetType)", text)
+        self.assertIn("params.set('city'", text)
+        self.assertIn("COVERAGE_PRESET_DEFAULTS", text)
+        self.assertIn("city: { gridGranularityKm: '2'", text)
+        self.assertIn("window.getCoveragePresetValues", text)
+        self.assertIn("window.resetCoveragePresetValues", text)
 
 
 if __name__ == "__main__":

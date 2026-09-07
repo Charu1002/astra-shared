@@ -43,6 +43,28 @@ def base_dir() -> Path:
     return PROJECT_ROOT
 
 
+@pytest.fixture(autouse=True)
+def flask_testing_mode():
+    """Enable the in-process test bypass for every test.
+
+    satellite_planner keys its test bypass on APP.config["TESTING"] rather than
+    on an environment variable, so that a production host carrying TESTING=1
+    cannot disable authentication, CSRF and rate limiting (SEC-008). Setting the
+    config here is what the application now looks for.
+
+    Out-of-process tests cannot use this -- tests/e2e launches the app as a
+    subprocess and sets DEV_AUTH_BYPASS, which is restricted to loopback.
+    """
+    import satellite_planner
+
+    previous = satellite_planner.APP.config.get("TESTING")
+    satellite_planner.APP.config["TESTING"] = True
+    try:
+        yield
+    finally:
+        satellite_planner.APP.config["TESTING"] = previous
+
+
 def pytest_addoption(parser):
     """Add shared command-line options.
 

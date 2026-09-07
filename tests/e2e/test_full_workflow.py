@@ -305,7 +305,7 @@ class TestFullWorkflow:
         page.wait_for_timeout(500)
 
         # Configure coverage parameters
-        page.fill("input[name='grid_granularity_km']", "120")
+        page.fill("input[name='grid_granularity_km']", "100")
         page.fill("input[name='coverage_duration_h']", "0.1")
         page.fill("input[name='coverage_step_s']", "60")
 
@@ -369,7 +369,7 @@ class TestFullWorkflowLive:
         page.wait_for_timeout(500)
 
         # Configure coverage parameters for speed
-        page.fill("input[name='grid_granularity_km']", "150")
+        page.fill("input[name='grid_granularity_km']", "100")
         page.fill("input[name='coverage_duration_h']", "0.05")  # 3 minutes
         page.fill("input[name='coverage_step_s']", "60")
 
@@ -452,7 +452,7 @@ class TestSequentialWorkflows:
         page.select_option("select[name='country_preset']", "japan")
         page.wait_for_timeout(500)
 
-        page.fill("input[name='grid_granularity_km']", "150")
+        page.fill("input[name='grid_granularity_km']", "100")
         page.fill("input[name='coverage_duration_h']", "0.05")
         page.fill("input[name='coverage_step_s']", "60")
 
@@ -505,7 +505,7 @@ class TestSequentialWorkflows:
                 page.select_option("select[name='state_preset']", state)
                 page.wait_for_timeout(500)
 
-            page.fill("input[name='grid_granularity_km']", "150")
+            page.fill("input[name='grid_granularity_km']", "100")
             page.fill("input[name='coverage_duration_h']", "0.05")
             page.fill("input[name='coverage_step_s']", "60")
 

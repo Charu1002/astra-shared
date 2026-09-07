@@ -40,6 +40,21 @@ from polygon_geometry import (
 from polygon_import import MAX_UPLOAD_BYTES, PolygonImportError, parse_geojson_upload, polygon_parts_lonlat
 
 BOUNDARIES_DIR = Path(__file__).parent / "data" / "boundaries"
+from astra_shared.worldcover import get_geojson_bounding_box, load_city_boundary, load_country_boundary
+
+REPO_ROOT = Path(__file__).resolve().parent
+BOUNDARIES_DIR = next(
+    (
+        p
+        for p in [
+            REPO_ROOT.parent / "astra-data" / "data" / "boundaries",
+            REPO_ROOT.parent / "data" / "data" / "boundaries",
+            REPO_ROOT / "data" / "boundaries",
+        ]
+        if p.exists()
+    ),
+    REPO_ROOT / "data" / "boundaries",
+)
 CUSTOM_ANTENNA_PROJECT_FILENAME = "custom_antenna.json"
 
 REQUIRED_SECTIONS = ("constellation", "rf", "analysis")
@@ -591,6 +606,13 @@ def validate_config(config: dict) -> list[str]:
                         f"analysis.coverage.granularity_km must be between 0.25 and 100.0 km "
                         f"(got {granularity_km!r})"
                     )
+        if amode == "coverage" and isinstance(a.get("coverage"), dict):
+            cov = a["coverage"]
+            preset_type = cov.get("preset_type", "country")
+            if preset_type not in ("country", "city"):
+                errors.append(f"analysis.coverage.preset_type must be one of: country, city (got '{preset_type}')")
+            if preset_type == "city" and not cov.get("city_preset"):
+                errors.append("analysis.coverage.city_preset is required when preset_type is 'city'")
 
         # Multibeam CINR validation (sub-mode of coverage)
         if amode == "coverage" and a.get("coverage", {}).get("multibeam_enabled"):
@@ -683,8 +705,7 @@ def validate_config(config: dict) -> list[str]:
         if not isinstance(code_rate, (int, float)):
             errors.append(f"rf.code_rate must be one of: {valid_code_rate_labels} (got {type(code_rate).__name__})")
         elif not math.isfinite(code_rate) or not any(
-            math.isclose(code_rate, allowed, rel_tol=0.0, abs_tol=1.0e-9)
-            for allowed in valid_code_rates
+            math.isclose(code_rate, allowed, rel_tol=0.0, abs_tol=1.0e-9) for allowed in valid_code_rates
         ):
             errors.append(f"rf.code_rate must be one of: {valid_code_rate_labels} (got {code_rate!r})")
 
@@ -697,19 +718,25 @@ def validate_config(config: dict) -> list[str]:
         pfd_limit_band = None
     valid_pfd_bands = {
         None,
-        "S-2496MHz",
-        "C-4GHz",
-        "C-6700MHz",
-        "C-6825MHz-4k",
-        "C-6825MHz-1M",
-        "XKu-11GHz-4k",
-        "XKu-11GHz-1M",
-        "K-18GHz",
-        "K-23GHz",
-        "K-24GHz",
-        "K-26GHz",
-        "QV-40GHz",
-        "QV-40500MHz-NGSO",
+        "S-2500-2690-FSS",
+        "C-3400-4200-GSO",
+        "C-4500-4800-FSS",
+        "C-5150-5216-FSS",
+        "C-6700-6825-FSS",
+        "C-6825-7075-FSS",
+        "X-7250-7900-FSS",
+        "Ku-10700-11700-GSO",
+        "Ku-10700-11700-NGSO-normal",
+        "Ka-17700-19300-GSO-or-old-NGSO",
+        "Ka-19300-19700-FSS",
+        "Ka-27500-27501-FSS",
+        "Q-37500-40000-NGSO",
+        "Q-37500-40000-GSO",
+        "Q-40000-40500-FSS",
+        "Q-40500-42000-NGSO",
+        "Q-40500-42000-GSO",
+        "Q-42000-42500-NGSO",
+        "Q-42000-42500-GSO",
         "custom",
     }
     if pfd_limit_band not in valid_pfd_bands:
@@ -725,6 +752,8 @@ def validate_config(config: dict) -> list[str]:
 
     pfd_l0 = rf.get("pfd_l0_dbw_m2")
     pfd_l25 = rf.get("pfd_l25_dbw_m2")
+    custom_pfd_min = -200.0
+    custom_pfd_max = 0.0
     if compute_pfd and pfd_limit_band == "custom":
         if pfd_l0 in (None, "", "null"):
             errors.append("rf.pfd_l0_dbw_m2 is required when rf.pfd_limit_band is 'custom'")
@@ -737,6 +766,8 @@ def validate_config(config: dict) -> list[str]:
             errors.append(f"rf.{key} must be a number (got {type(value).__name__})")
         elif not math.isfinite(value):
             errors.append(f"rf.{key} must be finite (got {value})")
+        elif value < custom_pfd_min or value > custom_pfd_max:
+            errors.append(f"rf.{key} must be between {custom_pfd_min:g} and {custom_pfd_max:g} dBW/m^2 (got {value!r})")
 
     clutter_vals = rf.get("clutter_values")
     if clutter_vals is not None:
@@ -820,11 +851,10 @@ def resolve_bbox(
     analysis_params: dict,
     progress_cb: Any = None,
 ) -> tuple[float, float, float, float] | None:
-    """Resolve country/state preset to a bounding box.
+    """Resolve country/state or city preset to a bounding box.
 
-    Checks analysis_params for 'country_preset' and optionally 'state_preset',
-    loads the corresponding GeoJSON boundary, and returns (min_lon, min_lat,
-    max_lon, max_lat) or None if no country preset is configured.
+    Checks analysis_params for 'preset_type'. City mode uses 'city_preset';
+    country mode uses 'country_preset' and optionally 'state_preset'.
 
     Args:
         analysis_params: The analysis-mode-specific dict (e.g. config["analysis"]["coverage"]).
@@ -833,15 +863,22 @@ def resolve_bbox(
     Returns:
         Bounding box tuple or None.
     """
-    country = analysis_params.get("country_preset", "")
-    if not country or country == "none":
-        return None
+    preset_type = analysis_params.get("preset_type", "country")
+    if preset_type == "city":
+        city = analysis_params.get("city_preset", "")
+        if not city or city == "none":
+            return None
+        boundary = load_city_boundary(city, BOUNDARIES_DIR, progress_callback=progress_cb)
+    else:
+        country = analysis_params.get("country_preset", "")
+        if not country or country == "none":
+            return None
 
-    state = analysis_params.get("state_preset")
-    if state and state.lower() in ("none", ""):
-        state = None
+        state = analysis_params.get("state_preset")
+        if state and state.lower() in ("none", ""):
+            state = None
 
-    boundary = load_country_boundary(country, BOUNDARIES_DIR, progress_callback=progress_cb, state_code=state)
+        boundary = load_country_boundary(country, BOUNDARIES_DIR, progress_callback=progress_cb, state_code=state)
     if boundary is None:
         return None
 
