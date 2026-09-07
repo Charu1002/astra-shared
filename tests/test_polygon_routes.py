@@ -1321,7 +1321,7 @@ class TestPolygonImportResourceLimits:
 class TestSinglePolygonPointBudget:
     def test_large_polygon_at_fine_granularity_gets_coarsened(self):
         # ~1deg x 1deg (~12,000 km2) at the finest allowed granularity (0.25 km)
-        # would need roughly 190,000+ points — well over the 20,000-point budget.
+        # would need roughly 190,000+ points — well over the MAX_GRID_POINTS budget.
         # A lone large polygon is caught by the combined-total budget in
         # coarsen_polygons_to_budget() alone (sum == this polygon's own count);
         # there is no separate per-polygon cap.
@@ -1350,7 +1350,7 @@ class TestSinglePolygonPointBudget:
         # cap — per-axis grid-dimension rounding can push the actual count
         # slightly over the budget. Assert "brought close to budget", not an
         # exact ceiling.
-        assert final_count <= 20000 * 1.05
+        assert final_count <= sp.MAX_GRID_POINTS * 1.05
 
     def test_small_polygon_unaffected_by_budget(self):
         with APP.test_client() as client:
@@ -1367,10 +1367,12 @@ class TestSinglePolygonPointBudget:
         # V2-04 fix (2026-08-10): a scale factor large enough to otherwise
         # push step_km well past MAX_GRANULARITY_KM (25 km) must be clamped
         # there instead, same ceiling already enforced for manual entry.
-        # ~40deg x 40deg at the equator, finest allowed granularity -> ~315M
-        # estimated points -> scale ~125x -> unclamped target ~31 km, well
-        # past the 25 km ceiling (comfortable margin over estimate rounding).
-        huge_square = [[60.0, -20.0], [100.0, -20.0], [100.0, 20.0], [60.0, 20.0], [60.0, -20.0]]
+        # ~90deg x 90deg at the equator, finest allowed granularity -> ~1.6B
+        # estimated points -> scale ~126x against MAX_GRID_POINTS -> unclamped
+        # target ~32 km, well past the 25 km ceiling (comfortable margin over
+        # estimate rounding). Sized against the live MAX_GRID_POINTS budget,
+        # not a hardcoded assumption of it — see config_ui.MAX_GRID_POINTS.
+        huge_square = [[10.0, -45.0], [100.0, -45.0], [100.0, 45.0], [10.0, 45.0], [10.0, -45.0]]
         with APP.test_client() as client:
             save_resp = client.post("/polygon/save", json={"name": "Massive", "coords": huge_square})
             poly_id = save_resp.get_json()["id"]

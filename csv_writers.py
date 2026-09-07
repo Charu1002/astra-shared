@@ -291,7 +291,7 @@ def write_coverage_grid_csv(
     if include_doppler:
         headers.append("doppler_hz")
     headers.extend(DIGITAL_LINK_COLUMNS)
-    headers.extend(PFD_COLUMNS)
+    headers.extend(COVERAGE_PFD_COLUMNS)
     # N2: appended at the end, not inserted after "timestamp" — see the
     # docstring above for why.
     # V3-02: effective_granularity_km is the step_km actually used to sample
@@ -299,7 +299,6 @@ def write_coverage_grid_csv(
     # after budget-coarsening/min-points-refinement. Appended alongside
     # polygon_id/polygon_name for the same reason (N2): never insert mid-row.
     headers.extend(["polygon_id", "polygon_name", "effective_granularity_km"])
-    headers.extend(COVERAGE_PFD_COLUMNS)
 
     final_path = Path(out_path)
     if output_dir is not None:
@@ -345,6 +344,7 @@ def write_coverage_grid_csv(
                     _fmt_or_default(pt.get("fspl"), 0, ".2f"),
                     _fmt_or_default(pt.get("pattern_db"), 0, ".2f"),
                     _fmt_or_default(pt.get("clutter"), 0, ".2f"),
+                    "" if pt.get("clutter_class") is None else str(pt["clutter_class"]),
                     _fmt_or_default(pt.get("atm_total_db"), 0, ".2f"),
                     _fmt_or_default(pt.get("atm_rain_db"), 0, ".2f"),
                     _fmt_or_default(pt.get("atm_gas_db"), 0, ".2f"),
@@ -353,27 +353,6 @@ def write_coverage_grid_csv(
                     _fmt_or_default(pt.get("additional_losses_db"), 0, ".2f"),
                     _fmt_or_default(pt.get("polarization_loss_db"), 0, ".2f"),
                     _fmt_or_default(rx_dbm, 0, ".2f"),
-                    f"{pt.get('grid_lat', pt.get('lat', 0)):.6f}",
-                    f"{pt.get('grid_lon', pt.get('lon', 0)):.6f}",
-                    f"{sat_lat:.6f}",
-                    f"{sat_lon:.6f}",
-                    f"{sat_alt:.2f}",
-                    f"{pt.get('distance_km', 0):.2f}",
-                    f"{pt.get('elevation_deg', 0):.2f}",
-                    f"{pt.get('azimuth_deg', 0):.2f}",
-                    f"{pt.get('off_axis_deg', 0):.2f}",
-                    f"{pt.get('fspl', 0):.2f}",
-                    f"{pt.get('pattern_db', 0):.2f}",
-                    f"{pt.get('clutter', 0):.2f}",
-                    "" if pt.get("clutter_class") is None else str(pt["clutter_class"]),
-                    f"{pt.get('atm_total_db', 0):.2f}",
-                    f"{pt.get('atm_rain_db', 0):.2f}",
-                    f"{pt.get('atm_gas_db', 0):.2f}",
-                    f"{pt.get('atm_cloud_db', 0):.2f}",
-                    f"{pt.get('atm_scint_db', 0):.2f}",
-                    f"{pt.get('additional_losses_db', 0):.2f}",
-                    f"{pt.get('polarization_loss_db', 0):.2f}",
-                    f"{rx_dbm:.2f}",
                     f"{cn0_db_hz:.3f}" if cn0_db_hz is not None else "",
                     f"{cn_db:.3f}" if cn_db is not None else "",
                     f"{g_over_t:.3f}" if g_over_t is not None else "",
@@ -381,7 +360,7 @@ def write_coverage_grid_csv(
                 if include_doppler:
                     row.append(_fmt_or_default(pt.get("doppler_hz"), 0, ".2f"))
                 _append_digital_link_cells(row, pt)
-                _append_pfd_cells(row, pt)
+                _append_coverage_pfd_cells(row, pt)
                 # N2/N3: appended at the end (not mid-row) and both fields
                 # sanitized against spreadsheet-formula injection —
                 # polygon_id previously bypassed the guard polygon_name
@@ -391,7 +370,6 @@ def write_coverage_grid_csv(
                 row.append(_sanitize_csv_field(pt.get("polygon_name", "")))
                 effective_granularity_km = pt.get("effective_granularity_km")
                 row.append(f"{effective_granularity_km:.4f}" if effective_granularity_km is not None else "")
-                _append_coverage_pfd_cells(row, pt)
                 writer.writerow(row)
 
     if append:
