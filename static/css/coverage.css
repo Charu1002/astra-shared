@@ -93,6 +93,46 @@ html, body {
     border-radius: 2px;
 }
 
+/* Polygon-Based Coverage Prediction: region selector + aggregate stats.
+   Stacked below #legend on the same left-hand rail. */
+#polygon-panel {
+    position: absolute;
+    top: 340px;
+    left: 10px;
+    background: var(--coverage-panel-bg);
+    color: var(--color-text);
+    padding: 10px 12px;
+    border-radius: 6px;
+    font-family: 'Segoe UI', sans-serif;
+    font-size: 11px;
+    border: 1px solid var(--color-border-subtle);
+    z-index: 2;
+    width: 220px;
+}
+
+#polygon-panel label {
+    display: block;
+    margin-bottom: 4px;
+    opacity: 0.8;
+}
+
+#polygon-panel select {
+    width: 100%;
+    padding: 4px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--color-border-subtle);
+    background: var(--coverage-panel-bg-strong, #10192b);
+    color: var(--color-text);
+    font-size: 11px;
+    margin-bottom: 8px;
+}
+
+#polygon-aggregate-stats {
+    font-size: 10px;
+    opacity: 0.85;
+    line-height: 1.4;
+}
+
 
 #loading {
     position: absolute;

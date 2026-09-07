@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from datetime import datetime, timezone
@@ -16,6 +17,27 @@ from astra_shared.defaults import (
 )
 from astra_shared.param_parsing import parse_rf_params
 from astra_shared.worldcover import get_geojson_bounding_box, load_country_boundary
+from config_ui import MAX_GRID_POINTS
+
+from polygon_geometry import (
+    MIN_POLYGON_AREA_KM2,
+    area_km2_multipart,
+    clip_against_existing,
+    coarsen_polygons_to_budget,
+    component_area_ratio,
+    dedupe_polygon_name,
+    estimate_point_count,
+    find_overlapping_polygon,
+    fix_winding_order_multipart,
+    geometry_from_parts,
+    refine_for_min_points,
+    repair_self_intersections_multipart,
+    rewrite_geometry_coordinates,
+    sanitize_imported_polygon_name,
+    suggest_grid_granularity_km,
+    validate_multipart_polygon,
+)
+from polygon_import import MAX_UPLOAD_BYTES, PolygonImportError, parse_geojson_upload, polygon_parts_lonlat
 
 BOUNDARIES_DIR = Path(__file__).parent / "data" / "boundaries"
 CUSTOM_ANTENNA_PROJECT_FILENAME = "custom_antenna.json"
@@ -35,13 +57,30 @@ def load_config(path: str | Path, overrides: list[str] | None = None) -> dict:
     """
     with open(path, encoding="utf-8") as f:
         config = json.load(f)
-    _hydrate_custom_antenna_reference(config, Path(path).parent)
 
+    # N10: --set overrides must be applied BEFORE anything derives computed
+    # state from the config, not after. Both hydration steps below read
+    # values out of `config` once and bake the result in (each polygon's own
+    # "granularity_km", the resolved custom antenna payload) — with the
+    # overrides loop running last, `--set analysis.coverage.granularity_km=5`
+    # silently had no effect on a polygon run: the override landed in
+    # `config` correctly, but the already-hydrated per-polygon value it
+    # should have influenced was baked in from the OLD value moments
+    # earlier and never revisited. Ordinary (non-polygon, non-custom-antenna)
+    # coverage runs never hit this, since nothing else in load_config() bakes
+    # in a derived copy of a raw config value the way these two hydration
+    # steps do. (Overriding analysis.coverage.polygon_files itself is a
+    # separate, pre-existing limitation: _auto_cast() only casts
+    # bool/int/float, so a list value has no way to reach --set at all yet —
+    # out of scope here.)
     for ov in overrides or []:
         if "=" not in ov:
             raise ValueError(f"Invalid override (missing '='): {ov}")
         key, value = ov.split("=", 1)
         _set_dotted(config, key.strip(), _auto_cast(value.strip()))
+
+    _hydrate_custom_antenna_reference(config, Path(path).parent)
+    _hydrate_polygon_files(config, Path(path).parent)
 
     return config
 
@@ -61,6 +100,360 @@ def _hydrate_custom_antenna_reference(config: dict, project_dir: Path) -> None:
             rf["custom_antenna"] = json.load(handle)
     except (OSError, json.JSONDecodeError):
         rf["custom_antenna"] = default_custom_antenna()
+
+
+def _stable_polygon_id(rel_path: str, index_in_file: int) -> str:
+    """Deterministic polygon id for a CLI-hydrated polygon (GAP-V4-04).
+
+    Derived from (relative file path, index of this feature within that
+    file) rather than uuid.uuid4() — the same config's polygon_files list
+    always produces the same ids run-to-run, so CSV output can be diffed/
+    joined across runs of the same config instead of every polygon_id
+    changing on every invocation. Content-independent by design: it only
+    needs to be stable and unique within one config, not tied to the
+    geometry itself (which can legitimately change, e.g. after an
+    overlap-clip, without that being a reason to change identity).
+    """
+    return hashlib.sha256(f"{rel_path}#{index_in_file}".encode("utf-8")).hexdigest()
+
+
+def _hydrate_polygon_files(config: dict, project_dir: Path) -> None:
+    """CLI polygon-AOI parity: load analysis.coverage.polygon_files (paths
+    resolved relative to the config file's own directory) into
+    analysis.coverage.polygons — a list of {id, name, geojson, area_km2}
+    dicts ready for build_polygon_regions().
+
+    Mirrors the GUI's /polygon/import route step for step, so a CLI run over
+    the same file(s) produces the same polygon set an import would: each
+    file is parsed the same way (parse_geojson_upload — a FeatureCollection's
+    features each become their own polygon, per the 2026-08-09 decision),
+    self-intersections are auto-repaired, winding order is corrected, a
+    polygon that overlaps an earlier one in this same list is clipped to its
+    non-overlapping remainder ("first wins", same precedence the GUI uses
+    against already-saved polygons), and names are sanitized + deduped.
+
+    Unlike the GUI, there is no persisted "already saved" polygon list to
+    check against — only the polygons named in this same config file — since
+    a CLI run is a one-shot batch, not a project session.
+
+    Raises (N16: corrected — this previously said "Raises ValueError," but a
+    missing/escaping polygon file has always raised FileNotFoundError/
+    ValueError respectively, not ValueError alone; cli.py's config-error
+    handler already catches both, same as any other load_config() failure):
+    - FileNotFoundError if a polygon_files entry doesn't exist.
+    - ValueError for every other problem (path escapes project_dir, file
+      too large, malformed/invalid/too-small geometry, overlap that
+      consumes the whole polygon).
+    Either way, a malformed polygon fails at config-load time — before any
+    engine call — rather than partway through a run.
+    """
+    coverage = config.get("analysis", {}).get("coverage")
+    if not isinstance(coverage, dict):
+        return
+    polygon_files = coverage.get("polygon_files")
+    if not polygon_files:
+        return
+
+    # GAP-V4-04: (rel_path, index-within-that-file) is carried alongside each
+    # raw entry so a stable polygon id can be derived below — a plain
+    # uuid.uuid4() here meant the exact same config produced a DIFFERENT
+    # polygon_id on every run, making CSV output impossible to diff/join
+    # across runs of the same config.
+    raw_entries: list[tuple[str, int, dict]] = []
+    # N11: confine polygon_files entries to project_dir, same as
+    # save_project()'s own path-traversal check elsewhere in the app.
+    # `project_dir / rel_path` alone gives no protection: pathlib's `/`
+    # discards the left operand entirely when the right one is absolute
+    # (`project_dir / "/etc/passwd"` == Path("/etc/passwd")), and a relative
+    # "../../etc/passwd" resolves outside project_dir just as easily. Low
+    # severity here (a CLI config is authored and run by the same user who
+    # could read any file they want directly anyway — no privilege boundary
+    # is crossed), but is_safe_polygon_filename_component()'s equivalent
+    # protection exists for exactly this pattern on the GUI side, so this
+    # closes the same gap for consistency.
+    resolved_project_dir = project_dir.resolve()
+    for rel_path in polygon_files:
+        file_path = (project_dir / rel_path).resolve()
+        if not file_path.is_relative_to(resolved_project_dir):
+            raise ValueError(f"Polygon file path escapes the project directory: {rel_path}")
+        if not file_path.is_file():
+            raise FileNotFoundError(f"Polygon file not found: {rel_path}")
+        # N5: check the file's size on disk BEFORE reading it into memory —
+        # parse_geojson_upload() enforces the same MAX_UPLOAD_BYTES cap, but
+        # only after being handed the fully-read bytes, by which point a
+        # config pointing at a multi-GB file has already OOM'd on
+        # read_bytes() itself. The GUI's own /polygon/import route avoids
+        # this by checking Content-Length before reading the body; a CLI
+        # config has no request to inspect, so stat() the file directly.
+        file_size = file_path.stat().st_size
+        if file_size > MAX_UPLOAD_BYTES:
+            raise ValueError(
+                f"{rel_path}: file is too large ({file_size / (1024 * 1024):.1f} MB). "
+                f"The maximum supported size is {MAX_UPLOAD_BYTES // (1024 * 1024)} MB."
+            )
+        try:
+            parsed = parse_geojson_upload(file_path.read_bytes())
+        except PolygonImportError as exc:
+            raise ValueError(f"{rel_path}: {exc}") from exc
+        if not parsed:
+            raise ValueError(f"{rel_path}: No valid polygon geometry found in the file.")
+        for index_in_file, item in enumerate(parsed):
+            raw_entries.append((rel_path, index_in_file, item))
+
+    global_granularity_km = coverage.get("granularity_km")
+    polygons: list[dict] = []
+    accepted: list[tuple[str, list[list[list[tuple[float, float]]]]]] = []  # (name, parts) — this batch only
+    # GAP-V4-05: the GUI's /polygon/import route returns a "warnings" list
+    # for exactly these two silent-mutation cases (self-intersection repair,
+    # overlap-clip); the CLI hydration path had no equivalent channel at
+    # all, so a config could load, run, and produce a CSV that quietly
+    # covers less area than the source file(s) described, with no
+    # indication anywhere. Collected here and surfaced by cli.py right
+    # after load_config() returns (see coverage["polygon_hydration_warnings"]
+    # below).
+    hydration_warnings: list[str] = []
+
+    for rel_path, index_in_file, item in raw_entries:
+        feature = item["geojson"]
+        try:
+            parts = polygon_parts_lonlat(feature)
+        except (TypeError, ValueError, IndexError) as exc:
+            raise ValueError(
+                f"Polygon '{item['name']}' contains invalid geographic coordinates."
+            ) from exc
+
+        repaired_parts, was_repaired, discarded_km2 = (
+            repair_self_intersections_multipart(parts) if parts else (parts, False, 0.0)
+        )
+        if was_repaired:
+            # CODE-05: quantify what was discarded — see the matching GUI
+            # warning in satellite_planner.py's /polygon/import for why.
+            hydration_warnings.append(
+                f"Polygon '{item['name']}' ({rel_path}): self-intersecting edges were detected and "
+                f"repaired automatically (discarded {discarded_km2:.2f} km² of geometry)."
+            )
+            feature = rewrite_geometry_coordinates(feature, repaired_parts)
+            parts = repaired_parts
+
+        corrected_parts, was_corrected = fix_winding_order_multipart(parts) if parts else (parts, False)
+        if was_corrected:
+            feature = rewrite_geometry_coordinates(feature, corrected_parts)
+            parts = corrected_parts
+
+        errors = validate_multipart_polygon(parts, is_import=True)
+        if errors:
+            raise ValueError(f"Polygon '{item['name']}': " + "; ".join(errors))
+
+        overlap_name = find_overlapping_polygon(parts, accepted)
+        if overlap_name is not None:
+            clipped = clip_against_existing(parts, [p for _, p in accepted])
+            if clipped is None:
+                raise ValueError(
+                    f"Polygon '{item['name']}' is entirely contained within the already-listed "
+                    f"polygon '{overlap_name}'. There is no non-overlapping area left."
+                )
+            if MIN_POLYGON_AREA_KM2 is not None and area_km2_multipart(clipped) < MIN_POLYGON_AREA_KM2:
+                raise ValueError(
+                    f"After excluding the area already covered by '{overlap_name}', polygon "
+                    f"'{item['name']}' is too small for coverage analysis."
+                )
+            errors = validate_multipart_polygon(clipped, is_import=True)
+            if errors:
+                raise ValueError(f"Polygon '{item['name']}' (after overlap clip): " + "; ".join(errors))
+            # GAP-V4-05: the config file's own geometry for this polygon
+            # describes an area that isn't what actually gets simulated —
+            # quantify how much was clipped away, same as the GUI's
+            # overlap_warning (satellite_planner.py's _resolve_overlap_or_error).
+            original_area_km2 = area_km2_multipart(parts)
+            clipped_area_km2 = area_km2_multipart(clipped)
+            hydration_warnings.append(
+                f"Polygon '{item['name']}' ({rel_path}) overlaps '{overlap_name}' and was clipped to its "
+                f"non-overlapping remainder: {original_area_km2:.2f} km² → {clipped_area_km2:.2f} km² "
+                f"({original_area_km2 - clipped_area_km2:.2f} km² discarded)."
+            )
+            feature = dict(feature)
+            feature["geometry"] = geometry_from_parts(clipped)
+            parts = clipped
+
+        name = sanitize_imported_polygon_name(item["name"])
+        name = dedupe_polygon_name(name, [p["name"] for p in polygons])
+        feature = dict(feature)
+        feature.setdefault("properties", {})
+        feature["properties"] = {**feature["properties"], "name": name}
+
+        polygons.append(
+            {
+                "id": _stable_polygon_id(rel_path, index_in_file),
+                "name": name,
+                "geojson": feature,
+                "parts": parts,
+                "area_km2": area_km2_multipart(parts),
+                "granularity_km": global_granularity_km,
+            }
+        )
+        accepted.append((name, parts))
+
+    coverage["polygons"] = polygons
+    if hydration_warnings:
+        # GAP-V4-05: read and printed by cli.py right after load_config()
+        # returns, then popped — a transient diagnostic, not a real config
+        # field (nothing else reads or expects it).
+        coverage["polygon_hydration_warnings"] = hydration_warnings
+
+
+def build_polygon_regions(
+    polygons: list[dict],
+    progress_cb: Any = None,
+) -> tuple[list[dict], str | None]:
+    """CLI-side, Flask-free port of satellite_planner.py's
+    _build_polygon_regions(): turns the hydrated analysis.coverage.polygons
+    list into per-region dicts (id, name, geojson, parts, bbox, center_lat,
+    center_lon, step_km, requested_step_km, components), coarsened to a
+    single combined MAX_GRID_POINTS budget across every component of every
+    polygon, then refined so every component keeps at least 3 sample points
+    (H6/V2-05), with the region's reported step_km set to the finest value
+    actually used across its components after refinement (CODE-10).
+
+    Every CLI polygon comes from a file (analysis.coverage.polygon_files) —
+    there's no CLI equivalent of the GUI's interactive draw tool — so, like
+    the GUI's imported polygons (2026-08-25), each region always gets exactly
+    ONE component spanning its whole bbox, computed like a country preset in
+    one pass, regardless of how many connected parts the underlying geometry
+    has. V2-05's original per-part split (still used for the GUI's drawn
+    polygons) traded accuracy for speed the wrong way for real-world
+    multi-part imports (e.g. a country boundary with many islands/exclaves)
+    — see satellite_planner.py's _build_polygon_regions() docstring for the
+    full reasoning both here and there mirror.
+
+    Returns (regions, error_message); error_message is None on success.
+    """
+    if not polygons:
+        return [], "No polygons defined. Add at least one analysis.coverage.polygon_files entry."
+
+    regions: list[dict] = []
+    for entry in polygons:
+        geojson = entry["geojson"]
+        parts = entry.get("parts") or polygon_parts_lonlat(geojson)
+        p_bbox = get_geojson_bounding_box(geojson)
+        p_center_lat = (p_bbox[1] + p_bbox[3]) / 2.0
+        p_center_lon = (p_bbox[0] + p_bbox[2]) / 2.0
+        p_step_km = entry.get("granularity_km") or suggest_grid_granularity_km(entry.get("area_km2") or 1.0)
+
+        components = [
+            {
+                "bbox": p_bbox,
+                "center_lat": p_center_lat,
+                "center_lon": p_center_lon,
+                "step_km": p_step_km,
+                "requested_step_km": p_step_km,
+                # N1: this component's bbox spans the whole (possibly
+                # scattered multi-part) shape — see component_area_ratio().
+                "parts": parts,
+            }
+        ]
+
+        regions.append(
+            {
+                "id": entry["id"],
+                "name": entry["name"],
+                "geojson": geojson,
+                "parts": parts,
+                "bbox": p_bbox,
+                "center_lat": p_center_lat,
+                "center_lon": p_center_lon,
+                "step_km": p_step_km,
+                "requested_step_km": p_step_km,
+                "components": components,
+            }
+        )
+
+    # Combined budget across every component of every region (V2-05) — not
+    # one entry per region, so a multi-polygon (or multi-part) run's budget
+    # is driven by actual sampled area, not padded by empty inter-part space.
+    flat_components = [
+        {**comp, "_region_idx": region_idx}
+        for region_idx, region in enumerate(regions)
+        for comp in region["components"]
+    ]
+    flat_components = coarsen_polygons_to_budget(flat_components, MAX_GRID_POINTS, progress_callback=progress_cb)
+    idx = 0
+    for region in regions:
+        n = len(region["components"])
+        region["components"] = [
+            {k: v for k, v in c.items() if k != "_region_idx"} for c in flat_components[idx : idx + n]
+        ]
+        idx += n
+        region["step_km"] = region["components"][0]["step_km"]
+
+    # Guarantee >=3 sample points per connected component (H6/V2-05).
+    # N1: ratio the estimate/refine target down to the component's real land
+    # area (component_area_ratio), not its raw bbox — see
+    # satellite_planner.py's _build_polygon_regions() for the full reasoning
+    # this CLI port mirrors.
+    refined_names: list[str] = []
+    still_sparse_names: list[str] = []
+    for region in regions:
+        region_refined = False
+        region_still_sparse = False
+        for comp in region["components"]:
+            area_ratio = component_area_ratio(comp["bbox"], comp["parts"])
+            if estimate_point_count(comp["bbox"], comp["step_km"], comp["center_lat"], area_ratio) < 3:
+                # max_raw_points: see satellite_planner.py's mirrored loop —
+                # bounds how far a near-zero area_ratio can shrink the step
+                # before this component's raw (pre-filter) grid explodes.
+                comp["step_km"] = refine_for_min_points(
+                    comp["bbox"],
+                    comp["step_km"],
+                    comp["center_lat"],
+                    min_points=3,
+                    area_ratio=area_ratio,
+                    max_raw_points=MAX_GRID_POINTS,
+                )
+                region_refined = True
+                if estimate_point_count(comp["bbox"], comp["step_km"], comp["center_lat"], area_ratio) < 3:
+                    region_still_sparse = True
+        if region_refined:
+            refined_names.append(region["name"])
+            # CODE-10: report the finest step_km actually used, not the stale
+            # pre-refine representative value.
+            region["step_km"] = min(c["step_km"] for c in region["components"])
+        if region_still_sparse:
+            still_sparse_names.append(region["name"])
+    if refined_names and progress_cb:
+        progress_cb(
+            "Grid refined to ensure at least 3 sampling points for polygon(s) "
+            + ", ".join(f"'{n}'" for n in refined_names)
+            + "."
+        )
+    if still_sparse_names and progress_cb:
+        progress_cb(
+            "Polygon(s) "
+            + ", ".join(f"'{n}'" for n in still_sparse_names)
+            + " have very little area relative to their bounding box; coverage "
+            "results for these may be based on fewer than 3 sample points and "
+            "could be unreliable."
+        )
+
+    # GAP-V4-01: see satellite_planner.py's mirrored check — refinement above
+    # can push the combined total back over MAX_GRID_POINTS after
+    # coarsen_polygons_to_budget() already brought it under; disclose the
+    # final total rather than leaving it unmonitored.
+    if refined_names:
+        final_total_points = sum(
+            estimate_point_count(comp["bbox"], comp["step_km"], comp["center_lat"])
+            for region in regions
+            for comp in region["components"]
+        )
+        if final_total_points > MAX_GRID_POINTS and progress_cb:
+            progress_cb(
+                f"After refining for minimum sample points, the combined grid is "
+                f"{final_total_points:,} points — back over the {MAX_GRID_POINTS:,}-point "
+                f"target. This is expected when guaranteeing at least 3 points for a "
+                f"small or sparse polygon; reduce the number/size of such polygons to "
+                f"bring the total back under budget."
+            )
+
+    return regions, None
 
 
 def normalize_config(config: dict) -> dict:
@@ -173,9 +566,45 @@ def validate_config(config: dict) -> list[str]:
         if amode == "footprint" and "footprint" not in a:
             errors.append("analysis.mode is 'footprint' but no 'footprint' section")
 
+        # N4: analysis.coverage.granularity_km was never validated — a
+        # negative value is truthy, so it sailed straight through as
+        # p_step_km. estimate_point_count() returns 0 for step<=0,
+        # coarsen_polygons_to_budget() sees a 0 total and skips coarsening
+        # entirely, and refine_for_min_points() floors out at 0.001 km — the
+        # combined effect defeats the MAX_GRID_POINTS budget outright and
+        # can produce a 1-metre grid over the whole AOI (OOM/hang). Range
+        # matches the GUI's own general coverage grid_granularity field
+        # (satellite_planner.py: _get_float(..., "grid_granularity", 25.0,
+        # min_val=0.25, max_val=100.0)) — NOT polygon_geometry's tighter
+        # MIN/MAX_GRANULARITY_KM (0.25-25), which is specifically the
+        # per-polygon manual-entry ceiling (PUT /polygon/<id>), confirmed
+        # too narrow here by real GUI-exported configs using up to 100.
+        if amode == "coverage":
+            granularity_km = a.get("coverage", {}).get("granularity_km")
+            if granularity_km is not None:
+                if not isinstance(granularity_km, (int, float)) or isinstance(granularity_km, bool):
+                    errors.append(
+                        f"analysis.coverage.granularity_km must be a number (got {type(granularity_km).__name__})"
+                    )
+                elif not math.isfinite(granularity_km) or not (0.25 <= granularity_km <= 100.0):
+                    errors.append(
+                        f"analysis.coverage.granularity_km must be between 0.25 and 100.0 km "
+                        f"(got {granularity_km!r})"
+                    )
+
         # Multibeam CINR validation (sub-mode of coverage)
         if amode == "coverage" and a.get("coverage", {}).get("multibeam_enabled"):
             cov = a["coverage"]
+            if cov.get("polygons"):
+                # D4 (CLI polygon parity plan): polygon AOI + multibeam CINR is an
+                # explicitly descoped combination, not a silently-guessed one — the
+                # GUI's polygon feature doesn't support multibeam either, and
+                # multibeam's own grid is keyed off a single rectangular
+                # center/span, not a polygon shape.
+                errors.append(
+                    "analysis.coverage.polygon_files (polygon AOI) is not supported together with "
+                    "multibeam_enabled. Use lat/lon/side_length_km or country_preset for multibeam runs."
+                )
             if config.get("constellation", {}).get("mode") != "geo":
                 errors.append(
                     "Multibeam CINR requires constellation.mode = 'geo' "

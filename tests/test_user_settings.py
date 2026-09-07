@@ -199,6 +199,21 @@ def test_coverage_viewer_uses_request_time_cesium_token(monkeypatch):
     assert "stale-global-token" not in body
 
 
+def test_polygon_cesium_config_returns_request_time_token(monkeypatch):
+    user_id = "user-settings-polygon-draw"
+    monkeypatch.setattr(satellite_planner, "CESIUM_TOKEN", "stale-global-token")
+    monkeypatch.setattr(satellite_planner, "get_cesium_token", lambda: "saved-user-token")
+
+    with APP.test_client() as client:
+        _login(client, user_id)
+        response = client.get("/polygon/cesium_config")
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["cesiumToken"] == "saved-user-token"
+    assert body["cesiumBaseUrl"] == "/cesium/"
+
+
 def test_user_settings_api_rejects_overlong_token():
     with APP.test_client() as client:
         _login(client, "user-settings-long-token")

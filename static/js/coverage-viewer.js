@@ -256,6 +256,11 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     viewer.scene.globe.enableLighting = false;
     CesiumHelpers.fixLabelRendering(viewer);
 
+    // Test-only hook: `viewer` is otherwise a module-local const with no way
+    // for Playwright to inspect rendered state (e.g. imagery layer count for
+    // the multi-polygon "all regions render at once" behavior).
+    window.__coverageViewer = viewer;
+
     // Limit playback speed range to prevent heatmap desync at high speeds
     // Positive values only - Cesium creates negative equivalents automatically
     viewer.animation.viewModel.setShuttleRingTicks([0.5, 1, 2, 5, 10, 15, 20]);
@@ -263,9 +268,113 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     // Parse payload data
     const points = data.points || [];
     const aoi = data.aoi || {};
+
+    // Polygon-Based Coverage Prediction: when present, data.polygons is a list of
+    // {id, name, boundary, grid, bounds} — one entry per user-drawn/imported
+    // polygon region, each computed and masked independently. The legacy flat
+    // grid/bounds/boundary fields are still populated (as the first polygon's
+    // data) for any code path that doesn't know about multi-polygon mode.
+    const polygonsMeta = data.polygons || null;
+    // Holds the latest timestep's full per-polygon bucket array (from the initial
+    // payload or the most recent /timestep/<idx> fetch) so re-rendering all
+    // regions together doesn't need a server round-trip.
+    let latestPolygonBuckets = polygonsMeta;
+    let polygonImageryLayers = [];  // one imagery layer per simultaneously-rendered region
+
+    // /timestep/<idx> responses omit "boundary" per polygon (it's static, sent
+    // once here in the initial payload) — cache each region's own boundary by
+    // id so later timesteps can still mask correctly. Without this, every
+    // region's mask fell back to the single shared `boundary` variable below,
+    // which only ever holds the FIRST region's shape — every other region got
+    // masked against a boundary that doesn't overlap its own canvas at all,
+    // wiping it to fully transparent. This was "heatmap disappearing from the
+    // second polygon after [timestep] refresh" (2026-07-14).
+    const polygonBoundariesById = new Map((polygonsMeta || []).map((p) => [p.id, p.boundary]));
+
     let currentGrid = data.grid || [];
     let currentBounds = data.bounds || {};
-    const boundary = data.boundary || null;
+    let boundary = data.boundary || null;
+
+    function clearPolygonImageryLayers() {
+        polygonImageryLayers.forEach((layer) => {
+            try {
+                viewer.imageryLayers.remove(layer, true);
+            } catch (e) {
+                console.warn('[renderAllPolygonHeatmaps] Error removing layer:', e);
+            }
+        });
+        polygonImageryLayers = [];
+    }
+
+    // Render every polygon region's heatmap on the globe simultaneously — no
+    // per-region selector, everything the run computed is visible at once. Each
+    // region gets its own imagery layer PER CONNECTED COMPONENT (V2-05) — a
+    // MultiPolygon's parts (e.g. distant islands) each get their own
+    // independent canvas/rectangle instead of one canvas spanning the empty
+    // space between them, which would misalign the renderer's row/col
+    // indexing (see backend's _compute_polygon_snapshot() docstring) and
+    // waste the point budget on that empty space. Masked to the region's
+    // full boundary either way — a component's canvas only ever covers its
+    // own rectangle, so masking against the fuller multi-part boundary is
+    // correct (a no-op for area outside this component's own extent).
+    // Falls back to the region's own single grid/bounds when "components" is
+    // absent (older replay sessions saved before this field existed).
+    // Click-to-inspect is pooled across every region's (merged) points.
+    function renderAllPolygonHeatmaps() {
+        if (!latestPolygonBuckets || latestPolygonBuckets.length === 0) return;
+        clearPolygonImageryLayers();
+        const allPoints = [];
+        latestPolygonBuckets.forEach((bucket) => {
+            allPoints.push(...(bucket.grid || []));
+            const regionBoundary = bucket.boundary || polygonBoundariesById.get(bucket.id) || boundary;
+            const parts = (bucket.components && bucket.components.length)
+                ? bucket.components
+                : [{ grid: bucket.grid, bounds: bucket.bounds }];
+            parts.forEach((part) => {
+                const grid = part.grid || [];
+                const bounds = part.bounds || {};
+                if (!grid.length || bounds.west === undefined) return;
+                const canvas = buildHeatmapCanvas(grid, bounds, regionBoundary);
+                if (!canvas) return;
+                try {
+                    const provider = new CanvasImageryProvider({
+                        canvas: canvas,
+                        rectangle: Cesium.Rectangle.fromDegrees(bounds.west, bounds.south, bounds.east, bounds.north),
+                    });
+                    const layer = viewer.imageryLayers.addImageryProvider(provider);
+                    layer.alpha = 0.65;
+                    polygonImageryLayers.push(layer);
+                } catch (e) {
+                    console.error('[renderAllPolygonHeatmaps] Failed to create imagery layer for polygon:', bucket.name, e);
+                }
+            });
+        });
+        grid2D_points = allPoints;
+    }
+
+    // Show the aggregate-stats readout inside #polygon-panel (see
+    // coverage_viewer.html). Informational only — every region already
+    // renders on the globe via renderAllPolygonHeatmaps(), there is nothing to
+    // switch between. Used to also list every region's name, but a multi-part
+    // import (one polygon entry per part, all sharing the same generated
+    // fallback name) could flood that list with dozens of duplicate entries —
+    // removed 2026-08-26 at Veeresh's request.
+    function showPolygonPanel(aggregate) {
+        const panel = document.getElementById('polygon-panel');
+        const statsEl = document.getElementById('polygon-aggregate-stats');
+        if (!panel) return;
+        panel.style.display = '';
+
+        if (statsEl && aggregate) {
+            const meanRx = aggregate.mean_rx_dbm !== null && aggregate.mean_rx_dbm !== undefined
+                ? `${aggregate.mean_rx_dbm.toFixed(1)} dBm` : 'n/a';
+            const covPct = aggregate.coverage_percent !== undefined
+                ? `${aggregate.coverage_percent.toFixed(0)}%` : 'n/a';
+            statsEl.textContent =
+                `${aggregate.polygon_count} polygon(s), ${aggregate.total_points.toLocaleString()} points | `
+                + `Mean Rx: ${meanRx} | Coverage: ${covPct}`;
+        }
+    }
 
     const epochIso = data.epoch_iso || null;
     const stepS = data.step_s || 60;
@@ -322,7 +431,32 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     // - satPositionProperties, trajectoriesLoaded, useInterpolatedSatellites
     // - initializeTrajectories(), createInterpolatedSatellites()
 
+    // Build a bilinear-interpolated heatmap canvas for one grid/bounds/boundary
+    // combination. Shared by the single-region path (updateHeatmapLayer) and the
+    // multi-polygon path (renderAllPolygonHeatmaps), which each mask against a
+    // different boundary per region rather than one shared one.
+    function buildHeatmapCanvas(grid, bounds, boundaryGeoJson) {
+        if (typeof HeatmapGenerator === 'undefined') {
+            console.error('[buildHeatmapCanvas] HeatmapGenerator not loaded');
+            return null;
+        }
+        let dataField = null;
+        let colorFunc = (v) => HeatmapGenerator.receivedPowerToRgba(v, scaleMin, scaleMax);
+        if (displayMode === 'cinr') {
+            dataField = 'cinr_db';
+            colorFunc = (v) => HeatmapGenerator.cinrToRgba(v, cinrFloorDb);
+        } else if (displayMode === 'pfd') {
+            dataField = 'pfd_dbw_m2';
+            colorFunc = (v) => HeatmapGenerator.pfdToRgba(v);
+        } else if (displayMode === 'pfd_margin') {
+            dataField = 'pfd_margin_db';
+            colorFunc = (v) => HeatmapGenerator.pfdMarginToRgba(v);
+        }
+        return HeatmapGenerator.generate(grid, bounds, 4, boundaryGeoJson, dataField, colorFunc);
+    }
+
     // Build heatmap layer from grid data using Canvas bilinear interpolation
+    // (single-region path: country/state preset mode, and legacy callers).
     function updateHeatmapLayer(grid, bounds) {
         // Remove ALL existing heatmap imagery layers first
         if (imageryLayer) {
@@ -336,28 +470,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
 
         if (!grid || grid.length === 0 || !bounds) return;
 
-        // Check if HeatmapGenerator is available
-        if (typeof HeatmapGenerator === 'undefined') {
-            console.error('[updateHeatmapLayer] HeatmapGenerator not loaded');
-            return;
-        }
-
-        // Generate canvas with bilinear-interpolated heatmap using ALL grid points
-        // Pass boundary for masking (pixels outside boundary will be transparent)
-        let dataField = null;
-        let colorFunc = (v) => HeatmapGenerator.receivedPowerToRgba(v, scaleMin, scaleMax);
-        if (displayMode === 'cinr') {
-            dataField = 'cinr_db';
-            colorFunc = (v) => HeatmapGenerator.cinrToRgba(v, cinrFloorDb);
-        } else if (displayMode === 'pfd') {
-            dataField = 'pfd_dbw_m2';
-            colorFunc = (v) => HeatmapGenerator.pfdToRgba(v);
-        } else if (displayMode === 'pfd_margin') {
-            dataField = 'pfd_margin_db';
-            colorFunc = (v) => HeatmapGenerator.pfdMarginToRgba(v);
-        }
-        const canvas = HeatmapGenerator.generate(grid, bounds, 4, boundary, dataField, colorFunc);
-
+        const canvas = buildHeatmapCanvas(grid, bounds, boundary);
         if (!canvas) {
             console.warn('[updateHeatmapLayer] Failed to generate heatmap canvas');
             return;
@@ -475,7 +588,11 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         toggleDiv.querySelectorAll('input[name="display_mode"]').forEach(radio => {
             radio.addEventListener('change', function() {
                 displayMode = this.value;
-                updateHeatmapLayer(currentGrid, currentBounds);
+                if (polygonsMeta && polygonsMeta.length > 0) {
+                    renderAllPolygonHeatmaps();
+                } else {
+                    updateHeatmapLayer(currentGrid, currentBounds);
+                }
                 updateLegendForDisplayMode();
             });
         });
@@ -766,23 +883,37 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
     }
 
-    // Build initial grid arrays and heatmap
-    const latSteps = currentBounds.latSteps || Math.sqrt(currentGrid.length);
-    const lonSteps = currentBounds.lonSteps || latSteps;
-    buildGrid2DArrays(currentGrid, latSteps, lonSteps);
-    updateHeatmapLayer(currentGrid, currentBounds);
+    // Build initial grid arrays and heatmap. Polygon mode renders every region
+    // at once (renderAllPolygonHeatmaps); everything else keeps the single
+    // bbox/boundary path this app has always used.
+    if (polygonsMeta && polygonsMeta.length > 0) {
+        renderAllPolygonHeatmaps();
+    } else {
+        const latSteps = currentBounds.latSteps || Math.sqrt(currentGrid.length);
+        const lonSteps = currentBounds.lonSteps || latSteps;
+        buildGrid2DArrays(currentGrid, latSteps, lonSteps);
+        updateHeatmapLayer(currentGrid, currentBounds);
+    }
     updateAllSatellites(points, null);
     createDisplayModeToggle();
 
     // Seed timestep cache with embedded payload data to avoid redundant /timestep/0 fetch.
     // The initial payload contains identical data to what /timestep/0 would return.
-    // Shape must match /timestep/<idx> response: {grid, bounds, satellites}
+    // Shape must match /timestep/<idx> response: {grid, bounds, satellites, polygons?}
     if ((constMode === 'synthetic' || constMode === 'replay') && numTimesteps > 1) {
         timestepCache[0] = {
             grid: currentGrid,
             bounds: currentBounds,
             satellites: points,  // embedded "points" = timestep "satellites"
+            polygons: polygonsMeta || undefined,
         };
+    }
+
+    // Polygon-Based Coverage Prediction: aggregate-stats + region-name readout
+    // when the run covered one or more polygons. Every region's heatmap already
+    // rendered above via renderAllPolygonHeatmaps() — this panel is informational.
+    if (polygonsMeta && polygonsMeta.length > 0) {
+        showPolygonPanel(data.aggregate || null);
     }
 
     // === MODE-SPECIFIC LOGIC ===
@@ -861,15 +992,21 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 await ensureTimestepsCached(index, Math.min(index + 1, numTimesteps - 1));
                 const ts = timestepCache[index];
 
-                if (ts && ts.grid) {
-                    currentGrid = ts.grid;
-                    currentBounds = ts.bounds || currentBounds;
-                    const latSteps = currentBounds.latSteps || Math.sqrt(currentGrid.length);
-                    const lonSteps = currentBounds.lonSteps || latSteps;
-                    buildGrid2DArrays(currentGrid, latSteps, lonSteps);
-
+                if (ts && (ts.grid || ts.polygons)) {
                     const renderT0 = ANIM_DEBUG ? performance.now() : 0;
-                    updateHeatmapLayer(currentGrid, currentBounds);
+
+                    if (ts.polygons) {
+                        latestPolygonBuckets = ts.polygons;
+                        renderAllPolygonHeatmaps();
+                    } else {
+                        currentGrid = ts.grid;
+                        currentBounds = ts.bounds || currentBounds;
+                        const latSteps = currentBounds.latSteps || Math.sqrt(currentGrid.length);
+                        const lonSteps = currentBounds.lonSteps || latSteps;
+                        buildGrid2DArrays(currentGrid, latSteps, lonSteps);
+                        updateHeatmapLayer(currentGrid, currentBounds);
+                    }
+
                     if (ANIM_DEBUG) {
                         debugMetrics.lastRenderMs = performance.now() - renderT0;
                     }
@@ -1011,6 +1148,22 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             startBackgroundPrefetch();
         })();
 
+    } else if (constMode === 'synthetic' || constMode === 'replay') {
+        // ==================== SYNTHETIC/REPLAY, SINGLE TIMESTEP (STATIC) ====================
+        // A short coverage_duration_h relative to coverage_step_s can legitimately
+        // produce only one timestep (numTimesteps <= 1, so the playback branch
+        // above didn't match). Without this branch, control fell through to the
+        // LIVE MODE (POLLING) branch below purely because constMode wasn't
+        // checked there — starting a `/poll` loop for a synthetic run. `/poll`
+        // only knows the legacy single-region AOI (us.coverage_aoi.bbox), so for
+        // a polygon-mode run its first tick (after refreshSec, "Refresh Time")
+        // stomped the correctly-rendered multi-polygon heatmap with a stale/
+        // wrong single-region one. Synthetic/replay never needs polling — the
+        // one timestep is already rendered from the embedded initial payload.
+        document.getElementById('loading').style.display = 'none';
+        viewer.animation.container.style.display = 'none';
+        viewer.timeline.container.style.display = 'none';
+
     } else {
         // ==================== LIVE MODE (POLLING) ====================
         // Hide Cesium animation/timeline widgets (live mode uses polling, not playback)
@@ -1068,7 +1221,22 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 const resp = await fetch('/poll' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''));
                 const pollData = await resp.json();
 
-                if (pollData.grid && pollData.grid.length > 0) {
+                if (pollData.polygons && pollData.polygons.length > 0) {
+                    // Polygon-Based Coverage Prediction: Live mode polling for a
+                    // polygon AOI — render every region simultaneously, same as
+                    // the synthetic/replay timestep path.
+                    latestPolygonBuckets = pollData.polygons;
+                    const renderT0 = ANIM_DEBUG ? performance.now() : 0;
+                    requestAnimationFrame(() => {
+                        renderAllPolygonHeatmaps();
+                        if (ANIM_DEBUG) {
+                            debugMetrics.pollLastRenderMs = performance.now() - renderT0;
+                        }
+                    });
+                    if (pollData.aggregate) {
+                        showPolygonPanel(pollData.aggregate);
+                    }
+                } else if (pollData.grid && pollData.grid.length > 0) {
                     // Detect stale response (grid unchanged)
                     if (ANIM_DEBUG) {
                         const firstGridPoint = pollData.grid[0] || {};
@@ -1210,7 +1378,11 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
 
         scaleMin = minVal;
         scaleMax = maxVal;
-        updateHeatmapLayer(currentGrid, currentBounds);
+        if (polygonsMeta && polygonsMeta.length > 0) {
+            renderAllPolygonHeatmaps();
+        } else {
+            updateHeatmapLayer(currentGrid, currentBounds);
+        }
 
         const legendRange = document.getElementById('legend-range');
         if (legendRange && displayMode === 'rx') {

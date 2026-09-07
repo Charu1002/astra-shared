@@ -1966,6 +1966,28 @@ document.getElementById('country_preset').addEventListener('change', (e) => {
     }
 });
 
+// Area of Interest mode toggle (Country Preset / Polygon) — same show/hide
+// pattern as the GEO source toggle further down (.geo-source-option/.active).
+document.querySelectorAll('input[name="area_of_interest_mode"]').forEach((radio) => {
+    radio.addEventListener('change', () => {
+        document.querySelectorAll('.aoi-mode-option').forEach((opt) => {
+            opt.classList.toggle('selected', opt.querySelector('input').checked);
+        });
+        const mode = document.querySelector('input[name="area_of_interest_mode"]:checked')?.value || 'country_preset';
+        document.getElementById('legacy-aoi-fields')?.classList.toggle('active', mode === 'country_preset');
+        document.getElementById('polygon-aoi-section')?.classList.toggle('active', mode === 'polygon');
+
+        if (mode === 'polygon' && window.PolygonDrawing) {
+            // refreshPolygonListFromServer() re-renders the polygon list, which
+            // also disables Grid Granularity and syncs it to the auto-calculated
+            // value (see syncGridGranularityField() in polygon-drawing.js).
+            window.PolygonDrawing.refreshPolygonListFromServer();
+        } else {
+            window.PolygonDrawing?.releaseGridGranularityField();
+        }
+    });
+});
+
 // State preset handler (country-aware)
 document.getElementById('state_preset').addEventListener('change', (e) => {
     const country = document.getElementById('country_preset')?.value || 'india';
@@ -2035,6 +2057,14 @@ async function storeLastRunConfigSnapshot() {
 const runBtn = document.getElementById('runSimBtn');
 if (runBtn) {
     runBtn.addEventListener('click', async () => {
+        if (runBtn.disabled) {
+            // A previous click is still finishing (loading a replay, saving TLEs,
+            // or opening the viewer tab) -- ignore a rapid repeat click instead of
+            // kicking off a second /clear_current + simulation run on top of it.
+            return;
+        }
+        setRunButtonDisabled(true, 'run_in_progress');
+        try {
         console.log('[Form Manager] Run button clicked');
 
         const constModeEl = document.querySelector('input[name="const_mode"]:checked');
@@ -2080,7 +2110,7 @@ if (runBtn) {
             console.log('[Form Manager] Replay mode selected, loading recorded session...');
 
             // Load replay data from .replay.json file
-            fetch(`/load_replay/${encodeURIComponent(window.currentProjectName)}`, {
+            await fetch(`/load_replay/${encodeURIComponent(window.currentProjectName)}`, {
                 method: 'POST'
             })
                 .then(r => r.json())
@@ -2132,7 +2162,7 @@ if (runBtn) {
         if (fpReplayOptionsVisible && fpReplayMode === 'replay' && window.footprintReplayInfo && window.currentProjectName) {
             console.log('[Form Manager] Footprint replay mode selected, loading recorded session...');
 
-            fetch(`/load_footprint_replay/${encodeURIComponent(window.currentProjectName)}`, {
+            await fetch(`/load_footprint_replay/${encodeURIComponent(window.currentProjectName)}`, {
                 method: 'POST'
             })
                 .then(r => r.json())
@@ -2321,6 +2351,30 @@ if (runBtn) {
                 // Live mode: recording duration
                 params.set('live_recording_duration_h', document.querySelector('[name="live_recording_duration_h"]').value);
             }
+            // Polygon-Based Coverage Prediction: area_of_interest_mode tells the
+            // backend whether to use the country/state boundary below or the
+            // session's saved polygon list (read server-side from
+            // us.coverage_polygons — the geometry itself never needs to travel
+            // through this query string, only the mode flag).
+            const aoiMode = document.querySelector('input[name="area_of_interest_mode"]:checked')?.value || 'country_preset';
+            params.set('area_of_interest_mode', aoiMode);
+            if (aoiMode === 'polygon') {
+                const savedPolygons = JSON.parse(document.getElementById('coverage_polygons_json')?.value || '[]');
+                if (savedPolygons.length === 0) {
+                    alert('No polygons defined. Draw or import at least one polygon before running the simulation.');
+                    return;
+                }
+                // Polygon AOI works for Synthetic, Fixed, Live, and GEO — the one
+                // incompatible combination is Multibeam CINR, which targets
+                // explicit beam-pointing positions rather than an area of
+                // interest (matches the server-side check in globe()).
+                const multibeamEnabled = document.getElementById('multibeam_enabled')?.checked || false;
+                if (constMode === 'geo' && multibeamEnabled) {
+                    alert('Polygon-based coverage prediction does not support Multibeam CINR mode. Switch back to Country Preset, or disable Multibeam.');
+                    return;
+                }
+            }
+
             const countryVal = document.getElementById('country_preset').value;
             params.set('country', countryVal);
             // Include state parameter for countries that support state presets (India, USA)
@@ -2363,7 +2417,7 @@ if (runBtn) {
                 // Pre-load TLEs to backend before opening viewer
                 // Include captured_at as metadata; propagation uses scenario_epoch/resolved epoch.
                 console.log('[Form Manager] Pre-loading saved TLEs to backend...');
-                fetch('/store_project_tles', {
+                await fetch('/store_project_tles', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -2381,13 +2435,13 @@ if (runBtn) {
                         }
                         // Open viewer (with or without saved TLEs flag)
                         const route = getRouteForAnalysisMode(analysisMode);
-                        openViewerWithConfig(route, params);
+                        return openViewerWithConfig(route, params);
                     })
                     .catch(err => {
                         console.error('[Form Manager] Failed to store TLEs:', err);
                         // Continue without saved TLEs
                         const route = getRouteForAnalysisMode(analysisMode);
-                        openViewerWithConfig(route, params);
+                        return openViewerWithConfig(route, params);
                     });
                 return; // Don't open window here, will be opened in promise handler
             }
@@ -2395,18 +2449,25 @@ if (runBtn) {
 
         // Open appropriate viewer (default path)
         const route = getRouteForAnalysisMode(analysisMode);
-        openViewerWithConfig(route, params);
+        await openViewerWithConfig(route, params);
+        } finally {
+            setRunButtonDisabled(false);
+        }
     });
 }
 
 /**
- * Fire-and-forget auto-save of form config, then open viewer immediately.
+ * Auto-save of form config, then open viewer immediately. Returns a promise
+ * that resolves once the viewer tab has actually been opened (config save
+ * itself stays fire-and-forget) -- callers await this so the Run Simulation
+ * button isn't re-enabled, and a repeat click can't fire a second
+ * /clear_current + run, until this one has actually gotten a tab open.
  */
 function openViewerWithConfig(route, params) {
     const configData = collectFormData();
     params.set('run_token', `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
     // Clear user's Current folder of old CSV/JSON files before running
-    fetch('/clear_current', { method: 'POST' })
+    return fetch('/clear_current', { method: 'POST' })
         .then(r => r.json())
         .then(data => {
             if (data && data.success) {

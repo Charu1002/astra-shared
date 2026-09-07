@@ -6,6 +6,7 @@
 <meta name="custom-antenna-csrf-token" content="{{ custom_antenna_csrf_token }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/form.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/project-manager.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/polygon-drawing.css') }}">
 {% endblock %}
 
 {% block content %}
@@ -1092,40 +1093,125 @@
             <!-- Coverage Prediction Fields -->
             <div id="coverage-fields" class="conditional-fields">
                 <div class="section-header">Coverage Area</div>
-                <div class="form-grid form-grid-4">
-                    <div class="field">
-                        <label>Country Preset</label>
-                        <select name="country_preset" id="country_preset">
-                            <option value="japan" selected>Japan</option>
-                            <option value="india">India</option>
-                            <option value="usa">USA</option>
-                            <option value="">Custom Area</option>
-                        </select>
+
+                <div class="aoi-mode-toggle">
+                    <label class="aoi-mode-option selected">
+                        <input type="radio" name="area_of_interest_mode" value="country_preset" checked>
+                        <span>Country Preset</span>
+                    </label>
+                    <label class="aoi-mode-option">
+                        <input type="radio" name="area_of_interest_mode" value="polygon">
+                        <span>Polygon</span>
+                    </label>
+                </div>
+
+                <div id="legacy-aoi-fields" class="aoi-sub-fields active">
+                    <div class="form-grid form-grid-4">
+                        <div class="field">
+                            <label>Country Preset</label>
+                            <select name="country_preset" id="country_preset">
+                                <option value="japan" selected>Japan</option>
+                                <option value="india">India</option>
+                                <option value="usa">USA</option>
+                                <option value="">Custom Area</option>
+                            </select>
+                        </div>
+                        <div class="field" id="center-lat-field" style="display: none;">
+                            <label>Center Latitude</label>
+                            <input type="number" name="coverage_lat" value="36.2" step="0.0001">
+                        </div>
+                        <div class="field" id="center-lon-field" style="display: none;">
+                            <label>Center Longitude</label>
+                            <input type="number" name="coverage_lon" value="138.2" step="0.0001">
+                        </div>
+                        <div class="field" id="side-length-field" style="display: none;">
+                            <label>Side Length (Km)</label>
+                            <input type="number" name="coverage_side_km" value="1000" min="20" max="6000" step="10">
+                        </div>
                     </div>
-                    <div class="field" id="center-lat-field" style="display: none;">
-                        <label>Center Latitude</label>
-                        <input type="number" name="coverage_lat" value="36.2" step="0.0001">
+                    <div id="custom-area-hint" style="display: none; font-size: 10px; color: #5a6478; margin-top: 4px;">
+                        Creates a square coverage area centered on the specified coordinates.
                     </div>
-                    <div class="field" id="center-lon-field" style="display: none;">
-                        <label>Center Longitude</label>
-                        <input type="number" name="coverage_lon" value="138.2" step="0.0001">
-                    </div>
-                    <div class="field" id="side-length-field" style="display: none;">
-                        <label>Side Length (Km)</label>
-                        <input type="number" name="coverage_side_km" value="1000" min="20" max="6000" step="10">
+                    <div class="form-grid form-grid-3" style="margin-top: 16px;">
+                        <div class="field" id="state-field" style="display: none;">
+                            <label>State/UT</label>
+                            <select name="state_preset" id="state_preset">
+                                <option value="">-- All India --</option>
+                            </select>
+                        </div>
                     </div>
                 </div>
-                <div id="custom-area-hint" style="display: none; font-size: 10px; color: #5a6478; margin-top: 4px;">
-                    Creates a square coverage area centered on the specified coordinates.
-                </div>
-                <div class="form-grid form-grid-3" style="margin-top: 16px;">
-                    <div class="field" id="state-field" style="display: none;">
-                        <label>State/UT</label>
-                        <select name="state_preset" id="state_preset">
-                            <option value="">-- All India --</option>
-                        </select>
+
+                <!-- Polygon-Based Coverage Prediction: Draw/Import a custom Area of Interest -->
+                <div id="polygon-aoi-section" class="aoi-sub-fields">
+                    <div class="polygon-source-toggle">
+                        <label class="polygon-source-option selected">
+                            <input type="radio" name="polygon_source" value="draw" checked>
+                            <span>Draw Polygon</span>
+                        </label>
+                        <label class="polygon-source-option">
+                            <input type="radio" name="polygon_source" value="import">
+                            <span>Import Polygon</span>
+                        </label>
+                        <label class="polygon-source-option disabled" title="Coming in a future release">
+                            <input type="radio" name="polygon_source" value="manual" disabled>
+                            <span>Manual Coordinates</span>
+                        </label>
                     </div>
+
+                    <div id="polygon-draw-fields" class="polygon-source-sub-fields active">
+                        <button type="button" class="polygon-action-btn" id="polygonLoadGlobeBtn">Load Globe</button>
+                        <div class="polygon-hint">
+                            Click Load Globe, then "Draw Polygon" and click on the map to place vertices — like Google Earth.
+                            Drag an existing vertex to reposition it. Click Finish to close the shape and save it.
+                        </div>
+                    </div>
+
+                    <div id="polygon-import-fields" class="polygon-source-sub-fields">
+                        <div class="polygon-import-row">
+                            <input type="file" id="polygonImportFile" accept=".geojson,.json">
+                            <button type="button" class="polygon-action-btn" id="polygonImportBtn">Import</button>
+                        </div>
+                        <div class="polygon-hint" id="polygonImportStatus">
+                            Supports GeoJSON (.geojson/.json). A file with multiple polygon features becomes multiple
+                            named polygons; a single MultiPolygon becomes one polygon. KML/KMZ support is coming in a
+                            later release. The imported shape is shown read-only on the globe for confirmation before
+                            you run the simulation.
+                        </div>
+                    </div>
+
+                    <!-- Create/Edit-on-Globe panel — also used read-only for the Import preview -->
+                    <div class="polygon-draw-panel" id="polygonDrawPanel">
+                        <div class="polygon-draw-toolbar" id="polygonDrawToolbar">
+                            <button type="button" class="polygon-action-btn" id="polygonArmBtn">Draw Polygon</button>
+                            <button type="button" class="polygon-action-btn" id="polygonFinishBtn" style="display:none;">Finish</button>
+                            <button type="button" class="polygon-action-btn secondary" id="polygonUndoBtn" style="display:none;">Undo Last Point</button>
+                            <button type="button" class="polygon-action-btn secondary" id="polygonCancelBtn" style="display:none;">Cancel</button>
+                            <span class="polygon-draw-status" id="polygonDrawStatus"></span>
+                            <div class="spacer"></div>
+                            <button type="button" class="polygon-action-btn secondary" id="polygonCloseGlobeBtn">Close Globe</button>
+                        </div>
+                        <div class="polygon-name-row" id="polygonNameRow" style="display:none;">
+                            <div class="polygon-name-row-inputs">
+                                <input type="text" id="polygonNameInput" class="polygon-name-input" placeholder="Polygon name" maxlength="120">
+                                <button type="button" class="polygon-action-btn" id="polygonNameSaveBtn">Save</button>
+                                <button type="button" class="polygon-action-btn secondary" id="polygonNameCancelBtn">Cancel</button>
+                            </div>
+                            <div class="polygon-name-error" id="polygonNameError"></div>
+                        </div>
+                        <div id="polygonCesiumContainer"></div>
+                        <div class="polygon-draw-errors" id="polygonDrawErrors"></div>
+                        <div class="polygon-draw-warnings" id="polygonDrawWarnings"></div>
+                    </div>
+
+                    <div class="section-header" style="margin-top:20px;">Polygons</div>
+                    <div class="polygon-list" id="polygon-list">
+                        <div class="polygon-list-empty">No polygons yet. Draw or import one to get started.</div>
+                    </div>
+
+                    <input type="hidden" name="coverage_polygons_json" id="coverage_polygons_json" value="[]">
                 </div>
+
                 <div class="form-grid form-grid-2" style="margin-top: 16px;">
                     <div class="field">
                         <label>Grid Granularity (Km)</label>
@@ -1310,6 +1396,13 @@
         </div>
     </main>
 </div>
+<!-- Cesium base URL/token for the lazy-loaded Polygon Draw/Edit-on-Globe panel
+     (polygon-drawing.js) — Cesium itself is only loaded on demand, not here,
+     to avoid the bundle cost on every form-page view. -->
+<div id="polygon-draw-config"
+     data-cesium-base-url="{{ cesium_base_url }}"
+     data-cesium-token="{{ cesium_token }}"
+     style="display:none;"></div>
 <script>
   // Disable browser autocomplete/form-history on all inputs so refresh
   // never pre-fills fields with the user's last session values.
@@ -1326,5 +1419,6 @@
 <script src="{{ url_for('static', filename='js/form-manager.js') }}" defer></script>
 <script src="{{ url_for('static', filename='js/project-manager.js') }}" defer></script>
 <script src="{{ url_for('static', filename='js/user-settings.js') }}" defer></script>
+<script src="{{ url_for('static', filename='js/polygon-drawing.js') }}" defer></script>
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 {% endblock %}

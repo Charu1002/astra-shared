@@ -7,9 +7,11 @@ scipy
 sgp4
 pyproj
 rasterio
+shapely
 orjson
 pandas
 plotly
 requests
 pytest
+pytest-timeout
 playwright

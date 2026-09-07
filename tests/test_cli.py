@@ -235,6 +235,13 @@ COVERAGE_COLUMNS = [
     "pfd_ref_dbw_m2",
     "pfd_limit_dbw_m2",
     "pfd_margin_db",
+    # N2 (2026-08-28): appended at the end, not inserted after "timestamp" —
+    # see csv_writers.write_coverage_grid_csv()'s docstring.
+    "polygon_id",
+    "polygon_name",
+    # V3-02 (2026-08-28): the step_km this row's polygon was actually
+    # sampled at, which can differ from its requested granularity_km.
+    "effective_granularity_km",
 ]
 
 POINT_COLUMNS = [
@@ -364,6 +371,33 @@ class TestCliConfig:
         assert len(errors) > 0
         assert any("coverage" in e.lower() for e in errors)
 
+    def test_validate_config_rejects_negative_granularity_km(self):
+        # N4: a negative value used to sail straight through validation (it's
+        # truthy) and defeat the MAX_GRID_POINTS safety budget downstream —
+        # estimate_point_count() treats step<=0 as 0 points, so
+        # coarsen_polygons_to_budget() sees nothing to coarsen and
+        # refine_for_min_points() floors out at a 1-metre grid.
+        cfg = _make_config("coverage")
+        cfg["analysis"]["coverage"]["granularity_km"] = -5
+        errors = validate_config(cfg)
+        assert any("granularity_km" in e for e in errors), errors
+
+    def test_validate_config_rejects_out_of_range_granularity_km(self):
+        cfg = _make_config("coverage")
+        cfg["analysis"]["coverage"]["granularity_km"] = 500
+        errors = validate_config(cfg)
+        assert any("granularity_km" in e for e in errors), errors
+
+    def test_validate_config_accepts_granularity_km_within_gui_range(self):
+        # Matches the GUI's own general coverage field range
+        # (satellite_planner.py: min_val=0.25, max_val=100.0) -- confirms
+        # this isn't accidentally using polygon_geometry's tighter
+        # per-polygon manual-entry ceiling (0.25-25).
+        cfg = _make_config("coverage")
+        cfg["analysis"]["coverage"]["granularity_km"] = 100.0
+        errors = validate_config(cfg)
+        assert errors == [], f"Expected no errors, got: {errors}"
+
     def test_load_config_with_overrides(self, tmp_path: Path):
         """load_config applies dotted-path overrides with auto-casting."""
 
@@ -454,6 +488,45 @@ class TestCliRunner:
         bad_path = tmp_path / "bad.json"
         bad_path.write_text(json.dumps(bad_cfg), encoding="utf-8")
         result = runner.invoke(satplan, ["run", str(bad_path)])
+        assert result.exit_code == 1
+        assert "validation failed" in (result.output + (result.stderr or "")).lower()
+
+    def test_cli_prints_polygon_hydration_warnings(self, tmp_path: Path):
+        # GAP-V4-05: the CLI used to silently perform self-intersection
+        # repair / overlap-clipping with no message at all — confirms
+        # cli.py actually prints load_config()'s hydration warnings, and
+        # pops the key so it never reaches validate_config()/run_batch() as
+        # a real config field. Paired with an unrelated validation failure
+        # (missing rf section) so this stays a fast, engine-free test while
+        # still observing the print happening before that failure.
+        from click.testing import CliRunner
+
+        from cli import satplan
+
+        spike_square = {
+            "type": "Feature",
+            "properties": {"name": "Spiky"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [
+                    [[0, 0], [10, 0], [10, 10], [5, 10], [5, 10.001], [5.001, 10], [0, 10], [0, 0]]
+                ],
+            },
+        }
+        (tmp_path / "spiky.geojson").write_text(json.dumps(spike_square), encoding="utf-8")
+
+        cfg = _make_config("coverage")
+        del cfg["rf"]  # forces a fast validation failure right after hydration
+        cfg["analysis"]["coverage"]["polygon_files"] = ["spiky.geojson"]
+        cfg_path = tmp_path / "config.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        runner = CliRunner()
+        result = runner.invoke(satplan, ["run", str(cfg_path)])
+
+        assert "Polygon hydration warnings" in result.output
+        assert "self-intersecting" in result.output.lower()
+        assert "km²" in result.output
         assert result.exit_code == 1
         assert "validation failed" in (result.output + (result.stderr or "")).lower()
 
