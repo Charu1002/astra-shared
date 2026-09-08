@@ -53,6 +53,61 @@ function restoreSavedConstellationSelection() {
     syncLiveCategoryPickerFromSelect(select);
 }
 
+function getFloatingPickerMenu(picker) {
+    return picker?.id ? document.querySelector(`[data-picker-owner="${CSS.escape(picker.id)}"]`) : null;
+}
+
+function positionFloatingPickerMenu(picker, menu) {
+    const button = picker?.querySelector('button[aria-haspopup="listbox"]');
+    if (!button || !menu) return;
+
+    const rect = button.getBoundingClientRect();
+    const margin = 8;
+    const viewportGap = 12;
+    const spaceBelow = window.innerHeight - rect.bottom - viewportGap;
+    const spaceAbove = rect.top - viewportGap;
+    const openAbove = spaceBelow < 180 && spaceAbove > spaceBelow;
+    const maxHeight = Math.max(140, Math.min(320, (openAbove ? spaceAbove : spaceBelow) - margin));
+
+    menu.style.position = 'fixed';
+    menu.style.left = `${rect.left}px`;
+    menu.style.width = `${rect.width}px`;
+    menu.style.maxHeight = `${maxHeight}px`;
+    menu.style.top = openAbove ? 'auto' : `${rect.bottom + margin}px`;
+    menu.style.bottom = openAbove ? `${window.innerHeight - rect.top + margin}px` : 'auto';
+}
+
+function setFloatingPickerOpen(picker, open) {
+    if (!picker) return;
+    const menu = getFloatingPickerMenu(picker);
+    const button = picker.querySelector('button[aria-haspopup="listbox"]');
+    picker.classList.toggle('open', open);
+    menu?.classList.toggle('open', open);
+    button?.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) positionFloatingPickerMenu(picker, menu);
+}
+
+function toggleFloatingPicker(picker) {
+    setFloatingPickerOpen(picker, !picker.classList.contains('open'));
+}
+
+function movePickerMenuToFloatingLayer(picker, menu) {
+    if (!picker || !menu) return;
+    menu.dataset.pickerOwner = picker.id;
+    document.body.appendChild(menu);
+}
+
+function pickerContainsEvent(picker, event) {
+    const menu = getFloatingPickerMenu(picker);
+    return Boolean(picker?.contains(event.target) || menu?.contains(event.target));
+}
+
+function repositionOpenFloatingPickers() {
+    document.querySelectorAll('.live-category-picker.open, .country-preset-picker.open, .state-preset-picker.open, .city-preset-picker.open').forEach(picker => {
+        positionFloatingPickerMenu(picker, getFloatingPickerMenu(picker));
+    });
+}
+
 function getLiveCategoryOptionRows(select) {
     const rows = [];
     select.querySelectorAll('optgroup').forEach(group => {
@@ -78,7 +133,7 @@ function syncLiveCategoryPickerFromSelect(select) {
     if (label) label.textContent = selected?.textContent || 'Select constellation';
     if (meta) meta.textContent = selected?.parentElement?.label || '';
 
-    picker.querySelectorAll('[data-category-value]').forEach(item => {
+    getFloatingPickerMenu(picker)?.querySelectorAll('[data-category-value]').forEach(item => {
         const active = item.dataset.categoryValue === select.value;
         const option = select.querySelector(`option[value="${CSS.escape(item.dataset.categoryValue)}"]`);
         const disabled = Boolean(option?.disabled);
@@ -92,9 +147,7 @@ function syncLiveCategoryPickerFromSelect(select) {
 
 function closeLiveCategoryPicker() {
     const picker = document.getElementById('live_category_picker');
-    if (!picker) return;
-    picker.classList.remove('open');
-    picker.querySelector('.live-category-picker-button')?.setAttribute('aria-expanded', 'false');
+    setFloatingPickerOpen(picker, false);
 }
 
 function buildLiveCategoryPicker(select) {
@@ -116,6 +169,7 @@ function buildLiveCategoryPicker(select) {
     `;
 
     const menu = picker.querySelector('.live-category-picker-menu');
+    movePickerMenuToFloatingLayer(picker, menu);
     getLiveCategoryOptionRows(select).forEach(row => {
         if (row.type === 'group') {
             const header = document.createElement('div');
@@ -142,8 +196,7 @@ function buildLiveCategoryPicker(select) {
     });
 
     picker.querySelector('.live-category-picker-button').addEventListener('click', () => {
-        const isOpen = picker.classList.toggle('open');
-        picker.querySelector('.live-category-picker-button').setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+        toggleFloatingPicker(picker);
     });
 
     field.appendChild(picker);
@@ -174,11 +227,9 @@ function syncCityPresetPickerFromSelect(select) {
     const groupLabel = selected?.parentElement?.label || '';
     const cityLabel = selected?.textContent || 'Select city';
     const label = picker.querySelector('.city-preset-picker-label');
-    const meta = picker.querySelector('.city-preset-picker-meta');
     if (label) label.textContent = groupLabel ? `${groupLabel} - ${cityLabel}` : cityLabel;
-    if (meta) meta.textContent = 'City Preset';
 
-    picker.querySelectorAll('[data-city-value]').forEach(item => {
+    getFloatingPickerMenu(picker)?.querySelectorAll('[data-city-value]').forEach(item => {
         const active = item.dataset.cityValue === select.value;
         item.classList.toggle('active', active);
         item.setAttribute('aria-selected', active ? 'true' : 'false');
@@ -187,9 +238,141 @@ function syncCityPresetPickerFromSelect(select) {
 
 function closeCityPresetPicker() {
     const picker = document.getElementById('city_preset_picker');
-    if (!picker) return;
-    picker.classList.remove('open');
-    picker.querySelector('.city-preset-picker-button')?.setAttribute('aria-expanded', 'false');
+    setFloatingPickerOpen(picker, false);
+}
+
+function getCountryPresetOptions(select) {
+    return Array.from(select.options).map(option => ({
+        label: option.textContent,
+        value: option.value,
+    }));
+}
+
+function syncCountryPresetPickerFromSelect(select) {
+    const picker = document.getElementById('country_preset_picker');
+    if (!picker || !select) return;
+    const selected = select.selectedOptions[0];
+    const label = picker.querySelector('.country-preset-picker-label');
+    if (label) label.textContent = selected?.textContent || 'Select country';
+
+    getFloatingPickerMenu(picker)?.querySelectorAll('[data-country-value]').forEach(item => {
+        const active = item.dataset.countryValue === select.value;
+        item.classList.toggle('active', active);
+        item.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+}
+
+function closeCountryPresetPicker() {
+    const picker = document.getElementById('country_preset_picker');
+    setFloatingPickerOpen(picker, false);
+}
+
+function getSelectOptionRows(select) {
+    return Array.from(select.options).map(option => ({
+        label: option.textContent,
+        value: option.value,
+    }));
+}
+
+function renderFlatPresetPickerOptions(select, menu, datasetKey, selectClass, syncFn, closeFn) {
+    menu.innerHTML = '';
+    getSelectOptionRows(select).forEach(row => {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = selectClass;
+        item.dataset[datasetKey] = row.value;
+        item.setAttribute('role', 'option');
+        item.textContent = row.label;
+        item.addEventListener('click', () => {
+            select.value = row.value;
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+            syncFn(select);
+            closeFn();
+        });
+        menu.appendChild(item);
+    });
+}
+
+function buildCountryPresetPicker(select) {
+    const field = select.closest('.field');
+    if (!field || document.getElementById('country_preset_picker')) return;
+
+    const picker = document.createElement('div');
+    picker.className = 'country-preset-picker';
+    picker.id = 'country_preset_picker';
+    picker.innerHTML = `
+        <button type="button" class="country-preset-picker-button" aria-haspopup="listbox" aria-expanded="false">
+            <span class="country-preset-picker-label">Select country</span>
+            <span class="country-preset-picker-chevron">⌄</span>
+        </button>
+        <div class="country-preset-picker-menu" role="listbox"></div>
+    `;
+
+    const menu = picker.querySelector('.country-preset-picker-menu');
+    movePickerMenuToFloatingLayer(picker, menu);
+    renderFlatPresetPickerOptions(select, menu, 'countryValue', 'country-preset-picker-option', syncCountryPresetPickerFromSelect, closeCountryPresetPicker);
+
+    picker.querySelector('.country-preset-picker-button').addEventListener('click', () => {
+        toggleFloatingPicker(picker);
+    });
+
+    field.appendChild(picker);
+    select.addEventListener('change', () => syncCountryPresetPickerFromSelect(select));
+    syncCountryPresetPickerFromSelect(select);
+}
+
+function syncStatePresetPickerFromSelect(select) {
+    const picker = document.getElementById('state_preset_picker');
+    if (!picker || !select) return;
+    const selected = select.selectedOptions[0];
+    const label = picker.querySelector('.state-preset-picker-label');
+    if (label) label.textContent = selected?.textContent || 'Select state';
+
+    getFloatingPickerMenu(picker)?.querySelectorAll('[data-state-value]').forEach(item => {
+        const active = item.dataset.stateValue === select.value;
+        item.classList.toggle('active', active);
+        item.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+}
+
+function closeStatePresetPicker() {
+    const picker = document.getElementById('state_preset_picker');
+    setFloatingPickerOpen(picker, false);
+}
+
+function refreshStatePresetPickerOptions(select) {
+    const picker = document.getElementById('state_preset_picker');
+    if (!picker || !select) return;
+    const menu = getFloatingPickerMenu(picker);
+    if (!menu) return;
+    renderFlatPresetPickerOptions(select, menu, 'stateValue', 'state-preset-picker-option', syncStatePresetPickerFromSelect, closeStatePresetPicker);
+    syncStatePresetPickerFromSelect(select);
+}
+
+function buildStatePresetPicker(select) {
+    const field = select.closest('.field');
+    if (!field || document.getElementById('state_preset_picker')) return;
+
+    const picker = document.createElement('div');
+    picker.className = 'state-preset-picker';
+    picker.id = 'state_preset_picker';
+    picker.innerHTML = `
+        <button type="button" class="state-preset-picker-button" aria-haspopup="listbox" aria-expanded="false">
+            <span class="state-preset-picker-label">Select state</span>
+            <span class="state-preset-picker-chevron">⌄</span>
+        </button>
+        <div class="state-preset-picker-menu" role="listbox"></div>
+    `;
+    const menu = picker.querySelector('.state-preset-picker-menu');
+    movePickerMenuToFloatingLayer(picker, menu);
+
+    picker.querySelector('.state-preset-picker-button').addEventListener('click', () => {
+        toggleFloatingPicker(picker);
+    });
+
+    field.appendChild(picker);
+    select.addEventListener('change', () => syncStatePresetPickerFromSelect(select));
+    refreshStatePresetPickerOptions(select);
 }
 
 function buildCityPresetPicker(select) {
@@ -201,16 +384,14 @@ function buildCityPresetPicker(select) {
     picker.id = 'city_preset_picker';
     picker.innerHTML = `
         <button type="button" class="city-preset-picker-button" aria-haspopup="listbox" aria-expanded="false">
-            <span>
-                <span class="city-preset-picker-label">Select city</span>
-                <span class="city-preset-picker-meta">City Preset</span>
-            </span>
+            <span class="city-preset-picker-label">Select city</span>
             <span class="city-preset-picker-chevron">⌄</span>
         </button>
         <div class="city-preset-picker-menu" role="listbox"></div>
     `;
 
     const menu = picker.querySelector('.city-preset-picker-menu');
+    movePickerMenuToFloatingLayer(picker, menu);
     getCityPresetOptionRows(select).forEach(row => {
         if (row.type === 'group') {
             const header = document.createElement('div');
@@ -236,8 +417,7 @@ function buildCityPresetPicker(select) {
     });
 
     picker.querySelector('.city-preset-picker-button').addEventListener('click', () => {
-        const isOpen = picker.classList.toggle('open');
-        picker.querySelector('.city-preset-picker-button').setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+        toggleFloatingPicker(picker);
     });
 
     field.appendChild(picker);
@@ -432,6 +612,10 @@ document.addEventListener('DOMContentLoaded', () => {
         loadLiveCategories();
     }
     const citySelect = document.getElementById('city_preset');
+    const countrySelect = document.getElementById('country_preset');
+    const stateSelect = document.getElementById('state_preset');
+    if (countrySelect) buildCountryPresetPicker(countrySelect);
+    if (stateSelect) buildStatePresetPicker(stateSelect);
     if (citySelect) buildCityPresetPicker(citySelect);
     document.querySelectorAll('input[name="coverage_preset_type"]').forEach(radio => {
         radio.addEventListener('change', updateCoveragePresetTypeVisibility);
@@ -445,14 +629,25 @@ document.addEventListener('DOMContentLoaded', () => {
 
 document.addEventListener('click', (event) => {
     const picker = document.getElementById('live_category_picker');
-    if (picker && !picker.contains(event.target)) {
+    if (picker && !pickerContainsEvent(picker, event)) {
         closeLiveCategoryPicker();
     }
     const cityPicker = document.getElementById('city_preset_picker');
-    if (cityPicker && !cityPicker.contains(event.target)) {
+    if (cityPicker && !pickerContainsEvent(cityPicker, event)) {
         closeCityPresetPicker();
     }
+    const countryPicker = document.getElementById('country_preset_picker');
+    if (countryPicker && !pickerContainsEvent(countryPicker, event)) {
+        closeCountryPresetPicker();
+    }
+    const statePicker = document.getElementById('state_preset_picker');
+    if (statePicker && !pickerContainsEvent(statePicker, event)) {
+        closeStatePresetPicker();
+    }
 });
+
+window.addEventListener('resize', repositionOpenFloatingPickers);
+window.addEventListener('scroll', repositionOpenFloatingPickers, true);
 
 document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('compute_mcs')?.addEventListener('change', updateDigitalLinkVisibility);
@@ -2302,10 +2497,13 @@ document.getElementById('country_preset').addEventListener('change', (e) => {
                 states.forEach(s => {
                     stateSelect.innerHTML += `<option value="${s.id}">${s.name}</option>`;
                 });
+                refreshStatePresetPickerOptions(stateSelect);
             });
     } else {
         stateField.style.display = 'none';
         stateSelect.value = '';
+        syncStatePresetPickerFromSelect(stateSelect);
+        closeStatePresetPicker();
     }
 
     // Show/hide coordinate fields based on country selection

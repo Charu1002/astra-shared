@@ -5377,6 +5377,10 @@ def globe():
     else:
         # Full computation path
         const_mode = _get_str(params, "const_mode", "synthetic").lower()
+        params = _hydrate_current_custom_antenna_params(
+            _resolve_custom_antenna_viewer_params(params),
+            user_id=user_id,
+        )
 
         # Clear caches from previous runs to avoid resource exhaustion
         clear_tile_cache()
