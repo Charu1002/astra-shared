@@ -204,26 +204,33 @@ const HeatmapGenerator = {
             }
 
             for (const poly of polygons) {
-                const ring = poly[0]; // Outer ring
-                if (!ring || ring.length < 3) continue;
+                if (!poly || !poly[0] || poly[0].length < 3) continue;
 
+                // Add every ring (poly[0] = outer boundary, poly[1+] = interior
+                // rings / holes) as its own subpath within ONE path, then fill
+                // with the 'evenodd' rule — this punches a real hole for each
+                // interior ring regardless of its winding direction, instead of
+                // silently ignoring every ring but the outer one.
                 maskCtx.beginPath();
-                let first = true;
-                for (const coord of ring) {
-                    const lon = coord[0];
-                    const lat = coord[1];
-                    // Convert geo coords to pixel coords
-                    const px = ((lon - bounds.west) / lonRange) * (width - 1);
-                    const py = ((bounds.north - lat) / latRange) * (height - 1);
-                    if (first) {
-                        maskCtx.moveTo(px, py);
-                        first = false;
-                    } else {
-                        maskCtx.lineTo(px, py);
+                for (const ring of poly) {
+                    if (!ring || ring.length < 3) continue;
+                    let first = true;
+                    for (const coord of ring) {
+                        const lon = coord[0];
+                        const lat = coord[1];
+                        // Convert geo coords to pixel coords
+                        const px = ((lon - bounds.west) / lonRange) * (width - 1);
+                        const py = ((bounds.north - lat) / latRange) * (height - 1);
+                        if (first) {
+                            maskCtx.moveTo(px, py);
+                            first = false;
+                        } else {
+                            maskCtx.lineTo(px, py);
+                        }
                     }
+                    maskCtx.closePath();
                 }
-                maskCtx.closePath();
-                maskCtx.fill();
+                maskCtx.fill('evenodd');
             }
         }
 

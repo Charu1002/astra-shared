@@ -65,6 +65,32 @@ def test_expired_session_on_a_json_request_returns_401_not_a_redirect(monkeypatc
     assert response.status_code == 401
 
 
+def test_expired_session_on_ajax_project_list_returns_401_not_a_redirect(monkeypatch):
+    """Project Manager fetches must not turn an expired session into an empty table."""
+    monkeypatch.setattr(satellite_planner, "SESSION_ABSOLUTE_HOURS", 10)
+    client = _authenticated_client(monkeypatch, auth_age_seconds=11 * 60 * 60)
+
+    response = client.get("/list_projects", headers={"X-Requested-With": "XMLHttpRequest"})
+    assert response.status_code == 401
+    assert "Session expired" in response.get_json()["error"]
+
+
+def test_logout_preserves_safe_next_url(monkeypatch):
+    """Frontend session-expiry redirects should send the user back after login."""
+    monkeypatch.setitem(APP.config, "TESTING", False)
+    monkeypatch.setattr(satellite_planner, "DEV_AUTH_BYPASS", False)
+    client = APP.test_client()
+    with client.session_transaction() as sess:
+        sess["user"] = {"sub": "user-a", "preferred_username": "alice"}
+        sess["auth_time"] = time.time()
+
+    response = client.get("/logout?next=http://localhost/%23project-manager")
+    location = response.headers.get("Location") or ""
+    assert response.status_code in (301, 302)
+    assert location.startswith("/login?")
+    assert "next=http://localhost/%23project-manager" in location
+
+
 def test_a_session_with_no_auth_time_is_stamped_not_rejected(monkeypatch):
     """Deploying this must not log out everyone holding a pre-existing session."""
     monkeypatch.setitem(APP.config, "TESTING", False)

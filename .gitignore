@@ -20,3 +20,9 @@ manage/manage_config.json
 manage/deploy.lock
 manage/last_good.json
 manage/manage_audit.log
+.pytest-tmp/
+server_stdout.log
+server_stderr.log
+tests/e2e/baselines/*_CURRENT.png
+tests/e2e/baselines/*_DIFF.png
+*.zip

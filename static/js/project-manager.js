@@ -251,6 +251,15 @@ function collectFormData() {
                 recording_duration_h: parseFloat(document.querySelector('[name="point_recording_duration_h"]')?.value || 0.5)
             },
             coverage: {
+                // Polygon-Based Coverage Prediction: area_of_interest_mode selects
+                // between the legacy country/state/custom-area fields below and the
+                // polygons[] list (populated by polygon-drawing.js's hidden
+                // coverage_polygons_json field — each entry is the metadata-only
+                // shape from _polygon_entry_public(), including geojson_file, which
+                // _do_save_project uses to copy the polygon's geometry file from the
+                // user's Current folder into the saved project folder).
+                area_of_interest_mode: document.querySelector('input[name="area_of_interest_mode"]:checked')?.value || 'country_preset',
+                polygons: JSON.parse(document.getElementById('coverage_polygons_json')?.value || '[]'),
                 lat: parseFloat(document.querySelector('[name="coverage_lat"]')?.value || 0),
                 lon: parseFloat(document.querySelector('[name="coverage_lon"]')?.value || 0),
                 preset_type: document.querySelector('input[name="coverage_preset_type"]:checked')?.value || 'country',
@@ -615,6 +624,23 @@ function populateForm(data) {
 
     // Coverage params
     const cov = data.analysis?.coverage || {};
+
+    // Polygon-Based Coverage Prediction: restore Area of Interest mode and the
+    // Polygon List display. Note: this only restores list metadata (name,
+    // source, area, granularity) from the saved project — the polygons here
+    // reference geojson files in THIS project's folder, not the session's
+    // Current folder, so re-entering the draw/edit panel on a loaded polygon
+    // isn't wired up yet (see polygon-drawing.js's loadFromProjectMetadata).
+    const aoiMode = cov.area_of_interest_mode || 'country_preset';
+    const aoiRadio = document.querySelector(`input[name="area_of_interest_mode"][value="${aoiMode}"]`);
+    if (aoiRadio) {
+        aoiRadio.checked = true;
+        aoiRadio.dispatchEvent(new Event('change'));
+    }
+    if (Array.isArray(cov.polygons) && window.PolygonDrawing) {
+        window.PolygonDrawing.loadFromProjectMetadata(cov.polygons);
+    }
+
     if (cov.lat !== undefined) document.querySelector('[name="coverage_lat"]').value = cov.lat;
     if (cov.lon !== undefined) document.querySelector('[name="coverage_lon"]').value = cov.lon;
     // Restore saved country/state. Prefer top-level keys if present in project config.
@@ -1008,7 +1034,16 @@ function loadProject(filename) {
             savedFormState = JSON.stringify(collectFormData());
             document.getElementById('projectNameInput').value = currentProjectName;
             updateProjectDisplay();
-            showProjectMessage('Loaded: ' + currentProjectName);
+            // V2-12 (2026-08-10): surface a non-blocking warning when one or
+            // more polygons couldn't be restored (missing/unreadable
+            // geometry file) — the polygon list itself also visually flags
+            // the affected entries (see polygon-drawing.js), this makes the
+            // problem visible even without looking closely at that list.
+            if (data.polygon_restore_warning) {
+                showProjectMessage('Loaded: ' + currentProjectName + ' — ' + data.polygon_restore_warning, true, true);
+            } else {
+                showProjectMessage('Loaded: ' + currentProjectName);
+            }
         })
         .catch(err => {
             console.error('[ProjectManager] Load error:', err);
@@ -1709,6 +1744,30 @@ refreshProjectList();
         return `${formatted} ${unit}`;
     }
 
+    function redirectAfterSessionExpired() {
+        window.alert("Your session has expired. Please sign in again.");
+        const next = encodeURIComponent(window.location.href);
+        window.location.href = `/logout?next=${next}`;
+    }
+
+    function fetchJson(url, options = {}) {
+        const headers = {
+            "X-Requested-With": "XMLHttpRequest",
+            ...(options.headers || {}),
+        };
+        return fetch(url, {
+            cache: "no-store",
+            ...options,
+            headers,
+        }).then((resp) => {
+            if (resp.status === 401) {
+                redirectAfterSessionExpired();
+                throw new Error("Session expired");
+            }
+            return resp;
+        });
+    }
+
     function initPanel() {
         const table = document.getElementById("pmProjectTable");
         if (!table) {
@@ -1877,8 +1936,7 @@ refreshProjectList();
     function updateProjectCount() {
         const countEl = document.getElementById("pmProjectCount");
         if (!countEl) return;
-        const rows = getRows();
-        countEl.textContent = String(rows.length);
+        countEl.textContent = String(Array.isArray(pmProjects) ? pmProjects.length : 0);
     }
 
     function computeStorageUsage() {
@@ -2019,7 +2077,7 @@ refreshProjectList();
     }
 
     function loadProjects() {
-        fetch("/list_projects", { method: "GET" })
+        fetchJson("/list_projects", { method: "GET" })
             .then((resp) => resp.ok ? resp.json() : Promise.reject(new Error("HTTP " + resp.status)))
             .then((data) => {
                 if (!data || !Array.isArray(data.projects)) {
@@ -2032,7 +2090,10 @@ refreshProjectList();
                 }
                 renderProjects();
             })
-            .catch(() => {
+            .catch((err) => {
+                if (err && err.message === "Session expired") {
+                    return;
+                }
                 pmProjects = [];
                 renderProjects();
             });
@@ -2407,14 +2468,15 @@ refreshProjectList();
         button.disabled = true;
         button.textContent = "Preparing...";
 
-        fetch(`/user_files/${encodeURIComponent(projectName)}/download_zip`, {
+        fetchJson(`/user_files/${encodeURIComponent(projectName)}/download_zip`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ filenames }),
         })
-            .then((resp) => {
+            .then(async (resp) => {
                 if (!resp.ok) {
-                    throw new Error("Zip download failed");
+                    const data = await resp.json().catch(() => ({}));
+                    throw new Error(data.error || "Zip download failed");
                 }
                 return resp.blob();
             })
@@ -2429,8 +2491,11 @@ refreshProjectList();
                 URL.revokeObjectURL(url);
             })
             .catch((err) => {
+                if (err && err.message === "Session expired") {
+                    return;
+                }
                 console.error("[ProjectManagerPanel] Zip download failed:", err);
-                window.alert("Unable to download selected files as ZIP.");
+                window.alert(err.message || "Unable to download selected files as ZIP.");
             })
             .finally(() => {
                 button.textContent = previousText;

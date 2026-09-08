@@ -1,0 +1,421 @@
+/* =============================================================================
+   Polygon-Based Coverage Prediction — Area of Interest mode, Draw/Edit-on-Globe
+   panel, Import panel, and Polygon List.
+
+   Follows the existing form.css design language: dark surfaces, cyan accent
+   (#26c6da), var(--color-*) tokens with the same fallbacks used throughout
+   form.css's GEO Satellite List styles (.geo-sat-entry etc.), which this file
+   deliberately mirrors for the Polygon List.
+   ============================================================================= */
+
+/* Area of Interest mode toggle (Country Preset / Polygon) */
+.aoi-mode-toggle {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 16px;
+}
+
+.aoi-mode-option {
+    padding: 8px 16px;
+    background: var(--color-bg-elevated, #070f1f);
+    border: 1px solid var(--color-border-subtle, #101827);
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 11px;
+    color: var(--color-text-muted, #8b9ab4);
+    transition: all 0.15s ease;
+}
+
+.aoi-mode-option:hover {
+    background: var(--color-accent-soft, rgba(38, 198, 218, 0.14));
+    border-color: var(--color-accent, #26c6da);
+}
+
+.aoi-mode-option.selected {
+    background: var(--color-accent-soft, rgba(38, 198, 218, 0.14));
+    border-color: var(--color-accent, #26c6da);
+    color: var(--color-accent, #26c6da);
+}
+
+.aoi-mode-option input {
+    display: none;
+}
+
+/* Legacy (country/state) fields vs. the new Polygon section — same show/hide
+   pattern as .geo-sub-fields/.active used for the GEO source toggle. */
+.aoi-sub-fields {
+    display: none;
+}
+
+.aoi-sub-fields.active {
+    display: block;
+}
+
+/* Polygon Source toggle (Draw Polygon / Import Polygon / Manual (future)) */
+.polygon-source-toggle {
+    display: flex;
+    gap: 8px;
+    margin: 12px 0 16px 0;
+}
+
+.polygon-source-option {
+    padding: 8px 16px;
+    background: var(--color-bg-elevated, #070f1f);
+    border: 1px solid var(--color-border-subtle, #101827);
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 11px;
+    color: var(--color-text-muted, #8b9ab4);
+    transition: all 0.15s ease;
+}
+
+.polygon-source-option:hover {
+    background: var(--color-accent-soft, rgba(38, 198, 218, 0.14));
+    border-color: var(--color-accent, #26c6da);
+}
+
+.polygon-source-option.selected {
+    background: var(--color-accent-soft, rgba(38, 198, 218, 0.14));
+    border-color: var(--color-accent, #26c6da);
+    color: var(--color-accent, #26c6da);
+}
+
+.polygon-source-option input {
+    display: none;
+}
+
+.polygon-source-option.disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+    pointer-events: none;
+}
+
+.polygon-source-sub-fields {
+    display: none;
+}
+
+.polygon-source-sub-fields.active {
+    display: block;
+}
+
+/* Load Globe / Import buttons */
+.polygon-action-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 9px 18px;
+    background: rgba(38, 198, 218, 0.1);
+    border: 1px solid rgba(38, 198, 218, 0.35);
+    border-radius: 6px;
+    color: #26c6da;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.polygon-action-btn:hover {
+    background: rgba(38, 198, 218, 0.18);
+    border-style: solid;
+}
+
+.polygon-action-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+}
+
+.polygon-action-btn.secondary {
+    background: var(--color-bg-elevated, #070f1f);
+    border-color: var(--color-border-subtle, #101827);
+    color: var(--color-text-muted, #8b9ab4);
+}
+
+.polygon-action-btn.secondary:hover {
+    border-color: var(--color-accent, #26c6da);
+    color: var(--color-text, #e5f0ff);
+}
+
+.polygon-action-btn.danger {
+    background: rgba(244, 67, 54, 0.1);
+    border-color: rgba(244, 67, 54, 0.35);
+    color: #f44336;
+}
+
+.polygon-action-btn.danger:hover {
+    background: rgba(244, 67, 54, 0.18);
+}
+
+.polygon-import-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.polygon-import-row input[type="file"] {
+    font-size: 11px;
+    color: var(--color-text-muted, #8b9ab4);
+    max-width: 260px;
+}
+
+.polygon-hint {
+    font-size: 10px;
+    color: var(--color-text-muted, #8b9ab4);
+    margin-top: 6px;
+    line-height: 1.5;
+}
+
+/* ===== Draw/Edit-on-Globe panel ===== */
+
+.polygon-draw-panel {
+    display: none;
+    margin-top: 14px;
+    border: 1px solid var(--color-border-subtle, #101827);
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--color-bg-elevated, #070f1f);
+}
+
+.polygon-draw-panel.open {
+    display: block;
+}
+
+.polygon-draw-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 10px 12px;
+    background: var(--color-bg, #050816);
+    border-bottom: 1px solid var(--color-border-subtle, #101827);
+}
+
+.polygon-draw-toolbar .spacer {
+    flex: 1;
+}
+
+.polygon-draw-status {
+    font-size: 11px;
+    color: var(--color-text-muted, #8b9ab4);
+}
+
+.polygon-draw-status.active {
+    color: #26c6da;
+    font-weight: 600;
+}
+
+.polygon-name-row {
+    padding: 10px 12px;
+    background: var(--color-bg, #050816);
+    border-bottom: 1px solid var(--color-border-subtle, #101827);
+}
+
+.polygon-name-row-inputs {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.polygon-name-input {
+    flex: 1;
+    max-width: 260px;
+    font-size: 12px;
+    font-family: inherit;
+    color: var(--color-text, #e5f0ff);
+    background: var(--color-bg-elevated, #070f1f);
+    border: 1px solid rgba(38, 198, 218, 0.35);
+    border-radius: 6px;
+    padding: 8px 10px;
+    box-sizing: border-box;
+}
+
+.polygon-name-input:focus {
+    outline: none;
+    border-color: #26c6da;
+}
+
+.polygon-name-input:invalid,
+.polygon-name-input.has-error {
+    border-color: #e57373;
+}
+
+.polygon-name-error {
+    font-size: 11px;
+    color: #e57373;
+    margin-top: 6px;
+    min-height: 14px;
+}
+
+.polygon-list-name-error {
+    font-size: 10px;
+    color: #e57373;
+    margin-top: 3px;
+}
+
+#polygonCesiumContainer {
+    width: 100%;
+    height: 420px;
+    position: relative;
+}
+
+.polygon-draw-errors {
+    padding: 10px 12px;
+    font-size: 11px;
+    color: #e57373;
+    background: rgba(231, 76, 60, 0.1);
+    border-top: 1px solid rgba(231, 76, 60, 0.3);
+    display: none;
+    white-space: pre-line;
+}
+
+.polygon-draw-errors.visible {
+    display: block;
+}
+
+.polygon-draw-warnings {
+    padding: 10px 12px;
+    font-size: 11px;
+    color: #f0a030;
+    background: rgba(240, 160, 48, 0.1);
+    border-top: 1px solid rgba(240, 160, 48, 0.3);
+    display: none;
+    white-space: pre-line;
+}
+
+.polygon-draw-warnings.visible {
+    display: block;
+}
+
+/* ===== Polygon List ===== */
+
+.polygon-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 12px 0;
+}
+
+.polygon-list-empty {
+    font-size: 11px;
+    color: var(--color-text-muted, #8b9ab4);
+    text-align: center;
+    padding: 16px;
+    background: var(--color-bg-elevated, #070f1f);
+    border-radius: 6px;
+    border: 1px dashed var(--color-border-subtle, #101827);
+}
+
+.polygon-list-entry {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    background: var(--color-bg-elevated, #070f1f);
+    border: 1px solid var(--color-border-subtle, #101827);
+    border-radius: 6px;
+}
+
+.polygon-list-entry .polygon-list-icon {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    background: #26c6da;
+    flex-shrink: 0;
+}
+
+.polygon-list-entry .polygon-list-icon.imported {
+    background: #f0a030;
+}
+
+.polygon-list-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.polygon-list-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--color-text, #e5f0ff);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.polygon-list-name-input {
+    width: 100%;
+    font-size: 12px;
+    font-weight: 600;
+    font-family: inherit;
+    color: var(--color-text, #e5f0ff);
+    background: var(--color-bg, #050a14);
+    border: 1px solid #26c6da;
+    border-radius: 3px;
+    padding: 1px 4px;
+    box-sizing: border-box;
+}
+
+.polygon-list-meta {
+    font-size: 10px;
+    color: var(--color-text-muted, #8b9ab4);
+}
+
+/* V2-12 (2026-08-10): a project-load-restored polygon whose .geojson file
+   is missing/unreadable — visually distinct so it doesn't look identical to
+   a healthy polygon while it silently can't be used in a run. */
+.polygon-list-entry-unavailable {
+    border-style: dashed;
+    opacity: 0.75;
+}
+
+.polygon-list-entry-unavailable .polygon-list-icon {
+    background: #e05252 !important;
+}
+
+.polygon-list-warning {
+    color: #e05252;
+    font-weight: 600;
+}
+
+.polygon-granularity-input {
+    width: 48px;
+    font-size: 10px;
+    padding: 1px 3px;
+    background: var(--color-bg-elevated, #111827);
+    color: var(--color-text-muted, #9ca3af);
+    border: 1px solid var(--color-border-subtle, #1f2937);
+    border-radius: 3px;
+}
+
+.polygon-granularity-auto {
+    opacity: 0.7;
+}
+
+.polygon-list-actions {
+    display: flex;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.polygon-list-action-btn {
+    background: transparent;
+    border: none;
+    color: #7a8599;
+    font-size: 12px;
+    cursor: pointer;
+    padding: 5px 8px;
+    border-radius: 4px;
+    transition: all 0.15s ease;
+}
+
+.polygon-list-action-btn:hover {
+    background: rgba(38, 198, 218, 0.15);
+    color: #26c6da;
+}
+
+.polygon-list-action-btn.remove:hover {
+    background: rgba(244, 67, 54, 0.15);
+    color: #f44336;
+}

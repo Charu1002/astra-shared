@@ -61,6 +61,17 @@ def run(
         click.echo(f"Config error: {exc}", err=True)
         sys.exit(EXIT_CONFIG_ERROR)
 
+    # GAP-V4-05: surface any silent-mutation warnings from polygon hydration
+    # (self-intersection repair, overlap-clipping) — previously the CLI had
+    # no channel for these at all, so a run could quietly cover less area
+    # than the source file(s) described. Popped so it never reaches
+    # normalize_config()/validate_config()/run_batch() as a real config field.
+    hydration_warnings = config.get("analysis", {}).get("coverage", {}).pop("polygon_hydration_warnings", None)
+    if hydration_warnings:
+        click.echo("Polygon hydration warnings:")
+        for warning in hydration_warnings:
+            click.echo(f"  - {warning}")
+
     # Normalize GUI auto-save format to CLI canonical format
     normalize_config(config)
 

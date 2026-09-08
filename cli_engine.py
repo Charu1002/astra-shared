@@ -7,6 +7,7 @@ without any Flask/web dependencies.
 from __future__ import annotations
 
 import datetime as _dt
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -17,6 +18,7 @@ from astra_shared.worldcover import clutter_loss_and_class
 from sgp4.api import jday
 
 from cli_config import (
+    build_polygon_regions,
     extract_analysis_params,
     extract_constellation_params,
     extract_rf_params,
@@ -25,6 +27,7 @@ from cli_config import (
 )
 from config_ui import GEO_PRESETS
 from csv_writers import write_all_footprints_csv, write_coverage_grid_csv
+from polygon_geometry import filter_points_to_shape
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import constellation_geo_build as _constellation_geo_build_http
@@ -560,6 +563,69 @@ def compute_coverage_timestep(
     return {"time_iso": sim_time.isoformat(), "grid": grid}
 
 
+def compute_polygon_coverage_timestep(
+    state: ConstellationState,
+    sim_time: _dt.datetime,
+    rf_params: dict,
+    regions: list[dict],
+    min_el_deg: float,
+) -> dict:
+    """Compute one polygon-AOI coverage timestep — the CLI-side counterpart
+    of compute_coverage_timestep(), looping over every region's connected
+    components (see cli_config.build_polygon_regions()) instead of a single
+    rectangular AOI.
+
+    One _radio_coverage_http() call per component (same call
+    compute_coverage_timestep() makes for the rectangular case, just against
+    that component's own tight bbox/center/step instead of the whole AOI), a
+    region's components merged back into one grid, tagged with
+    polygon_id/polygon_name, then clipped to the region's actual polygon
+    shape via filter_points_to_shape() (boundary-inclusive, post-CODE-07) so
+    the CSV only carries points genuinely inside the drawn/imported AOI, not
+    every point in each component's enclosing rectangle.
+
+    Returns:
+        Dict with 'time_iso' and 'grid' keys (grid = every region's points,
+        concatenated) — same shape compute_coverage_timestep() returns, so
+        write_coverage_grid_csv() needs no changes.
+    """
+    if state.precomputed_positions is not None:
+        positions = state.precomputed_positions.get(sim_time.isoformat(), [])
+    else:
+        positions = propagate_with_velocity(state.satellites, sim_time)
+    if not positions:
+        return {"time_iso": sim_time.isoformat(), "grid": []}
+
+    flat_grid: list[dict] = []
+    for region in regions:
+        region_grid: list[dict] = []
+        for comp in region["components"]:
+            result = _radio_coverage_http(
+                satellites=positions,
+                rf_params=rf_params,
+                center_lat=comp["center_lat"],
+                center_lon=comp["center_lon"],
+                span_km=500,  # ignored — bbox below takes precedence
+                step_km=comp["step_km"],
+                bbox=comp["bbox"],
+                min_el_deg=min_el_deg,
+                atmospheric_mode=rf_params.get("atmospheric_mode", "disable"),
+                availability_percent=float(rf_params.get("availability_percent", 99.0)),
+                aperture_radius_wl=float(rf_params.get("aperture_radius_wl", 10.0)),
+            )
+            if result is None:
+                raise RuntimeError("Polygon coverage computation requires the radio engine (USE_ENGINE_HTTP=1)")
+            grid, _bounds = result
+            for pt in grid:
+                pt["polygon_id"] = region["id"]
+                pt["polygon_name"] = region["name"]
+                pt["effective_granularity_km"] = comp["step_km"]
+            region_grid.extend(grid)
+        flat_grid.extend(filter_points_to_shape(region_grid, region["parts"]))
+
+    return {"time_iso": sim_time.isoformat(), "grid": flat_grid}
+
+
 def compute_footprint_timestep(
     state: ConstellationState,
     sim_time: _dt.datetime,
@@ -759,6 +825,105 @@ def run_coverage(
             bbox,
             clutter_func_arg,
         )
+        timesteps.append(ts)
+        pct = int((i + 1) / n_steps * 100)
+        log(f"  Timestep {i + 1}/{n_steps} ({pct}%): {len(ts.get('grid', []))} grid points")
+
+    write_coverage_grid_csv(timesteps, out_path)
+    log(f"Coverage written to {out_path}")
+    return out_path
+
+
+def run_polygon_coverage(
+    state: ConstellationState,
+    config: dict,
+    rf_params: dict,
+    analysis_params: dict,
+    output_dir: Path,
+    progress_cb: ProgressCb = None,
+) -> Path:
+    """Run polygon-AOI coverage prediction and write coverage_grid.csv — the
+    CLI-side counterpart of run_coverage(), used when
+    analysis.coverage.polygon_files was configured (see
+    cli_config._hydrate_polygon_files()).
+
+    Args:
+        state: ConstellationState (must have satellites with Satrec).
+        config: Full config dict.
+        rf_params: Canonical RF params.
+        analysis_params: Coverage-specific params — must have "polygons"
+            (hydrated by cli_config.load_config()).
+        output_dir: Directory for output files.
+        progress_cb: Optional progress callback.
+
+    Returns:
+        Path to the output CSV file.
+    """
+    log = progress_cb or _noop_progress
+    out_path = output_dir / "coverage_grid.csv"
+
+    duration_h = float(analysis_params.get("duration_h", 0.25))
+    step_s = float(analysis_params.get("step_s", 30))
+    n_steps = max(1, int(duration_h * 3600 / step_s))
+    min_el_deg = float(analysis_params.get("min_el", 10))
+
+    regions, error = build_polygon_regions(analysis_params.get("polygons", []), progress_cb=log)
+    if error:
+        raise ValueError(error)
+
+    sat_count = (
+        state.constellation_params.get("sats_per_plane", 0) * state.constellation_params.get("planes", 0)
+        if state.constellation_params
+        else len(state.satellites)
+    )
+    log(
+        f"Polygon coverage: {n_steps} timesteps, {duration_h}h @ {step_s}s, {sat_count} sats, "
+        f"{len(regions)} polygon(s)"
+    )
+    for region in regions:
+        n_parts = len(region["components"])
+        label = f"'{region['name']}'" + (f" ({n_parts} parts)" if n_parts > 1 else "")
+        log(f"  {label}: step {region['step_km']:.2f} km")
+
+    # Pre-fetch all satellite positions from constellation engine
+    if state.constellation_params is not None:
+        timestep_isos = [(state.epoch + _dt.timedelta(seconds=i * step_s)).isoformat() for i in range(n_steps)]
+        p = state.constellation_params
+        log("Fetching satellite positions from constellation engine...")
+        if p.get("mode") == "geo":
+            precomputed = _constellation_geo_positions_http(
+                satellites=p["satellites"],
+                epoch_iso=p["epoch_iso"],
+                timesteps=timestep_isos,
+            )
+        elif p.get("mode") == "live":
+            precomputed = _constellation_live_positions_http(
+                category_id=p["category_id"],
+                max_sats=p["max_sats"],
+                tle_source=p.get("tle_source", "celestrak"),
+                timesteps=timestep_isos,
+            )
+        else:
+            precomputed = _constellation_positions_http(
+                planes=p["planes"],
+                sats_per_plane=p["sats_per_plane"],
+                alt_km=p["alt_km"],
+                inc_deg=p["inc_deg"],
+                raan_spacing_deg=p["raan_spacing_deg"],
+                phase_offset_deg=p["phase_offset_deg"],
+                pattern=p["pattern"],
+                epoch_iso=p["epoch_iso"],
+                timesteps=timestep_isos,
+            )
+        if precomputed is None:
+            raise RuntimeError("Coverage requires the constellation engine (USE_ENGINE_HTTP=1)")
+        state.precomputed_positions = precomputed
+        log(f"Positions fetched for {len(precomputed)} timesteps")
+
+    timesteps: list[dict] = []
+    for i in range(n_steps):
+        sim_time = state.epoch + _dt.timedelta(seconds=i * step_s)
+        ts = compute_polygon_coverage_timestep(state, sim_time, rf_params, regions, min_el_deg)
         timesteps.append(ts)
         pct = int((i + 1) / n_steps * 100)
         log(f"  Timestep {i + 1}/{n_steps} ({pct}%): {len(ts.get('grid', []))} grid points")
@@ -993,6 +1158,41 @@ def run_batch(
     analysis_mode, analysis_params = extract_analysis_params(config)
     rf_params = extract_rf_params(config)
 
+    # N9: validate_config() already rejects multibeam_enabled + polygons
+    # together, but run_batch() is a public function any caller (tests,
+    # future code, a script that skips validate_config()) can invoke
+    # directly against an unvalidated config -- without this, that
+    # combination would silently take the multibeam branch below and just
+    # never look at analysis_params["polygons"] at all, dropping the polygon
+    # AOI with no error. Defense-in-depth: re-check here too, before paying
+    # for constellation setup, not just at the dispatch point below.
+    if analysis_mode == "coverage" and analysis_params.get("multibeam_enabled") and analysis_params.get("polygons"):
+        raise ValueError(
+            "analysis.coverage.polygon_files (polygon AOI) is not supported together with "
+            "multibeam_enabled. Use lat/lon/side_length_km or country_preset for multibeam runs."
+        )
+
+    # Same defense-in-depth reasoning as the polygon+multibeam check above:
+    # validate_config() already rejects an out-of-range granularity_km
+    # (N4's fix), but run_batch() is directly callable, bypassing it. A
+    # negative/zero value defeats coarsen_polygons_to_budget() (which sees a
+    # 0 total and skips scaling) and makes refine_for_min_points() return
+    # its 0.001 km floor immediately (the `while step > 0.001` loop never
+    # executes for a non-positive step) — a 1-metre grid over the whole AOI,
+    # for either the polygon or the rectangular/country-preset path (both
+    # read this same config field). Bounds match validate_config()'s.
+    if analysis_mode == "coverage":
+        granularity_km = analysis_params.get("granularity_km")
+        if granularity_km is not None:
+            if not isinstance(granularity_km, (int, float)) or isinstance(granularity_km, bool):
+                raise ValueError(
+                    f"analysis.coverage.granularity_km must be a number (got {type(granularity_km).__name__})"
+                )
+            if not math.isfinite(granularity_km) or not (0.25 <= granularity_km <= 100.0):
+                raise ValueError(
+                    f"analysis.coverage.granularity_km must be between 0.25 and 100.0 km (got {granularity_km!r})"
+                )
+
     log(f"Analysis mode: {analysis_mode}")
     log(f"Constellation mode: {config['constellation']['mode']}")
 
@@ -1012,6 +1212,15 @@ def run_batch(
     elif analysis_mode == "coverage":
         if analysis_params.get("multibeam_enabled"):
             return run_multibeam_cinr(
+                state,
+                config,
+                rf_params,
+                analysis_params,
+                output_dir,
+                progress_cb=log,
+            )
+        if analysis_params.get("polygons"):
+            return run_polygon_coverage(
                 state,
                 config,
                 rf_params,
