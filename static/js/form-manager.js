@@ -426,22 +426,30 @@ function buildCityPresetPicker(select) {
 }
 
 function getCoveragePresetType() {
-    return normalizeCoveragePresetType(document.querySelector('input[name="coverage_preset_type"]:checked')?.value);
+    return normalizeCoveragePresetType(getCoverageAreaMode());
+}
+
+function getCoverageAreaMode() {
+    return document.querySelector('[name="area_of_interest_mode"]')?.value || 'country_preset';
 }
 
 const COVERAGE_PRESET_DEFAULTS = {
     country: { gridGranularityKm: '25', minElevationDeg: '10' },
     city: { gridGranularityKm: '2', minElevationDeg: '10' },
+    polygon: { gridGranularityKm: '25', minElevationDeg: '10' },
 };
 const coveragePresetValues = {
     country: { ...COVERAGE_PRESET_DEFAULTS.country },
     city: { ...COVERAGE_PRESET_DEFAULTS.city },
+    polygon: { ...COVERAGE_PRESET_DEFAULTS.polygon },
 };
 let activeCoveragePresetType = 'country';
 let coveragePresetValuesInitialized = false;
 
 function normalizeCoveragePresetType(type) {
-    return type === 'city' ? 'city' : 'country';
+    if (type === 'city' || type === 'city_preset') return 'city';
+    if (type === 'polygon') return 'polygon';
+    return 'country';
 }
 
 function getCoverageGridGranularityInput() {
@@ -496,8 +504,10 @@ function readCoveragePresetValue(source, ...keys) {
 }
 
 function setCoveragePresetValues(values, activeType = getCoveragePresetType()) {
+    const normalizedActiveType = normalizeCoveragePresetType(activeType);
+    const hasActiveValue = Boolean(values && typeof values === 'object' && values[normalizedActiveType]);
     if (values && typeof values === 'object') {
-        ['country', 'city'].forEach(type => {
+        ['country', 'city', 'polygon'].forEach(type => {
             const source = values[type];
             const grid = readCoveragePresetValue(source, 'gridGranularityKm', 'grid_granularity_km', 'granularity_km');
             const minEl = readCoveragePresetValue(source, 'minElevationDeg', 'min_elevation_deg', 'min_el');
@@ -506,9 +516,10 @@ function setCoveragePresetValues(values, activeType = getCoveragePresetType()) {
         });
     }
 
-    activeCoveragePresetType = normalizeCoveragePresetType(activeType);
+    activeCoveragePresetType = normalizedActiveType;
     coveragePresetValuesInitialized = true;
-    captureCoveragePresetValues(activeCoveragePresetType);
+    if (hasActiveValue) restoreCoveragePresetValues(activeCoveragePresetType);
+    else captureCoveragePresetValues(activeCoveragePresetType);
 }
 
 function getCoveragePresetValues() {
@@ -516,19 +527,22 @@ function getCoveragePresetValues() {
     return {
         country: { ...coveragePresetValues.country },
         city: { ...coveragePresetValues.city },
+        polygon: { ...coveragePresetValues.polygon },
     };
 }
 
 function resetCoveragePresetValues() {
     coveragePresetValues.country = { ...COVERAGE_PRESET_DEFAULTS.country };
     coveragePresetValues.city = { ...COVERAGE_PRESET_DEFAULTS.city };
+    coveragePresetValues.polygon = { ...COVERAGE_PRESET_DEFAULTS.polygon };
     activeCoveragePresetType = getCoveragePresetType();
     coveragePresetValuesInitialized = true;
     restoreCoveragePresetValues(activeCoveragePresetType);
 }
 
 function updateCoveragePresetTypeVisibility() {
-    const presetType = getCoveragePresetType();
+    const mode = getCoverageAreaMode();
+    const presetType = normalizeCoveragePresetType(mode);
     if (!coveragePresetValuesInitialized) {
         activeCoveragePresetType = presetType;
         coveragePresetValuesInitialized = true;
@@ -544,19 +558,20 @@ function updateCoveragePresetTypeVisibility() {
 
     const countryFields = document.getElementById('country-preset-fields');
     const cityFields = document.getElementById('city-preset-fields');
-    if (countryFields) countryFields.style.display = presetType === 'country' ? '' : 'none';
-    if (cityFields) cityFields.style.display = presetType === 'city' ? '' : 'none';
+    if (countryFields) countryFields.style.display = mode === 'country_preset' ? '' : 'none';
+    if (cityFields) cityFields.style.display = mode === 'city_preset' ? '' : 'none';
 
     document.querySelectorAll('#country-preset-fields input, #country-preset-fields select').forEach(input => {
-        input.disabled = presetType !== 'country';
+        input.disabled = mode !== 'country_preset';
     });
     document.querySelectorAll('#city-preset-fields input, #city-preset-fields select').forEach(input => {
-        input.disabled = presetType !== 'city';
+        input.disabled = mode !== 'city_preset';
     });
 }
 
 window.syncCityPresetPickerFromSelect = syncCityPresetPickerFromSelect;
 window.updateCoveragePresetTypeVisibility = updateCoveragePresetTypeVisibility;
+window.getCoveragePresetType = getCoveragePresetType;
 window.getCoveragePresetValues = getCoveragePresetValues;
 window.setCoveragePresetValues = setCoveragePresetValues;
 window.resetCoveragePresetValues = resetCoveragePresetValues;
@@ -617,9 +632,6 @@ document.addEventListener('DOMContentLoaded', () => {
     if (countrySelect) buildCountryPresetPicker(countrySelect);
     if (stateSelect) buildStatePresetPicker(stateSelect);
     if (citySelect) buildCityPresetPicker(citySelect);
-    document.querySelectorAll('input[name="coverage_preset_type"]').forEach(radio => {
-        radio.addEventListener('change', updateCoveragePresetTypeVisibility);
-    });
     [getCoverageGridGranularityInput(), getCoverageMinElevationInput()].forEach(input => {
         input?.addEventListener('input', () => captureCoveragePresetValues(getCoveragePresetType()));
         input?.addEventListener('change', () => captureCoveragePresetValues(getCoveragePresetType()));
@@ -2534,26 +2546,38 @@ document.getElementById('country_preset').addEventListener('change', (e) => {
     }
 });
 
-// Area of Interest mode toggle (Country Preset / Polygon) — same show/hide
-// pattern as the GEO source toggle further down (.geo-source-option/.active).
-document.querySelectorAll('input[name="area_of_interest_mode"]').forEach((radio) => {
-    radio.addEventListener('change', () => {
-        document.querySelectorAll('.aoi-mode-option').forEach((opt) => {
-            opt.classList.toggle('selected', opt.querySelector('input').checked);
-        });
-        const mode = document.querySelector('input[name="area_of_interest_mode"]:checked')?.value || 'country_preset';
-        document.getElementById('legacy-aoi-fields')?.classList.toggle('active', mode === 'country_preset');
-        document.getElementById('polygon-aoi-section')?.classList.toggle('active', mode === 'polygon');
+// One mode selector controls the area source. Country, city, and polygon keep
+// their own resolution/elevation values; polygon grid resolution stays on each
+// individual polygon row rather than being shared with preset modes.
+function selectCoverageAreaMode(mode) {
+    const normalizedMode = ['country_preset', 'city_preset', 'polygon'].includes(mode)
+        ? mode : 'country_preset';
+    const previousType = normalizeCoveragePresetType(getCoverageAreaMode());
+    captureCoveragePresetValues(previousType);
 
-        if (mode === 'polygon' && window.PolygonDrawing) {
-            // refreshPolygonListFromServer() re-renders the polygon list, which
-            // also disables Grid Granularity and syncs it to the auto-calculated
-            // value (see syncGridGranularityField() in polygon-drawing.js).
-            window.PolygonDrawing.refreshPolygonListFromServer();
-        } else {
-            window.PolygonDrawing?.releaseGridGranularityField();
-        }
+    const modeInput = document.querySelector('[name="area_of_interest_mode"]');
+    if (modeInput) modeInput.value = normalizedMode;
+    document.querySelectorAll('.aoi-mode-option').forEach((button) => {
+        button.classList.toggle('selected', button.dataset.aoiMode === normalizedMode);
     });
+    document.getElementById('legacy-aoi-fields')?.classList.toggle('active', normalizedMode !== 'polygon');
+    document.getElementById('polygon-aoi-section')?.classList.toggle('active', normalizedMode === 'polygon');
+    const gridField = document.getElementById('coverage-grid-granularity-field');
+    if (gridField) gridField.style.display = normalizedMode === 'polygon' ? 'none' : '';
+
+    const nextType = normalizeCoveragePresetType(normalizedMode);
+    if (nextType !== previousType) {
+        restoreCoveragePresetValues(nextType);
+        activeCoveragePresetType = nextType;
+        coveragePresetValuesInitialized = true;
+    }
+    updateCoveragePresetTypeVisibility();
+    if (normalizedMode === 'polygon') window.PolygonDrawing?.refreshPolygonListFromServer();
+}
+
+window.selectCoverageAreaMode = selectCoverageAreaMode;
+document.querySelectorAll('.aoi-mode-option').forEach((button) => {
+    button.addEventListener('click', () => selectCoverageAreaMode(button.dataset.aoiMode));
 });
 
 // State preset handler (country-aware)
@@ -2930,7 +2954,8 @@ if (runBtn) {
             // session's saved polygon list (read server-side from
             // us.coverage_polygons — the geometry itself never needs to travel
             // through this query string, only the mode flag).
-            const aoiMode = document.querySelector('input[name="area_of_interest_mode"]:checked')?.value || 'country_preset';
+            const selectedAoiMode = getCoverageAreaMode();
+            const aoiMode = selectedAoiMode === 'polygon' ? 'polygon' : 'country_preset';
             params.set('area_of_interest_mode', aoiMode);
             if (aoiMode === 'polygon') {
                 const savedPolygons = JSON.parse(document.getElementById('coverage_polygons_json')?.value || '[]');
