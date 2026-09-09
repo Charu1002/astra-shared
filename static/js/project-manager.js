@@ -258,11 +258,13 @@ function collectFormData() {
                 // shape from _polygon_entry_public(), including geojson_file, which
                 // _do_save_project uses to copy the polygon's geometry file from the
                 // user's Current folder into the saved project folder).
-                area_of_interest_mode: document.querySelector('input[name="area_of_interest_mode"]:checked')?.value || 'country_preset',
+                area_of_interest_mode: document.querySelector('[name="area_of_interest_mode"]')?.value || 'country_preset',
                 polygons: JSON.parse(document.getElementById('coverage_polygons_json')?.value || '[]'),
                 lat: parseFloat(document.querySelector('[name="coverage_lat"]')?.value || 0),
                 lon: parseFloat(document.querySelector('[name="coverage_lon"]')?.value || 0),
-                preset_type: document.querySelector('input[name="coverage_preset_type"]:checked')?.value || 'country',
+                preset_type: typeof window.getCoveragePresetType === 'function'
+                    ? window.getCoveragePresetType()
+                    : 'country',
                 country_preset: document.getElementById('country_preset')?.value || '',
                 state_preset: document.getElementById('state_preset')?.value || '',
                 city_preset: document.getElementById('city_preset')?.value || 'india/bengaluru',
@@ -631,11 +633,12 @@ function populateForm(data) {
     // reference geojson files in THIS project's folder, not the session's
     // Current folder, so re-entering the draw/edit panel on a loaded polygon
     // isn't wired up yet (see polygon-drawing.js's loadFromProjectMetadata).
-    const aoiMode = cov.area_of_interest_mode || 'country_preset';
-    const aoiRadio = document.querySelector(`input[name="area_of_interest_mode"][value="${aoiMode}"]`);
-    if (aoiRadio) {
-        aoiRadio.checked = true;
-        aoiRadio.dispatchEvent(new Event('change'));
+    const savedPresetType = cov.preset_type || data.preset_type || 'country';
+    const aoiMode = cov.area_of_interest_mode === 'polygon'
+        ? 'polygon'
+        : (savedPresetType === 'city' ? 'city_preset' : 'country_preset');
+    if (typeof window.selectCoverageAreaMode === 'function') {
+        window.selectCoverageAreaMode(aoiMode);
     }
     if (Array.isArray(cov.polygons) && window.PolygonDrawing) {
         window.PolygonDrawing.loadFromProjectMetadata(cov.polygons);
@@ -644,11 +647,7 @@ function populateForm(data) {
     if (cov.lat !== undefined) document.querySelector('[name="coverage_lat"]').value = cov.lat;
     if (cov.lon !== undefined) document.querySelector('[name="coverage_lon"]').value = cov.lon;
     // Restore saved country/state. Prefer top-level keys if present in project config.
-    const presetType = cov.preset_type || data.preset_type || 'country';
-    const presetTypeRadio = document.querySelector(`input[name="coverage_preset_type"][value="${CSS.escape(String(presetType))}"]`);
-    if (presetTypeRadio) {
-        presetTypeRadio.checked = true;
-    }
+    const presetType = savedPresetType;
     if (typeof window.updateCoveragePresetTypeVisibility === 'function') {
         window.updateCoveragePresetTypeVisibility();
     }
@@ -1249,9 +1248,8 @@ function resetFormToDefaults() {
         countryPreset.dispatchEvent(new Event('change'));
     }
 
-    const countryPresetType = document.querySelector('input[name="coverage_preset_type"][value="country"]');
-    if (countryPresetType) {
-        countryPresetType.checked = true;
+    if (typeof window.selectCoverageAreaMode === 'function') {
+        window.selectCoverageAreaMode('country_preset');
     }
     if (typeof window.resetCoveragePresetValues === 'function') {
         window.resetCoveragePresetValues();

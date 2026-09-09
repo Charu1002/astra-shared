@@ -797,61 +797,15 @@
             .catch((err) => console.error('[polygon-drawing] refreshPolygonListFromServer failed:', err));
     }
 
-    // Grid Granularity (name="grid_granularity_km") is shared with the legacy
-    // rectangular AOI grid, but a polygon run uses each polygon's own
-    // auto-suggested granularity_km instead (see _build_polygon_regions()
-    // server-side) — the field did nothing while Polygon AOI mode was active,
-    // which was confusing. Disable it and mirror the auto-calculated value
-    // instead, same "one representative number" precedent already used
-    // server-side for a multi-polygon run's reported step_km.
+    // Polygon grid granularity belongs to each polygon row below. It must not
+    // alter the country or city preset grid setting.
     function syncGridGranularityField() {
-        const field = document.querySelector('[name="grid_granularity_km"]');
-        if (!field) return;
-        // renderPolygonList() (which calls this) runs unconditionally on every
-        // page load and after every polygon list mutation, regardless of which
-        // Area of Interest mode is currently selected — disabling the field
-        // here without this check broke it permanently for every non-polygon
-        // Coverage Prediction run (Country Preset is the default mode). Only
-        // touch it while Polygon mode is actually the one in effect; leave it
-        // alone otherwise so the mode-toggle handler's releaseGridGranularityField()
-        // (form-manager.js) stays the single source of truth for every other mode.
-        const aoiMode = document.querySelector('input[name="area_of_interest_mode"]:checked')?.value;
-        if (aoiMode !== 'polygon') return;
-        field.disabled = true;
-        if (polygons.length === 0) return;
-
-        const values = polygons
-            .map((p) => p.granularity_km)
-            .filter((v) => v !== undefined && v !== null);
-        if (values.length === 0) return;
-
-        const allSame = values.every((v) => v === values[0]);
-        if (allSame) {
-            // type="number" can't hold text, so this only ever gets set when
-            // there's one real value to show.
-            field.value = values[0];
-            field.placeholder = '';
-            field.title = '';
-        } else {
-            // Every polygon still gets its own auto-suggested granularity
-            // server-side (see _build_polygon_regions()) -- this single shared
-            // field just can't represent more than one value at once. Clearing
-            // it and showing the range as a placeholder is more honest than
-            // silently displaying whichever polygon was added last, which
-            // looked like a real setting but wasn't. Keep the placeholder
-            // short -- this field's fixed width (shared with the legacy
-            // rectangular-AOI layout) clips anything longer, and the full
-            // explanation still needs to reach the user somehow, so it goes
-            // in the title tooltip instead.
-            field.value = '';
-            field.placeholder = `${Math.min(...values)}–${Math.max(...values)} km`;
-            field.title = 'Granularity varies per polygon — see the Polygon List below for each one’s value.';
-        }
+        // Kept because renderPolygonList() calls it after every mutation. The
+        // preset grid control is hidden in Polygon mode, never overwritten.
     }
 
     function releaseGridGranularityField() {
-        const field = document.querySelector('[name="grid_granularity_km"]');
-        if (field) field.disabled = false;
+        // Compatibility hook for existing callers; no shared field is disabled.
     }
 
     function renderPolygonList() {
@@ -872,10 +826,10 @@
             const unavailable = p.geojson_available === false;
             // min/max mirror MIN_GRANULARITY_KM/MAX_GRANULARITY_KM in
             // polygon_geometry.py — keep in sync if those spec constants change.
-            const granularityInputHtml = `<input type="number" class="polygon-granularity-input" `
+            const granularityInputHtml = `Grid granularity: <input type="number" class="polygon-granularity-input" `
                 + `min="0.25" max="25" step="0.25" value="${p.granularity_km ?? ''}" `
                 + `title="Grid granularity for this polygon (km) — overrides the auto-suggested value" `
-                + `onchange="PolygonDrawing.updatePolygonGranularity('${escapeJsAttr(p.id)}', this.value)"> km grid`
+                + `onchange="PolygonDrawing.updatePolygonGranularity('${escapeJsAttr(p.id)}', this.value)"> km`
                 + (p.granularity_auto_suggested === false
                     ? ''
                     : ` <span class="polygon-granularity-auto" title="Auto-suggested from this polygon's area">(auto)</span>`);

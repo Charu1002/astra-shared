@@ -1099,27 +1099,13 @@
                 <div class="section-header">Coverage Area</div>
 
                 <div class="aoi-mode-toggle">
-                    <label class="aoi-mode-option selected">
-                        <input type="radio" name="area_of_interest_mode" value="country_preset" checked>
-                        <span>Country Preset</span>
-                    </label>
-                    <label class="aoi-mode-option">
-                        <input type="radio" name="area_of_interest_mode" value="polygon">
-                        <span>Polygon</span>
-                    </label>
+                    <button type="button" class="aoi-mode-option selected" data-aoi-mode="country_preset">Country Preset</button>
+                    <button type="button" class="aoi-mode-option" data-aoi-mode="city_preset">City Preset</button>
+                    <button type="button" class="aoi-mode-option" data-aoi-mode="polygon">Polygon</button>
                 </div>
+                <input type="hidden" name="area_of_interest_mode" value="country_preset">
 
                 <div id="legacy-aoi-fields" class="aoi-sub-fields active">
-                <div class="coverage-preset-type">
-                    <label class="radio-label">
-                        <input type="radio" name="coverage_preset_type" value="country" checked>
-                        <span>Country Preset</span>
-                    </label>
-                    <label class="radio-label">
-                        <input type="radio" name="coverage_preset_type" value="city">
-                        <span>City Preset</span>
-                    </label>
-                </div>
                 <div id="country-preset-fields">
                     <div class="form-grid form-grid-4">
                         <div class="field">
@@ -1245,7 +1231,7 @@
                 </div>
 
                 <div class="form-grid form-grid-2" style="margin-top: 16px;">
-                    <div class="field">
+                    <div class="field" id="coverage-grid-granularity-field">
                         <label>Grid Granularity (Km)</label>
                         <input type="number" name="grid_granularity_km" value="25" min="0.25" max="100" step="0.25">
                     </div>

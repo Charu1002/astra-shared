@@ -8,7 +8,7 @@
    deliberately mirrors for the Polygon List.
    ============================================================================= */
 
-/* Area of Interest mode toggle (Country Preset / Polygon) */
+/* Area of Interest mode toggle (Country, City, or Polygon). */
 .aoi-mode-toggle {
     display: flex;
     gap: 8px;
@@ -24,6 +24,7 @@
     font-size: 11px;
     color: var(--color-text-muted, #8b9ab4);
     transition: all 0.15s ease;
+    font-family: inherit;
 }
 
 .aoi-mode-option:hover {
@@ -35,10 +36,6 @@
     background: var(--color-accent-soft, rgba(38, 198, 218, 0.14));
     border-color: var(--color-accent, #26c6da);
     color: var(--color-accent, #26c6da);
-}
-
-.aoi-mode-option input {
-    display: none;
 }
 
 /* Legacy (country/state) fields vs. the new Polygon section — same show/hide
