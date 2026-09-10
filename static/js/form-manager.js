@@ -1444,9 +1444,7 @@ function validateNumberInRange(input, label, min, max) {
         return false;
     }
     if (value < min || value > max) {
-        input.setCustomValidity(
-            `${label} must be between ${min} and ${max} dB .`
-        );
+        input.setCustomValidity(`Please enter a valid value between ${min} and ${max}.`);
         input.reportValidity();
         input.focus();
         return false;
@@ -1454,9 +1452,37 @@ function validateNumberInRange(input, label, min, max) {
     return true;
 }
 
+function setNativeRangeValidationMessage(input) {
+    if (!input?.validity) return;
+
+    if (!input.validity.rangeUnderflow && !input.validity.rangeOverflow) return;
+
+    const min = input.getAttribute('min');
+    const max = input.getAttribute('max');
+    if (min !== null && max !== null) {
+        input.setCustomValidity(`Please enter a valid value between ${min} and ${max}.`);
+    } else if (min !== null) {
+        input.setCustomValidity(`Please enter a valid value greater than or equal to ${min}.`);
+    } else if (max !== null) {
+        input.setCustomValidity(`Please enter a valid value less than or equal to ${max}.`);
+    }
+}
+
+function setNativeStepValidationMessage(input) {
+    if (!input?.validity?.stepMismatch) return;
+
+    const min = input.getAttribute('min');
+    const max = input.getAttribute('max');
+    if (input.getAttribute('step') === '1' && min !== null && max !== null) {
+        input.setCustomValidity(`Please enter an integer value between ${min} and ${max}.`);
+    }
+}
+
 function validateNativeInput(input) {
     if (!input) return true;
     input.setCustomValidity('');
+    setNativeRangeValidationMessage(input);
+    setNativeStepValidationMessage(input);
     if (input.checkValidity()) return true;
     input.reportValidity();
     input.focus();
@@ -1476,6 +1502,9 @@ function validateAntennaParameterInputs() {
     const model = document.getElementById('antenna_model')?.value || 'gaussian';
     const selectors = [
         '[name="frequency_ghz"]',
+        '[name="tx_power_dbw"]',
+        '[name="max_gain_dbi"]',
+        '[name="rx_gain_dbi"]',
     ];
 
     if (model !== 'custom') {
@@ -1484,7 +1513,7 @@ function validateAntennaParameterInputs() {
     if (model === 'bessel') {
         selectors.push('[name="aperture_radius_wl"]');
     } else if (model === 'itu_s672') {
-        selectors.push('[name="max_gain_dbi"]', '[name="ellipticity_ratio"]');
+        selectors.push('[name="ellipticity_ratio"]');
     } else if (model === 'phased_array') {
         selectors.push(
             '[name="num_elements_x"]',
@@ -1512,11 +1541,15 @@ function validateAnalysisParameterInputs(analysisMode) {
             '[name="coverage_side_km"]',
             '[name="grid_granularity_km"]',
             '[name="coverage_min_el"]',
+            '[name="coverage_duration_h"]',
+            '[name="coverage_step_s"]'
         ]);
     }
     if (analysisMode === 'footprint') {
         return validateNativeInputs([
             '[name="rx_power_threshold_dbm"]',
+            '[name="footprint_duration_h"]',
+            '[name="footprint_step_s"]'
         ]);
     }
     return true;
@@ -1575,15 +1608,16 @@ function validateCnReceiverInputs() {
 
     const noiseInput = document.querySelector('[name="system_noise_temp_k"]');
     const bandwidthInput = document.querySelector('[name="bandwidth_mhz"]');
-    const noiseValue = parseFloat(noiseInput?.value || '290');
+    const noiseRaw = noiseInput?.value?.trim() || '';
+    const noiseValue = parseFloat(noiseRaw);
     const bandwidthRaw = bandwidthInput?.value?.trim() || '';
 
     if (noiseInput) noiseInput.setCustomValidity('');
     if (bandwidthInput) bandwidthInput.setCustomValidity('');
 
-    if (!Number.isFinite(noiseValue) || noiseValue < 10 || noiseValue > 10000) {
+    if (!noiseRaw || !Number.isFinite(noiseValue) || noiseValue < 10 || noiseValue > 10000) {
         if (noiseInput) {
-            noiseInput.setCustomValidity('System noise temperature must be between 10 and 10000 K.');
+            noiseInput.setCustomValidity('Please enter a valid value between 10 and 10000 K.');
             noiseInput.reportValidity();
             noiseInput.focus();
         } else {
@@ -2142,7 +2176,7 @@ function initClutterTable() {
         const tr = document.createElement('tr');
         tr.innerHTML = `<td>${label} (${classId})</td>` +
             `<td><input type="number" name="clutter_class_${classId}" data-class-id="${classId}" ` +
-            `value="${defaultVal}" min="0" max="${clutterMax}" step="0.1"></td>`;
+            `value="${defaultVal}" min="0" max="${clutterMax}" step="any"></td>`;
         tbody.appendChild(tr);
     });
 }
@@ -3215,12 +3249,12 @@ function renderGeoSatelliteList() {
                        onchange="updateGeoSatellite(${sat.id}, 'name', this.value)">
                 <div class="geo-sat-field">
                     <label>Lon (°E)</label>
-                    <input type="number" class="geo-sat-lon" value="${sat.lon}" step="0.1" min="-180" max="180"
+                    <input type="number" class="geo-sat-lon" value="${sat.lon}" step="any" min="-180" max="180"
                            onchange="updateGeoSatellite(${sat.id}, 'lon', this.value)">
                 </div>
                 <div class="geo-sat-field">
                     <label>Inc (°)</label>
-                    <input type="number" class="geo-sat-inc" value="${sat.inc}" step="0.1" min="0" max="90"
+                    <input type="number" class="geo-sat-inc" value="${sat.inc}" step="any" min="0" max="90"
                            onchange="updateGeoSatellite(${sat.id}, 'inc', this.value)">
                 </div>
             </div>
@@ -3380,12 +3414,12 @@ function renderBeamList() {
                        onchange="updateBeam(${beam.id}, 'label', this.value)">
                 <div class="geo-sat-field">
                     <label>Lat (°)</label>
-                    <input type="number" value="${beam.target_lat}" step="0.1" min="-90" max="90"
+                    <input type="number" value="${beam.target_lat}" step="any" min="-90" max="90"
                            onchange="updateBeam(${beam.id}, 'target_lat', this.value)">
                 </div>
                 <div class="geo-sat-field">
                     <label>Lon (°)</label>
-                    <input type="number" value="${beam.target_lon}" step="0.1" min="-180" max="180"
+                    <input type="number" value="${beam.target_lon}" step="any" min="-180" max="180"
                            onchange="updateBeam(${beam.id}, 'target_lon', this.value)">
                 </div>
                 <div class="geo-sat-field">

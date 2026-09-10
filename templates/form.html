@@ -370,19 +370,19 @@
                     </div>
                     <div class="field">
                         <label>Altitude (Km)</label>
-                        <input type="number" name="altitude_km" value="550" min="100" max="36000" step="10">
+                        <input type="number" name="altitude_km" value="550" min="100" max="36000" step="any">
                     </div>
                     <div class="field">
                         <label>Inclination (deg)</label>
-                        <input type="number" name="inclination_deg" value="53" min="0" max="180" step="0.1">
+                        <input type="number" name="inclination_deg" value="53" min="0" max="180" step="any">
                     </div>
                     <div class="field" id="raan-spacing-field">
                         <label>RAAN Spacing (0=auto)</label>
-                        <input type="number" name="raan_spacing" value="0" min="0" max="360" step="1">
+                        <input type="number" name="raan_spacing" value="0" min="0" max="360" step="any">
                     </div>
                     <div class="field">
                         <label>Phase Offset (deg)</label>
-                        <input type="number" name="phase_offset" value="0" min="0" max="360" step="1">
+                        <input type="number" name="phase_offset" value="0" min="0" max="360" step="any">
                     </div>
                 </div>
                 <div class="section-header">Simulation Time</div>
@@ -390,11 +390,11 @@
                 <div id="simulation-time-duration" class="form-grid form-grid-2">
                     <div class="field">
                         <label>Duration (hours)</label>
-                        <input type="number" name="duration_h" value="6" min="0.1" max="48" step="0.1">
+                        <input type="number" name="duration_h" value="6" min="0.1" max="48" step="any">
                     </div>
                     <div class="field">
                         <label>Step (seconds)</label>
-                        <input type="number" name="step_s" value="60" min="1" max="600" step="1">
+                        <input type="number" name="step_s" value="60" min="1" max="600" step="any">
                     </div>
                 </div>
                 <!-- Epoch: always visible for synthetic mode -->
@@ -527,7 +527,7 @@
                 <div class="form-grid form-grid-1">
                     <div class="field">
                         <label>Polling Interval (sec)</label>
-                        <input type="number" name="polling_interval_s" value="5" min="5" max="60" step="5"
+                        <input type="number" name="polling_interval_s" value="5" min="5" max="60" step="any"
                             title="How often to fetch satellite positions from API">
                     </div>
                 </div>
@@ -575,15 +575,15 @@
                 <div class="form-grid form-grid-3">
                     <div class="field">
                         <label>Latitude (deg)</label>
-                        <input type="number" name="fixed_sat_lat" value="0" step="0.0001" min="-90" max="90">
+                        <input type="number" name="fixed_sat_lat" value="0" step="any" min="-90" max="90">
                     </div>
                     <div class="field">
                         <label>Longitude (deg)</label>
-                        <input type="number" name="fixed_sat_lon" value="0" step="0.0001" min="-180" max="180">
+                        <input type="number" name="fixed_sat_lon" value="0" step="any" min="-180" max="180">
                     </div>
                     <div class="field">
                         <label>Altitude (Km)</label>
-                        <input type="number" name="fixed_sat_alt_km" value="500" min="100" max="40000" step="10">
+                        <input type="number" name="fixed_sat_alt_km" value="500" min="100" max="40000" step="any">
                     </div>
                 </div>
             </div>
@@ -690,7 +690,7 @@
                         <div class="field" style="margin-top:8px;">
                             <label>CINR Floor (dB)</label>
                             <input type="number" name="cinr_floor_db" id="cinr_floor_db" value="-5" min="-60" max="0"
-                                step="1">
+                                step="any">
                         </div>
                         <div class="section-header" style="margin-top:12px;">Beam Definitions</div>
                         <div style="font-size:10px;color:#5a6478;margin-bottom:8px;">
@@ -711,11 +711,11 @@
                     <div class="form-grid form-grid-2">
                         <div class="field">
                             <label>Duration (hours)</label>
-                            <input type="number" name="geo_duration_h" value="1" min="0.1" max="48" step="0.1">
+                            <input type="number" name="geo_duration_h" value="1" min="0.1" max="48" step="any">
                         </div>
                         <div class="field">
                             <label>Step (seconds)</label>
-                            <input type="number" name="geo_step_s" value="300" min="60" max="3600" step="60">
+                            <input type="number" name="geo_step_s" value="300" min="60" max="3600" step="any">
                         </div>
                     </div>
                 </div>
@@ -746,7 +746,7 @@
                 </div>
                 <div class="field">
                     <label>Frequency (GHz)</label>
-                    <input type="number" name="frequency_ghz" value="17.7" min="0.1" max="100" step="0.01">
+                    <input type="number" name="frequency_ghz" value="17.7" min="0.1" max="100" step="any">
                 </div>
             </div>
 
@@ -755,15 +755,15 @@
             <div class="form-grid form-grid-3">
                 <div class="field" id="clutter-mode-field">
                     <label>TX Power (dBW)</label>
-                    <input type="number" name="tx_power_dbw" id="tx_power_dbw" value="40" step="0.1">
+                    <input type="number" name="tx_power_dbw" id="tx_power_dbw" value="40" step="any" Required>
                 </div>
                 <div class="field" id="atmospheric-mode-field">
                     <label>TX Antenna Gain (dBi)</label>
-                    <input type="number" name="max_gain_dbi" id="max_gain_dbi" value="30" step="0.1">
+                    <input type="number" name="max_gain_dbi" id="max_gain_dbi" value="30" step="any" Required>
                 </div>
                 <div class="field">
                     <label>EIRP (dBW)</label>
-                    <input type="number" name="eirp_dbw" id="eirp_dbw" value="70" step="0.1" readonly
+                    <input type="number" name="eirp_dbw" id="eirp_dbw" value="70" step="any" readonly
                         class="readonly-input">
                     <div class="field-hint">TX Power + TX Antenna Gain</div>
                 </div>
@@ -774,11 +774,11 @@
             <div class="form-grid form-grid-3">
                 <div class="field">
                     <label>RX Gain (dBi)</label>
-                    <input type="number" name="rx_gain_dbi" value="0" step="0.1">
+                    <input type="number" name="rx_gain_dbi" value="0" step="any" Required>
                 </div>
                 <div class="field cn-receiver-field">
                     <label>System Noise Temp (K)</label>
-                    <input type="number" name="system_noise_temp_k" value="290" min="10" max="10000" step="0.1">
+                    <input type="number" name="system_noise_temp_k" value="290" min="10" max="10000" step="any" Required>
                 </div>
                 <div class="field cn-receiver-field">
                     <label>Bandwidth (MHz)</label>
@@ -893,11 +893,11 @@
                 </div>
                 <div class="field" id="beamwidth-field">
                     <label>3 dB Beamwidth (deg)</label>
-                    <input type="number" name="beamwidth_deg" value="4.5" min="0.1" max="45" step="0.1">
+                        <input type="number" name="beamwidth_deg" value="4.5" min="0.1" max="45" step="any" required>
                 </div>
                 <div class="field" id="aperture-field" style="display: none;">
                     <label>Aperture Radius (wl)</label>
-                    <input type="number" name="aperture_radius_wl" value="10" min="1" max="100" step="0.5">
+                        <input type="number" name="aperture_radius_wl" value="10" min="1" max="100" step="any" required>
                 </div>
                 <div class="field" id="ln-field" style="display: none;">
                     <label>Sidelobe Level LN</label>
@@ -908,23 +908,23 @@
                 </div>
                 <div class="field" id="ellipticity-field" style="display: none;">
                     <label>Ellipticity Ratio z</label>
-                    <input type="number" name="ellipticity_ratio" value="1.0" min="1.0" max="3.0" step="0.1">
+                        <input type="number" name="ellipticity_ratio" value="1.0" min="1.0" max="3.0" step="any" required>
                 </div>
                 <div class="field" id="elements-x-field" style="display: none;">
                     <label>Elements X (along-track)</label>
-                    <input type="number" name="num_elements_x" value="8" min="1" max="64" step="1">
+                        <input type="number" name="num_elements_x" value="8" min="1" max="64" step="1" required>
                 </div>
                 <div class="field" id="elements-y-field" style="display: none;">
                     <label>Elements Y (cross-track)</label>
-                    <input type="number" name="num_elements_y" value="8" min="1" max="64" step="1">
+                        <input type="number" name="num_elements_y" value="8" min="1" max="64" step="1" required>
                 </div>
                 <div class="field" id="spacing-field" style="display: none;">
                     <label>Element Spacing (λ)</label>
-                    <input type="number" name="spacing_wl" value="0.5" min="0.1" max="2.0" step="0.1">
+                        <input type="number" name="spacing_wl" value="0.5" min="0.1" max="2.0" step="any" required>
                 </div>
                 <div class="field" id="element-exponent-field" style="display: none;">
                     <label>Element Exponent</label>
-                    <input type="number" name="element_exponent" value="1.3" min="0.0" max="3.0" step="0.1">
+                        <input type="number" name="element_exponent" value="1.3" min="0.0" max="3.0" step="any" required>
                 </div>
                 <div class="field" id="custom-model-note" style="display: none;">
                     <label>Custom Pattern</label>
@@ -990,7 +990,7 @@
                                 <td>Fallback (unknown class)</td>
                                 <td><input type="number" id="clutter_fallback" name="clutter_fallback" value="{{ config.CLUTTER_FALLBACK_DB }}"
                                         min="{{ config.RF_LOSS_LIMITS.clutter_loss_db.min }}"
-                                        max="{{ config.RF_LOSS_LIMITS.clutter_loss_db.max }}" step="0.1"></td>
+                                        max="{{ config.RF_LOSS_LIMITS.clutter_loss_db.max }}" step="any"></td>
                             </tr>
                         </tfoot>
                     </table>
@@ -1015,21 +1015,21 @@
                 <div class="field" id="availability-field" style="display: none;">
                     <label>Link Availability (%)</label>
                     <input type="number" name="availability_percent" id="availability_percent" value="99.0" min="90"
-                        max="99.999" step="0.1">
+                        max="99.999" step="any">
                     <div class="field-hint">Time percentage link margin is met</div>
                 </div>
                 <div class="field">
                     <label>Additional Losses (dB)</label>
                     <input type="number" name="additional_losses_db" value="2.0"
                         min="{{ config.RF_LOSS_LIMITS.additional_losses_db.min }}"
-                        max="{{ config.RF_LOSS_LIMITS.additional_losses_db.max }}" step="0.1">
+                        max="{{ config.RF_LOSS_LIMITS.additional_losses_db.max }}" step="any">
                     <div class="field-hint">Implementation, pointing, cable (valid: {{ config.RF_LOSS_LIMITS.additional_losses_db.min|int }}–{{ config.RF_LOSS_LIMITS.additional_losses_db.max|int }} dB)</div>
                 </div>
                 <div class="field">
                     <label>Polarization Loss (dB)</label>
                     <input type="number" name="polarization_loss_db" value="0.0"
                         min="{{ config.RF_LOSS_LIMITS.polarization_loss_db.min }}"
-                        max="{{ config.RF_LOSS_LIMITS.polarization_loss_db.max }}" step="0.1">
+                        max="{{ config.RF_LOSS_LIMITS.polarization_loss_db.max }}" step="any">
                     <div class="field-hint">Cross-pol mismatch, 0 = matched (valid: {{ config.RF_LOSS_LIMITS.polarization_loss_db.min|int }}–{{ config.RF_LOSS_LIMITS.polarization_loss_db.max|int }} dB)</div>
                 </div>
             </div>
@@ -1066,15 +1066,15 @@
                 <div class="form-grid form-grid-3">
                     <div class="field">
                         <label>Latitude</label>
-                        <input type="number" name="point_lat" value="12.9716" step="0.0001">
+                        <input type="number" name="point_lat" value="12.9716" step="any">
                     </div>
                     <div class="field">
                         <label>Longitude</label>
-                        <input type="number" name="point_lon" value="77.5946" step="0.0001">
+                        <input type="number" name="point_lon" value="77.5946" step="any">
                     </div>
                     <div class="field">
                         <label>Min Elevation (deg)</label>
-                        <input type="number" name="point_min_el" value="10" min="0" max="90" step="1">
+                        <input type="number" name="point_min_el" value="10" min="0" max="90" step="any">
                     </div>
                 </div>
 
@@ -1088,7 +1088,7 @@
                         <div class="field">
                             <label>Max Recording Duration (hours)</label>
                             <input type="number" name="point_recording_duration_h" value="0.5" min="0.1" max="2"
-                                step="0.1" title="Recording stops automatically after this duration">
+                                step="any" title="Recording stops automatically after this duration">
                         </div>
                     </div>
                 </div>
@@ -1119,15 +1119,15 @@
                         </div>
                         <div class="field" id="center-lat-field" style="display: none;">
                             <label>Center Latitude</label>
-                            <input type="number" name="coverage_lat" value="36.2" step="0.0001">
+                            <input type="number" name="coverage_lat" value="36.2" step="any" required>
                         </div>
                         <div class="field" id="center-lon-field" style="display: none;">
                             <label>Center Longitude</label>
-                            <input type="number" name="coverage_lon" value="138.2" step="0.0001">
+                            <input type="number" name="coverage_lon" value="138.2" step="any" required>
                         </div>
                         <div class="field" id="side-length-field" style="display: none;">
                             <label>Side Length (Km)</label>
-                            <input type="number" name="coverage_side_km" value="1000" min="20" max="6000" step="10">
+                            <input type="number" name="coverage_side_km" value="1000" min="20" max="6000" step="any" required>
                         </div>
                     </div>
                     <div id="custom-area-hint" style="display: none; font-size: 10px; color: #5a6478; margin-top: 4px;">
@@ -1233,11 +1233,11 @@
                 <div class="form-grid form-grid-2" style="margin-top: 16px;">
                     <div class="field" id="coverage-grid-granularity-field">
                         <label>Grid Granularity (Km)</label>
-                        <input type="number" name="grid_granularity_km" value="25" min="0.25" max="100" step="0.25">
+                        <input type="number" name="grid_granularity_km" value="25" min="0.25" max="100" step="any" required>
                     </div>
                     <div class="field">
                         <label>Min Elevation (deg)</label>
-                        <input type="number" name="coverage_min_el" value="10" min="0" max="90" step="1">
+                        <input type="number" name="coverage_min_el" value="10" min="0" max="90" step="any" required>
                     </div>
                 </div>
                 <!-- Playback Settings - HIDDEN but kept for backend/project compatibility -->
@@ -1256,12 +1256,12 @@
                     <div class="form-grid form-grid-2">
                         <div class="field">
                             <label>Duration (hours)</label>
-                            <input type="number" name="coverage_duration_h" value="0.25" min="0.1" max="24" step="0.1"
+                            <input type="number" name="coverage_duration_h" value="0.25" min="0.1" max="24" step="any" required
                                 title="Time span to pre-compute">
                         </div>
                         <div class="field">
                             <label>Time Step (sec)</label>
-                            <input type="number" name="coverage_step_s" value="30" min="10" max="600" step="10"
+                            <input type="number" name="coverage_step_s" value="30" min="10" max="600" step="any" required
                                 title="Temporal granularity for pre-computation">
                         </div>
                     </div>
@@ -1277,7 +1277,7 @@
                         <div class="field">
                             <label>Max Recording Duration (hours)</label>
                             <input type="number" name="live_recording_duration_h" value="0.5" min="0.1" max="2"
-                                step="0.1" title="Recording stops automatically after this duration">
+                            step="any" title="Recording stops automatically after this duration">
                         </div>
                     </div>
                 </div>
@@ -1289,7 +1289,7 @@
                 <div class="form-grid form-grid-1">
                     <div class="field">
                         <label>Rx Power Threshold (dBm)</label>
-                        <input type="number" name="rx_power_threshold_dbm" value="-110" min="-140" max="-60" step="1"
+                            <input type="number" name="rx_power_threshold_dbm" value="-110" min="-140" max="-60" step="any" required
                             title="Received power level defining footprint boundary">
                         <div class="field-hint">Received power level defining footprint boundary</div>
                     </div>
@@ -1311,12 +1311,12 @@
                     <div class="form-grid form-grid-2">
                         <div class="field">
                             <label>Duration (hours)</label>
-                            <input type="number" name="footprint_duration_h" value="0.25" min="0.1" max="24" step="0.1"
+                            <input type="number" name="footprint_duration_h" value="0.25" min="0.1" max="24" step="any" required
                                 title="Time span to pre-compute">
                         </div>
                         <div class="field">
                             <label>Time Step (sec)</label>
-                            <input type="number" name="footprint_step_s" value="30" min="10" max="600" step="10"
+                            <input type="number" name="footprint_step_s" value="30" min="10" max="600" step="any" required
                                 title="Temporal granularity for pre-computation">
                         </div>
                     </div>
@@ -1332,7 +1332,7 @@
                         <div class="field">
                             <label>Max Recording Duration (hours)</label>
                             <input type="number" name="footprint_recording_duration_h" value="0.5" min="0.1" max="2"
-                                step="0.1" title="Recording stops automatically after this duration">
+                                step="any" title="Recording stops automatically after this duration">
                         </div>
                     </div>
                 </div>
