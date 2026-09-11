@@ -5433,8 +5433,14 @@ def globe():
             _union_bbox, center_lat, center_lon, side_length_km = _polygon_regions_union_bbox(polygon_regions)
             step_km = polygon_regions[0]["step_km"]  # fallback default; each region uses its own step internally
         else:
-            # Load country or state boundary for masking (unchanged legacy behavior)
-            if country:
+            # Load country, state, or city boundary for masking.
+            if preset_type == "city" and city:
+                boundary = load_city_boundary(city, BOUNDARIES_DIR, us.progress.add_message)
+                if boundary is None:
+                    us.progress.error = f"City boundary not found: {city}"
+                    us.progress.complete = True
+                    return jsonify({"ready": False, "error": us.progress.error})
+            elif country:
                 boundary = load_country_boundary(
                     country, BOUNDARIES_DIR, us.progress.add_message, state_code=state if state else None
                 )
@@ -5458,41 +5464,8 @@ def globe():
                 center_lat = (coverage_bbox[1] + coverage_bbox[3]) / 2.0
                 center_lon = (coverage_bbox[0] + coverage_bbox[2]) / 2.0
                 us.progress.add_message(
-                    f"Using boundary bbox: {bbox[1]:.2f}Â°N to {bbox[3]:.2f}Â°N, {bbox[0]:.2f}Â°E to {bbox[2]:.2f}Â°E"
+                    f"Using boundary bbox: {bbox[1]:.2f}°N to {bbox[3]:.2f}°N, {bbox[0]:.2f}°E to {bbox[2]:.2f}°E"
                 )
-        # Load country, state, or city boundary for masking
-        if preset_type == "city" and city:
-            boundary = load_city_boundary(city, BOUNDARIES_DIR, us.progress.add_message)
-            if boundary is None:
-                us.progress.error = f"City boundary not found: {city}"
-                us.progress.complete = True
-                return jsonify({"ready": False, "error": us.progress.error})
-        elif country:
-            boundary = load_country_boundary(
-                country, BOUNDARIES_DIR, us.progress.add_message, state_code=state if state else None
-            )
-        else:
-            boundary = None
-
-        # Set active bounding box for clutter tile optimization and grid generation
-        coverage_bbox = None  # Will be set if boundary is loaded
-        if boundary:
-            bbox = get_geojson_bounding_box(boundary)
-            # Add 5% padding to bbox
-            padding_lat = (bbox[3] - bbox[1]) * 0.05
-            padding_lon = (bbox[2] - bbox[0]) * 0.05
-            coverage_bbox = (
-                bbox[0] - padding_lon,  # min_lon
-                bbox[1] - padding_lat,  # min_lat
-                bbox[2] + padding_lon,  # max_lon
-                bbox[3] + padding_lat,  # max_lat
-            )
-            # Calculate center from bbox
-            center_lat = (coverage_bbox[1] + coverage_bbox[3]) / 2.0
-            center_lon = (coverage_bbox[0] + coverage_bbox[2]) / 2.0
-            us.progress.add_message(
-                f"Using boundary bbox: {bbox[1]:.2f}°N to {bbox[3]:.2f}°N, {bbox[0]:.2f}°E to {bbox[2]:.2f}°E"
-            )
         # RF parameters
         invalid_rf_response = _reject_invalid_cn_rf_inputs(params)
         if invalid_rf_response is not None:
