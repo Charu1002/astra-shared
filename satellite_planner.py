@@ -4067,6 +4067,11 @@ def view():
                 "beamwidth_deg": tx_bw_deg,
                 "clutter_enable": point_clutter_enable,
                 "clutter_db": live_clutter_db,
+                # point_analysis_bulk recomputes clutter from these on every poll
+                # and uses clutter_db only if that raises, so omitting them runs
+                # the whole live session against the default table.
+                "clutter_values": rf.get("clutter_values"),
+                "clutter_fallback": rf.get("clutter_fallback"),
                 "additional_losses_db": additional_losses_db,
                 "polarization_loss_db": polarization_loss_db,
                 "system_noise_temp_k": system_noise_temp_k,

@@ -77,21 +77,36 @@ def _dicts_sent_as_rf_params(tree: ast.Module) -> list[tuple[str, ast.Dict]]:
     Only these are run inputs.  A dict that merely records the clutter flag for
     attribution or for a saved snapshot is not one, which is why this walks the
     call graph instead of flagging every dict that mentions clutter.
+
+    Dicts held in session state (`us.point_analysis_rf_params`) count: that is
+    where the third instance of this defect lived, and a guard that only saw
+    local variables would have missed it.
     """
     found = []
-    for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
-        literals: dict[str, ast.Dict] = {}
-        for node in ast.walk(fn):
-            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        literals[target.id] = node.value
-        for node in ast.walk(fn):
-            if not isinstance(node, ast.Call):
+    def held_name(node) -> str | None:
+        """The name a dict is held under: a local, or session state like us.x."""
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            return node.attr
+        return None
+
+    literals: dict[str, ast.Dict] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
+            for target in node.targets:
+                name = held_name(target)
+                if name:
+                    literals[name] = node.value
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        for kw in node.keywords:
+            if kw.arg != "rf_params":
                 continue
-            for kw in node.keywords:
-                if kw.arg == "rf_params" and isinstance(kw.value, ast.Name) and kw.value.id in literals:
-                    found.append((fn.name, literals[kw.value.id]))
+            name = held_name(kw.value)
+            if name and name in literals and (name, literals[name]) not in found:
+                found.append((name, literals[name]))
     return found
 
 
@@ -108,7 +123,7 @@ def test_a_hand_built_rf_params_carries_the_values_with_the_switch():
     offenders = []
     for name in _CALLER_FILES:
         tree = ast.parse((REPO_ROOT / name).read_text(encoding="utf-8"))
-        for fn_name, node in _dicts_sent_as_rf_params(tree):
+        for held, node in _dicts_sent_as_rf_params(tree):
             if any(k is None for k in node.keys):
                 continue  # ** spread of a full rf dict: the values come with it
             keys = {k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
@@ -116,7 +131,7 @@ def test_a_hand_built_rf_params_carries_the_values_with_the_switch():
                 continue
             missing = {"clutter_values", "clutter_fallback"} - keys
             if missing:
-                offenders.append(f"{name}:{node.lineno} in {fn_name}() omits {sorted(missing)}")
+                offenders.append(f"{name}:{node.lineno} ({held}) omits {sorted(missing)}")
     assert not offenders, (
         "these rf_params dicts carry the clutter switch without the values it "
         f"switches on, so a custom table is silently replaced by the default: {offenders}"
