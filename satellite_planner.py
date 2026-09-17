@@ -5939,6 +5939,10 @@ def globe():
                     antenna_model=antenna_model,
                     min_el_deg=min_el_deg,
                     clutter_func=_mb_clutter,
+                    # The engine computes clutter; the callable above cannot cross HTTP (D-6).
+                    clutter_enable=bool(clutter_enable),
+                    clutter_values=rf.get("clutter_values"),
+                    clutter_fallback=rf.get("clutter_fallback"),
                     max_gain_dbi=max_gain_dbi,
                     ln_db=ln_db,
                     ellipticity_ratio=ellipticity_ratio,
@@ -10344,6 +10348,10 @@ def footprint():
                             freq_hz=rf_params.get("freq_hz", 12e9),
                             antenna_model=rf_params.get("antenna_model", "gaussian"),
                             min_el_deg=5.0,
+                            # The engine computes clutter; a callable cannot cross HTTP (D-6).
+                            clutter_enable=bool(rf_params.get("clutter_enable")),
+                            clutter_values=rf_params.get("clutter_values"),
+                            clutter_fallback=rf_params.get("clutter_fallback"),
                             max_gain_dbi=rf_params.get("max_gain_dbi", 30.0),
                             ln_db=rf_params.get("ln_db", -20.0),
                             ellipticity_ratio=rf_params.get("ellipticity_ratio", 1.0),
