@@ -78,35 +78,49 @@ def _dicts_sent_as_rf_params(tree: ast.Module) -> list[tuple[str, ast.Dict]]:
     attribution or for a saved snapshot is not one, which is why this walks the
     call graph instead of flagging every dict that mentions clutter.
 
-    Dicts held in session state (`us.point_analysis_rf_params`) count: that is
-    where the third instance of this defect lived, and a guard that only saw
-    local variables would have missed it.
-    """
-    found = []
-    def held_name(node) -> str | None:
-        """The name a dict is held under: a local, or session state like us.x."""
-        if isinstance(node, ast.Name):
-            return node.id
-        if isinstance(node, ast.Attribute):
-            return node.attr
-        return None
+    The two namespaces are scoped differently, and that is the point:
 
-    literals: dict[str, ast.Dict] = {}
+    * A local is resolved **within its own function**.  `satellite_planner` has
+      two unrelated locals called `rf_params` (in `build_coverage_grid` and in
+      `footprint`); resolving locals file-wide collapses them into one entry and
+      silently drops a real call site from the guard's reach.
+    * An attribute is resolved **file-wide**, because session state is assigned
+      in one request handler and sent from another: `us.point_analysis_rf_params`
+      is built in `view()` and sent in `view_poll()`.  That crossing is where the
+      third instance of this defect lived.
+    """
+    attribute_literals: dict[str, ast.Dict] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
             for target in node.targets:
-                name = held_name(target)
-                if name:
-                    literals[name] = node.value
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        for kw in node.keywords:
-            if kw.arg != "rf_params":
+                if isinstance(target, ast.Attribute):
+                    attribute_literals[target.attr] = node.value
+
+    found: list[tuple[str, ast.Dict]] = []
+    seen: set[tuple[str, int]] = set()
+    for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+        local_literals: dict[str, ast.Dict] = {}
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        local_literals[target.id] = node.value
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Call):
                 continue
-            name = held_name(kw.value)
-            if name and name in literals and (name, literals[name]) not in found:
-                found.append((name, literals[name]))
+            for kw in node.keywords:
+                if kw.arg != "rf_params":
+                    continue
+                value = kw.value
+                if isinstance(value, ast.Name):
+                    held, literal = value.id, local_literals.get(value.id)
+                elif isinstance(value, ast.Attribute):
+                    held, literal = value.attr, attribute_literals.get(value.attr)
+                else:
+                    continue
+                if literal is not None and (held, id(literal)) not in seen:
+                    seen.add((held, id(literal)))
+                    found.append((held, literal))
     return found
 
 
@@ -135,4 +149,19 @@ def test_a_hand_built_rf_params_carries_the_values_with_the_switch():
     assert not offenders, (
         "these rf_params dicts carry the clutter switch without the values it "
         f"switches on, so a custom table is silently replaced by the default: {offenders}"
+    )
+
+
+def test_the_guard_sees_both_rf_params_dicts_separately():
+    """Two unrelated locals share the name `rf_params`; both must be checked.
+
+    A resolver that keys locals by bare name file-wide reports one entry for the
+    two, and whichever dict loses the collision stops being checked at all —
+    without changing any count that another assertion watches.  This is that
+    missing count.
+    """
+    tree = ast.parse((REPO_ROOT / "satellite_planner.py").read_text(encoding="utf-8"))
+    lines = sorted(node.lineno for held, node in _dicts_sent_as_rf_params(tree) if held == "rf_params")
+    assert len(lines) == 2, (
+        f"expected the two distinct rf_params dicts to be resolved separately, got {lines}"
     )
