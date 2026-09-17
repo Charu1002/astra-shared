@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 from astra_shared.geo_math import ecef_to_geodetic, latlon_to_ecef, teme_to_ecef, teme_vel_to_ecef
 from astra_shared.param_parsing import _get_float, _get_int
-from astra_shared.worldcover import clutter_loss_and_class
+from astra_shared.worldcover import clutter_loss_and_class, clutter_loss_db
 from sgp4.api import jday
 
 from cli_config import (
@@ -769,7 +769,13 @@ def run_coverage(
     if rf_params.get("clutter_enable"):
         _cv = rf_params.get("clutter_values")
         _cf = rf_params.get("clutter_fallback")
-        clutter_func_arg = lambda lat, lon: clutter_loss_db(lat, lon, 0, loss_table=_cv, fallback_db=_cf)  # noqa: E731
+        clutter_func_arg = lambda lat, lon, elevation_deg=None: clutter_loss_db(  # noqa: E731
+            lat,
+            lon,
+            0,
+            loss_table=_cv,
+            fallback_db=_cf,
+        )
     sat_count = (
         state.constellation_params.get("sats_per_plane", 0) * state.constellation_params.get("planes", 0)
         if state.constellation_params
@@ -1064,7 +1070,13 @@ def run_multibeam_cinr(
     if rf_params.get("clutter_enable"):
         _cv = rf_params.get("clutter_values")
         _cf = rf_params.get("clutter_fallback")
-        clutter_func = lambda lat, lon: clutter_loss_and_class(lat, lon, 0, loss_table=_cv, fallback_db=_cf)  # noqa: E731
+        clutter_func = lambda lat, lon, elevation_deg=None: clutter_loss_and_class(  # noqa: E731
+            lat,
+            lon,
+            0,
+            loss_table=_cv,
+            fallback_db=_cf,
+        )
     # Propagate — single timestep for GEO
     if state.constellation_params and state.constellation_params.get("mode") == "geo":
         p = state.constellation_params
@@ -1114,6 +1126,10 @@ def run_multibeam_cinr(
         bbox=bbox,
         min_el_deg=min_el_deg,
         clutter_func=clutter_func,
+        # The engine computes clutter; the callable above cannot cross HTTP (D-6).
+        clutter_enable=bool(rf_params.get("clutter_enable")),
+        clutter_values=rf_params.get("clutter_values"),
+        clutter_fallback=rf_params.get("clutter_fallback"),
         progress_callback=log,
         **rf_kwargs,
     )

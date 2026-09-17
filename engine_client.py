@@ -782,8 +782,10 @@ def radio_multibeam_cinr(
     Returns (grid_points, bounds) same as compute_multibeam_cinr_grid,
     or None on any error.
 
-    NOTE: clutter_func is not transmitted over HTTP — clutter is omitted
-    when using HTTP mode.
+    Clutter travels as rf_params fields (clutter_enable / clutter_values /
+    clutter_fallback), which the engine evaluates itself; a clutter_func
+    callable cannot cross HTTP and is never sent.  A caller that supplies only
+    a callable therefore gets a run with clutter off.
     """
     if not USE_ENGINE_HTTP:
         return None

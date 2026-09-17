@@ -34,6 +34,9 @@ def compute_multibeam_cinr_grid(
     antenna_model: str = "gaussian",
     min_el_deg: float = 5.0,
     clutter_func=None,
+    clutter_enable: bool = False,
+    clutter_values: dict | None = None,
+    clutter_fallback: float | None = None,
     max_gain_dbi: float = 30.0,
     ln_db: float = -20.0,
     ellipticity_ratio: float = 1.0,
@@ -55,7 +58,15 @@ def compute_multibeam_cinr_grid(
     pfd_l25_dbw_m2: float | None = None,
     progress_callback=None,
 ) -> tuple[list[dict], dict]:
-    """Compute CINR grid by delegating to the radio engine over HTTP."""
+    """Compute CINR grid by delegating to the radio engine over HTTP.
+
+    Clutter is computed by the engine, from the clutter_* arguments below.  It
+    is NOT computed from clutter_func: this module sends a request and never
+    evaluates anything locally, so a callable cannot cross the wire.  Passing
+    clutter_func alone leaves clutter at 0 dB, which is the parity defect D-6.
+    clutter_func is accepted only so existing callers keep working, and is
+    removed in plan v7 Phase 3 together with the field names below.
+    """
     if not beams:
         return [], {}
     if system_noise_temp_k is None:
@@ -88,6 +99,9 @@ def compute_multibeam_cinr_grid(
         "pfd_ref_bw_hz": pfd_ref_bw_hz,
         "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
         "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
+        "clutter_enable": bool(clutter_enable),
+        "clutter_values": clutter_values,
+        "clutter_fallback": clutter_fallback,
     }
 
     result = _radio_multibeam_cinr_http(
