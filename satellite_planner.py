@@ -9926,6 +9926,11 @@ def footprint():
         "system_noise_temp_k": rf["system_noise_temp_k"],
         "bandwidth_hz": rf["bandwidth_hz"],
         "clutter_enable": rf["clutter_enable"],
+        # The switch is useless without the values it switches on: _rf_to_payload
+        # forwards these, and a run that omits them silently uses the default
+        # table instead of the user's.
+        "clutter_values": rf["clutter_values"],
+        "clutter_fallback": rf["clutter_fallback"],
         "modulation": rf["modulation"],
         "data_rate_bps": rf["data_rate_bps"],
         "code_rate": rf["code_rate"],

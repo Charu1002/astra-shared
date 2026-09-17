@@ -26,7 +26,9 @@ _CLIENT_NAMES = {
     "_compute_cinr_fp",
 }
 
-_REQUIRED = "clutter_enable"
+# All three, not just the switch: a call that offers the switch without the
+# values it switches on runs against the default table instead of the user's.
+_REQUIRED = {"clutter_enable", "clutter_values", "clutter_fallback"}
 
 _CALLER_FILES = ["satellite_planner.py", "cli_engine.py"]
 
@@ -60,9 +62,62 @@ def test_every_multibeam_client_call_sends_the_clutter_configuration():
         path = REPO_ROOT / name
         for call in _client_calls(path):
             keywords = {kw.arg for kw in call.keywords if kw.arg}
-            if _REQUIRED not in keywords:
-                offenders.append(f"{name}:{call.lineno} passes {sorted(keywords & {'clutter_func'})}")
+            missing = _REQUIRED - keywords
+            if missing:
+                offenders.append(f"{name}:{call.lineno} omits {sorted(missing)}")
     assert not offenders, (
         "these multibeam client calls do not send the clutter configuration, "
         f"so they request clutter=off whatever the user selected: {offenders}"
+    )
+
+
+def _dicts_sent_as_rf_params(tree: ast.Module) -> list[tuple[str, ast.Dict]]:
+    """Dict literals that reach an engine call as its rf_params argument.
+
+    Only these are run inputs.  A dict that merely records the clutter flag for
+    attribution or for a saved snapshot is not one, which is why this walks the
+    call graph instead of flagging every dict that mentions clutter.
+    """
+    found = []
+    for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+        literals: dict[str, ast.Dict] = {}
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        literals[target.id] = node.value
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Call):
+                continue
+            for kw in node.keywords:
+                if kw.arg == "rf_params" and isinstance(kw.value, ast.Name) and kw.value.id in literals:
+                    found.append((fn.name, literals[kw.value.id]))
+    return found
+
+
+def test_a_hand_built_rf_params_carries_the_values_with_the_switch():
+    """A dict sent as rf_params must carry the values its clutter switch uses.
+
+    `footprint()` builds its own rf_params subset by hand.  It listed
+    `clutter_enable` and neither `clutter_values` nor `clutter_fallback`, so a
+    footprint-mode multibeam run — over HTTP as well as through the client —
+    discarded a user's custom table and silently used the module default.  A
+    keyword check at the call site cannot see this: every keyword was present,
+    and two of them read a key the dict never had.
+    """
+    offenders = []
+    for name in _CALLER_FILES:
+        tree = ast.parse((REPO_ROOT / name).read_text(encoding="utf-8"))
+        for fn_name, node in _dicts_sent_as_rf_params(tree):
+            if any(k is None for k in node.keys):
+                continue  # ** spread of a full rf dict: the values come with it
+            keys = {k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+            if "clutter_enable" not in keys:
+                continue
+            missing = {"clutter_values", "clutter_fallback"} - keys
+            if missing:
+                offenders.append(f"{name}:{node.lineno} in {fn_name}() omits {sorted(missing)}")
+    assert not offenders, (
+        "these rf_params dicts carry the clutter switch without the values it "
+        f"switches on, so a custom table is silently replaced by the default: {offenders}"
     )
