@@ -10,6 +10,21 @@ That is a per-call-site mistake, so a behavioural test of one site cannot cover
 it: the defect survived in two GUI fallback sites after the CLI site was fixed.
 This test reads the source instead, so a new call site is caught when it is
 written rather than when a user notices a 0 dB grid.
+
+What it does NOT establish.  It resolves names, not values, so two shapes pass
+it while being broken, neither of which exists here today:
+
+  * a dict assigned in a nested function shadows a same-named dict in the
+    function around it, because an AST walk of the outer function also walks
+    the inner one;
+  * an attribute is keyed by its bare name, so `us.rf_params` and
+    `other.rf_params` are one entry, and a complete dict on one object masks a
+    broken dict on another.
+
+It also takes the last assignment of a name in document order, which is not the
+same as the one that runs.  Closing these needs scope-aware dataflow analysis,
+which is more than a regression tripwire for one defect class should carry; a
+reviewer, not this test, is what catches them.
 """
 
 from __future__ import annotations
