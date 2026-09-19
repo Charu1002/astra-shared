@@ -43,6 +43,20 @@ SERVER_PORT = 8001
 BASE_URL = f"http://{SERVER_HOST}:{SERVER_PORT}"
 
 
+def coverage_csv_candidates() -> list[Path]:
+    """Return all possible coverage_grid.csv locations, newest first.
+
+    The app now writes simulation outputs to the authenticated user's
+    projects/<user>/Current folder instead of the app root. Keep the legacy root
+    path as a fallback for older servers.
+    """
+    candidates = [CSV_PATH]
+    projects_dir = PROJECT_ROOT / "projects"
+    if projects_dir.exists():
+        candidates.extend(projects_dir.glob("*/Current/coverage_grid.csv"))
+    return sorted((p for p in candidates if p.exists()), key=lambda p: p.stat().st_mtime, reverse=True)
+
+
 def is_server_running() -> bool:
     """Check if the server is running on the expected port."""
     try:
@@ -53,16 +67,17 @@ def is_server_running() -> bool:
         return False
 
 
-def wait_for_csv(filepath: Path, timeout: int = 120) -> bool:
-    """Poll until CSV file exists and has content."""
+def wait_for_csv(since: float, timeout: int = 120) -> Path | None:
+    """Poll until a fresh coverage CSV exists and has content."""
     start = time.time()
     while time.time() - start < timeout:
-        if filepath.exists() and filepath.stat().st_size > 100:
-            # Wait a bit more to ensure file is fully written
-            time.sleep(1)
-            return True
+        for filepath in coverage_csv_candidates():
+            if filepath.stat().st_mtime >= since and filepath.stat().st_size > 100:
+                # Wait a bit more to ensure file is fully written
+                time.sleep(1)
+                return filepath
         time.sleep(2)
-    return False
+    return None
 
 
 def wait_for_progress_complete(base_url: str, timeout: int = 180) -> bool:
@@ -79,7 +94,7 @@ def wait_for_progress_complete(base_url: str, timeout: int = 180) -> bool:
                 if data.get("error"):
                     raise RuntimeError(f"Progress error: {data['error']}")
             # Also check if CSV already exists (computation may have completed)
-            if CSV_PATH.exists() and CSV_PATH.stat().st_size > 100:
+            if coverage_csv_candidates():
                 return True
         except requests.RequestException:
             pass
@@ -98,7 +113,8 @@ def run_coverage_simulation(params: dict, timeout: int = 120) -> pd.DataFrame:
     Returns:
         DataFrame with coverage grid data
     """
-    # Clean up any existing CSV
+    # Clean up legacy root CSV if present; Current-folder outputs are selected
+    # by fresh mtime instead of deleting other users' files.
     if CSV_PATH.exists():
         try:
             CSV_PATH.unlink()
@@ -144,21 +160,23 @@ def run_coverage_simulation(params: dict, timeout: int = 120) -> pd.DataFrame:
     # Call /globe?prepare=1 to trigger computation directly
     full_params["prepare"] = "1"
     url = f"{BASE_URL}/globe"
+    run_started_at = time.time()
     try:
         # Trigger computation (this may take a while)
         requests.get(url, params=full_params, timeout=timeout)
 
         # Wait for CSV to be written (computation happens during the request)
         # Use longer timeout for back-to-back simulations
-        if not wait_for_csv(CSV_PATH, timeout=60):
-            pytest.fail(f"CSV file not created at {CSV_PATH}")
+        csv_path = wait_for_csv(run_started_at, timeout=60)
+        if csv_path is None:
+            pytest.fail("CSV file not created in app root or any user's Current folder")
 
     except requests.RequestException as e:
         pytest.fail(f"Request failed: {e}")
 
     # Parse and return CSV
     try:
-        df = pd.read_csv(CSV_PATH)
+        df = pd.read_csv(csv_path)
         if df.empty:
             pytest.fail("CSV file is empty")
 

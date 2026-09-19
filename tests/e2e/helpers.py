@@ -9,6 +9,29 @@ import csv
 from pathlib import Path
 
 
+def select_country_preset(page, value: str) -> None:
+    """Select a coverage country preset through the hidden native select.
+
+    The app now renders a custom country picker and hides the native
+    ``select[name='country_preset']``. Older tests used Playwright's
+    ``select_option`` on the native select; setting the value in-page keeps the
+    test aligned with the app's form submission model while still dispatching
+    the same change event the custom picker uses.
+    """
+    page.evaluate(
+        """(value) => {
+            const select = document.querySelector("select[name='country_preset']");
+            if (!select) throw new Error("country_preset select not found");
+            select.value = value;
+            select.dispatchEvent(new Event('change', {bubbles: true}));
+            if (typeof window.syncCountryPresetPickerFromSelect === 'function') {
+                window.syncCountryPresetPickerFromSelect(select);
+            }
+        }""",
+        value,
+    )
+
+
 def verify_csv_structure(filepath: Path, required_columns: list[str]) -> tuple[bool, str]:
     """
     Verify CSV has required columns and at least one data row.
@@ -132,7 +155,7 @@ def run_synthetic_coverage(page, base_url: str, **kwargs):
     # Configure coverage
     page.click("button[data-tab='analysis']")
     page.click("label.mode-option:has-text('Coverage Prediction')")
-    page.select_option("select[name='country_preset']", params["country_preset"])
+    select_country_preset(page, params["country_preset"])
     page.wait_for_timeout(500)
 
     page.fill("input[name='grid_granularity_km']", params["grid_granularity_km"])

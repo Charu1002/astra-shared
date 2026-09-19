@@ -303,7 +303,8 @@ html, body {
 /* Coverage metric toggle panel */
 
 #coverage-display-toggle,
-#cinr-toggle {
+#cinr-toggle,
+#coverage-render-toggle {
     position: absolute;
     top: 56px;
     right: 10px;
@@ -326,7 +327,8 @@ html, body {
 }
 
 #coverage-display-toggle label,
-#cinr-toggle label {
+#cinr-toggle label,
+#coverage-render-toggle label {
     cursor: pointer;
     display: flex;
     align-items: center;
@@ -336,8 +338,36 @@ html, body {
 }
 
 #coverage-display-toggle input[type="radio"]:checked + span,
-#cinr-toggle input[type="radio"]:checked + span {
+#cinr-toggle input[type="radio"]:checked + span,
+#coverage-render-toggle input[type="radio"]:checked + span {
     color: var(--color-text, #e5f0ff);
+}
+
+#coverage-grid-notice {
+    display: none;
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    z-index: 1001;
+    max-width: min(560px, calc(100vw - 32px));
+    padding: 9px 13px;
+    border: 1px solid #e7a72c;
+    border-radius: 4px;
+    background: rgba(33, 28, 14, .94);
+    color: #ffe4a8;
+    font-size: 13px;
+}
+
+#coverage-render-toggle {
+    top: 108px;
+    right: 10px;
+}
+
+#coverage-render-toggle .coverage-render-label {
+    color: var(--color-text, #e5f0ff);
+    font-size: 11px;
+    font-weight: 600;
 }
 
 /* Timestep display in info panel */
