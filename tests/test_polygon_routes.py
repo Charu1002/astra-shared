@@ -117,7 +117,7 @@ class TestPolygonSave:
             second = client.post("/polygon/save", json={"name": "Second", "coords": overlapping})
         assert second.status_code == 200
         body = second.get_json()
-        assert "overlaps with 'First'" in body["warnings"][0]
+        assert "'Second' overlaps 'First'" in body["warnings"][0]
 
         us = sp.get_user_state(DEV_USER_ID)
         assert len(us.coverage_polygons) == 2
@@ -285,7 +285,7 @@ class TestPolygonEditGeometry:
             put_resp = client.put(f"/polygon/{poly_id}", json={"coords": overlapping})
         assert put_resp.status_code == 200
         body = put_resp.get_json()
-        assert "overlaps with 'Stationary'" in body["warnings"][0]
+        assert "'Movable' overlaps 'Stationary'" in body["warnings"][0]
 
         edited_shape = pg_multipart_shape(pi.polygon_parts_lonlat(body["geojson"]))
         assert edited_shape.contains(Point(77.58, 12.98)) is False
@@ -1072,7 +1072,7 @@ class TestPolygonImport:
             )
         assert resp.status_code == 200
         body = resp.get_json()
-        assert "overlaps with 'Existing'" in body["warnings"][0]
+        assert "'Imported' overlaps 'Existing'" in body["warnings"][0]
         us = sp.get_user_state(DEV_USER_ID)
         assert len(us.coverage_polygons) == 2
 
@@ -1118,7 +1118,7 @@ class TestPolygonImport:
         assert resp.status_code == 200
         body = resp.get_json()
         assert len(body["polygons"]) == 1
-        assert any("overlaps with 'First'" in w for w in body["warnings"])
+        assert any("'Second' overlaps 'First'" in w for w in body["warnings"])
 
         merged_shape = pg_multipart_shape(pi.polygon_parts_lonlat(body["polygons"][0]["geojson"]))
 

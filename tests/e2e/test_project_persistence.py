@@ -110,6 +110,46 @@ class TestProjectPersistence:
         expect(page.locator("input[name='altitude_km']")).to_have_value("800")
         expect(page.locator("input[name='inclination_deg']")).to_have_value("53")
 
+    def test_load_project_restores_atmospheric_loss_setting(
+        self, page: Page, base_url: str, project_root: Path, project_cleanup
+    ):
+        """veeresh reported: run a case with Atmospheric Loss enabled, then
+        load a previously saved project with Atmospheric Loss disabled -- the
+        UI kept showing it as enabled, mismatching the loaded config.
+
+        Root cause: populateForm() (project-manager.js) never restored
+        rf.atmospheric_mode (or rf.availability_percent) at all -- every other
+        RF field had a restoration line, these two didn't, so the <select>
+        just kept whatever value was left over from the page's current
+        session instead of reflecting what was actually saved.
+        """
+        page.goto(base_url)
+
+        # Save a project with Atmospheric Loss explicitly DISABLED (the default).
+        page.click("button[data-tab='rf']")
+        expect(page.locator("select[name='atmospheric_mode']")).to_have_value("disable")
+        page.click("#saveProjectBtn")
+        page.wait_for_selector("#saveInputWrapper.show", timeout=3000)
+        page.fill("#projectNameInput", "test_atmospheric_disabled")
+        page.click("#saveConfirmBtn")
+        wait_for_save_complete(page)
+
+        # Now simulate "ran a case with Atmospheric Loss enabled" in the same
+        # session, without saving it anywhere.
+        page.select_option("select[name='atmospheric_mode']", "enable")
+        expect(page.locator("select[name='atmospheric_mode']")).to_have_value("enable")
+
+        # Load the earlier project (Atmospheric Loss disabled) back, via the
+        # Project Manager tab's table -- each row has an "Open" link.
+        page.click("button[data-tab='project-manager']")
+        row = page.locator("#pmProjectTable tr", has_text="test_atmospheric_disabled")
+        expect(row).to_be_visible(timeout=10000)
+        row.locator("a.pm-load-link").click()
+        page.wait_for_selector("#projectMessage.success", timeout=10000)
+
+        page.click("button[data-tab='rf']")
+        expect(page.locator("select[name='atmospheric_mode']")).to_have_value("disable")
+
     def test_duplicate_project_shows_overwrite(self, page: Page, base_url: str, project_cleanup):
         """Try to save with same name, verify overwrite prompt appears."""
         page.goto(base_url)

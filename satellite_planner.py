@@ -1971,9 +1971,34 @@ def build_geo_coverage_constellation(
     return static_sats
 
 
+# Ceiling on total satellite count across every constellation mode (Walker
+# planes x sats_per_plane, or GEO manual/preset satellite list length) --
+# veeresh (2026-09-18): num_planes/sats_per_plane were each independently
+# clamped but their PRODUCT was never checked, so a request could silently
+# ask for up to 100 x 360 = 36,000 satellites with no validation, and
+# engine_client.py's constellation-build polling has no timeout, so an
+# oversized request hangs instead of failing fast. Decision: hard-block
+# (400) rather than warn-and-allow, unlike the polygon-overlap pattern.
+MAX_TOTAL_SATELLITES = 10_000
+
+
+def _total_satellite_count_error(total: int) -> str | None:
+    """Return an error message if `total` exceeds MAX_TOTAL_SATELLITES, else None."""
+    if total > MAX_TOTAL_SATELLITES:
+        return (
+            f"Requested constellation has {total} satellites, which exceeds the "
+            f"maximum supported total of {MAX_TOTAL_SATELLITES}. Reduce the number "
+            "of planes/satellites per plane (or GEO satellites) and try again."
+        )
+    return None
+
+
 def validate_geo_satellite_definitions(satellites: list[dict] | None) -> list[str]:
     """Validate manually defined GEO/IGSO longitude slots."""
     errors: list[str] = []
+    total_error = _total_satellite_count_error(len(satellites or []))
+    if total_error:
+        errors.append(total_error)
     for i, sat_def in enumerate(satellites or []):
         label = str(sat_def.get("name") or f"GEO-{i + 1}").strip() or f"GEO-{i + 1}"
         try:
@@ -4274,6 +4299,11 @@ def view():
                 _geo_result["plane_meta"],
                 _geo_result["ring_series"],
             )
+            # Use the locally-resolved scenario epoch for the client's clock
+            # display, not the engine's own echoed start_iso -- see the
+            # matching comment in the Synthetic branch below for why.
+            start_iso = start_dt.isoformat().replace("+00:00", "Z")
+            us.constellation_epoch = start_dt
             inc_deg = 0.0
             num_planes = 1
             sats_per_plane = len(sat_data) if sat_data else 0
@@ -4282,6 +4312,13 @@ def view():
         # Synthetic constellation mode
         num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=100)
         sats_per_plane = _get_int(params, "sats_per_plane", 11, min_val=1, max_val=360)
+        total_sat_error = _total_satellite_count_error(num_planes * sats_per_plane)
+        if total_sat_error:
+            us.progress.error = total_sat_error
+            us.progress.complete = True
+            if prepare_mode:
+                return jsonify({"ready": False, "error": total_sat_error})
+            return f"<html><body><h3 style='color:red;'>{total_sat_error}</h3></body></html>", 400
         alt_km = _get_float(params, "altitude_km", 550.0, min_val=100.0, max_val=36000.0)
         inc_deg = _get_float(params, "inclination_deg", 53.0)
         raan_spacing = _get_float(params, "raan_spacing", 0.0, min_val=0.0, max_val=360.0)
@@ -4322,6 +4359,24 @@ def view():
             _result["plane_meta"],
             _result["ring_series"],
         )
+        # Use the locally-resolved scenario epoch for the client's displayed
+        # clock/animation start time, not the engine's own echoed start_iso.
+        # veeresh reported: loading a saved Point Analysis case and running it
+        # correctly used the saved epoch for the simulation itself, but the
+        # animation time scale showed today's date instead. Root cause: unlike
+        # Coverage (globe()), which caches the "prepare" step's full payload
+        # and reuses it unconditionally on "ready" (use_cached_data check
+        # above), Point Analysis only caches for const_mode == "live" -- so
+        # Synthetic/GEO's "ready" render re-calls the constellation engine a
+        # second time with the SAME requested epoch, and the engine's own
+        # start_iso field isn't guaranteed to be a faithful echo of that
+        # request (it can reflect when that particular call ran instead) even
+        # though the satellite positions it returns are still correctly
+        # propagated from the requested epoch. start_dt IS that requested
+        # epoch, resolved locally and trusted directly, exactly like Coverage
+        # already does via us.constellation_epoch for the same purpose.
+        start_iso = start_dt.isoformat().replace("+00:00", "Z")
+        us.constellation_epoch = start_dt
 
     if not sat_data:
         if prepare_mode:
@@ -5192,7 +5247,21 @@ def _compute_polygon_coverage(
                         ],
                     }
                 )
-        merged.append({"time_iso": time_iso, "grid": flat_grid, "polygons": polygons_bucket})
+        # Satellites were propagated once up front (sat_snapshots, index-aligned
+        # with this loop) but never attached to the per-timestep payload below —
+        # /timestep/<index> and the frontend playback path both read this
+        # "satellites" field (see compute_temporal_coverage_grid()'s own
+        # per-timestep dicts for the non-polygon equivalent), so without it every
+        # polygon-mode timestep after the first reported zero satellites and the
+        # viewer never advanced their positions.
+        merged.append(
+            {
+                "time_iso": time_iso,
+                "grid": flat_grid,
+                "polygons": polygons_bucket,
+                "satellites": sat_snapshots[i] if i < len(sat_snapshots) else [],
+            }
+        )
 
     aggregate = aggregate_polygon_stats(first_timestep_per_polygon_stats)
     return merged, aggregate
@@ -5707,6 +5776,11 @@ def globe():
             # Synthetic constellation
             num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=100)
             sats_per_plane = _get_int(params, "sats_per_plane", 11, min_val=1, max_val=360)
+            total_sat_error = _total_satellite_count_error(num_planes * sats_per_plane)
+            if total_sat_error:
+                us.progress.error = total_sat_error
+                us.progress.complete = True
+                return jsonify({"ready": False, "error": total_sat_error})
             alt_km = _get_float(params, "altitude_km", 550.0, min_val=100.0, max_val=36000.0)
             inc_deg = _get_float(params, "inclination_deg", 53.0)
             raan_spacing = _get_float(params, "raan_spacing", 0.0, min_val=0.0, max_val=360.0)
@@ -7479,6 +7553,7 @@ def _resolve_overlap_or_error(
     existing: list[tuple[str, str, list[list[list[tuple[float, float]]]]]],
     *,
     is_import: bool,
+    candidate_name: str | None = None,
 ) -> tuple[list[list[list[tuple[float, float]]]] | None, str | None, list[str], tuple | None]:
     """Check a candidate polygon's parts against every other saved polygon.
     Returns (final_parts, warning, clipped_against_ids, error_response) —
@@ -7536,9 +7611,14 @@ def _resolve_overlap_or_error(
     if errors:
         return None, None, [], (jsonify({"errors": errors}), 400)
 
+    # veeresh (2026-09-18): reworded to name both polygons and spell out the
+    # double-counting rationale, matching the improved wording requested for
+    # the client-facing save/import/edit warning.
+    subject = f"'{candidate_name}'" if candidate_name else f"This {noun}"
+    subject_lower = f"'{candidate_name}'" if candidate_name else f"this {noun}"
     warning = (
-        f"This {noun} overlaps with '{overlap_name}'. The overlapping area has been excluded — "
-        f"'{overlap_name}' keeps that area, and this {noun} now covers only its non-overlapping region."
+        f"{subject} overlaps '{overlap_name}'. To avoid double-counting, the shared area is "
+        f"assigned to '{overlap_name}', while {subject_lower} contains only its non-overlapping area."
     )
     return clipped, warning, clipped_against_ids, None
 
@@ -7601,7 +7681,7 @@ def polygon_save():
         )
 
     parts, overlap_warning, clipped_against, error_response = _resolve_overlap_or_error(
-        [[coords]], _load_existing_polygon_parts(us, user_id), is_import=False
+        [[coords]], _load_existing_polygon_parts(us, user_id), is_import=False, candidate_name=name
     )
     if error_response is not None:
         return error_response
@@ -7776,7 +7856,7 @@ def polygon_import():
             return jsonify({"errors": errors}), 400
 
         parts, overlap_warning, clipped_ids, error_response = _resolve_overlap_or_error(
-            parts, base_existing + sibling_candidates, is_import=True
+            parts, base_existing + sibling_candidates, is_import=True, candidate_name=item.get("name")
         )
         if error_response is not None:
             return error_response
@@ -8006,7 +8086,8 @@ def polygon_detail(polygon_id):
             return jsonify({"errors": errors}), 400
 
         parts, overlap_warning, clipped_against, error_response = _resolve_overlap_or_error(
-            [[coords]], _load_existing_polygon_parts(us, user_id, exclude_id=polygon_id), is_import=False
+            [[coords]], _load_existing_polygon_parts(us, user_id, exclude_id=polygon_id), is_import=False,
+            candidate_name=entry["name"],
         )
         if error_response is not None:
             return error_response
@@ -10446,6 +10527,9 @@ def footprint():
             # Synthetic constellation
             num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=100)
             sats_per_plane = _get_int(params, "sats_per_plane", 11, min_val=1, max_val=360)
+            total_sat_error = _total_satellite_count_error(num_planes * sats_per_plane)
+            if total_sat_error:
+                return jsonify({"error": total_sat_error}), 400
             alt_km = _get_float(params, "altitude_km", 550.0, min_val=100.0, max_val=36000.0)
             inc_deg = _get_float(params, "inclination_deg", 53.0)
             raan_spacing = _get_float(params, "raan_spacing", 0.0, min_val=0.0, max_val=360.0)

@@ -594,6 +594,20 @@ function populateForm(data) {
         // Dispatch change to show/hide clutter values section BEFORE populating inputs
         document.getElementById('clutter_mode')?.dispatchEvent(new Event('change'));
     }
+    // ITU-R P.618 atmospheric loss. Was never restored at all -- loading a
+    // project with Atmospheric Loss disabled left whatever value the SELECT
+    // already had from an earlier run in the same page session, silently
+    // mismatching the saved config (and whatever the loaded project's
+    // simulation results actually used).
+    if (rf.atmospheric_mode !== undefined) {
+        document.querySelector('[name="atmospheric_mode"]').value = rf.atmospheric_mode;
+        // Dispatch change to show/hide the availability_percent field to match.
+        document.getElementById('atmospheric_mode')?.dispatchEvent(new Event('change'));
+    }
+    if (rf.availability_percent !== undefined) {
+        const availInput = document.querySelector('[name="availability_percent"]');
+        if (availInput) availInput.value = rf.availability_percent;
+    }
     // Restore custom clutter values (section must be visible first)
     if (rf.clutter_values !== undefined && typeof rf.clutter_values === 'object') {
         Object.entries(rf.clutter_values).forEach(([classId, val]) => {
@@ -1235,6 +1249,22 @@ function resetFormToDefaults() {
 
     if (typeof window.clearCustomAntennaData === 'function') {
         window.clearCustomAntennaData();
+    }
+
+    // Polygons are session-persisted server-side (unlike the other fields
+    // reset above), so leaving them out here would let a fresh project keep
+    // the previous project's polygons in the list/globe on next load.
+    if (window.PolygonDrawing && typeof window.PolygonDrawing.clearAllPolygons === 'function') {
+        window.PolygonDrawing.clearAllPolygons();
+    }
+    // The generic defaultChecked reset loop above already flips the
+    // polygon_source radio back to "draw", but never fires 'change' -- so
+    // the toggle's .selected/.active classes and the module's
+    // lastPolygonSource tracker would otherwise still show whatever was
+    // picked in the previous project. resetPolygonSourceToDraw() applies the
+    // same UI update a real click would.
+    if (window.PolygonDrawing && typeof window.PolygonDrawing.resetPolygonSourceToDraw === 'function') {
+        window.PolygonDrawing.resetPolygonSourceToDraw();
     }
 
     // Trigger change events for dependent UI updates
