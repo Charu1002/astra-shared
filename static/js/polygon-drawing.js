@@ -31,6 +31,11 @@
     let isArmed = false;           // true while the draw tool is actively placing vertices
     let editingPolygonId = null;   // null => drawing a fresh polygon; else editing this id in place
     let previewEntities = [];      // read-only entities for the Import preview
+    // Import-preview entities, ALSO indexed by polygon id (on top of the flat
+    // previewEntities list above) so a single imported polygon's shape can be
+    // removed on delete without wiping every other import preview on the
+    // globe — see removeImportPreviewEntity()/deletePolygon().
+    let importPreviewEntitiesById = {};
     let panelMode = null;          // 'draw' | 'preview'
     // Bumped by every openDrawPanel()/closeDrawPanel() call — lets an in-flight
     // openDrawPanel() (its refreshCfg/ensureCesiumLoaded chain can take several
@@ -47,6 +52,12 @@
     let savedPolygonEntities = {};
 
     let polygons = [];             // client-side mirror of GET /polygon/list
+
+    // Tracks the currently-active polygon_source radio ('draw' | 'import') so
+    // the source-toggle handler can tell an actual switch apart from a no-op
+    // click, and revert the radio if the user cancels the clear-on-switch
+    // warning below. Matches the template's hardcoded default-checked value.
+    let lastPolygonSource = 'draw';
 
     // Per-polygon request generation counter for updatePolygonGranularity()
     // (see its own comment) — guards against two in-flight PUT requests for
@@ -209,18 +220,27 @@
 
     // Fetch and render every polygon in the session's list, skipping whichever
     // one is currently being edited (its vertices are shown live instead — see
-    // editPolygon()). Called whenever the draw panel opens.
-    function renderAllSavedPolygonPreviews() {
+    // editPolygon()) and any id in excludeIds (used by renderImportPreview()
+    // to avoid double-rendering the batch it's about to add its own
+    // read-only/orange entities for). Called whenever the draw panel opens.
+    // Returns a Promise that resolves once every fetch has settled, so a
+    // caller that needs the entities to actually exist first (e.g.
+    // renderImportPreview()'s camera flyTo) can wait on it instead of racing
+    // these per-polygon fetches.
+    function renderAllSavedPolygonPreviews(excludeIds) {
+        const exclude = excludeIds || new Set();
         clearAllSavedPolygonPreviews();
-        polygons.forEach((p) => {
-            if (p.id === editingPolygonId) return;
-            fetch('/polygon/' + encodeURIComponent(p.id))
-                .then((r) => r.json())
-                .then((body) => {
-                    if (body.geojson) renderSavedPolygonPreview(p, body.geojson);
-                })
-                .catch((err) => console.error('[polygon-drawing] Failed to load preview for', p.id, err));
-        });
+        const targets = polygons.filter((p) => p.id !== editingPolygonId && !exclude.has(p.id));
+        return Promise.all(
+            targets.map((p) =>
+                fetch('/polygon/' + encodeURIComponent(p.id))
+                    .then((r) => r.json())
+                    .then((body) => {
+                        if (body.geojson) renderSavedPolygonPreview(p, body.geojson);
+                    })
+                    .catch((err) => console.error('[polygon-drawing] Failed to load preview for', p.id, err))
+            )
+        );
     }
 
     function closeDrawPanel() {
@@ -686,10 +706,37 @@
     function clearPreviewEntities() {
         previewEntities.forEach((e) => cesiumViewer && cesiumViewer.entities.remove(e));
         previewEntities = [];
+        importPreviewEntitiesById = {};
+    }
+
+    // Removes just one imported polygon's preview shape (all its ring/part
+    // entities) without touching any other import preview still on the globe.
+    // No-op for a drawn polygon's id (those live in savedPolygonEntities
+    // instead) — deletePolygon() calls both removal functions unconditionally.
+    function removeImportPreviewEntity(polygonId) {
+        const entities = importPreviewEntitiesById[polygonId];
+        if (!entities) return;
+        entities.forEach((e) => cesiumViewer && cesiumViewer.entities.remove(e));
+        delete importPreviewEntitiesById[polygonId];
+        previewEntities = previewEntities.filter((e) => !entities.includes(e));
     }
 
     function renderImportPreview(importedPolygons) {
         openDrawPanel('preview').then(() => {
+            // openDrawPanel('preview') deliberately skips
+            // renderAllSavedPolygonPreviews() itself (that's 'draw' mode's
+            // job) — without calling it here too, entering Import (which
+            // resets the globe via closeDrawPanel() on the source-toggle
+            // switch) never showed anything except whatever THIS import call
+            // adds, so every already-saved polygon (drawn, or imported in an
+            // earlier panel session) silently vanished from the globe even
+            // though it was still saved and still in the list. Excludes this
+            // batch's own ids so they aren't rendered twice (once lime here,
+            // once orange below).
+            const justImportedIds = new Set(
+                importedPolygons.map((item) => item.polygon && item.polygon.id).filter(Boolean)
+            );
+            return renderAllSavedPolygonPreviews(justImportedIds).then(() => {
             // Do NOT clearPreviewEntities() here — this renders read-only
             // previews cumulatively across every import call in the session
             // (each import produces new geometry, never re-imports an
@@ -697,30 +744,41 @@
             // whatever earlier imports already put on the globe. Entities
             // are only cleared on panel close (closeDrawPanel).
             importedPolygons.forEach((item) => {
-                polygonHierarchiesFromGeometry(item.geojson.geometry).forEach((hierarchy) => {
-                    const entity = cesiumViewer.entities.add({
+                // Same styling as renderSavedPolygonPreview()'s drawn-polygon
+                // color — imported and drawn polygons now look identical on
+                // the globe (previously imported ones were orange), per
+                // veeresh's request.
+                const entities = polygonHierarchiesFromGeometry(item.geojson.geometry).map((hierarchy) =>
+                    cesiumViewer.entities.add({
                         polygon: {
                             hierarchy,
-                            material: window.Cesium.Color.ORANGE.withAlpha(0.3),
+                            material: window.Cesium.Color.LIME.withAlpha(0.25),
                             outline: true,
-                            outlineColor: window.Cesium.Color.ORANGE,
+                            outlineColor: window.Cesium.Color.LIME,
                             outlineWidth: 2,
                             height: 0,
                         },
-                    });
-                    previewEntities.push(entity);
-                });
+                    })
+                );
+                previewEntities.push(...entities);
+                if (item.polygon && item.polygon.id) {
+                    importPreviewEntitiesById[item.polygon.id] = entities;
+                }
             });
 
-            const firstGeom = importedPolygons[0] && importedPolygons[0].geojson.geometry;
-            const firstRing = firstGeom
-                ? (firstGeom.type === 'MultiPolygon' ? firstGeom.coordinates[0][0] : firstGeom.coordinates[0])
-                : null;
-            if (firstRing && firstRing.length) {
-                cesiumViewer.camera.flyTo({
-                    destination: window.Cesium.Cartesian3.fromDegrees(firstRing[0][0], firstRing[0][1], 1000000),
-                });
+            // Frame EVERY polygon-shaped entity currently on the globe, not just
+            // this batch's first ring — a 2nd/3rd import used to fly to only the
+            // newest shape's location, which could easily push an earlier
+            // import (still present, never removed — see the cumulative-preview
+            // comment above) outside the visible frame. Looked identical to "the
+            // old one got removed from the globe" even though it was still
+            // there, just off-camera. viewer.flyTo() on the whole collection
+            // computes the right camera position to frame all of them.
+            const framedEntities = cesiumViewer.entities.values.filter((e) => !!e.polygon);
+            if (framedEntities.length) {
+                cesiumViewer.flyTo(framedEntities);
             }
+            });
         });
     }
 
@@ -1060,9 +1118,36 @@
                 renderPolygonList();
                 updatePolygonsHiddenField();
                 removeSavedPolygonPreview(polygonId);
+                removeImportPreviewEntity(polygonId);
                 if (editingPolygonId === polygonId) cancelDrawing();
             })
             .catch(() => setStatus('Failed to delete polygon — check your connection and try again.'));
+    }
+
+    // Deletes every polygon in the current session (server-side, best-effort)
+    // and wipes the client-side list/globe state to match. Used when
+    // switching between the Draw Polygon and Import Polygon tabs, which is
+    // not a safe place to leave stale entries: the two sources produce
+    // different kinds of polygons (editable vs. read-only-imported) and
+    // silently carrying one source's polygons into the other tab is the bug
+    // this exists to fix. A polygon that fails to delete (e.g. 409 because a
+    // Live session is polling it, same lock deletePolygon() already respects)
+    // is left in place server-side but still dropped from the visible
+    // list/globe here, consistent with how a stale/unreachable entry is
+    // already treated elsewhere in this file.
+    async function clearAllPolygons() {
+        const ids = polygons.map((p) => p.id);
+        await Promise.all(
+            ids.map((id) =>
+                fetch('/polygon/' + encodeURIComponent(id), { method: 'DELETE' }).catch(() => null)
+            )
+        );
+        polygons = [];
+        editingPolygonId = null;
+        clearAllSavedPolygonPreviews();
+        clearPreviewEntities();
+        renderPolygonList();
+        updatePolygonsHiddenField();
     }
 
     function updatePolygonsHiddenField() {
@@ -1116,6 +1201,8 @@
         editPolygon,
         renamePolygon,
         deletePolygon,
+        clearAllPolygons,
+        resetPolygonSourceToDraw,
         importPolygonFile,
         refreshPolygonListFromServer,
         loadFromProjectMetadata,
@@ -1131,6 +1218,21 @@
         // (and only that one) without needing to drive real screen-pixel
         // assertions against the WebGL canvas.
         _debugVertexLonLat: () => vertexPositions.map(cartesianToLonLat),
+        // Test-only: whether a given [lon, lat] point currently falls inside the
+        // camera's computed view rectangle, so E2E tests can confirm an earlier
+        // import/saved polygon is still actually framed on screen (not just
+        // present as an entity) after a later import's camera flyTo.
+        _debugIsLonLatInView: (lon, lat) => {
+            if (!cesiumViewer) return null;
+            const rect = cesiumViewer.camera.computeViewRectangle();
+            if (!rect) return null;
+            const lonRad = window.Cesium.Math.toRadians(lon);
+            const latRad = window.Cesium.Math.toRadians(lat);
+            return (
+                lonRad >= rect.west && lonRad <= rect.east
+                && latRad >= rect.south && latRad <= rect.north
+            );
+        },
     };
 
     // ---- Static button wiring + polygon-source toggle ----
@@ -1163,26 +1265,79 @@
 
         // Draw Polygon / Import Polygon / Manual Coordinates toggle
         document.querySelectorAll('input[name="polygon_source"]').forEach((radio) => {
-            radio.addEventListener('change', () => {
-                document.querySelectorAll('.polygon-source-option').forEach((opt) => {
-                    opt.classList.toggle('selected', opt.querySelector('input').checked);
-                });
-                const source = document.querySelector('input[name="polygon_source"]:checked')?.value;
-                document.getElementById('polygon-draw-fields')?.classList.toggle('active', source === 'draw');
-                document.getElementById('polygon-import-fields')?.classList.toggle('active', source === 'import');
-                // Switching source resets the shared globe panel rather than leaving
-                // it in a stale draw/preview state.
-                closeDrawPanel();
-                // A previously-chosen file (and any leftover "Imported N polygons" /
-                // error status from it) stuck around across a source switch — a
-                // <input type="file"> keeps its selection until explicitly cleared,
-                // so switching away and back to Import Polygon still showed the old
-                // filename and would silently re-import the same stale File object
-                // if the user clicked Import again without re-choosing.
-                const fileInput = document.getElementById('polygonImportFile');
-                if (fileInput) fileInput.value = '';
-                setImportStatus('');
+            radio.addEventListener('change', async (e) => {
+                const source = e.target.value;
+                const previousSource = lastPolygonSource;
+
+                // Draw and Import polygons aren't interchangeable (one is
+                // editable, the other read-only-imported) — carrying either
+                // set into the other tab silently is the bug being fixed
+                // here, so a real switch with existing polygons always warns
+                // and clears rather than leaving stale entries behind.
+                if (source !== previousSource && polygons.length > 0) {
+                    const confirmed = typeof showConfirm === 'function'
+                        ? await showConfirm(
+                            'Switch Polygon Source',
+                            'Switching between Draw Polygon and Import Polygon clears all current '
+                                + `polygon${polygons.length > 1 ? 's' : ''} on the globe.\n\nThis cannot be undone. Continue?`,
+                            'Switch & Clear', 'Cancel', true
+                        )
+                        : window.confirm('Switching source will clear all current polygons. Continue?');
+                    if (!confirmed) {
+                        // Revert the radio the browser already checked before
+                        // this 'change' event fired.
+                        const prevRadio = document.querySelector(
+                            `input[name="polygon_source"][value="${previousSource}"]`
+                        );
+                        if (prevRadio) prevRadio.checked = true;
+                        return;
+                    }
+                    await clearAllPolygons();
+                }
+
+                applyPolygonSource(source);
             });
         });
     });
+
+    // Applies a polygon_source value to the radio inputs, the toggle's
+    // visual state, and the panel it drives — shared by the toggle's own
+    // 'change' handler above and resetPolygonSourceToDraw() below, so a
+    // programmatic reset (e.g. New Project) can't drift from what a real
+    // click does.
+    function applyPolygonSource(source) {
+        lastPolygonSource = source;
+        document.querySelectorAll('input[name="polygon_source"]').forEach((radio) => {
+            radio.checked = radio.value === source;
+        });
+        document.querySelectorAll('.polygon-source-option').forEach((opt) => {
+            opt.classList.toggle('selected', opt.querySelector('input').checked);
+        });
+        document.getElementById('polygon-draw-fields')?.classList.toggle('active', source === 'draw');
+        document.getElementById('polygon-import-fields')?.classList.toggle('active', source === 'import');
+        // Switching source resets the shared globe panel rather than leaving
+        // it in a stale draw/preview state.
+        closeDrawPanel();
+        // A previously-chosen file (and any leftover "Imported N polygons" /
+        // error status from it) stuck around across a source switch — a
+        // <input type="file"> keeps its selection until explicitly cleared,
+        // so switching away and back to Import Polygon still showed the old
+        // filename and would silently re-import the same stale File object
+        // if the user clicked Import again without re-choosing.
+        const fileInput = document.getElementById('polygonImportFile');
+        if (fileInput) fileInput.value = '';
+        setImportStatus('');
+    }
+
+    // Programmatic reset to the default source (Draw Polygon), for callers
+    // like New Project that need the toggle's DOM/visual state and
+    // lastPolygonSource back in sync with the template's default rather than
+    // just relying on the generic defaultChecked reset loop in
+    // project-manager.js, which flips the radio's checked attribute but
+    // never fires 'change' — so the .selected/.active classes and
+    // lastPolygonSource would otherwise still show whatever was picked
+    // before the reset.
+    function resetPolygonSourceToDraw() {
+        applyPolygonSource('draw');
+    }
 })();

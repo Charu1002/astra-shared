@@ -28,6 +28,7 @@ running. Do not remove the skip without confirming that.
 
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 import re
@@ -163,6 +164,93 @@ class TestSyntheticPolygonRun:
         assert min(lons) < 50 and max(lons) > 50, (
             "single import component's grid should span both the near and far parts' bbox"
         )
+
+
+class TestPolygonSatelliteMovement:
+    """veeresh reported (2026-09-16): satellites don't move/refresh across
+    timesteps for a Polygon AOI run, while a Country Preset run works fine.
+
+    Root cause: _compute_polygon_coverage() already propagates satellite
+    positions once up front (sat_snapshots, one entry per timestep, aligned
+    with the timestep loop) but never attached them to the merged per-timestep
+    dict it returns — so every /timestep/<index> response for a polygon run
+    reported an empty "satellites" list from timestep 0 onward, and
+    coverage-viewer.js's `if (ts.satellites && ts.satellites.length > 0)`
+    guard silently skipped updateAllSatellites() every time. The non-polygon
+    path (compute_temporal_coverage_grid()) already attaches "satellites" per
+    timestep, which is why country-preset runs were unaffected.
+
+    This sandbox has no reachable radio engine, so a real satellite position
+    is "visible" enough to force build_coverage_grid() down the real-RF path,
+    which then requires the engine (see this file's module docstring). To
+    test purely the merge/wiring bug in isolation, compute_temporal_coverage_grid
+    itself is mocked out here (its own correctness is covered elsewhere) --
+    this test only proves _compute_polygon_coverage() correctly threads each
+    timestep's own satellite snapshot through to its own merged output entry.
+    """
+
+    def test_each_polygon_timestep_carries_its_own_satellite_snapshot(self, monkeypatch):
+        fake_snapshots = [[{"id": "SAT-1", "lat": 10.0 + i, "lon": 20.0 + i}] for i in range(4)]
+
+        def fake_batch(sim_times, satellites=None, progress_cb=None, user_id=None):
+            return fake_snapshots[: len(sim_times)]
+
+        def fake_temporal_grid(**kwargs):
+            import datetime as _dt2
+
+            start_time = kwargs["start_time"]
+            step_s = kwargs["step_s"]
+            return [
+                {
+                    "time_iso": (start_time + _dt2.timedelta(seconds=step_s * i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "grid": [],
+                    "bounds": {"west": 77.5, "south": 12.9, "east": 77.6, "north": 13.0},
+                }
+                for i in range(len(fake_snapshots))
+            ]
+
+        monkeypatch.setattr(sp, "_propagate_satellite_positions_batch", fake_batch)
+        monkeypatch.setattr(sp, "compute_temporal_coverage_grid", fake_temporal_grid)
+
+        with APP.test_client() as client:
+            _save_polygon(client, name="MovementTest")
+
+        us = sp.get_user_state(DEV_USER_ID)
+        polygon_regions, err = sp._build_polygon_regions(us, DEV_USER_ID)
+        assert err is None, err
+
+        grid_kwargs = dict(
+            eirp_dbw=40.0, rx_gain_dbi=30.0, beamwidth_deg=10.0, frequency_hz=12e9,
+            aperture_radius_m=None, antenna_model="isotropic", max_gain_dbi=30.0,
+            ln_db=-20.0, ellipticity_ratio=1.0, atmospheric_mode="disable",
+            availability_percent=99.5, aperture_radius_wl=0.5,
+            clutter_enable=False, clutter_values=None, clutter_fallback=None,
+            num_elements_x=8, num_elements_y=8, spacing_wl=0.5, element_exponent=1.3,
+            additional_losses_db=2.0, polarization_loss_db=0.0,
+            system_noise_temp_k=290.0, bandwidth_hz=1e7, modulation="bpsk",
+            data_rate_bps=None, code_rate=1.0, compute_pfd=False, pfd_limit_band="none",
+            pfd_ref_bw_hz=4000.0, pfd_l0_dbw_m2=None, pfd_l25_dbw_m2=None,
+            custom_antenna=None,
+        )
+
+        merged, _aggregate = sp._compute_polygon_coverage(
+            polygon_regions=polygon_regions,
+            start_time=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
+            duration_h=4 * 60 / 3600,
+            step_s=60,
+            min_el_deg=10.0,
+            grid_kwargs=grid_kwargs,
+            user_id=DEV_USER_ID,
+        )
+
+        assert len(merged) == 4
+        for i, ts in enumerate(merged):
+            assert ts.get("satellites") == fake_snapshots[i], (
+                f"timestep {i} should carry its own satellite snapshot, matching what "
+                f"was propagated for that exact timestep -- got {ts.get('satellites')!r}"
+            )
+        # Not just present -- actually different between timesteps, proving movement.
+        assert merged[0]["satellites"][0]["lat"] != merged[1]["satellites"][0]["lat"]
 
 
 @_needs_engine
