@@ -4310,7 +4310,7 @@ def view():
 
     else:
         # Synthetic constellation mode
-        num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=100)
+        num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=5000)
         sats_per_plane = _get_int(params, "sats_per_plane", 11, min_val=1, max_val=360)
         total_sat_error = _total_satellite_count_error(num_planes * sats_per_plane)
         if total_sat_error:
@@ -5774,7 +5774,7 @@ def globe():
 
         else:
             # Synthetic constellation
-            num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=100)
+            num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=5000)
             sats_per_plane = _get_int(params, "sats_per_plane", 11, min_val=1, max_val=360)
             total_sat_error = _total_satellite_count_error(num_planes * sats_per_plane)
             if total_sat_error:
@@ -10525,7 +10525,7 @@ def footprint():
 
         else:
             # Synthetic constellation
-            num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=100)
+            num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=5000)
             sats_per_plane = _get_int(params, "sats_per_plane", 11, min_val=1, max_val=360)
             total_sat_error = _total_satellite_count_error(num_planes * sats_per_plane)
             if total_sat_error:

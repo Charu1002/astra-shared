@@ -155,7 +155,7 @@ def _setup_synthetic(
     analysis_mode: str,
     log: Callable,
 ) -> ConstellationState:
-    planes = _get_int(c_params, "num_planes", 6, min_val=1, max_val=100)
+    planes = _get_int(c_params, "num_planes", 6, min_val=1, max_val=5000)
     spp_max = 50 if analysis_mode == "coverage" else 360
     sats_per_plane = _get_int(c_params, "sats_per_plane", 11, min_val=1, max_val=spp_max)
     alt_km = _get_float(c_params, "altitude_km", 550.0, min_val=100.0, max_val=36000.0)
