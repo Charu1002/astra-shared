@@ -7,6 +7,7 @@ with all form values preserved.
 """
 
 import json
+import uuid
 from pathlib import Path
 
 import pytest
@@ -237,6 +238,55 @@ class TestProjectPersistence:
         assert data["analysis"]["mode"] == "coverage"
         assert data["analysis"]["coverage"]["country_preset"] == "japan"
         assert data["analysis"]["coverage"]["granularity_km"] == 75
+
+    def test_coverage_project_save_does_not_persist_render_mode(
+        self, page: Page, base_url: str, project_root: Path, project_cleanup
+    ):
+        """A-38: render mode is viewer-only state and must not enter saved project JSON."""
+        project_name = f"test_coverage_view_state_clean_{uuid.uuid4().hex[:8]}"
+        page.goto(base_url)
+
+        # Simulate the Coverage Viewer's client-only render-mode control being present
+        # and set to Grid while saving a coverage project from the main form.  Project
+        # persistence must ignore it completely.
+        page.evaluate("""() => {
+            const input = document.createElement('input');
+            input.type = 'radio';
+            input.name = 'render_mode';
+            input.value = 'grid_actual';
+            input.checked = true;
+            document.body.appendChild(input);
+        }""")
+
+        page.click("button[data-tab='analysis']")
+        page.click("label.mode-option:has-text('Coverage Prediction')")
+        page.evaluate("""() => {
+            const country = document.querySelector('select[name="country_preset"]');
+            country.value = 'japan';
+            country.dispatchEvent(new Event('change', {bubbles: true}));
+        }""")
+        page.fill("input[name='grid_granularity_km']", "75")
+        page.fill("input[name='coverage_duration_h']", "0.1")
+        page.fill("input[name='coverage_step_s']", "120")
+
+        page.click("#saveProjectBtn")
+        page.wait_for_selector("#saveInputWrapper.show", timeout=3000)
+        page.fill("#projectNameInput", project_name)
+        page.click("#saveConfirmBtn")
+        wait_for_save_complete(page)
+
+        project_file = project_root / "projects" / project_name / "config.json"
+        if not project_file.exists():
+            project_file = project_root / "projects" / "dev-local-user" / project_name / "config.json"
+        with open(project_file) as f:
+            data = json.load(f)
+
+        serialized = json.dumps(data).lower()
+        assert "render_mode" not in data
+        assert "renderMode" not in data
+        assert "render_mode" not in serialized
+        assert "rendermode" not in serialized
+        assert "grid_actual" not in serialized
 
     def test_save_live_mode_project(self, page: Page, base_url: str, project_root: Path, project_cleanup):
         """Save live mode project, verify live constellation settings preserved."""

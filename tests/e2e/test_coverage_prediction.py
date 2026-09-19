@@ -6,6 +6,8 @@ E2E tests for Coverage Prediction functionality.
 import pytest
 from playwright.sync_api import Page, expect
 
+from .helpers import select_country_preset
+
 
 @pytest.mark.e2e
 class TestCoverageForm:
@@ -19,11 +21,12 @@ class TestCoverageForm:
         # Switch to coverage mode
         page.click("label.mode-option:has-text('Coverage Prediction')")
 
-        # Check country preset dropdown is visible (always visible in coverage mode)
-        expect(page.locator("select[name='country_preset']")).to_be_visible()
+        # The app exposes the country preset through a custom picker while the
+        # native select remains hidden for form submission.
+        expect(page.locator("#country_preset_picker")).to_be_visible()
 
         # Select "Custom Area" to make lat/lon fields visible
-        page.select_option("select[name='country_preset']", "")
+        select_country_preset(page, "")
         page.wait_for_timeout(300)
 
         # Now check coverage lat/lon fields are visible
@@ -75,7 +78,7 @@ class TestCoverageForm:
         page.click("label.mode-option:has-text('Coverage Prediction')")
 
         # Select Japan preset
-        page.select_option("select[name='country_preset']", "japan")
+        select_country_preset(page, "japan")
         page.wait_for_timeout(500)
 
         # Verify coordinates were populated
