@@ -23,6 +23,7 @@ manage/manage_audit.log
 .pytest-tmp/
 server_stdout.log
 server_stderr.log
+logs/
 tests/e2e/baselines/*_CURRENT.png
 tests/e2e/baselines/*_DIFF.png
 *.zip
