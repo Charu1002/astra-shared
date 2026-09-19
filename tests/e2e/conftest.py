@@ -261,7 +261,9 @@ def project_cleanup(project_root):
 
     def cleanup():
         if project_dir.exists():
-            for f in project_dir.glob("test_*"):
+            # Saved projects live under a per-user directory. The suite runs as the dev
+            # bypass user, so clean only that user's test_* projects - never other users'.
+            for f in [*project_dir.glob("test_*"), *(project_dir / "dev-local-user").glob("test_*")]:
                 try:
                     if f.is_dir():
                         shutil.rmtree(f)
