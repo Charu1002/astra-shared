@@ -177,7 +177,21 @@ from config_ui import (
     WORLDCOVER_DIR,
 )
 from csv_writers import write_coverage_grid_csv
-import usage_log
+from engine_client import bind_engine_cancel_event, engine_failures, get_retry_status
+from engine_client import constellation_build as _constellation_build_http
+from engine_client import constellation_coverage_positions as _constellation_positions_http
+from engine_client import constellation_fetch_tles as _constellation_fetch_tles_http
+from engine_client import constellation_geo_build as _constellation_geo_build_http
+from engine_client import constellation_geo_positions as _constellation_geo_positions_http
+from engine_client import constellation_live_build as _constellation_live_build_http
+from engine_client import constellation_live_positions as _constellation_live_positions_http
+from engine_client import (
+    radio_antenna_pattern as _radio_antenna_pattern,
+)
+from engine_client import (
+    radio_point_analysis_bulk as _radio_point_analysis_bulk,
+)
+from engine_client import radio_rf_log as _radio_rf_log_http
 from polygon_geometry import (
     MAX_GRANULARITY_KM,
     MAX_POLYGON_LIST_SIZE,
@@ -195,34 +209,22 @@ from polygon_geometry import (
     find_all_overlapping_polygon_ids,
     find_overlapping_polygon,
     fix_winding_order_multipart,
-    geometry_from_parts as _geometry_from_parts,
     is_safe_polygon_filename_component,
     refine_for_min_points,
     repair_self_intersections_multipart,
-    rewrite_geometry_coordinates as _rewrite_geometry_coordinates,
     sanitize_imported_polygon_name,
     suggest_grid_granularity_km,
     validate_multipart_polygon,
     validate_polygon_geometry,
     validate_polygon_name,
 )
+from polygon_geometry import (
+    geometry_from_parts as _geometry_from_parts,
+)
+from polygon_geometry import (
+    rewrite_geometry_coordinates as _rewrite_geometry_coordinates,
+)
 from polygon_import import MAX_UPLOAD_BYTES, PolygonImportError, parse_geojson_upload, polygon_parts_lonlat
-from engine_client import bind_engine_cancel_event, get_retry_status
-from engine_client import bind_engine_cancel_event, engine_failures, get_retry_status
-from engine_client import constellation_build as _constellation_build_http
-from engine_client import constellation_coverage_positions as _constellation_positions_http
-from engine_client import constellation_fetch_tles as _constellation_fetch_tles_http
-from engine_client import constellation_geo_build as _constellation_geo_build_http
-from engine_client import constellation_geo_positions as _constellation_geo_positions_http
-from engine_client import constellation_live_build as _constellation_live_build_http
-from engine_client import constellation_live_positions as _constellation_live_positions_http
-from engine_client import (
-    radio_antenna_pattern as _radio_antenna_pattern,
-)
-from engine_client import (
-    radio_point_analysis_bulk as _radio_point_analysis_bulk,
-)
-from engine_client import radio_rf_log as _radio_rf_log_http
 
 # Settings module (optional - falls back to environment variables for CI)
 try:
@@ -1750,7 +1752,7 @@ def _city_preset_label(city_preset: str | None) -> str:
 # =============================================================================
 # Parameter Parsing Helpers (imported from param_parsing.py)
 # =============================================================================
-from astra_shared.param_parsing import _get_float, _get_int, _get_str, _parse_eirp, parse_rf_params
+from astra_shared.param_parsing import _get_float, _get_float_pair, _get_int, _get_str, _parse_eirp, parse_rf_params
 
 # =============================================================================
 # Coverage Mode - Constellation and Grid Building
@@ -1971,9 +1973,34 @@ def build_geo_coverage_constellation(
     return static_sats
 
 
+# Ceiling on total satellite count across every constellation mode (Walker
+# planes x sats_per_plane, or GEO manual/preset satellite list length) --
+# veeresh (2026-09-18): num_planes/sats_per_plane were each independently
+# clamped but their PRODUCT was never checked, so a request could silently
+# ask for up to 100 x 360 = 36,000 satellites with no validation, and
+# engine_client.py's constellation-build polling has no timeout, so an
+# oversized request hangs instead of failing fast. Decision: hard-block
+# (400) rather than warn-and-allow, unlike the polygon-overlap pattern.
+MAX_TOTAL_SATELLITES = 10_000
+
+
+def _total_satellite_count_error(total: int) -> str | None:
+    """Return an error message if `total` exceeds MAX_TOTAL_SATELLITES, else None."""
+    if total > MAX_TOTAL_SATELLITES:
+        return (
+            f"Requested constellation has {total} satellites, which exceeds the "
+            f"maximum supported total of {MAX_TOTAL_SATELLITES}. Reduce the number "
+            "of planes/satellites per plane (or GEO satellites) and try again."
+        )
+    return None
+
+
 def validate_geo_satellite_definitions(satellites: list[dict] | None) -> list[str]:
     """Validate manually defined GEO/IGSO longitude slots."""
     errors: list[str] = []
+    total_error = _total_satellite_count_error(len(satellites or []))
+    if total_error:
+        errors.append(total_error)
     for i, sat_def in enumerate(satellites or []):
         label = str(sat_def.get("name") or f"GEO-{i + 1}").strip() or f"GEO-{i + 1}"
         try:
@@ -2326,6 +2353,80 @@ def _propagate_satellite_positions_batch(
     return [propagate_satellite_positions(t, satellites=satellites, user_id=user_id) for t in sim_times]
 
 
+# Keys of the coverage-grid `bounds` schema that carry or depend on its version (GA-016).
+# Every forwarder copies these when present and never materialises one that is absent.
+BOUNDS_SCHEMA_KEYS = (
+    "effectiveLatStepDeg",
+    "effectiveLonStepDeg",
+    "requestedStepKm",
+    "spacingWasAdjusted",
+    "boundsSchemaVersion",
+)
+
+# build_na_grid() is a producer in its own right, so it declares the version itself.
+BOUNDS_SCHEMA_VERSION = 2
+
+
+def _forward_live_bounds(bounds: dict) -> dict:
+    """The bounds a live-replay timestep stores (GA-012: a forwarding path).
+
+    Canonicalises the geographic core keys — the minLon/minLat/maxLon/maxLat aliases
+    predate this feature and every consumer relies on the mapping — and copies the
+    spacing-schema fields when the source carried them. It never materialises one the
+    source lacked (GA-016), so a legacy payload stays legacy.
+    """
+    forwarded = {
+        "west": bounds.get("west", bounds.get("minLon")),
+        "south": bounds.get("south", bounds.get("minLat")),
+        "east": bounds.get("east", bounds.get("maxLon")),
+        "north": bounds.get("north", bounds.get("maxLat")),
+        "latSteps": bounds.get("latSteps"),
+        "lonSteps": bounds.get("lonSteps"),
+    }
+    forwarded.update({key: bounds[key] for key in BOUNDS_SCHEMA_KEYS if key in bounds})
+    return forwarded
+
+
+def _annotate_requested_spacing(bounds: dict, effective_step_km: float, requested_step_km: float) -> dict:
+    """GA-015: add requestedStepKm / spacingWasAdjusted to a CURRENT producer's bounds.
+
+    The schema version is the producer's to declare (GA-016): rf_vectorized's grid
+    generators and build_na_grid() stamp it beside the effective* fields they emit.
+    This function only annotates bounds that already declare it. Bounds from an older
+    engine that predates the fields stay legacy — the client then resolves spacing from
+    the coordinates — rather than being relabelled as a current payload that is missing
+    its mandatory fields, which the client must (GA-017) reject.
+
+    `requested_step_km` is THIS grid's request, before any clamping or coarsening — for
+    a polygon component, the component's own granularity, not the form's global one.
+    """
+    if not bounds or bounds.get("boundsSchemaVersion") is None:
+        return bounds
+    try:
+        requested = float(requested_step_km)
+        effective = float(effective_step_km)
+    except (TypeError, ValueError):
+        return bounds
+    if not math.isfinite(requested) or not math.isfinite(effective):
+        return bounds
+
+    annotated = dict(bounds)
+    annotated.update(
+        {
+            "requestedStepKm": requested,
+            # Exact comparison (GA-015): one parse of one input, so any difference is real.
+            "spacingWasAdjusted": effective != requested,
+        }
+    )
+    return annotated
+
+
+def _aoi_requested_step_km(us, step_km: float) -> float:
+    """The single-AOI run's requested granularity, as parsed once in globe()."""
+    aoi = us.coverage_aoi or {}
+    return aoi.get("requested_step_km", step_km)
+
+
 def build_coverage_grid(
     center_lat: float,
     center_lon: float,
@@ -2368,6 +2469,7 @@ def build_coverage_grid(
     pfd_l25_dbw_m2: float | None = None,
     custom_antenna: dict | None = None,
     user_id: str | None = None,
+    requested_step_km: float | None = None,
 ) -> tuple[list[dict], dict]:
     """Build coverage grid with per-point satellite selection.
 
@@ -2469,7 +2571,11 @@ def build_coverage_grid(
     )
     if result is None:
         raise RuntimeError("Coverage grid requires the radio engine (USE_ENGINE_HTTP=1 with engine running)")
-    return result
+    points, bounds = result
+    # The engine does not coarsen, so the effective step is the one sent. With no explicit
+    # request, the step this caller asked for is the request.
+    requested = step_km if requested_step_km is None else requested_step_km
+    return points, _annotate_requested_spacing(bounds, step_km, requested)
 
 
 def build_na_grid(
@@ -2479,6 +2585,7 @@ def build_na_grid(
     radius_km: float | None = None,
     bbox: tuple[float, float, float, float] | None = None,
     user_id: str | None = None,
+    requested_step_km: float | None = None,
 ) -> tuple[list[dict], dict]:
     """
     Build grid with N/A values when no satellite is visible.
@@ -2496,6 +2603,8 @@ def build_na_grid(
         - rx (received_power): -999
     """
     us = get_user_state(user_id)
+    # Captured before the MAX_GRID_POINTS coarsening below changes step_km (GA-011/015).
+    requested_for_grid = step_km if requested_step_km is None else requested_step_km
     lat_km_to_deg = 1.0 / 110.574
     lon_km_to_deg = 1.0 / (111.320 * math.cos(math.radians(center_lat)) + 1e-6)
 
@@ -2532,6 +2641,12 @@ def build_na_grid(
         "north": lat_end,
         "latSteps": lat_steps,
         "lonSteps": lon_steps,
+        "effectiveLatStepDeg": step_km * lat_km_to_deg,
+        "effectiveLonStepDeg": step_km * lon_km_to_deg,
+        "boundsSchemaVersion": BOUNDS_SCHEMA_VERSION,
+        # Deprecated aliases retained for legacy consumers.
+        "latStep": step_km * lat_km_to_deg,
+        "lonStep": step_km * lon_km_to_deg,
     }
 
     points = []
@@ -2559,9 +2674,9 @@ def build_na_grid(
                 }
             )
             if len(points) >= MAX_GRID_POINTS:
-                return points, bounds
+                return points, _annotate_requested_spacing(bounds, step_km, requested_for_grid)
 
-    return points, bounds
+    return points, _annotate_requested_spacing(bounds, step_km, requested_for_grid)
 
 
 def write_point_analysis_live_csv(
@@ -2795,6 +2910,7 @@ def compute_temporal_coverage_grid(
     progress_cb: callable | None = None,
     user_id: str | None = None,
     precomputed_sat_snapshots: list[list[dict]] | None = None,
+    requested_step_km: float | None = None,
 ) -> list[dict]:
     """
     Pre-compute coverage grid across multiple timesteps (synthetic mode).
@@ -2918,6 +3034,7 @@ def compute_temporal_coverage_grid(
                 radius_km=radius_km if not bbox else None,
                 bbox=bbox,
                 user_id=user_id,
+                requested_step_km=requested_step_km,
             )
             return i, {
                 "time_iso": time_iso,
@@ -2932,6 +3049,7 @@ def compute_temporal_coverage_grid(
             center_lat,
             center_lon,
             step_km,
+            requested_step_km=requested_step_km,
             satellites=all_sats,  # Pass all satellites for per-point selection
             eirp_dbw=eirp_dbw,
             rx_gain_dbi=rx_gain_dbi,
@@ -4279,14 +4397,26 @@ def view():
                 _geo_result["plane_meta"],
                 _geo_result["ring_series"],
             )
+            # Use the locally-resolved scenario epoch for the client's clock
+            # display, not the engine's own echoed start_iso -- see the
+            # matching comment in the Synthetic branch below for why.
+            start_iso = start_dt.isoformat().replace("+00:00", "Z")
+            us.constellation_epoch = start_dt
             inc_deg = 0.0
             num_planes = 1
             sats_per_plane = len(sat_data) if sat_data else 0
 
     else:
         # Synthetic constellation mode
-        num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=100)
+        num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=5000)
         sats_per_plane = _get_int(params, "sats_per_plane", 11, min_val=1, max_val=360)
+        total_sat_error = _total_satellite_count_error(num_planes * sats_per_plane)
+        if total_sat_error:
+            us.progress.error = total_sat_error
+            us.progress.complete = True
+            if prepare_mode:
+                return jsonify({"ready": False, "error": total_sat_error})
+            return f"<html><body><h3 style='color:red;'>{total_sat_error}</h3></body></html>", 400
         alt_km = _get_float(params, "altitude_km", 550.0, min_val=100.0, max_val=36000.0)
         inc_deg = _get_float(params, "inclination_deg", 53.0)
         raan_spacing = _get_float(params, "raan_spacing", 0.0, min_val=0.0, max_val=360.0)
@@ -4327,6 +4457,24 @@ def view():
             _result["plane_meta"],
             _result["ring_series"],
         )
+        # Use the locally-resolved scenario epoch for the client's displayed
+        # clock/animation start time, not the engine's own echoed start_iso.
+        # veeresh reported: loading a saved Point Analysis case and running it
+        # correctly used the saved epoch for the simulation itself, but the
+        # animation time scale showed today's date instead. Root cause: unlike
+        # Coverage (globe()), which caches the "prepare" step's full payload
+        # and reuses it unconditionally on "ready" (use_cached_data check
+        # above), Point Analysis only caches for const_mode == "live" -- so
+        # Synthetic/GEO's "ready" render re-calls the constellation engine a
+        # second time with the SAME requested epoch, and the engine's own
+        # start_iso field isn't guaranteed to be a faithful echo of that
+        # request (it can reflect when that particular call ran instead) even
+        # though the satellite positions it returns are still correctly
+        # propagated from the requested epoch. start_dt IS that requested
+        # epoch, resolved locally and trusted directly, exactly like Coverage
+        # already does via us.constellation_epoch for the same purpose.
+        start_iso = start_dt.isoformat().replace("+00:00", "Z")
+        us.constellation_epoch = start_dt
 
     if not sat_data:
         if prepare_mode:
@@ -4960,6 +5108,7 @@ def _compute_polygon_snapshot(
                     comp["center_lat"],
                     comp["center_lon"],
                     comp["step_km"],
+                    requested_step_km=comp.get("requested_step_km", comp["step_km"]),
                     satellites=satellites,
                     bbox=comp_bbox,
                     min_el_deg=min_el_deg,
@@ -4973,6 +5122,7 @@ def _compute_polygon_snapshot(
                     comp["step_km"],
                     bbox=comp_bbox,
                     user_id=user_id,
+                    requested_step_km=comp.get("requested_step_km", comp["step_km"]),
                 )
             for pt in grid:
                 pt["polygon_id"] = region["id"]
@@ -5111,6 +5261,7 @@ def _compute_polygon_coverage(
                 radius_km=None,
                 bbox=comp["bbox"],
                 step_km=comp["step_km"],
+                requested_step_km=comp.get("requested_step_km", comp["step_km"]),
                 min_el_deg=min_el_deg,
                 user_id=user_id,
                 precomputed_sat_snapshots=sat_snapshots,
@@ -5131,9 +5282,7 @@ def _compute_polygon_coverage(
     # temporal run — built once here instead of inside the per-timestep loop
     # below, which used to pay for _multipart_shape()+buffer() again on every
     # one of num_steps iterations for no reason (T redundant rebuilds).
-    region_shapes = {
-        region_id: buffered_multipart_shape(parts) for region_id, parts in region_parts.items()
-    }
+    region_shapes = {region_id: buffered_multipart_shape(parts) for region_id, parts in region_parts.items()}
 
     num_steps = len(per_component_timesteps[0][2])
     merged: list[dict] = []
@@ -5197,7 +5346,21 @@ def _compute_polygon_coverage(
                         ],
                     }
                 )
-        merged.append({"time_iso": time_iso, "grid": flat_grid, "polygons": polygons_bucket})
+        # Satellites were propagated once up front (sat_snapshots, index-aligned
+        # with this loop) but never attached to the per-timestep payload below —
+        # /timestep/<index> and the frontend playback path both read this
+        # "satellites" field (see compute_temporal_coverage_grid()'s own
+        # per-timestep dicts for the non-polygon equivalent), so without it every
+        # polygon-mode timestep after the first reported zero satellites and the
+        # viewer never advanced their positions.
+        merged.append(
+            {
+                "time_iso": time_iso,
+                "grid": flat_grid,
+                "polygons": polygons_bucket,
+                "satellites": sat_snapshots[i] if i < len(sat_snapshots) else [],
+            }
+        )
 
     aggregate = aggregate_polygon_stats(first_timestep_per_polygon_stats)
     return merged, aggregate
@@ -5396,7 +5559,7 @@ def globe():
         center_lon = _get_float(params, "cov_lon", 138.2)
         side_length_km = _get_float(params, "cov_side", 1000.0, min_val=20.0, max_val=10000.0)
         span_km = side_length_km / 2  # Half-width for grid generation
-        step_km = _get_float(params, "grid_granularity", 25.0, min_val=0.25, max_val=100.0)
+        requested_step_km, step_km = _get_float_pair(params, "grid_granularity", 25.0, min_val=0.25, max_val=100.0)
         min_el_deg = _get_float(params, "min_el_deg", 10.0, min_val=0.0, max_val=90.0)
 
         # Temporal coverage parameters depend on mode
@@ -5710,8 +5873,13 @@ def globe():
 
         else:
             # Synthetic constellation
-            num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=100)
+            num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=5000)
             sats_per_plane = _get_int(params, "sats_per_plane", 11, min_val=1, max_val=360)
+            total_sat_error = _total_satellite_count_error(num_planes * sats_per_plane)
+            if total_sat_error:
+                us.progress.error = total_sat_error
+                us.progress.complete = True
+                return jsonify({"ready": False, "error": total_sat_error})
             alt_km = _get_float(params, "altitude_km", 550.0, min_val=100.0, max_val=36000.0)
             inc_deg = _get_float(params, "inclination_deg", 53.0)
             raan_spacing = _get_float(params, "raan_spacing", 0.0, min_val=0.0, max_val=360.0)
@@ -5753,6 +5921,7 @@ def globe():
             # instead of the single legacy bbox above.
             "area_of_interest_mode": area_mode,
             "step_km": step_km,
+            "requested_step_km": requested_step_km,
             "min_el_deg": min_el_deg,
             "time_multiplier": time_multiplier,
             "refresh_sec": refresh_sec,
@@ -5959,6 +6128,8 @@ def globe():
                     additional_losses_db=additional_losses_db,
                     polarization_loss_db=polarization_loss_db,
                 )
+            # Both branches return engine-produced bounds; annotate once (GA-015).
+            bounds = _annotate_requested_spacing(bounds, step_km, requested_step_km)
             us.progress.add_message(f"CINR grid complete: {len(grid)} points")
 
             # Write CSV
@@ -6039,40 +6210,40 @@ def globe():
         # (_compute_polygon_snapshot) — same parameter set the non-polygon
         # build_coverage_grid() calls below pass inline, factored out once here
         # since Fixed and Live modes both need it.
-        _snapshot_grid_kwargs = dict(
-            eirp_dbw=eirp_dbw,
-            rx_gain_dbi=rx_gain_dbi,
-            beamwidth_deg=beamwidth_deg,
-            frequency_hz=frequency_hz,
-            aperture_radius_m=aperture_radius_m,
-            antenna_model=antenna_model,
-            max_gain_dbi=max_gain_dbi,
-            ln_db=ln_db,
-            ellipticity_ratio=ellipticity_ratio,
-            clutter_enable=clutter_enable,
-            clutter_values=rf.get("clutter_values"),
-            clutter_fallback=rf.get("clutter_fallback"),
-            atmospheric_mode=atmospheric_mode,
-            availability_percent=availability_percent,
-            aperture_radius_wl=aperture_radius_wl,
-            num_elements_x=num_elements_x,
-            num_elements_y=num_elements_y,
-            spacing_wl=spacing_wl,
-            element_exponent=element_exponent,
-            additional_losses_db=additional_losses_db,
-            polarization_loss_db=polarization_loss_db,
-            system_noise_temp_k=system_noise_temp_k,
-            bandwidth_hz=bandwidth_hz,
-            modulation=modulation,
-            data_rate_bps=data_rate_bps,
-            code_rate=code_rate,
-            compute_pfd=compute_pfd,
-            pfd_limit_band=pfd_limit_band,
-            pfd_ref_bw_hz=pfd_ref_bw_hz,
-            pfd_l0_dbw_m2=pfd_l0_dbw_m2,
-            pfd_l25_dbw_m2=pfd_l25_dbw_m2,
-            custom_antenna=rf.get("custom_antenna"),
-        )
+        _snapshot_grid_kwargs = {
+            "eirp_dbw": eirp_dbw,
+            "rx_gain_dbi": rx_gain_dbi,
+            "beamwidth_deg": beamwidth_deg,
+            "frequency_hz": frequency_hz,
+            "aperture_radius_m": aperture_radius_m,
+            "antenna_model": antenna_model,
+            "max_gain_dbi": max_gain_dbi,
+            "ln_db": ln_db,
+            "ellipticity_ratio": ellipticity_ratio,
+            "clutter_enable": clutter_enable,
+            "clutter_values": rf.get("clutter_values"),
+            "clutter_fallback": rf.get("clutter_fallback"),
+            "atmospheric_mode": atmospheric_mode,
+            "availability_percent": availability_percent,
+            "aperture_radius_wl": aperture_radius_wl,
+            "num_elements_x": num_elements_x,
+            "num_elements_y": num_elements_y,
+            "spacing_wl": spacing_wl,
+            "element_exponent": element_exponent,
+            "additional_losses_db": additional_losses_db,
+            "polarization_loss_db": polarization_loss_db,
+            "system_noise_temp_k": system_noise_temp_k,
+            "bandwidth_hz": bandwidth_hz,
+            "modulation": modulation,
+            "data_rate_bps": data_rate_bps,
+            "code_rate": code_rate,
+            "compute_pfd": compute_pfd,
+            "pfd_limit_band": pfd_limit_band,
+            "pfd_ref_bw_hz": pfd_ref_bw_hz,
+            "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
+            "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
+            "custom_antenna": rf.get("custom_antenna"),
+        }
         polygons_bucket: list[dict] = []
         aggregate_stats: dict = {}
 
@@ -6108,6 +6279,7 @@ def globe():
                     center_lat,
                     center_lon,
                     step_km,
+                    requested_step_km=requested_step_km,
                     satellites=all_sats,
                     radius_km=span_km if not coverage_bbox else None,
                     bbox=coverage_bbox,
@@ -6175,6 +6347,7 @@ def globe():
                     radius_km=span_km if not coverage_bbox else None,
                     bbox=coverage_bbox,
                     user_id=user_id,
+                    requested_step_km=requested_step_km,
                 )
             else:
                 # Build coverage grid with per-point satellite selection
@@ -6182,6 +6355,7 @@ def globe():
                     center_lat,
                     center_lon,
                     step_km,
+                    requested_step_km=requested_step_km,
                     satellites=all_sats,
                     radius_km=span_km if not coverage_bbox else None,
                     bbox=coverage_bbox,
@@ -6212,43 +6386,41 @@ def globe():
             # Polygon-Based Coverage Prediction: compute each region independently
             # and merge into global timesteps carrying a per-polygon "polygons"
             # bucket (see _compute_polygon_coverage).
-            us.progress.add_message(
-                f"Computing temporal coverage grid ({len(polygon_regions)} polygon region(s))..."
-            )
-            grid_kwargs = dict(
-                eirp_dbw=eirp_dbw,
-                rx_gain_dbi=rx_gain_dbi,
-                beamwidth_deg=beamwidth_deg,
-                frequency_hz=frequency_hz,
-                aperture_radius_m=aperture_radius_m,
-                antenna_model=antenna_model,
-                max_gain_dbi=max_gain_dbi,
-                ln_db=ln_db,
-                ellipticity_ratio=ellipticity_ratio,
-                atmospheric_mode=atmospheric_mode,
-                availability_percent=availability_percent,
-                aperture_radius_wl=aperture_radius_wl,
-                clutter_enable=clutter_enable,
-                clutter_values=rf.get("clutter_values"),
-                clutter_fallback=rf.get("clutter_fallback"),
-                num_elements_x=num_elements_x,
-                num_elements_y=num_elements_y,
-                spacing_wl=spacing_wl,
-                element_exponent=element_exponent,
-                additional_losses_db=additional_losses_db,
-                polarization_loss_db=polarization_loss_db,
-                system_noise_temp_k=system_noise_temp_k,
-                bandwidth_hz=bandwidth_hz,
-                modulation=modulation,
-                data_rate_bps=data_rate_bps,
-                code_rate=code_rate,
-                compute_pfd=compute_pfd,
-                pfd_limit_band=pfd_limit_band,
-                pfd_ref_bw_hz=pfd_ref_bw_hz,
-                pfd_l0_dbw_m2=pfd_l0_dbw_m2,
-                pfd_l25_dbw_m2=pfd_l25_dbw_m2,
-                custom_antenna=rf.get("custom_antenna"),
-            )
+            us.progress.add_message(f"Computing temporal coverage grid ({len(polygon_regions)} polygon region(s))...")
+            grid_kwargs = {
+                "eirp_dbw": eirp_dbw,
+                "rx_gain_dbi": rx_gain_dbi,
+                "beamwidth_deg": beamwidth_deg,
+                "frequency_hz": frequency_hz,
+                "aperture_radius_m": aperture_radius_m,
+                "antenna_model": antenna_model,
+                "max_gain_dbi": max_gain_dbi,
+                "ln_db": ln_db,
+                "ellipticity_ratio": ellipticity_ratio,
+                "atmospheric_mode": atmospheric_mode,
+                "availability_percent": availability_percent,
+                "aperture_radius_wl": aperture_radius_wl,
+                "clutter_enable": clutter_enable,
+                "clutter_values": rf.get("clutter_values"),
+                "clutter_fallback": rf.get("clutter_fallback"),
+                "num_elements_x": num_elements_x,
+                "num_elements_y": num_elements_y,
+                "spacing_wl": spacing_wl,
+                "element_exponent": element_exponent,
+                "additional_losses_db": additional_losses_db,
+                "polarization_loss_db": polarization_loss_db,
+                "system_noise_temp_k": system_noise_temp_k,
+                "bandwidth_hz": bandwidth_hz,
+                "modulation": modulation,
+                "data_rate_bps": data_rate_bps,
+                "code_rate": code_rate,
+                "compute_pfd": compute_pfd,
+                "pfd_limit_band": pfd_limit_band,
+                "pfd_ref_bw_hz": pfd_ref_bw_hz,
+                "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
+                "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
+                "custom_antenna": rf.get("custom_antenna"),
+            }
             # V2-06: broadened from except ValueError — a per-polygon compute
             # failure isn't guaranteed to be a ValueError (e.g. the radio
             # engine's own RuntimeError), and the narrower catch let those
@@ -6311,6 +6483,7 @@ def globe():
                     radius_km=span_km if not coverage_bbox else None,
                     bbox=coverage_bbox,
                     step_km=step_km,
+                    requested_step_km=requested_step_km,
                     min_el_deg=min_el_deg,
                     eirp_dbw=eirp_dbw,
                     rx_gain_dbi=rx_gain_dbi,
@@ -6608,40 +6781,40 @@ def poll():
         polygon_regions, region_error = _build_polygon_regions(us, user_id, emit_progress=False)
         if region_error:
             return jsonify({"points": [], "grid": [], "bounds": {}, "error": region_error})
-        grid_kwargs = dict(
-            eirp_dbw=eirp_dbw,
-            rx_gain_dbi=rx_gain_dbi,
-            beamwidth_deg=beamwidth_deg,
-            frequency_hz=frequency_hz,
-            antenna_model=antenna_model,
-            aperture_radius_m=aperture_radius_m,
-            max_gain_dbi=max_gain_dbi,
-            ln_db=ln_db,
-            ellipticity_ratio=ellipticity_ratio,
-            clutter_enable=clutter_enable,
-            clutter_values=clutter_values,
-            clutter_fallback=clutter_fallback,
-            atmospheric_mode=atmospheric_mode,
-            availability_percent=availability_percent,
-            aperture_radius_wl=aperture_radius_wl,
-            num_elements_x=num_elements_x,
-            num_elements_y=num_elements_y,
-            spacing_wl=spacing_wl,
-            element_exponent=element_exponent,
-            additional_losses_db=additional_losses_db,
-            polarization_loss_db=polarization_loss_db,
-            system_noise_temp_k=system_noise_temp_k,
-            bandwidth_hz=bandwidth_hz,
-            modulation=modulation,
-            data_rate_bps=data_rate_bps,
-            code_rate=code_rate,
-            compute_pfd=compute_pfd,
-            pfd_limit_band=pfd_limit_band,
-            pfd_ref_bw_hz=pfd_ref_bw_hz,
-            pfd_l0_dbw_m2=pfd_l0_dbw_m2,
-            pfd_l25_dbw_m2=pfd_l25_dbw_m2,
-            custom_antenna=us.coverage_aoi.get("custom_antenna"),
-        )
+        grid_kwargs = {
+            "eirp_dbw": eirp_dbw,
+            "rx_gain_dbi": rx_gain_dbi,
+            "beamwidth_deg": beamwidth_deg,
+            "frequency_hz": frequency_hz,
+            "antenna_model": antenna_model,
+            "aperture_radius_m": aperture_radius_m,
+            "max_gain_dbi": max_gain_dbi,
+            "ln_db": ln_db,
+            "ellipticity_ratio": ellipticity_ratio,
+            "clutter_enable": clutter_enable,
+            "clutter_values": clutter_values,
+            "clutter_fallback": clutter_fallback,
+            "atmospheric_mode": atmospheric_mode,
+            "availability_percent": availability_percent,
+            "aperture_radius_wl": aperture_radius_wl,
+            "num_elements_x": num_elements_x,
+            "num_elements_y": num_elements_y,
+            "spacing_wl": spacing_wl,
+            "element_exponent": element_exponent,
+            "additional_losses_db": additional_losses_db,
+            "polarization_loss_db": polarization_loss_db,
+            "system_noise_temp_k": system_noise_temp_k,
+            "bandwidth_hz": bandwidth_hz,
+            "modulation": modulation,
+            "data_rate_bps": data_rate_bps,
+            "code_rate": code_rate,
+            "compute_pfd": compute_pfd,
+            "pfd_limit_band": pfd_limit_band,
+            "pfd_ref_bw_hz": pfd_ref_bw_hz,
+            "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
+            "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
+            "custom_antenna": us.coverage_aoi.get("custom_antenna"),
+        }
         # V2-06: same clean-error pattern already used for region_error just
         # above — a poll() failure that instead raised uncaught here would
         # 500 the fetch, which the frontend's poll loop can't distinguish
@@ -6662,6 +6835,7 @@ def poll():
             lat,
             lon,
             step_km,
+            requested_step_km=_aoi_requested_step_km(us, step_km),
             satellites=all_sats,  # Pass all satellites for per-point selection
             eirp_dbw=eirp_dbw,
             rx_gain_dbi=rx_gain_dbi,
@@ -6726,14 +6900,7 @@ def poll():
         live_timestep = {
             "time_iso": sim_time_iso,
             "grid": grid,
-            "bounds": {
-                "west": bounds.get("west", bounds.get("minLon")),
-                "south": bounds.get("south", bounds.get("minLat")),
-                "east": bounds.get("east", bounds.get("maxLon")),
-                "north": bounds.get("north", bounds.get("maxLat")),
-                "latSteps": bounds.get("latSteps"),
-                "lonSteps": bounds.get("lonSteps"),
-            },
+            "bounds": _forward_live_bounds(bounds),
             "satellites": all_sats,  # Use 'satellites' to match /timestep format
         }
         if area_of_interest_mode == "polygon" and polygons_bucket:
@@ -7459,7 +7626,11 @@ def _live_polygon_session_active(us) -> bool:
     fresh next tick is a real but minor display-label wrinkle, not a broken
     series — locking it would be needlessly restrictive.
     """
-    return bool(us.live_session_active) and bool(us.coverage_aoi) and us.coverage_aoi.get("area_of_interest_mode") == "polygon"
+    return (
+        bool(us.live_session_active)
+        and bool(us.coverage_aoi)
+        and us.coverage_aoi.get("area_of_interest_mode") == "polygon"
+    )
 
 
 def _load_existing_polygon_parts(
@@ -7488,6 +7659,7 @@ def _resolve_overlap_or_error(
     existing: list[tuple[str, str, list[list[list[tuple[float, float]]]]]],
     *,
     is_import: bool,
+    candidate_name: str | None = None,
 ) -> tuple[list[list[list[tuple[float, float]]]] | None, str | None, list[str], tuple | None]:
     """Check a candidate polygon's parts against every other saved polygon.
     Returns (final_parts, warning, clipped_against_ids, error_response) —
@@ -7516,38 +7688,53 @@ def _resolve_overlap_or_error(
     clipped_against_ids = find_all_overlapping_polygon_ids(parts, id_existing)
     clipped = clip_against_existing(parts, [p for _, p in named_existing])
     if clipped is None:
-        return None, None, [], (
-            jsonify(
-                {
-                    "errors": [
-                        f"This {noun} is entirely contained within the already-saved polygon "
-                        f"'{overlap_name}'. There is no non-overlapping area left to save."
-                    ]
-                }
+        return (
+            None,
+            None,
+            [],
+            (
+                jsonify(
+                    {
+                        "errors": [
+                            f"This {noun} is entirely contained within the already-saved polygon "
+                            f"'{overlap_name}'. There is no non-overlapping area left to save."
+                        ]
+                    }
+                ),
+                400,
             ),
-            400,
         )
 
     if MIN_POLYGON_AREA_KM2 is not None and area_km2_multipart(clipped) < MIN_POLYGON_AREA_KM2:
-        return None, None, [], (
-            jsonify(
-                {
-                    "errors": [
-                        f"After excluding the area already covered by '{overlap_name}', the remaining "
-                        f"{noun} is too small for coverage analysis. Please draw a larger polygon."
-                    ]
-                }
+        return (
+            None,
+            None,
+            [],
+            (
+                jsonify(
+                    {
+                        "errors": [
+                            f"After excluding the area already covered by '{overlap_name}', the remaining "
+                            f"{noun} is too small for coverage analysis. Please draw a larger polygon."
+                        ]
+                    }
+                ),
+                400,
             ),
-            400,
         )
 
     errors = validate_multipart_polygon(clipped, is_import=is_import)
     if errors:
         return None, None, [], (jsonify({"errors": errors}), 400)
 
+    # veeresh (2026-09-18): reworded to name both polygons and spell out the
+    # double-counting rationale, matching the improved wording requested for
+    # the client-facing save/import/edit warning.
+    subject = f"'{candidate_name}'" if candidate_name else f"This {noun}"
+    subject_lower = f"'{candidate_name}'" if candidate_name else f"this {noun}"
     warning = (
-        f"This {noun} overlaps with '{overlap_name}'. The overlapping area has been excluded — "
-        f"'{overlap_name}' keeps that area, and this {noun} now covers only its non-overlapping region."
+        f"{subject} overlaps '{overlap_name}'. To avoid double-counting, the shared area is "
+        f"assigned to '{overlap_name}', while {subject_lower} contains only its non-overlapping area."
     )
     return clipped, warning, clipped_against_ids, None
 
@@ -7610,7 +7797,7 @@ def polygon_save():
         )
 
     parts, overlap_warning, clipped_against, error_response = _resolve_overlap_or_error(
-        [[coords]], _load_existing_polygon_parts(us, user_id), is_import=False
+        [[coords]], _load_existing_polygon_parts(us, user_id), is_import=False, candidate_name=name
     )
     if error_response is not None:
         return error_response
@@ -7685,8 +7872,12 @@ def polygon_import():
     # part's own content_length, which browsers don't always set).
     if request.content_length and request.content_length > MAX_UPLOAD_BYTES:
         return jsonify(
-            {"errors": [f"The uploaded file is too large. The maximum supported size is "
-                        f"{MAX_UPLOAD_BYTES // (1024 * 1024)} MB."]}
+            {
+                "errors": [
+                    f"The uploaded file is too large. The maximum supported size is "
+                    f"{MAX_UPLOAD_BYTES // (1024 * 1024)} MB."
+                ]
+            }
         ), 400
 
     upload = request.files.get("file")
@@ -7756,7 +7947,9 @@ def polygon_import():
             # conversion — /polygon/save and /polygon/validate already catch
             # this for their own coordinate parsing; the import path needs the
             # same clean 400 instead of an uncaught 500.
-            return jsonify({"errors": ["One or more vertices in the imported file contain invalid geographic coordinates."]}), 400
+            return jsonify(
+                {"errors": ["One or more vertices in the imported file contain invalid geographic coordinates."]}
+            ), 400
 
         # Repair minor self-intersections BEFORE winding-order correction and
         # validation — real boundary data (shapefile-to-GeoJSON conversions)
@@ -7785,7 +7978,7 @@ def polygon_import():
             return jsonify({"errors": errors}), 400
 
         parts, overlap_warning, clipped_ids, error_response = _resolve_overlap_or_error(
-            parts, base_existing + sibling_candidates, is_import=True
+            parts, base_existing + sibling_candidates, is_import=True, candidate_name=item.get("name")
         )
         if error_response is not None:
             return error_response
@@ -7832,9 +8025,9 @@ def polygon_import():
 
     poly_id = str(uuid.uuid4())
     feature = {"type": "Feature", "properties": {"name": name}, "geometry": _geometry_from_parts(all_parts)}
-    validated: list[
-        tuple[str, str, dict, list[list[list[tuple[float, float]]]], list[str]]
-    ] = [(poly_id, name, feature, all_parts, sorted(combined_clipped_against))]
+    validated: list[tuple[str, str, dict, list[list[list[tuple[float, float]]]], list[str]]] = [
+        (poly_id, name, feature, all_parts, sorted(combined_clipped_against))
+    ]
 
     # CR-11: gate the SAVE phase behind an explicit confirmation once every
     # candidate has already passed full validation (repair/winding-order/
@@ -7964,7 +8157,9 @@ def polygon_detail(polygon_id):
     if request.method == "DELETE":
         if _live_polygon_session_active(us):
             return jsonify(
-                {"error": "Cannot delete polygons while a Live session is actively polling them. Stop the Live session first."}
+                {
+                    "error": "Cannot delete polygons while a Live session is actively polling them. Stop the Live session first."
+                }
             ), 409
         # H8, warn-only reclaim-on-delete: clipping is destructive — only the
         # clipped remainder of an overlapping polygon is ever saved, so
@@ -8000,10 +8195,16 @@ def polygon_detail(polygon_id):
 
     if "coords" in body:
         if entry["source"] == "import":
-            return jsonify({"errors": ["Imported polygons cannot have their geometry edited. Delete and re-import instead."]}), 400
+            return jsonify(
+                {"errors": ["Imported polygons cannot have their geometry edited. Delete and re-import instead."]}
+            ), 400
         if _live_polygon_session_active(us):
             return jsonify(
-                {"errors": ["Cannot edit polygon geometry while a Live session is actively polling them. Stop the Live session first."]}
+                {
+                    "errors": [
+                        "Cannot edit polygon geometry while a Live session is actively polling them. Stop the Live session first."
+                    ]
+                }
             ), 409
         try:
             coords = [(float(c[0]), float(c[1])) for c in body["coords"]]
@@ -8015,7 +8216,10 @@ def polygon_detail(polygon_id):
             return jsonify({"errors": errors}), 400
 
         parts, overlap_warning, clipped_against, error_response = _resolve_overlap_or_error(
-            [[coords]], _load_existing_polygon_parts(us, user_id, exclude_id=polygon_id), is_import=False
+            [[coords]],
+            _load_existing_polygon_parts(us, user_id, exclude_id=polygon_id),
+            is_import=False,
+            candidate_name=entry["name"],
         )
         if error_response is not None:
             return error_response
@@ -8047,7 +8251,11 @@ def polygon_detail(polygon_id):
         # name-grouping consumer. Same 409 treatment as geometry/granularity.
         if _live_polygon_session_active(us):
             return jsonify(
-                {"errors": ["Cannot rename a polygon while a Live session is actively polling them. Stop the Live session first."]}
+                {
+                    "errors": [
+                        "Cannot rename a polygon while a Live session is actively polling them. Stop the Live session first."
+                    ]
+                }
             ), 409
         new_name = str(body["name"]).strip()
         name_errors = validate_polygon_name(new_name)
@@ -8089,7 +8297,9 @@ def polygon_detail(polygon_id):
             # therefore silently re-scale every OTHER polygon's step size on
             # the very next tick too, not just this one's.
             return jsonify(
-                {"error": "Cannot change polygon grid granularity while a Live session is actively polling them. Stop the Live session first."}
+                {
+                    "error": "Cannot change polygon grid granularity while a Live session is actively polling them. Stop the Live session first."
+                }
             ), 409
         try:
             step = float(body["granularity_km"])
@@ -8995,9 +9205,7 @@ def load_project(name):
                 restore_succeeded.append(False)
                 continue
             try:
-                dst = get_polygon_geojson_path(
-                    poly_id, project_name=CURRENT_PROJECT_FOLDER, user_id=get_user_id()
-                )
+                dst = get_polygon_geojson_path(poly_id, project_name=CURRENT_PROJECT_FOLDER, user_id=get_user_id())
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(str(src), str(dst))
                 restored_polygons.append(
@@ -9022,15 +9230,12 @@ def load_project(name):
                 logging.exception("Failed to restore polygon geometry on project load: %s", geojson_name)
                 restore_succeeded.append(False)
         failed_polygon_names = [
-            poly.get("name", "Polygon")
-            for poly, succeeded in zip(polygons_meta, restore_succeeded)
-            if not succeeded
+            poly.get("name", "Polygon") for poly, succeeded in zip(polygons_meta, restore_succeeded) if not succeeded
         ]
         if failed_polygon_names:
             data["polygon_restore_warning"] = (
                 "The following polygon(s) could not be restored (missing or unreadable geometry file) "
-                "and will not be included if you run a simulation: "
-                + ", ".join(f"'{n}'" for n in failed_polygon_names)
+                "and will not be included if you run a simulation: " + ", ".join(f"'{n}'" for n in failed_polygon_names)
             )
         # Replace, not merge — a loaded project's polygon set is authoritative
         # for the session going forward, same as how openViewerWithConfig()
@@ -10462,8 +10667,11 @@ def footprint():
 
         else:
             # Synthetic constellation
-            num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=100)
+            num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=5000)
             sats_per_plane = _get_int(params, "sats_per_plane", 11, min_val=1, max_val=360)
+            total_sat_error = _total_satellite_count_error(num_planes * sats_per_plane)
+            if total_sat_error:
+                return jsonify({"error": total_sat_error}), 400
             alt_km = _get_float(params, "altitude_km", 550.0, min_val=100.0, max_val=36000.0)
             inc_deg = _get_float(params, "inclination_deg", 53.0)
             raan_spacing = _get_float(params, "raan_spacing", 0.0, min_val=0.0, max_val=360.0)

@@ -1452,6 +1452,32 @@ function validateNumberInRange(input, label, min, max) {
     return true;
 }
 
+// Keep in sync with satellite_planner.MAX_TOTAL_SATELLITES.
+const MAX_TOTAL_SATELLITES = 10000;
+
+function validateTotalSatelliteCount() {
+    const numPlanesInput = document.querySelector('[name="num_planes"]');
+    const satsPerPlaneInput = document.querySelector('[name="sats_per_plane"]');
+    if (!numPlanesInput || !satsPerPlaneInput) return true;
+
+    numPlanesInput.setCustomValidity('');
+    satsPerPlaneInput.setCustomValidity('');
+
+    const numPlanes = parseInt(numPlanesInput.value, 10) || 0;
+    const satsPerPlane = parseInt(satsPerPlaneInput.value, 10) || 0;
+    const total = numPlanes * satsPerPlane;
+
+    if (total > MAX_TOTAL_SATELLITES) {
+        const message = `Total satellites (${total}) exceeds the maximum supported total of ` +
+            `${MAX_TOTAL_SATELLITES}. Reduce the number of planes or satellites per plane.`;
+        satsPerPlaneInput.setCustomValidity(message);
+        satsPerPlaneInput.reportValidity();
+        satsPerPlaneInput.focus();
+        return false;
+    }
+    return true;
+}
+
 function setNativeRangeValidationMessage(input) {
     if (!input?.validity) return;
 
@@ -2709,6 +2735,10 @@ if (runBtn) {
         console.log('[Form Manager] Mode:', constMode, '+', analysisMode);
 
         if (!validateAntennaParameterInputs() || !validateAnalysisParameterInputs(analysisMode)) {
+            return;
+        }
+
+        if (constMode === 'synthetic' && !validateTotalSatelliteCount()) {
             return;
         }
 

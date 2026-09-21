@@ -24,6 +24,8 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Page, expect
 
+from .helpers import select_country_preset
+
 # Test configuration - designed for determinism and speed
 TEST_PROJECT_NAME = "test_synthetic_coverage_repro"
 FIXED_EPOCH = "2026-01-15T00:00:00"  # Critical for reproducibility
@@ -216,7 +218,7 @@ def fill_synthetic_coverage_form(page: Page, base_url: str) -> None:
     expect(page.locator("input[name='analysis_mode'][value='coverage']")).to_be_checked()
 
     # Use custom area (no preset) for exact coordinates
-    page.select_option("select[name='country_preset']", "")  # Custom
+    select_country_preset(page, "")  # Custom
     page.wait_for_timeout(300)
 
     # Fill coverage area parameters

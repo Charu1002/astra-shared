@@ -122,7 +122,7 @@
         if (point.data_rate_bps !== null && point.data_rate_bps !== undefined) {
             lines.push(`<div class="coords">Data Rate: ${formatRate(point.data_rate_bps, 'bps')}</div>`);
         }
-        addNumberMetric(lines, 'Eb/N0', point.eb_n0_db, 1, ' dB');
+        addNumberMetric(lines, 'Eb/N0', point.eb_n0_db, RF_DECIMALS, ' dB');
     }
 
     function hideClickInfo() {
@@ -209,6 +209,9 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     const cinrFloorDb = (multibeamConfig && multibeamConfig.cinr_floor_db !== undefined)
         ? multibeamConfig.cinr_floor_db : -5;
     let displayMode = isMultibeam ? 'cinr' : 'rx';
+    // Render mode is deliberately independent from the RF metric.
+    let renderMode = 'interpolated';
+    const RF_DECIMALS = 2;
 
     // Configurable Rx power color scale bounds
     let scaleMin = HeatmapGenerator.DEFAULT_RX_MIN;
@@ -273,6 +276,10 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     let currentGrid = data.grid || [];
     let currentBounds = data.bounds || {};
     let boundary = data.boundary || null;
+    // Render results actually on the globe, one entry per imagery layer: {result, grid}.
+    // The click handler selects against exactly these, so a location with no displayed
+    // layer reports nothing (GA-152) — including after a declined render.
+    let committedLayers = [];
 
     function clearPolygonImageryLayers() {
         polygonImageryLayers.forEach((layer) => {
@@ -299,36 +306,68 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     // Falls back to the region's own single grid/bounds when "components" is
     // absent (older replay sessions saved before this field existed).
     // Click-to-inspect is pooled across every region's (merged) points.
-    function renderAllPolygonHeatmaps() {
+    async function renderAllPolygonHeatmaps() {
         if (!latestPolygonBuckets || latestPolygonBuckets.length === 0) return;
-        clearPolygonImageryLayers();
-        const allPoints = [];
-        latestPolygonBuckets.forEach((bucket) => {
-            allPoints.push(...(bucket.grid || []));
+        // Every invocation supersedes the previous one — a newer timestep, live poll or
+        // toggle alike. The request key carries no data identity, so without a fresh
+        // generation two timesteps of one polygon were indistinguishable and a slow
+        // earlier render could land on top of the newer frame (CR-12).
+        const generation = ++_renderGeneration;
+        const staged = [];
+        const failures = [];
+        const renderedBounds = [];
+        for (const bucket of latestPolygonBuckets) {
             const regionBoundary = bucket.boundary || polygonBoundariesById.get(bucket.id) || boundary;
             const parts = (bucket.components && bucket.components.length)
                 ? bucket.components
                 : [{ grid: bucket.grid, bounds: bucket.bounds }];
-            parts.forEach((part) => {
-                const grid = part.grid || [];
-                const bounds = part.bounds || {};
-                if (!grid.length || bounds.west === undefined) return;
-                const canvas = buildHeatmapCanvas(grid, bounds, regionBoundary);
-                if (!canvas) return;
+            for (let k = 0; k < parts.length; k++) {
+                const grid = parts[k].grid || [];
+                const bounds = parts[k].bounds || {};
+                if (!grid.length || bounds.west === undefined) continue;
+                const request = makeRenderRequest(grid, bounds, regionBoundary, generation, {
+                    source: `polygon:${bucket.id || ''}:${k}`,
+                    interpSupersample: POLYGON_INTERP_SUPERSAMPLE,
+                });
+                let result;
                 try {
-                    const provider = new CanvasImageryProvider({
-                        canvas: canvas,
-                        rectangle: Cesium.Rectangle.fromDegrees(bounds.west, bounds.south, bounds.east, bounds.north),
-                    });
-                    const layer = viewer.imageryLayers.addImageryProvider(provider);
-                    layer.alpha = 0.65;
-                    polygonImageryLayers.push(layer);
-                } catch (e) {
-                    console.error('[renderAllPolygonHeatmaps] Failed to create imagery layer for polygon:', bucket.name, e);
+                    result = await HeatmapGenerator.renderRequest(request);
+                } catch (error) {
+                    console.error('[renderAllPolygonHeatmaps] Render failed for polygon:', bucket.name, error);
+                    result = { status: 'degraded', reason: 'render_failed', details: String(error) };
                 }
-            });
-        });
-        grid2D_points = allPoints;
+                if (generation !== _renderGeneration) return;   // superseded while awaiting
+                if (result.status === 'ok' || result.status === 'compatibility') {
+                    staged.push({ result, grid });
+                    renderedBounds.push(bounds);
+                } else {
+                    failures.push(result);
+                }
+            }
+        }
+        // Commit every region together, so no frame mixes two timesteps or two modes.
+        clearPolygonImageryLayers();
+        const committed = [];
+        for (const entry of staged) {
+            try {
+                const rb = entry.result.renderBounds;
+                const provider = new CanvasImageryProvider({
+                    canvas: entry.result.canvas,
+                    rectangle: Cesium.Rectangle.fromDegrees(rb.west, rb.south, rb.east, rb.north),
+                });
+                const layer = viewer.imageryLayers.addImageryProvider(provider);
+                layer.alpha = 0.65;
+                _applyRenderModeFilters(layer);
+                polygonImageryLayers.push(layer);
+                committed.push(entry);
+            } catch (e) {
+                console.error('[renderAllPolygonHeatmaps] Failed to create imagery layer:', e);
+            }
+        }
+        committedLayers = committed;
+        showRenderNotice(failures);
+        updateSpacingNotice(renderedBounds);
+        viewer.scene.requestRender();
     }
 
     // Show the aggregate-stats readout inside #polygon-panel (see
@@ -359,13 +398,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     const stepS = data.step_s || 60;
     const numTimesteps = data.num_timesteps || 0;
 
-    // Grid for click detection (2D arrays)
-    let grid2D_lat = null;
-    let grid2D_lon = null;
-    let grid2D_lonSteps = 0;
-    let grid2D_dense = false;   // false => grid is truncated/sparse, use exhaustive click search
-    let grid2D_receivedPower = null;
-    let grid2D_points = null;
 
     // Fly to coverage area. Polygon-Based Coverage Prediction has no single
     // lat/lon/side_length_km (aoi is empty for it) — derive the fly-to target
@@ -432,6 +464,13 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                b1.east === b2.east && b1.north === b2.north;
     }
 
+    function _applyRenderModeFilters(layer) {
+        if (!layer) return;
+        const grid = renderMode === 'grid_actual';
+        layer.magnificationFilter = grid ? Cesium.TextureMagnificationFilter.NEAREST : Cesium.TextureMagnificationFilter.LINEAR;
+        layer.minificationFilter = grid ? Cesium.TextureMinificationFilter.NEAREST : Cesium.TextureMinificationFilter.LINEAR;
+    }
+
     // Satellite entities (billboards)
     let satEntities = {};
 
@@ -450,35 +489,97 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     // - satPositionProperties, trajectoriesLoaded, useInterpolatedSatellites
     // - initializeTrajectories(), createInterpolatedSatellites()
 
-    // Build a bilinear-interpolated heatmap canvas for one grid/bounds/boundary
-    // combination. Shared by the single-region path (updateHeatmapLayer) and the
-    // multi-polygon path (renderAllPolygonHeatmaps), which each mask against a
-    // different boundary per region rather than one shared one.
-    function buildHeatmapCanvas(grid, bounds, boundaryGeoJson) {
-        if (typeof HeatmapGenerator === 'undefined') {
-            console.error('[buildHeatmapCanvas] HeatmapGenerator not loaded');
-            return null;
-        }
-        let dataField = null;
-        let colorFunc = (v) => HeatmapGenerator.receivedPowerToRgba(v, scaleMin, scaleMax);
-        if (displayMode === 'cinr') {
-            dataField = 'cinr_db';
-            colorFunc = (v) => HeatmapGenerator.cinrToRgba(v, cinrFloorDb);
-        } else if (displayMode === 'pfd') {
-            dataField = 'pfd_dbw_m2';
-            colorFunc = (v) => HeatmapGenerator.pfdToRgba(v);
-        } else if (displayMode === 'pfd_margin') {
-            dataField = 'pfd_margin_db';
-            colorFunc = (v) => HeatmapGenerator.pfdMarginToRgba(v);
-        }
-        return HeatmapGenerator.generate(grid, bounds, 4, boundaryGeoJson, dataField, colorFunc);
-    }
-
     // Bumped on every render start and on every display-mode change. An async render
     // captures it before awaiting and drops its result if the value moved — otherwise a
     // worker result for the previous mode can land after the user has switched and
     // overwrite the newer render.
     let _renderGeneration = 0;
+    // Legacy Interpolated supersampling, kept per path so Interpolated pixels stay
+    // byte-identical to the pre-feature raster (GA-023): single-region rendering used
+    // HEATMAP_SUPERSAMPLE, the multi-polygon path used 4. Grid mode derives its own
+    // subdivision from the clipping tolerance (GA-066) and ignores both.
+    const POLYGON_INTERP_SUPERSAMPLE = 4;
+    const KM_PER_DEG_LAT = 110.574;   // the backend's lat_km_to_deg inverse
+
+    // One immutable limits bag for every render entry point.
+    function currentRenderLimits() {
+        // The GPU texture limit lives on Cesium's static ContextLimits, populated when the
+        // viewer's WebGL context is created. (scene.context has no maximumTextureSize —
+        // reading it always fell back to 16384, whatever the GPU supports.)
+        const reported = Cesium.ContextLimits && Cesium.ContextLimits.maximumTextureSize;
+        return Object.freeze({
+            maxTextureSize: Number.isSafeInteger(reported) && reported > 0 ? reported : 4096,
+            maxRasterBytes: 256 * 1024 * 1024,
+            syncRasterPixelBudget: 262144,
+        });
+    }
+
+    function makeRenderRequest(grid, bounds, boundaryGeoJson, generation,
+        { source = 'single', preferWorker = false, interpSupersample = HEATMAP_SUPERSAMPLE } = {}) {
+        const spec = displayModeSpec(displayMode);
+        return {
+            grid, bounds, boundary: boundaryGeoJson, mode: renderMode,
+            supersample: interpSupersample,
+            dataField: spec.dataField, colorFunc: spec.colorFunc,
+            workerOpts: spec.workerMode ? { mode: spec.workerMode, scaleMin, scaleMax, cinrFloorDb } : null,
+            preferWorker,
+            limits: currentRenderLimits(),
+            requestKey: [renderMode, displayMode, scaleMin, scaleMax, generation, source].join('|'),
+            renderGeneration: generation,
+        };
+    }
+
+    // One notice for every render path, cleared by the next render that has nothing to
+    // report — whichever mode it is in.
+    function showRenderNotice(failures, context = '') {
+        const list = (failures || []).filter(Boolean);
+        let notice = document.getElementById('coverage-grid-notice');
+        if (!list.length) {
+            if (notice) {
+                notice.textContent = '';
+                notice.style.display = 'none';
+            }
+            return;
+        }
+        if (!notice) {
+            notice = document.createElement('div');
+            notice.id = 'coverage-grid-notice';
+            notice.setAttribute('role', 'status');
+            document.body.appendChild(notice);
+        }
+        const what = renderMode === 'grid_actual' ? 'Grid (Actual Values)' : 'Interpolated';
+        const reasons = [...new Set(list.map((r) => String(r.reason || 'render_failed').replaceAll('_', ' ')))];
+        const scope = list.length > 1 ? ` (${list.length} regions)` : '';
+        const when = context ? ` (${context})` : '';
+        notice.textContent = `${what} cannot render this data${when}${scope}: ${reasons.join('; ')}`;
+        notice.style.display = 'block';
+    }
+
+    // GA-014: where the effective spacing differs from the requested one, say so.
+    function updateSpacingNotice(boundsList) {
+        const legend = document.getElementById('legend');
+        if (!legend) return;
+        const adjusted = (boundsList || []).filter((b) => b && b.spacingWasAdjusted === true &&
+            Number.isFinite(b.requestedStepKm) && Number.isFinite(b.effectiveLatStepDeg) &&
+            Number.isFinite(b.effectiveLonStepDeg));
+        let note = document.getElementById('coverage-spacing-note');
+        if (!adjusted.length) {
+            if (note) note.remove();
+            return;
+        }
+        if (!note) {
+            note = document.createElement('div');
+            note.id = 'coverage-spacing-note';
+            note.className = 'coverage-legend-note';
+            legend.appendChild(note);
+        }
+        const describe = (b) => `requested ${b.requestedStepKm.toFixed(2)} km, effective `
+            + `${(b.effectiveLatStepDeg * KM_PER_DEG_LAT).toFixed(2)} km `
+            + `(${b.effectiveLatStepDeg.toFixed(4)}\u00B0 lat \u00D7 ${b.effectiveLonStepDeg.toFixed(4)}\u00B0 lon)`;
+        const unique = [...new Set(adjusted.map(describe))];
+        note.textContent = `Grid spacing adjusted: ${unique.slice(0, 3).join('; ')}`
+            + (unique.length > 3 ? ` (+${unique.length - 3} more)` : '');
+    }
 
     // Single source of truth for "what does this display mode render, and how".
     //
@@ -500,27 +601,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         }
     }
 
-    // Build heatmap layer from grid data using Canvas bilinear interpolation.
-    // Pass a pre-built `prebuiltCanvas` to skip regeneration (used by async animation path).
-    function updateHeatmapLayer(grid, bounds, prebuiltCanvas = null) {
-        const canvas = prebuiltCanvas || (() => {
-            if (!grid || grid.length === 0 || !bounds) return null;
-            if (typeof HeatmapGenerator === 'undefined') {
-                console.error('[updateHeatmapLayer] HeatmapGenerator not loaded');
-                return null;
-            }
-            // Generate canvas with bilinear-interpolated heatmap using ALL grid points
-            // Pass boundary for masking (pixels outside boundary will be transparent)
-            const spec = displayModeSpec(displayMode);
-            return HeatmapGenerator.generate(
-                grid, bounds, HEATMAP_SUPERSAMPLE, boundary, spec.dataField, spec.colorFunc
-            );
-        })();
-        if (!canvas) {
-            console.warn('[updateHeatmapLayer] Failed to generate heatmap canvas');
-            return;
-        }
-
+    // Put a rendered canvas on the globe as THE single-region imagery layer.
+    function commitLayerCanvas(canvas, bounds) {
         if (imageryLayer && _activeProvider && _boundsEqual(_currentLayerBounds, bounds)) {
             // Same bounds: reuse provider — skips CanvasImageryProvider + GeographicTilingScheme construction
             // Remove without destroying so the provider (and its pooled objects) stay alive.
@@ -532,117 +614,93 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 _activeProvider._tileHeight = canvas.height;
                 imageryLayer = viewer.imageryLayers.addImageryProvider(_activeProvider);
                 imageryLayer.alpha = 0.65;
-                viewer.scene.requestRender();
-            } catch (e) {
-                console.error('[updateHeatmapLayer] Error updating layer in-place:', e);
-                imageryLayer = null;
-                _activeProvider = null;
-                _currentLayerBounds = null;
-            }
-        } else {
-            // First render or bounds changed: destroy old layer and create fresh provider
-            if (imageryLayer) {
-                try {
-                    viewer.imageryLayers.remove(imageryLayer, true);
-                } catch (e) {
-                    console.warn('[updateHeatmapLayer] Error removing old layer:', e);
-                }
-                imageryLayer = null;
-                _activeProvider = null;
-            }
-            try {
-                const provider = new CanvasImageryProvider({
-                    canvas,
-                    rectangle: Cesium.Rectangle.fromDegrees(bounds.west, bounds.south, bounds.east, bounds.north),
-                });
-                // Add as imagery layer (draped on terrain) with lower alpha for better terrain visibility
-                imageryLayer = viewer.imageryLayers.addImageryProvider(provider);
-                imageryLayer.alpha = 0.65;
-                _activeProvider = provider;
-                _currentLayerBounds = { west: bounds.west, south: bounds.south, east: bounds.east, north: bounds.north };
-                viewer.scene.requestRender();
-            } catch (e) {
-                console.error('[updateHeatmapLayer] Failed to create imagery layer:', e);
-            }
-        }
-    }
-
-    // Accept an already-rendered canvas and commit it to the Cesium imagery layer.
-    // Used by the async animation path to avoid re-running the pixel loop on the main thread.
-    function updateHeatmapLayerWithCanvas(canvas, bounds) {
-        if (!canvas) return;
-        if (imageryLayer && _activeProvider && _boundsEqual(_currentLayerBounds, bounds)) {
-            try {
-                viewer.imageryLayers.remove(imageryLayer, false);
-                _activeProvider._canvas = canvas;
-                _activeProvider._tileWidth = canvas.width;
-                _activeProvider._tileHeight = canvas.height;
-                imageryLayer = viewer.imageryLayers.addImageryProvider(_activeProvider);
-                imageryLayer.alpha = 0.65;
+                _applyRenderModeFilters(imageryLayer);
                 viewer.scene.requestRender();
                 return;
             } catch (e) {
-                // fall through to rebuild
+                console.error('[commitLayerCanvas] Error updating layer in-place:', e);
             }
         }
-        // Bounds changed or no existing layer — build fresh with the pre-rendered canvas
-        updateHeatmapLayer([], bounds, canvas);
+        // First render or bounds changed: destroy old layer and create fresh provider
+        removeActiveLayer();
+        try {
+            const provider = new CanvasImageryProvider({
+                canvas,
+                rectangle: Cesium.Rectangle.fromDegrees(bounds.west, bounds.south, bounds.east, bounds.north),
+            });
+            // Add as imagery layer (draped on terrain) with lower alpha for better terrain visibility
+            imageryLayer = viewer.imageryLayers.addImageryProvider(provider);
+            imageryLayer.alpha = 0.65;
+            _applyRenderModeFilters(imageryLayer);
+            _activeProvider = provider;
+            _currentLayerBounds = { west: bounds.west, south: bounds.south, east: bounds.east, north: bounds.north };
+            viewer.scene.requestRender();
+        } catch (e) {
+            console.error('[commitLayerCanvas] Failed to create imagery layer:', e);
+        }
     }
 
-    // Build 2D arrays for click detection - O(n) optimized version
-    // The grid from backend is already ordered (lat varies slowly, lon varies fast)
-    function buildGrid2DArrays(grid, latSteps, lonSteps) {
-        if (!grid || grid.length === 0) return;
-
-        // Store grid reference and dimensions for click detection
-        grid2D_points = grid;
-        grid2D_lonSteps = lonSteps;
-
-        // Build the lat/lon search axes from the grid's ACTUAL coordinates.
-        //
-        // These used to be reconstructed by evenly dividing bounds:
-        //     latStep = (north - south) / (latSteps - 1)
-        // The engine does not generate coordinates that way. It uses
-        //     np.arange(lat_start, lat_end + step*0.5, step)
-        // so the last coordinate is lat_start + (latSteps-1)*step, which need not equal
-        // the advertised `north`. Whenever the span is not an exact multiple of the step,
-        // the reconstructed axis drifts — worst at the north/east edge — and the binary
-        // search below can select an adjacent point, so the click panel reports a
-        // neighbouring point's values as if they were the clicked location.
-        //
-        // Reading real coordinates is also cheap: one strided pass, no allocation beyond
-        // the two axes we need anyway.
-        const dense = grid.length >= latSteps * lonSteps;
-        grid2D_dense = dense;
-
-        if (dense) {
-            grid2D_lat = new Float32Array(latSteps);
-            grid2D_lon = new Float32Array(lonSteps);
-            // lat varies slowly (row start), lon varies fast (first row).
-            for (let i = 0; i < latSteps; i++) {
-                grid2D_lat[i] = grid[i * lonSteps].lat;
+    function removeActiveLayer() {
+        if (imageryLayer) {
+            try {
+                viewer.imageryLayers.remove(imageryLayer, true);
+            } catch (e) {
+                console.warn('[removeActiveLayer] Error removing layer:', e);
             }
-            for (let j = 0; j < lonSteps; j++) {
-                grid2D_lon[j] = grid[j].lon;
-            }
+        }
+        imageryLayer = null;
+        _activeProvider = null;
+        _currentLayerBounds = null;
+        viewer.scene.requestRender();
+    }
+
+    // Commit one render result for the single-region view. A declined render removes the
+    // layer rather than leaving the previous mode's or timestep's imagery under a label
+    // that no longer describes it (A-35: nothing is rendered, and the condition is reported).
+    function commitSingleResult(result, grid, bounds, context = '') {
+        if (result && (result.status === 'ok' || result.status === 'compatibility')) {
+            commitLayerCanvas(result.canvas, result.renderBounds);
+            committedLayers = [{ result, grid }];
+            showRenderNotice([]);
+            updateSpacingNotice([bounds]);
         } else {
-            // Truncated or sparse grid (build_na_grid can return a mid-row MAX_GRID_POINTS
-            // cut while its bounds still advertise full dimensions). A positional axis
-            // would describe rows that were never sent, so fall back to the exhaustive
-            // nearest-point scan. Correct and slow beats fast and wrong on a click path.
-            grid2D_lat = null;
-            grid2D_lon = null;
-            console.warn(`[buildGrid2DArrays] Grid has ${grid.length} points but bounds `
-                + `advertise ${latSteps * lonSteps} — using exhaustive click search.`);
+            removeActiveLayer();
+            committedLayers = [];
+            hideClickInfo();
+            showRenderNotice([result || { reason: 'render_failed' }], context);
+            updateSpacingNotice([]);
         }
+    }
 
-        // Build received power 2D array using direct indexing (grid is ordered: lat slow, lon fast)
-        grid2D_receivedPower = new Float32Array(latSteps * lonSteps);
-        grid2D_receivedPower.fill(NaN);
-        const n = Math.min(grid.length, latSteps * lonSteps);
-        for (let i = 0; i < n; i++) {
-            grid2D_receivedPower[i] = HeatmapGenerator.pointValue(grid[i], null);
+    // Render the single-region view in the current mode and commit it when it lands —
+    // unless something newer has started meanwhile. Both modes go through the one
+    // pipeline (plan §3A), so the Interpolated layer is registered on the actual grid
+    // axis (GA-025) and the Grid layer on the edge-extended one (GA-051).
+    function updateHeatmapLayer(grid, bounds, { preferWorker = false } = {}) {
+        if (!grid || grid.length === 0 || !bounds) return Promise.resolve(null);
+        if (typeof HeatmapGenerator === 'undefined') {
+            console.error('[updateHeatmapLayer] HeatmapGenerator not loaded');
+            return Promise.resolve(null);
         }
+        const generation = ++_renderGeneration;
+        const request = makeRenderRequest(grid, bounds, boundary, generation, { preferWorker });
+        return HeatmapGenerator.renderRequest(request).then((result) => result, (error) => {
+            console.error('[updateHeatmapLayer] Render failed:', error);
+            return { status: 'degraded', reason: 'render_failed', details: String(error) };
+        }).then((result) => {
+            if (generation !== _renderGeneration) return null;   // superseded
+            commitSingleResult(result, grid, bounds);
+            return result;
+        });
+    }
+
+    // Re-render whatever is loaded, in the current modes. Toggles and scale changes use
+    // this: it renders once, through one path. (The toggle handlers used to call both the
+    // polygon and the single-region renderer, and the single one twice.)
+    function rerenderCurrent() {
+        hideClickInfo();
+        if (polygonsMeta && polygonsMeta.length > 0) return renderAllPolygonHeatmaps();
+        return updateHeatmapLayer(currentGrid, currentBounds);
     }
 
     // Satellite color from index
@@ -689,20 +747,32 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         toggleDiv.querySelectorAll('input[name="display_mode"]').forEach(radio => {
             radio.addEventListener('change', function() {
                 displayMode = this.value;
-                if (polygonsMeta && polygonsMeta.length > 0) {
-                    renderAllPolygonHeatmaps();
-                } else {
-                    updateHeatmapLayer(currentGrid, currentBounds);
-                }
-                hideClickInfo();
-                // Invalidate any in-flight async render for the previous mode, so its
-                // result cannot land after this synchronous one and undo the switch.
-                _renderGeneration++;
-                updateHeatmapLayer(currentGrid, currentBounds);
+                // rerenderCurrent() starts a new render generation, so any in-flight render
+                // for the previous metric is discarded when it lands.
+                rerenderCurrent();
                 updateLegendForDisplayMode();
             });
         });
         updateLegendForDisplayMode();
+    }
+
+    function createRenderModeToggle() {
+        const toggleDiv = document.createElement('div');
+        toggleDiv.id = 'coverage-render-toggle';
+        toggleDiv.innerHTML = `
+            <span class="coverage-render-label">View</span>
+            <label><input type="radio" name="render_mode" value="interpolated" checked> <span>Interpolated</span></label>
+            <label><input type="radio" name="render_mode" value="grid_actual"> <span>Grid (Actual Values)</span></label>
+        `;
+        document.body.appendChild(toggleDiv);
+        toggleDiv.querySelectorAll('input[name="render_mode"]').forEach((radio) => {
+            radio.addEventListener('change', function() {
+                renderMode = this.value;
+                // A mode switch only re-renders the already-loaded data; it never fetches RF
+                // data (A-16), and its new generation discards any in-flight render (A-21).
+                rerenderCurrent();
+            });
+        });
     }
 
     // Get satellite styling parameters based on altitude (GEO vs LEO/MEO)
@@ -785,19 +855,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         viewer.scene.requestRender();
     }
 
-    // Binary search in a sorted Float32Array — returns the index of the nearest value to target
-    function binarySearchNearest(arr, target) {
-        if (!arr || arr.length === 0) return 0;
-        let lo = 0, hi = arr.length - 1;
-        while (lo < hi) {
-            const mid = (lo + hi) >> 1;
-            if (arr[mid] < target) lo = mid + 1;
-            else hi = mid;
-        }
-        if (lo > 0 && Math.abs(arr[lo - 1] - target) < Math.abs(arr[lo] - target)) return lo - 1;
-        return lo;
-    }
-
     // Click handler for grid info
     const clickInfo = document.getElementById('click-info');
     const handler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
@@ -808,110 +865,56 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             hideClickInfo();
             return;
         }
-
         const cartographic = Cesium.Cartographic.fromCartesian(cartesian);
-        const clickLat = Cesium.Math.toDegrees(cartographic.latitude);
-        const clickLon = Cesium.Math.toDegrees(cartographic.longitude);
+        handleSelectionAt(Cesium.Math.toDegrees(cartographic.latitude), Cesium.Math.toDegrees(cartographic.longitude));
+    }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
 
-        if (!grid2D_points || grid2D_points.length === 0) {
-            hideClickInfo();
-            return;
-        }
-
-        // Dense grid: O(log N) binary search on the real coordinate axes.
-        // Truncated/sparse grid: exhaustive nearest-point scan, because a positional
-        // index would address rows the server never sent (see buildGrid2DArrays).
-        let nearest = null;
-        if (grid2D_dense && grid2D_lat && grid2D_lon && grid2D_lonSteps > 0) {
-            const latIdx = binarySearchNearest(grid2D_lat, clickLat);
-            const lonIdx = binarySearchNearest(grid2D_lon, clickLon);
-            nearest = grid2D_points[latIdx * grid2D_lonSteps + lonIdx] || null;
-        } else {
-            let best = Infinity;
-            for (const pt of grid2D_points) {
-                const dy = pt.lat - clickLat;
-                const dx = pt.lon - clickLon;
-                const d = dy * dy + dx * dx;
-                if (d < best) { best = d; nearest = pt; }
+    // Resolve a selection against every layer actually on the globe, topmost first, with
+    // the generator's pure resolver (GA-150 – GA-159) — so selection and rendering share
+    // one boundary decision in both modes (GA-154). Exposed on window for the browser
+    // tests, the same way __coverageViewer is: a synthetic canvas click cannot target a
+    // chosen latitude and longitude.
+    function handleSelectionAt(clickLat, clickLon) {
+        for (let k = committedLayers.length - 1; k >= 0; k--) {
+            const { result, grid } = committedLayers[k];
+            const selection = HeatmapGenerator.resolveSelection(result, grid, clickLat, clickLon);
+            if (selection.kind === 'point') {
+                showPointInfo(selection.point);
+                return selection;
+            }
+            if (selection.kind === 'no_data') {
+                showNoDataInfo(selection);
+                return selection;
             }
         }
-        const dlat = nearest ? nearest.lat - clickLat : Infinity;
-        const dlon = nearest ? nearest.lon - clickLon : Infinity;
-        const minDist = dlat * dlat + dlon * dlon;
+        hideClickInfo();
+        return { kind: 'none' };
+    }
+    window.__coverageSelectAt = handleSelectionAt;
 
-        if (!nearest || minDist >= 0.5) {
-            hideClickInfo();
-            return;
-        }
+    // Test/diagnostic view of what is on the globe — read-only.
+    window.__coverageRenderState = () => ({
+        renderMode,
+        displayMode,
+        committed: committedLayers.map(({ result, grid }) => ({
+            firstValue: grid.length ? HeatmapGenerator.pointValue(grid[0], null) : null,
+            pointCount: grid.length,
+            status: result.status,
+            mode: result.mode,
+            renderBounds: result.renderBounds,
+            rasterWidth: result.rasterWidth,
+            rasterHeight: result.rasterHeight,
+            route: result.route,
+            compatibilityReason: result.compatibilityReason || null,
+            hasMembership: Boolean(result.insideBoundary),
+        })),
+        loadedGridJson: JSON.stringify(currentGrid),
+        loadedBoundsJson: JSON.stringify(currentBounds),
+        notice: (document.getElementById('coverage-grid-notice') || {}).textContent || '',
+        spacingNote: (document.getElementById('coverage-spacing-note') || {}).textContent || '',
+    });
 
-        const isSingleSat = constMode === 'fixed' || isMultibeam;
-        // Same alias rules as the heatmap — this was the third copy of the expression and
-        // still tested `!== undefined`, so a point with `rssi: null, rx: -108` rendered
-        // -108 on the map but reported "N/A" in the panel.
-        const rxPowerVal = HeatmapGenerator.pointValue(nearest, null);
-        const hasValidRx = rxPowerVal > -900;   // -999 is the no-data sentinel
-
-        // Build info panel HTML
-        const lines = [];
-
-        if (isMultibeam) {
-            // Multibeam CINR click info
-            const title = 'Multibeam CINR Analysis';
-            const satelliteName = multibeamConfig?.satellite_name || multibeamConfig?.satellite_id || 'GEO-1';
-            lines.push(`<div class="click-info-header"><div class="metrics">${title}</div><button type="button" class="click-info-close" aria-label="Close link analysis panel" title="Close">&times;</button></div>`);
-            lines.push(`<div class="coords">Lat: ${nearest.lat.toFixed(4)}, Lon: ${nearest.lon.toFixed(4)}</div>`);
-            lines.push(`<div class="coords">Satellite: ${satelliteName}</div>`);
-            if (nearest.serving_beam) {
-                lines.push(`<div class="coords">Beam: ${nearest.serving_beam} (G${nearest.serving_freq_group || '?'})</div>`);
-            }
-            const cinrVal = nearest.cinr_db;
-            const hasCinr = cinrVal !== null && cinrVal !== undefined && !isNaN(cinrVal) && cinrVal > -900;
-            lines.push(`<div class="coords">CINR: ${hasCinr ? cinrVal.toFixed(1) + ' dB' : 'N/A'}</div>`);
-            const cVal = nearest.c_dbm;
-            const hasC = cVal !== null && cVal !== undefined && !isNaN(cVal) && cVal > -900;
-            lines.push(`<div class="coords">C (carrier): ${hasC ? cVal.toFixed(1) + ' dBm' : 'N/A'}</div>`);
-            const iVal = nearest.i_dbm;
-            const hasI = iVal !== null && iVal !== undefined && !isNaN(iVal) && iVal > -900;
-            lines.push(`<div class="coords">I (interference): ${hasI ? iVal.toFixed(1) + ' dBm' : 'None'}</div>`);
-            if (nearest.n_dbm !== undefined) {
-                lines.push(`<div class="coords">N (noise): ${nearest.n_dbm.toFixed(1)} dBm</div>`);
-            }
-            lines.push(`<div class="coords">Rx Power: ${hasValidRx ? rxPowerVal.toFixed(1) + ' dBm' : 'N/A'}</div>`);
-            const cnValMb = nearest.cn_db;
-            const hasCnMb = cnValMb !== null && cnValMb !== undefined && !isNaN(cnValMb);
-            lines.push(`<div class="coords">C/N: ${hasCnMb ? cnValMb.toFixed(1) + ' dB' : 'N/A'}</div>`);
-            addDigitalLinkMetrics(lines, nearest);
-        } else {
-            // Standard coverage click info
-            const title = isSingleSat ? 'Satellite Link Analysis' : 'Best Satellite Link Analysis';
-            const satLabel = isSingleSat ? 'Satellite' : 'Best Sat';
-            lines.push(`<div class="click-info-header"><div class="metrics">${title}</div><button type="button" class="click-info-close" aria-label="Close link analysis panel" title="Close">&times;</button></div>`);
-            lines.push(`<div class="coords">Lat: ${nearest.lat.toFixed(4)}, Lon: ${nearest.lon.toFixed(4)}</div>`);
-            if (nearest.sat_id) {
-                lines.push(`<div class="coords">${satLabel}: ${nearest.sat_id}</div>`);
-            }
-            lines.push(`<div class="coords">Rx Power: ${hasValidRx ? rxPowerVal.toFixed(1) + ' dBm' : 'N/A'}</div>`);
-            const cnVal = nearest.cn_db;
-            const hasCn = cnVal !== null && cnVal !== undefined && !isNaN(cnVal);
-            lines.push(`<div class="coords">C/N: ${hasCn ? cnVal.toFixed(1) + ' dB' : 'N/A'}</div>`);
-            addDigitalLinkMetrics(lines, nearest);
-        }
-
-        // Optional metrics - only show if defined
-        if (nearest.elevation_deg !== undefined) {
-            lines.push(`<div class="coords">Elevation: ${nearest.elevation_deg.toFixed(1)}\u00B0</div>`);
-        }
-        if (nearest.distance_km !== undefined) {
-            lines.push(`<div class="coords">Distance: ${nearest.distance_km.toFixed(0)} km</div>`);
-        }
-        // Loss metrics - only show if enabled (value > 0)
-        if (nearest.atm_total_db > 0) {
-            lines.push(`<div class="coords">Atmospheric: ${nearest.atm_total_db.toFixed(1)} dB</div>`);
-        }
-        if (nearest.polarization_loss_db > 0) {
-            lines.push(`<div class="coords">Polarization Loss: ${nearest.polarization_loss_db.toFixed(1)} dB</div>`);
-        }
-
+    function presentClickInfo(lines) {
         clickInfo.innerHTML = lines.join('');
         const closeBtn = clickInfo.querySelector('.click-info-close');
         if (closeBtn) {
@@ -922,7 +925,96 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             });
         }
         clickInfo.style.display = 'block';
-    }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+    }
+
+    function clickInfoHeader(title) {
+        return `<div class="click-info-header"><div class="metrics">${title}</div><button type="button" class="click-info-close" aria-label="Close link analysis panel" title="Close">&times;</button></div>`;
+    }
+
+    // GA-155: a position the payload never computed — distinct from "no coverage".
+    function showNoDataInfo(selection) {
+        presentClickInfo([
+            clickInfoHeader('Grid Cell'),
+            `<div class="coords">Lat: ${selection.lat.toFixed(4)}, Lon: ${selection.lon.toFixed(4)}</div>`,
+            '<div class="coords">No result available</div>',
+        ]);
+    }
+
+    // GA-101 vs GA-155: a computed sentinel (<= -900) is "No coverage"; "No result
+    // available" is reserved for positions that were never computed.
+    function formatRxPower(value) {
+        return value > -900 ? `${value.toFixed(RF_DECIMALS)} dBm` : 'No coverage';
+    }
+
+    function showPointInfo(nearest) {
+        const isSingleSat = constMode === 'fixed' || isMultibeam;
+        // Same alias rules as the heatmap — this was the third copy of the expression and
+        // still tested `!== undefined`, so a point with `rssi: null, rx: -108` rendered
+        // -108 on the map but reported "N/A" in the panel.
+        const rxPowerVal = HeatmapGenerator.pointValue(nearest, null);
+
+        // Build info panel HTML
+        const lines = [];
+
+        if (isMultibeam) {
+            // Multibeam CINR click info
+            const title = 'Multibeam CINR Analysis';
+            const satelliteName = multibeamConfig?.satellite_name || multibeamConfig?.satellite_id || 'GEO-1';
+            lines.push(clickInfoHeader(title));
+            lines.push(`<div class="coords">Lat: ${nearest.lat.toFixed(4)}, Lon: ${nearest.lon.toFixed(4)}</div>`);
+            lines.push(`<div class="coords">Satellite: ${satelliteName}</div>`);
+            if (nearest.serving_beam) {
+                lines.push(`<div class="coords">Beam: ${nearest.serving_beam} (G${nearest.serving_freq_group || '?'})</div>`);
+            }
+            const cinrVal = nearest.cinr_db;
+            const hasCinr = cinrVal !== null && cinrVal !== undefined && !isNaN(cinrVal) && cinrVal > -900;
+            lines.push(`<div class="coords">CINR: ${hasCinr ? cinrVal.toFixed(RF_DECIMALS) + ' dB' : 'N/A'}</div>`);
+            const cVal = nearest.c_dbm;
+            const hasC = cVal !== null && cVal !== undefined && !isNaN(cVal) && cVal > -900;
+            lines.push(`<div class="coords">C (carrier): ${hasC ? cVal.toFixed(RF_DECIMALS) + ' dBm' : 'N/A'}</div>`);
+            const iVal = nearest.i_dbm;
+            const hasI = iVal !== null && iVal !== undefined && !isNaN(iVal) && iVal > -900;
+            lines.push(`<div class="coords">I (interference): ${hasI ? iVal.toFixed(RF_DECIMALS) + ' dBm' : 'None'}</div>`);
+            if (nearest.n_dbm !== undefined) {
+                lines.push(`<div class="coords">N (noise): ${nearest.n_dbm.toFixed(RF_DECIMALS)} dBm</div>`);
+            }
+            lines.push(`<div class="coords">Rx Power: ${formatRxPower(rxPowerVal)}</div>`);
+            const cnValMb = nearest.cn_db;
+            const hasCnMb = cnValMb !== null && cnValMb !== undefined && !isNaN(cnValMb);
+            lines.push(`<div class="coords">C/N: ${hasCnMb ? cnValMb.toFixed(RF_DECIMALS) + ' dB' : 'N/A'}</div>`);
+            addDigitalLinkMetrics(lines, nearest);
+        } else {
+            // Standard coverage click info
+            const title = isSingleSat ? 'Satellite Link Analysis' : 'Best Satellite Link Analysis';
+            const satLabel = isSingleSat ? 'Satellite' : 'Best Sat';
+            lines.push(clickInfoHeader(title));
+            lines.push(`<div class="coords">Lat: ${nearest.lat.toFixed(4)}, Lon: ${nearest.lon.toFixed(4)}</div>`);
+            if (nearest.sat_id) {
+                lines.push(`<div class="coords">${satLabel}: ${nearest.sat_id}</div>`);
+            }
+            lines.push(`<div class="coords">Rx Power: ${formatRxPower(rxPowerVal)}</div>`);
+            const cnVal = nearest.cn_db;
+            const hasCn = cnVal !== null && cnVal !== undefined && !isNaN(cnVal);
+            lines.push(`<div class="coords">C/N: ${hasCn ? cnVal.toFixed(RF_DECIMALS) + ' dB' : 'N/A'}</div>`);
+            addDigitalLinkMetrics(lines, nearest);
+        }
+
+        // Optional metrics - only show if defined
+        if (nearest.elevation_deg !== undefined) {
+            lines.push(`<div class="coords">Elevation: ${nearest.elevation_deg.toFixed(1)}\u00B0</div>`);
+        }
+        if (nearest.distance_km !== undefined) {
+            lines.push(`<div class="coords">Distance: ${nearest.distance_km.toFixed(0)} km</div>`);
+        }
+        // Loss metrics are RF values too (GA-156) - only show if enabled (value > 0)
+        if (nearest.atm_total_db > 0) {
+            lines.push(`<div class="coords">Atmospheric: ${nearest.atm_total_db.toFixed(RF_DECIMALS)} dB</div>`);
+        }
+        if (nearest.polarization_loss_db > 0) {
+            lines.push(`<div class="coords">Polarization Loss: ${nearest.polarization_loss_db.toFixed(RF_DECIMALS)} dB</div>`);
+        }
+        presentClickInfo(lines);
+    }
 
     document.addEventListener('keydown', function(e) {
         if (e.key === 'Escape') {
@@ -1083,13 +1175,11 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     if (polygonsMeta && polygonsMeta.length > 0) {
         renderAllPolygonHeatmaps();
     } else {
-        const latSteps = currentBounds.latSteps || Math.sqrt(currentGrid.length);
-        const lonSteps = currentBounds.lonSteps || latSteps;
-        buildGrid2DArrays(currentGrid, latSteps, lonSteps);
         updateHeatmapLayer(currentGrid, currentBounds);
     }
     updateAllSatellites(points, null);
     createDisplayModeToggle();
+    createRenderModeToggle();
 
     // Seed timestep cache with embedded payload data to avoid redundant /timestep/0 fetch.
     // The initial payload contains identical data to what /timestep/0 would return.
@@ -1211,23 +1301,23 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                     } else {
                         currentGrid = ts.grid;
                         currentBounds = ts.bounds || currentBounds;
-                        const latSteps = currentBounds.latSteps || Math.sqrt(currentGrid.length);
-                        const lonSteps = currentBounds.lonSteps || latSteps;
-                        buildGrid2DArrays(currentGrid, latSteps, lonSteps);
-                        // Pre-render pixel loop off the main thread while we still have async context,
-                        // then commit the resulting canvas inside the RAF to keep GPU work on the frame boundary.
-                        const spec = displayModeSpec(displayMode);
-                        const workerOpts = spec.workerMode
-                            ? { mode: spec.workerMode, scaleMin, scaleMax, cinrFloorDb }
-                            : null;
-                        // Render-generation token: capture before awaiting, re-check after. A mode switch
-                        // (or a newer timestep) while the worker is busy must not be overwritten by the
-                        // result that was already in flight for the previous mode.
+                        // Render off the main thread where possible while we still have async
+                        // context, then commit inside the RAF to keep GPU work on the frame boundary.
+                        // Render-generation token: capture before awaiting, re-check after. A mode
+                        // switch (or a newer timestep) while the render is in flight must not be
+                        // overwritten by the result that was already in flight.
                         renderGen = ++_renderGeneration;
-                        const prerenderedCanvas = await HeatmapGenerator.generateAsync(
-                            currentGrid, currentBounds, HEATMAP_SUPERSAMPLE, boundary,
-                            spec.dataField, spec.colorFunc, workerOpts
-                        );
+                        const frameGrid = currentGrid;
+                        const frameBounds = currentBounds;
+                        const request = makeRenderRequest(frameGrid, frameBounds, boundary, renderGen,
+                            { source: 'playback', preferWorker: true });
+                        let result;
+                        try {
+                            result = await HeatmapGenerator.renderRequest(request);
+                        } catch (error) {
+                            console.error('[playback] Render failed:', error);
+                            result = { status: 'degraded', reason: 'render_failed', details: String(error) };
+                        }
                         if (renderGen !== _renderGeneration) {
                             // Superseded while awaiting — drop this result silently.
                             return;
@@ -1238,11 +1328,10 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                                 isFetching = false;
                                 return;
                             }
-                            if (prerenderedCanvas) {
-                                updateHeatmapLayerWithCanvas(prerenderedCanvas, currentBounds);
-                            } else {
-                                updateHeatmapLayer(currentGrid, currentBounds);
-                            }
+                            // A declined frame removes the layer and reports — it never falls
+                            // through to a second render, and never leaves the previous
+                            // timestep's imagery under the new timestep's clock.
+                            commitSingleResult(result, frameGrid, frameBounds, `Step ${index + 1} / ${numTimesteps}`);
                             if (ANIM_DEBUG) {
                                 debugMetrics.lastRenderMs = performance.now() - renderT0;
                             }
@@ -1441,6 +1530,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         }
 
         let sessionActive = true;
+        let latestPollSequence = 0;
 
         // Stop recording function (global)
         window.stopRecording = async function() {
@@ -1471,11 +1561,13 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         async function poll() {
             const pollStartTime = Date.now();
             const pollT0 = ANIM_DEBUG ? performance.now() : 0;
+            const pollSequence = ++latestPollSequence;
 
             try {
                 const runId = new URLSearchParams(window.location.search).get('run_id');
                 const resp = await fetch('/poll' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''));
                 const pollData = await resp.json();
+                if (pollSequence !== latestPollSequence) return;
 
                 if (pollData.polygons && pollData.polygons.length > 0) {
                     // Polygon-Based Coverage Prediction: Live mode polling for a
@@ -1507,9 +1599,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
 
                     currentGrid = pollData.grid;
                     currentBounds = pollData.bounds || currentBounds;
-                    const latSteps = currentBounds.latSteps || Math.sqrt(currentGrid.length);
-                    const lonSteps = currentBounds.lonSteps || latSteps;
-                    buildGrid2DArrays(currentGrid, latSteps, lonSteps);
                     // Use requestAnimationFrame to allow UI events to process
                     const renderT0 = ANIM_DEBUG ? performance.now() : 0;
                     requestAnimationFrame(() => {
@@ -1634,13 +1723,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
 
         scaleMin = minVal;
         scaleMax = maxVal;
-        if (polygonsMeta && polygonsMeta.length > 0) {
-            renderAllPolygonHeatmaps();
-        } else {
-            updateHeatmapLayer(currentGrid, currentBounds);
-        }
-        hideClickInfo();
-        updateHeatmapLayer(currentGrid, currentBounds);
+        rerenderCurrent();
 
         const legendRange = document.getElementById('legend-range');
         if (legendRange && displayMode === 'rx') {

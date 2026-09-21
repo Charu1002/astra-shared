@@ -7,6 +7,7 @@ with all form values preserved.
 """
 
 import json
+import uuid
 from pathlib import Path
 
 import pytest
@@ -110,6 +111,46 @@ class TestProjectPersistence:
         expect(page.locator("input[name='altitude_km']")).to_have_value("800")
         expect(page.locator("input[name='inclination_deg']")).to_have_value("53")
 
+    def test_load_project_restores_atmospheric_loss_setting(
+        self, page: Page, base_url: str, project_root: Path, project_cleanup
+    ):
+        """veeresh reported: run a case with Atmospheric Loss enabled, then
+        load a previously saved project with Atmospheric Loss disabled -- the
+        UI kept showing it as enabled, mismatching the loaded config.
+
+        Root cause: populateForm() (project-manager.js) never restored
+        rf.atmospheric_mode (or rf.availability_percent) at all -- every other
+        RF field had a restoration line, these two didn't, so the <select>
+        just kept whatever value was left over from the page's current
+        session instead of reflecting what was actually saved.
+        """
+        page.goto(base_url)
+
+        # Save a project with Atmospheric Loss explicitly DISABLED (the default).
+        page.click("button[data-tab='rf']")
+        expect(page.locator("select[name='atmospheric_mode']")).to_have_value("disable")
+        page.click("#saveProjectBtn")
+        page.wait_for_selector("#saveInputWrapper.show", timeout=3000)
+        page.fill("#projectNameInput", "test_atmospheric_disabled")
+        page.click("#saveConfirmBtn")
+        wait_for_save_complete(page)
+
+        # Now simulate "ran a case with Atmospheric Loss enabled" in the same
+        # session, without saving it anywhere.
+        page.select_option("select[name='atmospheric_mode']", "enable")
+        expect(page.locator("select[name='atmospheric_mode']")).to_have_value("enable")
+
+        # Load the earlier project (Atmospheric Loss disabled) back, via the
+        # Project Manager tab's table -- each row has an "Open" link.
+        page.click("button[data-tab='project-manager']")
+        row = page.locator("#pmProjectTable tr", has_text="test_atmospheric_disabled")
+        expect(row).to_be_visible(timeout=10000)
+        row.locator("a.pm-load-link").click()
+        page.wait_for_selector("#projectMessage.success", timeout=10000)
+
+        page.click("button[data-tab='rf']")
+        expect(page.locator("select[name='atmospheric_mode']")).to_have_value("disable")
+
     def test_duplicate_project_shows_overwrite(self, page: Page, base_url: str, project_cleanup):
         """Try to save with same name, verify overwrite prompt appears."""
         page.goto(base_url)
@@ -197,6 +238,55 @@ class TestProjectPersistence:
         assert data["analysis"]["mode"] == "coverage"
         assert data["analysis"]["coverage"]["country_preset"] == "japan"
         assert data["analysis"]["coverage"]["granularity_km"] == 75
+
+    def test_coverage_project_save_does_not_persist_render_mode(
+        self, page: Page, base_url: str, project_root: Path, project_cleanup
+    ):
+        """A-38: render mode is viewer-only state and must not enter saved project JSON."""
+        project_name = f"test_coverage_view_state_clean_{uuid.uuid4().hex[:8]}"
+        page.goto(base_url)
+
+        # Simulate the Coverage Viewer's client-only render-mode control being present
+        # and set to Grid while saving a coverage project from the main form.  Project
+        # persistence must ignore it completely.
+        page.evaluate("""() => {
+            const input = document.createElement('input');
+            input.type = 'radio';
+            input.name = 'render_mode';
+            input.value = 'grid_actual';
+            input.checked = true;
+            document.body.appendChild(input);
+        }""")
+
+        page.click("button[data-tab='analysis']")
+        page.click("label.mode-option:has-text('Coverage Prediction')")
+        page.evaluate("""() => {
+            const country = document.querySelector('select[name="country_preset"]');
+            country.value = 'japan';
+            country.dispatchEvent(new Event('change', {bubbles: true}));
+        }""")
+        page.fill("input[name='grid_granularity_km']", "75")
+        page.fill("input[name='coverage_duration_h']", "0.1")
+        page.fill("input[name='coverage_step_s']", "120")
+
+        page.click("#saveProjectBtn")
+        page.wait_for_selector("#saveInputWrapper.show", timeout=3000)
+        page.fill("#projectNameInput", project_name)
+        page.click("#saveConfirmBtn")
+        wait_for_save_complete(page)
+
+        project_file = project_root / "projects" / project_name / "config.json"
+        if not project_file.exists():
+            project_file = project_root / "projects" / "dev-local-user" / project_name / "config.json"
+        with open(project_file) as f:
+            data = json.load(f)
+
+        serialized = json.dumps(data).lower()
+        assert "render_mode" not in data
+        assert "renderMode" not in data
+        assert "render_mode" not in serialized
+        assert "rendermode" not in serialized
+        assert "grid_actual" not in serialized
 
     def test_save_live_mode_project(self, page: Page, base_url: str, project_root: Path, project_cleanup):
         """Save live mode project, verify live constellation settings preserved."""
