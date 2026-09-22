@@ -1,8 +1,8 @@
 """Multibeam clutter parity: the client half (spec sec 8 item 7, D-6).
 
 `multibeam_cinr_client` computes nothing.  It builds an rf_params dict and
-posts it.  So a clutter callable handed to it can never be applied, and the
-only way clutter reaches the run is as fields in that dict.  Before this
+posts it.  The only way clutter reaches the run is as fields in that dict.
+Before this
 change the dict had no clutter key at all, so every multibeam request over
 HTTP asked for clutter to be off, whatever the user had selected, and the
 engine-side fix alone left the grid at 0 dB.
@@ -57,13 +57,7 @@ def test_client_defaults_to_clutter_disabled():
 
 
 def test_a_callable_alone_does_not_enable_clutter():
-    """The regression that made HTTP multibeam silently uncluttered.
-
-    A caller that passes only clutter_func gets a request with clutter off.
-    That is the honest outcome — the callable cannot cross HTTP — and it must
-    stay visible in the request rather than look enabled.
-    """
-    rf = _capture(clutter_func=lambda lat, lon, elevation_deg=None: (12.5, "Built-up"))["rf_params"]
+    rf = _capture(clutter_func=lambda lat, lon, elevation_deg: 99.0)["rf_params"]
     assert rf["clutter_enable"] is False
 
 

@@ -14,7 +14,6 @@ from typing import Any, Callable
 
 from astra_shared.geo_math import ecef_to_geodetic, latlon_to_ecef, teme_to_ecef, teme_vel_to_ecef
 from astra_shared.param_parsing import _get_float, _get_int
-from astra_shared.worldcover import clutter_loss_and_class, clutter_loss_db
 from sgp4.api import jday
 
 from cli_config import (
@@ -27,7 +26,6 @@ from cli_config import (
 )
 from config_ui import GEO_PRESETS
 from csv_writers import write_all_footprints_csv, write_coverage_grid_csv
-from polygon_geometry import filter_points_to_shape
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import constellation_geo_build as _constellation_geo_build_http
@@ -37,6 +35,7 @@ from engine_client import constellation_live_positions as _constellation_live_po
 from engine_client import radio_coverage as _radio_coverage_http
 from engine_client import radio_footprint as _radio_footprint_http
 from engine_client import radio_rf_log as _radio_rf_log_http
+from polygon_geometry import filter_points_to_shape
 
 # ---------------------------------------------------------------------------
 # Progress helper
@@ -515,7 +514,6 @@ def compute_coverage_timestep(
     rf_params: dict,
     analysis_params: dict,
     bbox: tuple[float, float, float, float] | None,
-    clutter_func: Callable | None,
 ) -> dict:
     """Compute one coverage timestep.
 
@@ -525,8 +523,6 @@ def compute_coverage_timestep(
         rf_params: Canonical RF params from parse_rf_params().
         analysis_params: Analysis-mode-specific dict.
         bbox: Optional bounding box (min_lon, min_lat, max_lon, max_lat).
-        clutter_func: Optional clutter function, or None.
-
     Returns:
         Dict with 'time_iso' and 'grid' keys.
     """
@@ -764,18 +760,6 @@ def run_coverage(
     # Resolve bounding box from country preset
     bbox = resolve_bbox(analysis_params, progress_cb=log)
 
-    # Setup clutter
-    clutter_func_arg = None
-    if rf_params.get("clutter_enable"):
-        _cv = rf_params.get("clutter_values")
-        _cf = rf_params.get("clutter_fallback")
-        clutter_func_arg = lambda lat, lon, elevation_deg=None: clutter_loss_db(  # noqa: E731
-            lat,
-            lon,
-            0,
-            loss_table=_cv,
-            fallback_db=_cf,
-        )
     sat_count = (
         state.constellation_params.get("sats_per_plane", 0) * state.constellation_params.get("planes", 0)
         if state.constellation_params
@@ -829,7 +813,6 @@ def run_coverage(
             rf_params,
             analysis_params,
             bbox,
-            clutter_func_arg,
         )
         timesteps.append(ts)
         pct = int((i + 1) / n_steps * 100)
@@ -883,8 +866,7 @@ def run_polygon_coverage(
         else len(state.satellites)
     )
     log(
-        f"Polygon coverage: {n_steps} timesteps, {duration_h}h @ {step_s}s, {sat_count} sats, "
-        f"{len(regions)} polygon(s)"
+        f"Polygon coverage: {n_steps} timesteps, {duration_h}h @ {step_s}s, {sat_count} sats, {len(regions)} polygon(s)"
     )
     for region in regions:
         n_parts = len(region["components"])
@@ -1065,18 +1047,6 @@ def run_multibeam_cinr(
     # Resolve bounding box from country preset
     bbox = resolve_bbox(analysis_params, progress_cb=log)
 
-    # Setup clutter
-    clutter_func = None
-    if rf_params.get("clutter_enable"):
-        _cv = rf_params.get("clutter_values")
-        _cf = rf_params.get("clutter_fallback")
-        clutter_func = lambda lat, lon, elevation_deg=None: clutter_loss_and_class(  # noqa: E731
-            lat,
-            lon,
-            0,
-            loss_table=_cv,
-            fallback_db=_cf,
-        )
     # Propagate — single timestep for GEO
     if state.constellation_params and state.constellation_params.get("mode") == "geo":
         p = state.constellation_params
@@ -1125,8 +1095,6 @@ def run_multibeam_cinr(
         step_km=step_km,
         bbox=bbox,
         min_el_deg=min_el_deg,
-        clutter_func=clutter_func,
-        # The engine computes clutter; the callable above cannot cross HTTP (D-6).
         clutter_enable=bool(rf_params.get("clutter_enable")),
         clutter_values=rf_params.get("clutter_values"),
         clutter_fallback=rf_params.get("clutter_fallback"),

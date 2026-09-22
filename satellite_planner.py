@@ -126,6 +126,8 @@ if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
 
 from astra_shared import live_source_store
+from astra_shared.clutter import evaluate_clutter_loss
+from astra_shared.clutter_config import INTERIM_WORLDCOVER_CLUTTER_CONFIG
 from astra_shared.custom_antenna_csv_parser import CustomAntennaCsvError, parse_custom_antenna_csv_text
 from astra_shared.custom_antenna_errors import CustomAntennaErrorCode, build_error_payload
 from astra_shared.custom_antenna_ffd_parser import CustomAntennaFfdError, parse_custom_antenna_ffd_text
@@ -255,11 +257,10 @@ import threading as _threading
 from astra_shared.worldcover import (
     clear_clutter_cache,
     clear_tile_cache,
-    clutter_loss_and_class,
-    clutter_loss_db,
     get_geojson_bounding_box,
     load_city_boundary,
     load_country_boundary,
+    lookup_worldcover_class,
 )
 
 from engine_client import (
@@ -1495,6 +1496,11 @@ def _refresh_runtime_tokens() -> None:
     global CESIUM_TOKEN, N2YO_KEY
     CESIUM_TOKEN = get_cesium_token()
     N2YO_KEY = get_n2yo_token()
+
+
+def _evaluate_worldcover_clutter_loss(lat: float, lon: float, elevation_deg: float, freq_hz: float) -> float:
+    lookup = lookup_worldcover_class(lat, lon)
+    return float(evaluate_clutter_loss(lookup, INTERIM_WORLDCOVER_CLUTTER_CONFIG, freq_hz, elevation_deg).loss_db)
 
 
 def _current_cesium_token() -> str:
@@ -3184,9 +3190,10 @@ def compute_live_samples(
         slant_km = alt_km / math.sin(math.radians(max(el, 1)))
         d_m = slant_km * 1000.0
         path_loss = 20.0 * math.log10(d_m) + 20.0 * math.log10(frequency_hz) - 147.55
-        clutter = clutter_loss_db(lat, lon)
+        clutter = _evaluate_worldcover_clutter_loss(lat, lon, el, frequency_hz)
         # Pattern = 0 for nadir-pointing (assume on-boresight for simplicity)
-        rx_power = eirp_dbw + rx_gain_dbi - path_loss - clutter
+        extra_losses_db = max(0.0, clutter)
+        rx_power = eirp_dbw + rx_gain_dbi - path_loss - extra_losses_db
 
         points.append(
             {
@@ -4158,17 +4165,9 @@ def view():
             num_planes = 1
             sats_per_plane = len(satellites)
 
-            # Initialize live session tracking for CSV logging
-            # Compute clutter for ground station (once - ground doesn't move)
+            # Initialize live session tracking for CSV logging. The radio engine
+            # recomputes clutter per satellite and poll using link elevation.
             live_clutter_db = 0.0
-            if point_clutter_enable:
-                live_clutter_db = clutter_loss_db(
-                    point_lat,
-                    point_lon,
-                    0,
-                    loss_table=rf.get("clutter_values"),
-                    fallback_db=rf.get("clutter_fallback"),
-                )
 
             # Use recording duration (already capped at 2h from form)
             us.point_analysis_session_duration = duration_h * 3600.0
@@ -4489,15 +4488,6 @@ def view():
         out_dir = resolve_output_dir()
         if out_dir is not None:
             rf_log_csv = out_dir / "point_analysis.csv"
-        # Create clutter function for point analysis (ground station doesn't move)
-        point_clutter_func = None
-        if point_clutter_enable:
-            _pcv = rf.get("clutter_values")
-            _pcf = rf.get("clutter_fallback")
-
-            def point_clutter_func(lat: float, lon: float) -> float:
-                return clutter_loss_db(lat, lon, 0, loss_table=_pcv, fallback_db=_pcf)
-
         point_rf = {
             **rf,
             "min_el_deg": min_el_deg,
@@ -6037,16 +6027,6 @@ def globe():
                 us.progress.error = "Multibeam enabled but no beams defined"
                 return jsonify({"ready": False, "error": us.progress.error})
 
-            # Clutter function
-            if clutter_enable:
-                _mb_cv = rf.get("clutter_values")
-                _mb_cf = rf.get("clutter_fallback")
-
-                def _mb_clutter(lat, lon):
-                    return clutter_loss_and_class(lat, lon, 0, loss_table=_mb_cv, fallback_db=_mb_cf)
-            else:
-                _mb_clutter = None
-
             us.progress.add_message(f"Computing multibeam CINR grid ({len(multibeam_beams)} beams)...")
             _http_cinr = _radio_multibeam_cinr_http(
                 sat_lat=sat["lat"],
@@ -6112,8 +6092,6 @@ def globe():
                     freq_hz=frequency_hz,
                     antenna_model=antenna_model,
                     min_el_deg=min_el_deg,
-                    clutter_func=_mb_clutter,
-                    # The engine computes clutter; the callable above cannot cross HTTP (D-6).
                     clutter_enable=bool(clutter_enable),
                     clutter_values=rf.get("clutter_values"),
                     clutter_fallback=rf.get("clutter_fallback"),

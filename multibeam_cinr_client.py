@@ -60,12 +60,9 @@ def compute_multibeam_cinr_grid(
 ) -> tuple[list[dict], dict]:
     """Compute CINR grid by delegating to the radio engine over HTTP.
 
-    Clutter is computed by the engine, from the clutter_* arguments below.  It
-    is NOT computed from clutter_func: this module sends a request and never
-    evaluates anything locally, so a callable cannot cross the wire.  Passing
-    clutter_func alone leaves clutter at 0 dB, which is the parity defect D-6.
-    clutter_func is accepted only so existing callers keep working, and is
-    removed in plan v7 Phase 3 together with the field names below.
+    Clutter is computed by the engine, from the clutter_* arguments below.
+    The local clutter_func argument is retained for the Phase 2 public
+    signature only; it cannot cross HTTP and is ignored here.
     """
     if not beams:
         return [], {}

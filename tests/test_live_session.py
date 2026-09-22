@@ -42,6 +42,36 @@ def _make_client():
     return client
 
 
+def test_live_samples_preserve_signed_clutter_but_clamp_extra_loss(monkeypatch):
+    monkeypatch.setattr(
+        sp,
+        "find_live_satellites_above",
+        lambda *args, **kwargs: [
+            {
+                "satname": "SAT-1",
+                "satid": 1,
+                "el": 45.0,
+                "satalt": 550.0,
+                "satlat": 0.0,
+                "satlng": 0.0,
+            }
+        ],
+    )
+    monkeypatch.setattr(sp, "_evaluate_worldcover_clutter_loss", lambda *args, **kwargs: -0.7)
+
+    rows = sp.compute_live_samples(
+        lat=0.0,
+        lon=0.0,
+        min_el_deg=5.0,
+        eirp_dbw=60.0,
+        rx_gain_dbi=20.0,
+        frequency_hz=12e9,
+    )
+
+    assert rows[0]["clutter_db"] == -0.7
+    assert rows[0]["rx_dbw"] == pytest.approx(60.0 + 20.0 - rows[0]["loss_db"])
+
+
 class TestLiveSessionGlobals:
     """Tests for live session state on the per-user UserState."""
 

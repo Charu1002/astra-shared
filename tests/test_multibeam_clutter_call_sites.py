@@ -2,9 +2,7 @@
 
 `multibeam_cinr_client.compute_multibeam_cinr_grid` computes nothing: it posts
 a request.  Clutter reaches the run only as `clutter_enable` / `clutter_values`
-/ `clutter_fallback` in that request, and its `clutter_func` argument is read by
-nobody.  A call site that passes only `clutter_func` therefore asks for clutter
-to be off, whatever the user selected — the D-6 parity defect.
+/ `clutter_fallback` in that request.
 
 That is a per-call-site mistake, so a behavioural test of one site cannot cover
 it: the defect survived in two GUI fallback sites after the CLI site was fixed.
@@ -177,6 +175,4 @@ def test_the_guard_sees_both_rf_params_dicts_separately():
     """
     tree = ast.parse((REPO_ROOT / "satellite_planner.py").read_text(encoding="utf-8"))
     lines = sorted(node.lineno for held, node in _dicts_sent_as_rf_params(tree) if held == "rf_params")
-    assert len(lines) == 2, (
-        f"expected the two distinct rf_params dicts to be resolved separately, got {lines}"
-    )
+    assert len(lines) == 2, f"expected the two distinct rf_params dicts to be resolved separately, got {lines}"

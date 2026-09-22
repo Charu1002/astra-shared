@@ -228,6 +228,18 @@ def test_polygon_cesium_config_returns_request_time_token(monkeypatch):
     assert body["cesiumBaseUrl"] == "/cesium/"
 
 
+def test_refresh_runtime_tokens_updates_module_globals(monkeypatch):
+    monkeypatch.setattr(satellite_planner, "CESIUM_TOKEN", "old-cesium")
+    monkeypatch.setattr(satellite_planner, "N2YO_KEY", "old-n2yo")
+    monkeypatch.setattr(satellite_planner, "get_cesium_token", lambda: "new-cesium")
+    monkeypatch.setattr(satellite_planner, "get_n2yo_token", lambda: "new-n2yo")
+
+    satellite_planner._refresh_runtime_tokens()
+
+    assert satellite_planner.CESIUM_TOKEN == "new-cesium"
+    assert satellite_planner.N2YO_KEY == "new-n2yo"
+
+
 def test_user_settings_api_rejects_overlong_token():
     with APP.test_client() as client:
         _login(client, "user-settings-long-token")
