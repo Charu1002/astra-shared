@@ -573,6 +573,119 @@ def start_all_services() -> tuple[bool, str]:
     return False, f"Primary service did not reach RUNNING within {START_TIMEOUT_S}s"
 
 
+# ── Engine service token (SEC-006) ─────────────────────────────────────────────
+# Both engines refuse to start without ENGINE_SECRET_TOKEN, and the UI must
+# send the same value. deploy.ps1 sets it on all three services, but only since
+# 4 Aug 2026 (e9eeed3): a server installed earlier and updated only through
+# Pull Latest has the new engine code and no token, and the constellation
+# engine exits on every start. This repairs that from the console, so the fix
+# does not need Remote Desktop.
+#
+# It only ever fills a gap. A token already present is never changed, and
+# services that disagree are left alone -- picking one would silently break
+# whichever side lost. The value is never logged or returned.
+
+ENGINE_TOKEN_VAR = "ENGINE_SECRET_TOKEN"
+_NSSM_PARAMS_KEY = r"SYSTEM\CurrentControlSet\Services\{}\Parameters"
+
+
+def _read_service_env(svc: str) -> list[str] | None:
+    """AppEnvironmentExtra entries of an NSSM service; None if it has no Parameters key."""
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _NSSM_PARAMS_KEY.format(svc)) as key:
+            try:
+                value, _ = winreg.QueryValueEx(key, "AppEnvironmentExtra")
+            except FileNotFoundError:
+                return []
+    except FileNotFoundError:
+        return None
+    entries = [value] if isinstance(value, str) else list(value or [])
+    return [e for e in entries if e]
+
+
+def _write_service_env(svc: str, entries: list[str]) -> None:
+    import winreg
+
+    with winreg.OpenKey(
+        winreg.HKEY_LOCAL_MACHINE, _NSSM_PARAMS_KEY.format(svc), 0, winreg.KEY_SET_VALUE
+    ) as key:
+        winreg.SetValueEx(key, "AppEnvironmentExtra", 0, winreg.REG_MULTI_SZ, entries)
+
+
+def _env_value(entries: list[str], name: str) -> str:
+    prefix = name + "="
+    for e in entries:
+        if e.startswith(prefix):
+            return e[len(prefix):].strip()
+    return ""
+
+
+def ensure_engine_token() -> tuple[bool, str]:
+    """Make sure every managed service carries the same ENGINE_SECRET_TOKEN.
+
+    Call with the services STOPPED: NSSM reads the environment when it starts
+    the process, so a value written here takes effect on the next start.
+
+    - all services agree          -> nothing written
+    - some have it, others don't  -> the existing value is copied to the rest
+    - none have it                -> a new random value is written to all
+    - services disagree           -> nothing written, returns failure
+    Other environment entries are preserved.
+    """
+    if not _ALL_SERVICES:
+        return True, "No services configured (skipped)"
+    if sys.platform != "win32":
+        return True, "Not a Windows service host (skipped)"
+
+    envs: dict[str, list[str]] = {}
+    try:
+        for svc in _ALL_SERVICES:
+            env = _read_service_env(svc)
+            if env is None:
+                return False, f"{svc} has no NSSM Parameters key -- is it installed as an NSSM service?"
+            envs[svc] = env
+    except OSError as exc:
+        return False, f"Could not read service settings: {exc}"
+
+    current = {svc: _env_value(env, ENGINE_TOKEN_VAR) for svc, env in envs.items()}
+    distinct = {v for v in current.values() if v}
+    if len(distinct) > 1:
+        return False, (
+            f"{ENGINE_TOKEN_VAR} differs between {', '.join(current)} -- left unchanged. "
+            "Engine calls from the UI will be rejected. Set one value on all services "
+            "(re-run deploy.ps1 with it in deploy.env)."
+        )
+
+    missing = [svc for svc, v in current.items() if not v]
+    if not missing:
+        return True, f"{ENGINE_TOKEN_VAR} set on all services"
+
+    if distinct:
+        token, how = next(iter(distinct)), "copied the existing value"
+    else:
+        token, how = secrets.token_hex(32), "generated a new value"
+
+    written: list[str] = []
+    try:
+        for svc in missing:
+            entries = [e for e in envs[svc] if not e.startswith(ENGINE_TOKEN_VAR + "=")]
+            _write_service_env(svc, entries + [f"{ENGINE_TOKEN_VAR}={token}"])
+            written.append(svc)
+    except PermissionError:
+        return False, (
+            f"No permission to write service settings (wrote {written or 'none'}). The manage "
+            "service must run as LocalSystem or an administrator; otherwise set "
+            f"{ENGINE_TOKEN_VAR} over Remote Desktop."
+        )
+    except OSError as exc:
+        return False, f"Could not write service settings (wrote {written or 'none'}): {exc}"
+
+    log.warning("%s was missing on %s -- %s", ENGINE_TOKEN_VAR, ", ".join(missing), how)
+    return True, f"{ENGINE_TOKEN_VAR} was missing on {', '.join(missing)} -- {how}"
+
+
 # ── Health check ───────────────────────────────────────────────────────────────
 
 
@@ -822,6 +935,13 @@ def deploy_sequence(
     if not ok:
         _audit("error", "failed", "not_checked", 0)
         return {"status": "error", "steps": steps, "from_commit": from_commit, "to_commit": to_commit}
+
+    # Services are stopped, so a token written now is picked up on every start
+    # below, including the auto-rollback ones. A failure here is reported but
+    # does not abort the deploy: nothing was changed, so the services are no
+    # worse off than before.
+    ok_tok, msg_tok = ensure_engine_token()
+    add_step("Engine token", ok_tok, msg_tok)
 
     # ── Step 3: git operation on all repos ────────────────────────────────────
     global _last_fetch_ts
@@ -1763,6 +1883,9 @@ def api_restart():
         ok_stop, msg_stop = stop_all_services()
         add_step("Stop services", ok_stop, msg_stop)
 
+        ok_tok, msg_tok = ensure_engine_token()
+        add_step("Engine token", ok_tok, msg_tok)
+
         # Attempt the start even when the stop timed out — some services may
         # already be down and starting is the only way back to a good state.
         ok_start, msg_start = start_all_services()
@@ -1778,7 +1901,7 @@ def api_restart():
                 f"HTTP {h.get('http_status')} in {h.get('elapsed_ms')}ms",
             )
 
-        status = "success" if (ok_stop and ok_start and h["healthy"]) else "error"
+        status = "success" if (ok_stop and ok_tok and ok_start and h["healthy"]) else "error"
         head = git_current_head()
         write_audit_log(
             user=user.get("username", "unknown"),
