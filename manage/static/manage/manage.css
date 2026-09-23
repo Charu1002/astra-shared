@@ -162,6 +162,15 @@ html, body {
   flex-wrap: wrap;
   margin-bottom: 16px;
 }
+.action-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
 
 /* ── Buttons ──────────────────────────────────────────────────────────────── */
 .btn {

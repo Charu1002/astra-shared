@@ -686,6 +686,48 @@ def ensure_engine_token() -> tuple[bool, str]:
     return True, f"{ENGINE_TOKEN_VAR} was missing on {', '.join(missing)} -- {how}"
 
 
+# ── Service log clearing ───────────────────────────────────────────────────────
+# NSSM appends to logs\stdout.log / stderr.log across every start, so after a
+# failed start the Service Logs page mixes old and new runs. Clearing before a
+# start leaves only the run being deployed. The previous content is kept as
+# <name>.prev.log -- one generation -- so a cleared log can still be recovered
+# over Remote Desktop; the Service Logs page shows only the current file.
+
+
+def _service_log_dirs() -> list[tuple[str, Path]]:
+    """(service_name, logs dir) for every managed service, primary first."""
+    pairs = [(SERVICE_NAME, REPO_PATH)] + [(r["service_name"], r["path"]) for r in EXTRA_REPOS]
+    return [(svc, path / "logs") for svc, path in pairs if svc]
+
+
+def clear_service_logs() -> tuple[bool, str]:
+    """Move each service's stdout/stderr log aside. Call with services STOPPED.
+
+    A file still held open (a service that did not stop) cannot be moved on
+    Windows; it is left in place and reported, and the rest are still cleared.
+    """
+    cleared: list[str] = []
+    failed: list[str] = []
+    for svc, log_dir in _service_log_dirs():
+        for names in _LOG_FILE_CANDIDATES.values():
+            for name in names:
+                path = log_dir / name
+                if not path.is_file() or path.stat().st_size == 0:
+                    continue
+                try:
+                    os.replace(path, path.with_name(f"{path.stem}.prev{path.suffix}"))
+                    cleared.append(f"{svc}/{name}")
+                except OSError as exc:
+                    failed.append(f"{svc}/{name} ({exc.strerror or exc})")
+    if failed:
+        return False, f"Could not clear: {', '.join(failed)}" + (
+            f"; cleared {len(cleared)} other file(s)" if cleared else ""
+        )
+    if not cleared:
+        return True, "No service logs to clear"
+    return True, f"Cleared {len(cleared)} file(s) (previous kept as *.prev.log)"
+
+
 # ── Health check ───────────────────────────────────────────────────────────────
 
 
@@ -876,6 +918,7 @@ def deploy_sequence(
     target_hash: str | None,
     user: dict,
     ip: str,
+    clear_logs: bool = False,
 ) -> dict:
     """
     Full atomic deploy sequence with automatic rollback on health failure.
@@ -942,6 +985,12 @@ def deploy_sequence(
     # worse off than before.
     ok_tok, msg_tok = ensure_engine_token()
     add_step("Engine token", ok_tok, msg_tok)
+
+    # Once, here, and not before the auto-rollback starts below: the log of a
+    # version that failed its health check is what explains the rollback.
+    if clear_logs:
+        ok_cl, msg_cl = clear_service_logs()
+        add_step("Clear service logs", ok_cl, msg_cl)
 
     # ── Step 3: git operation on all repos ────────────────────────────────────
     global _last_fetch_ts
@@ -1834,6 +1883,14 @@ def api_user_delete(sub: str):
     )
     return jsonify({"deleted": {"projects": projects, "files": file_count, "bytes": size_bytes}})
 
+def _clear_logs_requested() -> bool:
+    """The dashboard's "Clear service logs" option; on unless explicitly false."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return True
+    return data.get("clear_logs", True) is not False
+
+
 @APP.route("/manage/api/pull", methods=["POST"])
 @admin_required
 def api_pull():
@@ -1842,7 +1899,7 @@ def api_pull():
     ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
     restart_manage = False
     try:
-        result = deploy_sequence("pull", None, session["user"], ip)
+        result = deploy_sequence("pull", None, session["user"], ip, clear_logs=_clear_logs_requested())
         restart_manage = result.pop("restart_manage", False)
         return jsonify(result)
     except Exception:
@@ -1885,6 +1942,10 @@ def api_restart():
 
         ok_tok, msg_tok = ensure_engine_token()
         add_step("Engine token", ok_tok, msg_tok)
+
+        if _clear_logs_requested():
+            ok_cl, msg_cl = clear_service_logs()
+            add_step("Clear service logs", ok_cl, msg_cl)
 
         # Attempt the start even when the stop timed out — some services may
         # already be down and starting is the only way back to a good state.
@@ -1966,7 +2027,9 @@ def api_rollback():
         return jsonify({"error": "Deploy already in progress"}), 409
     ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
     try:
-        result = deploy_sequence("rollback", commit_hash, session["user"], ip)
+        result = deploy_sequence(
+            "rollback", commit_hash, session["user"], ip, clear_logs=_clear_logs_requested()
+        )
         return jsonify(result)
     except Exception:
         log.exception("Unexpected error in deploy_sequence (rollback)")
