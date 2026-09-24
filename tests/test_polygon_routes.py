@@ -1716,6 +1716,7 @@ class TestPolygonProjectLoadRestore:
 
             project_data = {
                 "name": self.PROJECT_NAME,
+                "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": None},
                 "overwrite": True,
                 "constellation": {"mode": "synthetic"},
                 "analysis": {
@@ -1782,6 +1783,7 @@ class TestPolygonProjectLoadRestore:
 
             project_data = {
                 "name": self.PROJECT_NAME,
+                "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": None},
                 "overwrite": True,
                 "constellation": {"mode": "synthetic"},
                 "analysis": {
@@ -1823,6 +1825,7 @@ class TestPolygonProjectLoadRestore:
 
             project_data = {
                 "name": self.PROJECT_NAME,
+                "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": None},
                 "overwrite": True,
                 "constellation": {"mode": "synthetic"},
                 "analysis": {

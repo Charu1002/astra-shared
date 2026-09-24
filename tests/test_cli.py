@@ -21,6 +21,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from cli_config import load_config, validate_config
+from engine_client import GridResult
+import cli_engine
 
 ISS_L1 = "1 25544U 98067A   24168.55834491  .00016717  00000+0  30443-3 0  9998"
 ISS_L2 = "2 25544  51.6416  16.4891 0005051 113.7533  12.0918 15.49515343457566"
@@ -85,6 +87,135 @@ def _mock_constellation_geo_positions_http(satellites, epoch_iso, timesteps, **k
         }
     ]
     return dict.fromkeys(timesteps, positions)
+
+
+def test_cli_footprint_keeps_versioned_clutter_fields(monkeypatch):
+    captured = {}
+    envelope = {
+        "model": "worldcover_p2108_p833",
+        "rf_schema_version": 1,
+        "percentile": 50.0,
+        "notices": [{"code": "clutter.data_unavailable", "message": "1 of 1 clutter lookups had no data."}],
+    }
+    counts = {"total": 1, "data_unavailable": 1, "rasterio_unavailable": False}
+
+    def fake_footprint(satellites, rf_params, rx_power_threshold_dbm, timestamp_iso):
+        captured.update(rf_params)
+        return {
+            "footprints": [{"has_footprint": True}],
+            "clutter": envelope,
+            "clutter_counts": counts,
+        }
+
+    state = cli_engine.ConstellationState(
+        epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
+        precomputed_positions={
+            "2026-01-01T00:00:00+00:00": [{"id": "GEO", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}]
+        },
+    )
+    rf_params = {
+        "rf_schema_version": 1,
+        "clutter_mode": "worldcover_p2108_p833",
+        "clutter_percentile": 50.0,
+        "freq_hz": 12e9,
+        "eirp_dbw": 70.0,
+    }
+
+    monkeypatch.setattr(cli_engine, "_radio_footprint_http", fake_footprint)
+
+    result = cli_engine.compute_footprint_timestep(state, state.epoch, rf_params, -130.0)
+
+    assert result["footprints"] == [{"has_footprint": True}]
+    assert result["clutter"] == envelope
+    assert result["clutter_counts"] == counts
+    notices = cli_engine.aggregate_clutter_timesteps(rf_params, [result])["notices"]
+    assert notices[0]["code"] == "clutter.data_unavailable"
+    assert captured["rf_schema_version"] == 1
+    assert captured["clutter_mode"] == "worldcover_p2108_p833"
+    assert captured["clutter_percentile"] == 50.0
+
+
+def test_cli_coverage_logs_clutter_notices(monkeypatch, tmp_path: Path):
+    messages = []
+    envelope = {
+        "model": "worldcover_p2108_p833",
+        "rf_schema_version": 1,
+        "percentile": 50.0,
+        "notices": [{"code": "clutter.data_unavailable", "message": "1 of 1 clutter lookups had no data."}],
+    }
+    counts = {"total": 1, "data_unavailable": 1, "rasterio_unavailable": False}
+
+    def fake_coverage(*args, **kwargs):
+        return GridResult([{"lat": 0.0, "lon": 77.0, "rx": -95.0}], {}, envelope, counts)
+
+    monkeypatch.setattr(cli_engine, "_radio_coverage_http", fake_coverage)
+    monkeypatch.setattr(cli_engine, "write_coverage_grid_csv", lambda timesteps, out_path: None)
+    state = cli_engine.ConstellationState(
+        epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
+        precomputed_positions={
+            "2026-01-01T00:00:00+00:00": [{"id": "GEO", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}]
+        },
+    )
+    rf_params = {
+        "rf_schema_version": 1,
+        "clutter_mode": "worldcover_p2108_p833",
+        "clutter_percentile": 50.0,
+        "freq_hz": 12e9,
+    }
+    analysis_params = {"duration_h": 1 / 3600, "step_s": 1, "lat": 0.0, "lon": 77.0}
+
+    cli_engine.run_coverage(state, {}, rf_params, analysis_params, tmp_path, progress_cb=messages.append)
+
+    assert any("Clutter notice:" in msg for msg in messages)
+
+
+def test_cli_multibeam_logs_clutter_notices(monkeypatch, tmp_path: Path):
+    messages = []
+    envelope = {
+        "model": "worldcover_p2108_p833",
+        "rf_schema_version": 1,
+        "percentile": 50.0,
+        "notices": [{"code": "clutter.data_unavailable", "message": "1 of 1 clutter lookups had no data."}],
+    }
+
+    def fake_multibeam(*args, **kwargs):
+        return GridResult(
+            [{"lat": 0.0, "lon": 77.0, "cinr_db": 12.0, "cn_db": 13.0}],
+            {},
+            envelope,
+            {"total": 1, "data_unavailable": 1, "rasterio_unavailable": False},
+        )
+
+    monkeypatch.setattr("multibeam_cinr_client.compute_multibeam_cinr_grid", fake_multibeam)
+    monkeypatch.setattr(cli_engine, "_constellation_geo_positions_http", _mock_constellation_geo_positions_http)
+    monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+    state = cli_engine.ConstellationState(
+        epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
+        constellation_params={
+            "mode": "geo",
+            "satellites": [{"name": "GEO", "lon": 77.0}],
+            "epoch_iso": "2026-01-01T00:00:00+00:00",
+        },
+    )
+    rf_params = {
+        "rf_schema_version": 1,
+        "clutter_mode": "worldcover_p2108_p833",
+        "clutter_percentile": 50.0,
+        "freq_hz": 12e9,
+        "eirp_dbw": 70.0,
+    }
+    analysis_params = {
+        "beams": [{"label": "B1", "target_lat": 0.0, "target_lon": 77.0, "freq_group": 1}],
+        "freq_reuse_factor": 1,
+        "lat": 0.0,
+        "lon": 77.0,
+        "side_length_km": 10.0,
+        "granularity_km": 10.0,
+    }
+
+    cli_engine.run_multibeam_cinr(state, {}, rf_params, analysis_params, tmp_path, progress_cb=messages.append)
+
+    assert any("Clutter notice:" in msg for msg in messages)
 
 
 def _mock_constellation_build_http(
@@ -315,7 +446,9 @@ def _make_config(analysis_mode: str = "coverage") -> dict:
             "rx_gain_dbi": 0,
             "beamwidth_deg": 4.5,
             "antenna_model": "gaussian",
-            "clutter_mode": "disable",
+            "rf_schema_version": 1,
+            "clutter_mode": "disabled",
+            "clutter_percentile": None,
             "additional_losses_db": 0,
             "polarization_loss_db": 0,
         },
@@ -760,7 +893,9 @@ def _make_multibeam_config() -> dict:
             "rx_gain_dbi": 0,
             "beamwidth_deg": 4.5,
             "antenna_model": "gaussian",
-            "clutter_mode": "disable",
+            "rf_schema_version": 1,
+            "clutter_mode": "disabled",
+            "clutter_percentile": None,
             "additional_losses_db": 0,
             "polarization_loss_db": 0,
         },
@@ -1022,7 +1157,9 @@ def _make_gui_autosave_config() -> dict:
             "rx_gain_dbi": 0,
             "beamwidth_deg": 4.5,
             "antenna_model": "gaussian",
-            "clutter_mode": "disable",
+            "rf_schema_version": 1,
+            "clutter_mode": "disabled",
+            "clutter_percentile": None,
             "additional_losses_db": 0,
             "polarization_loss_db": 0,
         },

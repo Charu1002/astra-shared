@@ -956,10 +956,17 @@
                 <div class="field">
                     <label>Clutter Mode</label>
                     <select name="clutter_mode" id="clutter_mode">
-                        <option value="enable">Enable (ESA WorldCover)</option>
-                        <option value="disable" selected>Disable</option>
+                        <option value="worldcover_p2108_p833">Enable (ESA WorldCover)</option>
+                        <option value="disabled" selected>Disable</option>
                     </select>
-                    <div class="field-hint">Terrain/building attenuation</div>
+                    <input type="hidden" name="rf_schema_version" value="1">
+                    <div class="field-hint">Land cover selects the propagation model.</div>
+                </div>
+                <div class="field">
+                    <label for="clutter_percentile">Clutter Location Percentile (%)</label>
+                    <input type="number" name="clutter_percentile" id="clutter_percentile"
+                        value="50" min="0.001" max="99.999" step="any">
+                    <div class="field-hint">Percent of locations, separate from atmospheric availability.</div>
                 </div>
                 <div class="field">
                     <label>Atmospheric Mode</label>
@@ -970,37 +977,22 @@
                     <div class="field-hint">Rain and gaseous attenuation</div>
                 </div>
             </div>
-            <div id="clutter-values-section" style="display: none;">
-                <details id="clutter-values-details">
-                    <summary>
-                        Clutter Loss Values (dB, valid: {{ config.RF_LOSS_LIMITS.clutter_loss_db.min|int }}–{{ config.RF_LOSS_LIMITS.clutter_loss_db.max|int }} each)
-                        <button type="button" id="clutter-reset-btn" class="clutter-reset-btn"
-                            onclick="event.preventDefault(); event.stopPropagation(); resetClutterDefaults();">Reset</button>
-                    </summary>
-                    <table class="clutter-table" id="clutter-table">
-                        <thead>
-                            <tr>
-                                <th>Land Cover Class</th>
-                                <th>Loss (dB)</th>
-                            </tr>
-                        </thead>
-                        <tbody id="clutter-table-body"></tbody>
-                        <tfoot>
-                            <tr>
-                                <td>Fallback (unknown class)</td>
-                                <td><input type="number" id="clutter_fallback" name="clutter_fallback" value="{{ config.CLUTTER_FALLBACK_DB }}"
-                                        min="{{ config.RF_LOSS_LIMITS.clutter_loss_db.min }}"
-                                        max="{{ config.RF_LOSS_LIMITS.clutter_loss_db.max }}" step="any"></td>
-                            </tr>
-                        </tfoot>
-                    </table>
-                </details>
+            <div class="field" id="clutter-routing-section">
+                <label>Clutter Class Routing</label>
+                <table class="clutter-table">
+                    <thead><tr><th>Land Cover Class</th><th>Model</th></tr></thead>
+                    <tbody>
+                        {% for row in config.CLUTTER_ROUTING_ROWS %}
+                        <tr><td>{{ row.class_label }} ({{ row.class_id }})</td><td>{{ row.model }}</td></tr>
+                        {% endfor %}
+                        <tr><td>Fallback (no data or tile)</td><td>None (0 dB)</td></tr>
+                    </tbody>
+                </table>
             </div>
+            <div id="clutter-notice-band" class="field-hint" role="status" aria-live="polite" hidden></div>
             <script>
-                const CLUTTER_DEFAULTS = {{ config.CLUTTER_LOSS_DB | tojson }};
-                const CLUTTER_LABELS = {{ config.CLUTTER_CLASS_LABELS | tojson }};
-                const CLUTTER_FALLBACK_DEFAULT = {{ config.CLUTTER_FALLBACK_DB }};
                 const RF_LOSS_LIMITS = {{ config.RF_LOSS_LIMITS | tojson }};
+                const CLUTTER_NOTICE_TEXTS = {{ config.CLUTTER_NOTICE_TEXTS | tojson }};
             </script>
             <div id="atmospheric-disabled-notice"
                 style="display: none; font-size: 11px; color: #f0a030; background: rgba(240, 160, 48, 0.1); padding: 8px 12px; border-radius: 4px; margin: 8px 0; border-left: 3px solid #f0a030;">

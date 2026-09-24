@@ -126,8 +126,19 @@ if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
 
 from astra_shared import live_source_store
-from astra_shared.clutter import evaluate_clutter_loss
-from astra_shared.clutter_config import INTERIM_WORLDCOVER_CLUTTER_CONFIG
+from astra_shared.clutter import CLASS_TO_BRANCH, ClutterBranch
+from astra_shared.clutter_config import (
+    CLUTTER_MODE_DISABLED,
+    CLUTTER_MODE_WORLDCOVER,
+    CLUTTER_NOTICE_TEXTS,
+    OLD_CLUTTER_FIELDS,
+    RF_SCHEMA_VERSION,
+    ClutterTally,
+    ClutterConfigError,
+    build_clutter_envelope,
+    build_clutter_config,
+    normalize_clutter_rf,
+)
 from astra_shared.custom_antenna_csv_parser import CustomAntennaCsvError, parse_custom_antenna_csv_text
 from astra_shared.custom_antenna_errors import CustomAntennaErrorCode, build_error_payload
 from astra_shared.custom_antenna_ffd_parser import CustomAntennaFfdError, parse_custom_antenna_ffd_text
@@ -136,10 +147,6 @@ from astra_shared.defaults import (
     ADDITIONAL_LOSSES_DB_MAX,
     ADDITIONAL_LOSSES_DB_MIN,
     CLUTTER_CLASS_LABELS,
-    CLUTTER_FALLBACK_DB,
-    CLUTTER_LOSS_DB,
-    CLUTTER_LOSS_DB_MAX,
-    CLUTTER_LOSS_DB_MIN,
     POLARIZATION_LOSS_DB_MAX,
     POLARIZATION_LOSS_DB_MIN,
 )
@@ -260,11 +267,11 @@ from astra_shared.worldcover import (
     get_geojson_bounding_box,
     load_city_boundary,
     load_country_boundary,
-    lookup_worldcover_class,
 )
 
 from engine_client import (
     CONSTELLATION_ENGINE_URL,
+    GridResult,
     USE_ENGINE_HTTP,
     is_constellation_available,
 )
@@ -569,6 +576,11 @@ def login_required(fn):
         return fn(*args, **kwargs)
 
     return wrapper
+
+
+@APP.errorhandler(ClutterConfigError)
+def _handle_clutter_config_error(exc):
+    return jsonify({"error": "invalid_clutter_config", "detail": str(exc)}), 422
 
 
 @APP.get("/health")
@@ -1498,11 +1510,6 @@ def _refresh_runtime_tokens() -> None:
     N2YO_KEY = get_n2yo_token()
 
 
-def _evaluate_worldcover_clutter_loss(lat: float, lon: float, elevation_deg: float, freq_hz: float) -> float:
-    lookup = lookup_worldcover_class(lat, lon)
-    return float(evaluate_clutter_loss(lookup, INTERIM_WORLDCOVER_CLUTTER_CONFIG, freq_hz, elevation_deg).loss_db)
-
-
 def _current_cesium_token() -> str:
     """Resolve the Cesium token for the active request/user."""
     return get_cesium_token() or ""
@@ -2059,12 +2066,76 @@ def _repair_geo_satellite_names_for_multibeam(
     return repaired
 
 
-def _boolish(value: object) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return False
-    return str(value).strip().lower() in {"1", "true", "yes", "on", "enable", "enabled"}
+def _clutter_is_enabled(mode: object) -> bool:
+    return _clutter_fields(mode)["clutter_mode"] == CLUTTER_MODE_WORLDCOVER
+
+
+def _clutter_fields(mode: object, percentile: object = 50.0) -> dict:
+    return normalize_clutter_rf({
+        "rf_schema_version": RF_SCHEMA_VERSION,
+        "clutter_mode": mode or CLUTTER_MODE_DISABLED,
+        "clutter_percentile": percentile,
+    })
+
+
+def _load_saved_clutter_fields(block: dict | None) -> dict:
+    if not isinstance(block, dict):
+        raise ClutterConfigError("saved clutter settings must be an object")
+    if "mode" in block:
+        mode = block.get("mode")
+    elif "clutter_mode" in block:
+        mode = block.get("clutter_mode")
+    else:
+        raise ClutterConfigError("clutter_mode is required in saved clutter settings")
+    return normalize_clutter_rf(
+        {
+            "rf_schema_version": RF_SCHEMA_VERSION,
+            "clutter_mode": mode,
+            "clutter_percentile": block.get("percentile", block.get("clutter_percentile", "")),
+        }
+    )
+
+
+def _load_saved_rf_settings(block: dict | None, *, label: str = "rf_settings") -> dict:
+    if not isinstance(block, dict) or not block:
+        raise ClutterConfigError(f"{label} must include versioned clutter settings")
+    normalized = normalize_clutter_rf(block)
+    restored = dict(block)
+    restored.update(normalized)
+    return restored
+
+
+def _validate_saved_aoi_clutter(block: dict | None) -> None:
+    if not isinstance(block, dict):
+        return
+    old_fields = sorted(field for field in OLD_CLUTTER_FIELDS if field in block)
+    if old_fields:
+        raise ClutterConfigError(
+            "old clutter fields are not accepted in saved AOI settings: " + ", ".join(old_fields)
+        )
+    if {"clutter_percentile", "percentile", "mode"}.intersection(block) and "clutter_mode" not in block:
+        raise ClutterConfigError("clutter_mode is required in saved AOI settings")
+    if "clutter_mode" in block:
+        _load_saved_clutter_fields(block)
+
+
+def _record_clutter_grid_result(progress, result) -> None:
+    with progress.clutter_tally_lock:
+        progress.clutter_tally.merge(ClutterTally.from_dict(getattr(result, "clutter_counts", None)))
+
+
+def _record_clutter_job_result(progress, result: dict | None) -> None:
+    if result:
+        with progress.clutter_tally_lock:
+            progress.clutter_tally.merge(ClutterTally.from_dict(result.get("clutter_counts")))
+
+
+def _run_clutter_envelope(mode: object, percentile: object, frequency_hz: float, progress) -> dict:
+    with progress.clutter_tally_lock:
+        return build_clutter_envelope(
+            {**_clutter_fields(mode, percentile), "freq_hz": frequency_hz},
+            progress.clutter_tally,
+        )
 
 
 def _legal_doc_filename(*candidates: str) -> str:
@@ -2192,16 +2263,12 @@ def _build_attribution_context(config: dict | None = None, const_mode: str | Non
     """Build viewer credit flags from the simulation state."""
     config = config or {}
     mode = str(const_mode or config.get("const_mode") or config.get("constMode") or "").strip().lower()
-    clutter_enabled = (
-        _boolish(config.get("clutter_enable"))
-        or _boolish(config.get("clutter_enabled"))
-        or str(config.get("clutter_mode", "")).strip().lower() == "enable"
-    )
+    clutter_model = _clutter_fields(config.get("clutter_mode"))["clutter_mode"]
     provider = _normalize_orbital_provider(config.get("tle_source") or config.get("orbital_provider"))
     live_data_enabled = mode in {"live", "geo"} and provider is not None
     return {
         "show_cesium_credit": True,
-        "clutter_enabled": clutter_enabled,
+        "clutter_model": clutter_model,
         "live_data_enabled": live_data_enabled,
         "orbital_provider": provider if live_data_enabled else None,
     }
@@ -2451,9 +2518,8 @@ def build_coverage_grid(
     max_gain_dbi: float = 30.0,
     ln_db: float = -20.0,
     ellipticity_ratio: float = 1.0,
-    clutter_enable: bool = True,
-    clutter_values: dict[int, float] | None = None,
-    clutter_fallback: float | None = None,
+    clutter_mode: str = CLUTTER_MODE_DISABLED,
+    clutter_percentile: float | None = 50.0,
     atmospheric_mode: str = "disable",
     availability_percent: float = 99.0,
     aperture_radius_wl: float = 10.0,
@@ -2513,7 +2579,7 @@ def build_coverage_grid(
     if not silent:
         sat_label = "single-sat" if len(satellites) == 1 else f"{len(satellites)} satellites"
         us.progress.add_message(f"Building coverage grid ({sat_label})...")
-        if clutter_enable:
+        if _clutter_is_enabled(clutter_mode):
             us.progress.add_message("Computing clutter losses (WorldCover)...")
         if atmospheric_mode == "enable":
             us.progress.add_message("Atmospheric losses enabled (ITU-R P.618)...")
@@ -2545,9 +2611,7 @@ def build_coverage_grid(
         "pfd_ref_bw_hz": pfd_ref_bw_hz,
         "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
         "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
-        "clutter_enable": clutter_enable,
-        "clutter_values": clutter_values,
-        "clutter_fallback": clutter_fallback,
+        **_clutter_fields(clutter_mode, clutter_percentile),
     }
 
     def _progress_cb(pct_or_msg, stage=None):
@@ -2578,10 +2642,16 @@ def build_coverage_grid(
     if result is None:
         raise RuntimeError("Coverage grid requires the radio engine (USE_ENGINE_HTTP=1 with engine running)")
     points, bounds = result
+    _record_clutter_grid_result(us.progress, result)
     # The engine does not coarsen, so the effective step is the one sent. With no explicit
     # request, the step this caller asked for is the request.
     requested = step_km if requested_step_km is None else requested_step_km
-    return points, _annotate_requested_spacing(bounds, step_km, requested)
+    return GridResult(
+        points,
+        _annotate_requested_spacing(bounds, step_km, requested),
+        getattr(result, "clutter", None),
+        getattr(result, "clutter_counts", None),
+    )
 
 
 def build_na_grid(
@@ -2892,9 +2962,8 @@ def compute_temporal_coverage_grid(
     atmospheric_mode: str = "disable",
     availability_percent: float = 99.0,
     aperture_radius_wl: float = 10.0,
-    clutter_enable: bool = True,
-    clutter_values: dict[int, float] | None = None,
-    clutter_fallback: float | None = None,
+    clutter_mode: str = CLUTTER_MODE_DISABLED,
+    clutter_percentile: float | None = 50.0,
     num_elements_x: int = 8,
     num_elements_y: int = 8,
     spacing_wl: float = 0.5,
@@ -2995,7 +3064,7 @@ def compute_temporal_coverage_grid(
 
     _progress(f"Time-series mode: {total_steps} timesteps, est. {estimated_rows:,} CSV rows")
 
-    if clutter_enable:
+    if _clutter_is_enabled(clutter_mode):
         _progress("Clutter losses enabled (WorldCover terrain data)")
     if atmospheric_mode == "enable":
         _progress("Atmospheric attenuation enabled (ITU-R P.618)")
@@ -3073,9 +3142,8 @@ def compute_temporal_coverage_grid(
             atmospheric_mode=atmospheric_mode,
             availability_percent=availability_percent,
             aperture_radius_wl=aperture_radius_wl,
-            clutter_enable=clutter_enable,
-            clutter_values=clutter_values,
-            clutter_fallback=clutter_fallback,
+            clutter_mode=clutter_mode,
+            clutter_percentile=clutter_percentile,
             num_elements_x=num_elements_x,
             num_elements_y=num_elements_y,
             spacing_wl=spacing_wl,
@@ -3157,62 +3225,6 @@ def find_live_satellites_above(
         return []
 
 
-def compute_live_samples(
-    lat: float,
-    lon: float,
-    min_el_deg: float,
-    eirp_dbw: float,
-    rx_gain_dbi: float,
-    frequency_hz: float,
-    category_id: int = 52,
-) -> list[dict]:
-    """Find live satellites and compute their link budget metrics."""
-    sats = find_live_satellites_above(lat, lon, radius_deg=int(90 - min_el_deg), category_id=category_id)
-    points = []
-
-    for sat in sats:
-        # N2YO API returns satname/satid/satlat/satlng/satalt natively
-        name = sat.get("satname", "SAT")
-        satid = sat.get("satid")
-        az = sat.get("az")
-        el = sat.get("el")
-        alt_km = sat.get("satalt", 550)
-        sat_lat = sat.get("satlat", lat)
-        sat_lon = sat.get("satlng", lon)
-
-        # Calculate slant range if elevation not provided
-        if el is None:
-            el = compute_elevation(lat, lon, sat_lat, sat_lon, alt_km)
-
-        if el < min_el_deg:
-            continue
-
-        slant_km = alt_km / math.sin(math.radians(max(el, 1)))
-        d_m = slant_km * 1000.0
-        path_loss = 20.0 * math.log10(d_m) + 20.0 * math.log10(frequency_hz) - 147.55
-        clutter = _evaluate_worldcover_clutter_loss(lat, lon, el, frequency_hz)
-        # Pattern = 0 for nadir-pointing (assume on-boresight for simplicity)
-        extra_losses_db = max(0.0, clutter)
-        rx_power = eirp_dbw + rx_gain_dbi - path_loss - extra_losses_db
-
-        points.append(
-            {
-                "name": name,
-                "id": satid,
-                "az": az,
-                "el": el,
-                "rx_dbw": rx_power,
-                "clutter_db": clutter,
-                "loss_db": path_loss,
-                "lat": sat_lat,
-                "lon": sat_lon,
-                "alt_km": alt_km,
-            }
-        )
-
-    return points
-
-
 # =============================================================================
 # Antenna Pattern Visualization
 # =============================================================================
@@ -3256,6 +3268,9 @@ def _render_antenna_pattern(params: dict) -> str:
     aperture_m = aperture_wl * wavelength_m
 
     radio_payload = {
+        "rf_schema_version": RF_SCHEMA_VERSION,
+        "clutter_mode": CLUTTER_MODE_DISABLED,
+        "clutter_percentile": None,
         "antenna_model": model,
         "beamwidth_deg": beamwidth,
         "aperture_radius_m": aperture_m,
@@ -3379,9 +3394,21 @@ def index():
         cesium_base_url="/cesium/",
         cesium_token=_current_cesium_token(),
         config={
-            "CLUTTER_LOSS_DB": CLUTTER_LOSS_DB,
-            "CLUTTER_CLASS_LABELS": CLUTTER_CLASS_LABELS,
-            "CLUTTER_FALLBACK_DB": CLUTTER_FALLBACK_DB,
+            "CLUTTER_NOTICE_TEXTS": CLUTTER_NOTICE_TEXTS,
+            "CLUTTER_ROUTING_ROWS": [
+                {
+                    "class_id": class_id,
+                    "class_label": label,
+                    "model": (
+                        "ITU-R P.2108-1 Sec 3.3"
+                        if CLASS_TO_BRANCH.get(class_id) == ClutterBranch.P2108
+                        else "ITU-R P.833-10 Sec 2.2.2"
+                        if CLASS_TO_BRANCH.get(class_id) == ClutterBranch.P833
+                        else "None (0 dB)"
+                    ),
+                }
+                for class_id, label in CLUTTER_CLASS_LABELS.items()
+            ],
             "RF_LOSS_LIMITS": {
                 "additional_losses_db": {
                     "min": ADDITIONAL_LOSSES_DB_MIN,
@@ -3390,10 +3417,6 @@ def index():
                 "polarization_loss_db": {
                     "min": POLARIZATION_LOSS_DB_MIN,
                     "max": POLARIZATION_LOSS_DB_MAX,
-                },
-                "clutter_loss_db": {
-                    "min": CLUTTER_LOSS_DB_MIN,
-                    "max": CLUTTER_LOSS_DB_MAX,
                 },
             },
         },
@@ -3700,8 +3723,14 @@ def _restore_new_live_run_from_request(
     us.constellation_epoch = _parse_run_dt(run.get("scenario_epoch"))
     us.using_saved_epoch = bool(run.get("using_saved_epoch"))
     us.sim_start_time = _parse_run_dt(run.get("sim_start_time"))
-    us.coverage_aoi = run.get("coverage_aoi")
-    us.cached_rf_params = run.get("cached_rf_params") or {}
+    coverage_aoi = run.get("coverage_aoi")
+    _validate_saved_aoi_clutter(coverage_aoi)
+    us.coverage_aoi = coverage_aoi
+    cached_rf = run.get("cached_rf_params")
+    us.cached_rf_params = (
+        _load_saved_rf_settings(cached_rf, label="cached_rf_params")
+        if cached_rf else {}
+    )
     us.session_tles = run.get("session_tles")
 
     point = run.get("point_analysis") or {}
@@ -3710,7 +3739,11 @@ def _restore_new_live_run_from_request(
     us.point_analysis_session_duration = float(point.get("session_duration") or 0.0)
     ground = point.get("ground")
     us.point_analysis_ground = tuple(ground) if isinstance(ground, list) else ground
-    us.point_analysis_rf_params = point.get("rf_params") or {}
+    point_rf = point.get("rf_params")
+    us.point_analysis_rf_params = (
+        _load_saved_rf_settings(point_rf, label="point_analysis.rf_params")
+        if point_rf else {}
+    )
     us.live_point_analysis_timesteps = point.get("timesteps") or []
 
     coverage = run.get("coverage") or {}
@@ -3725,7 +3758,11 @@ def _restore_new_live_run_from_request(
     us.footprint_session_duration = float(footprint.get("session_duration") or 0.0)
     us.live_footprint_timesteps = footprint.get("timesteps") or []
     us.precomputed_footprints = footprint.get("precomputed_footprints") or []
-    us.footprint_rf_params = footprint.get("rf_params") or {}
+    footprint_rf = footprint.get("rf_params")
+    us.footprint_rf_params = (
+        _load_saved_rf_settings(footprint_rf, label="footprint.rf_params")
+        if footprint_rf else {}
+    )
     us.footprint_rx_power_threshold = float(footprint.get("rx_power_threshold") or us.footprint_rx_power_threshold)
     us.cached_footprint_polling_interval = int(
         footprint.get("polling_interval") or us.cached_footprint_polling_interval
@@ -3988,7 +4025,8 @@ def view():
     max_gain_dbi = rf["max_gain_dbi"]
     ln_db = rf["ln_db"]
     ellipticity_ratio = rf["ellipticity_ratio"]
-    point_clutter_enable = rf["clutter_enable"]
+    point_clutter_mode = rf["clutter_mode"]
+    point_clutter_percentile = rf["clutter_percentile"]
     additional_losses_db = rf["additional_losses_db"]
     polarization_loss_db = rf["polarization_loss_db"]
     system_noise_temp_k = rf["system_noise_temp_k"]
@@ -4165,10 +4203,6 @@ def view():
             num_planes = 1
             sats_per_plane = len(satellites)
 
-            # Initialize live session tracking for CSV logging. The radio engine
-            # recomputes clutter per satellite and poll using link elevation.
-            live_clutter_db = 0.0
-
             # Use recording duration (already capped at 2h from form)
             us.point_analysis_session_duration = duration_h * 3600.0
             us.point_analysis_session_active = True
@@ -4182,13 +4216,7 @@ def view():
                 "eirp_dbw": eirp_dbw,
                 "rx_gain_dbi": rx_gain_dbi,
                 "beamwidth_deg": tx_bw_deg,
-                "clutter_enable": point_clutter_enable,
-                "clutter_db": live_clutter_db,
-                # point_analysis_bulk recomputes clutter from these on every poll
-                # and uses clutter_db only if that raises, so omitting them runs
-                # the whole live session against the default table.
-                "clutter_values": rf.get("clutter_values"),
-                "clutter_fallback": rf.get("clutter_fallback"),
+                **_clutter_fields(point_clutter_mode, point_clutter_percentile),
                 "additional_losses_db": additional_losses_db,
                 "polarization_loss_db": polarization_loss_db,
                 "system_noise_temp_k": system_noise_temp_k,
@@ -4227,6 +4255,7 @@ def view():
                 rf_params=us.point_analysis_rf_params,
                 append=False,  # Start fresh file
             )
+            _record_clutter_job_result(us.progress, initial_point_result)
             us.live_point_analysis_timesteps.append(
                 {
                     "time_iso": start_iso,
@@ -4491,7 +4520,7 @@ def view():
         point_rf = {
             **rf,
             "min_el_deg": min_el_deg,
-            "clutter_enable": point_clutter_enable,
+            **_clutter_fields(point_clutter_mode, point_clutter_percentile),
             "atmospheric_mode": atmospheric_mode,
             "availability_percent": availability_percent,
         }
@@ -4503,6 +4532,7 @@ def view():
             cancel_event=us.engine_cancel_event,
             owned_job_ids=us.radio_engine_jobs,
         )
+        _record_clutter_job_result(us.progress, _http_result)
         point_cn_metrics = {}
         if "error" in _http_result:
             with rf_log_csv.open("w", encoding="utf-8") as _f:
@@ -4537,6 +4567,9 @@ def view():
         us.progress.complete = True
         us.progress.add_message("Ready! Loading visualization...")
         response = {"ready": True}
+        response["clutter"] = _run_clutter_envelope(
+            point_clutter_mode, point_clutter_percentile, freq_hz, us.progress
+        )
         if run_id:
             response["run_id"] = run_id
         return jsonify(response)
@@ -4609,6 +4642,7 @@ def view():
         "gOverTDbPerK": g_over_t_db_per_k,
         "rxPowerSeries": rx_power_series,
         "satelliteRx": satellite_rx_map,
+        "clutter": _run_clutter_envelope(point_clutter_mode, point_clutter_percentile, freq_hz, us.progress),
     }
 
     return render_template(
@@ -4627,7 +4661,7 @@ def view():
         config=js_config,
         attribution_context=_build_attribution_context(
             {
-                "clutter_enable": point_clutter_enable,
+                "clutter_mode": point_clutter_mode,
                 "tle_source": locals().get("tle_source")
                 or ("celestrak" if const_mode == "geo" and geo_source == "live" else None),
             },
@@ -5522,7 +5556,8 @@ def globe():
         alt_km = info.alt_km
         refresh_sec = info.refresh_sec
         const_mode = info.const_mode
-        clutter_enable = _boolish(us.coverage_aoi.get("clutter_enable")) if us.coverage_aoi else False
+        clutter_mode = us.coverage_aoi.get("clutter_mode", CLUTTER_MODE_DISABLED) if us.coverage_aoi else CLUTTER_MODE_DISABLED
+        clutter_percentile = us.coverage_aoi.get("clutter_percentile") if us.coverage_aoi else None
         attribution_tle_source = us.coverage_aoi.get("tle_source") if us.coverage_aoi else None
         # Get duration_h from COVERAGE_AOI for live session tracking
         duration_h = us.coverage_aoi.get("duration_h", 1.0) if us.coverage_aoi else 1.0
@@ -5645,7 +5680,8 @@ def globe():
         element_exponent = rf["element_exponent"]
         atmospheric_mode = rf["atmospheric_mode"]
         availability_percent = rf["availability_percent"]
-        clutter_enable = rf["clutter_enable"]
+        clutter_mode = rf["clutter_mode"]
+        clutter_percentile = rf["clutter_percentile"]
         additional_losses_db = rf["additional_losses_db"]
         polarization_loss_db = rf["polarization_loss_db"]
         system_noise_temp_k = rf["system_noise_temp_k"]
@@ -5943,9 +5979,7 @@ def globe():
             "atmospheric_mode": atmospheric_mode,
             "availability_percent": availability_percent,
             "aperture_radius_wl": aperture_radius_wl,
-            "clutter_enable": clutter_enable,
-            "clutter_values": rf.get("clutter_values"),
-            "clutter_fallback": rf.get("clutter_fallback"),
+            **_clutter_fields(clutter_mode, clutter_percentile),
             # Phased array parameters
             "num_elements_x": num_elements_x,
             "num_elements_y": num_elements_y,
@@ -5976,9 +6010,7 @@ def globe():
             us.live_session_timesteps = []
             us.cached_polling_interval = refresh_sec  # In /globe, polling interval is stored in refresh_sec
             us.cached_rf_params = {
-                "clutter_enable": clutter_enable,
-                "clutter_values": rf.get("clutter_values"),
-                "clutter_fallback": rf.get("clutter_fallback"),
+                **_clutter_fields(clutter_mode, clutter_percentile),
                 "atmospheric_mode": atmospheric_mode,
                 "antenna_model": antenna_model,
                 "custom_antenna": rf.get("custom_antenna"),
@@ -6068,6 +6100,7 @@ def globe():
             )
             if _http_cinr is not None:
                 grid, bounds = _http_cinr
+                _record_clutter_grid_result(us.progress, _http_cinr)
             else:
                 grid, bounds = _compute_cinr(
                     sat_lat=sat["lat"],
@@ -6092,9 +6125,8 @@ def globe():
                     freq_hz=frequency_hz,
                     antenna_model=antenna_model,
                     min_el_deg=min_el_deg,
-                    clutter_enable=bool(clutter_enable),
-                    clutter_values=rf.get("clutter_values"),
-                    clutter_fallback=rf.get("clutter_fallback"),
+                    clutter_mode=clutter_mode,
+                    clutter_percentile=clutter_percentile,
                     max_gain_dbi=max_gain_dbi,
                     ln_db=ln_db,
                     ellipticity_ratio=ellipticity_ratio,
@@ -6135,6 +6167,7 @@ def globe():
                 "boundary": boundary,
                 "altKm": alt_km,
                 "multibeam": True,
+                "clutter": _run_clutter_envelope(clutter_mode, clutter_percentile, frequency_hz, us.progress),
                 "multibeam_config": {
                     "satellite_name": sat.get("name") or sat.get("id") or "GEO-1",
                     "satellite_id": sat.get("id") or sat.get("name") or "GEO-1",
@@ -6151,7 +6184,7 @@ def globe():
                 us.progress.prepared_boundary = boundary
                 us.progress.complete = True
                 us.progress.add_message("Ready! Loading visualization...")
-                return jsonify({"ready": True})
+                return jsonify({"ready": True, "clutter": payload["clutter"]})
 
             country_name = _city_preset_label(city) if preset_type == "city" else COUNTRY_DISPLAY_NAMES.get(country, "")
             state_name = "" if preset_type == "city" else INDIA_STATES.get(state, {}).get("name", "")
@@ -6177,7 +6210,7 @@ def globe():
                 cinr_floor_db=cinr_floor_db,
                 attribution_context=_build_attribution_context(
                     {
-                        "clutter_enable": clutter_enable,
+                        "clutter_mode": clutter_mode,
                         "tle_source": attribution_tle_source,
                     },
                     const_mode,
@@ -6198,9 +6231,7 @@ def globe():
             "max_gain_dbi": max_gain_dbi,
             "ln_db": ln_db,
             "ellipticity_ratio": ellipticity_ratio,
-            "clutter_enable": clutter_enable,
-            "clutter_values": rf.get("clutter_values"),
-            "clutter_fallback": rf.get("clutter_fallback"),
+            **_clutter_fields(clutter_mode, clutter_percentile),
             "atmospheric_mode": atmospheric_mode,
             "availability_percent": availability_percent,
             "aperture_radius_wl": aperture_radius_wl,
@@ -6378,9 +6409,8 @@ def globe():
                 "atmospheric_mode": atmospheric_mode,
                 "availability_percent": availability_percent,
                 "aperture_radius_wl": aperture_radius_wl,
-                "clutter_enable": clutter_enable,
-                "clutter_values": rf.get("clutter_values"),
-                "clutter_fallback": rf.get("clutter_fallback"),
+                "clutter_mode": clutter_mode,
+                "clutter_percentile": clutter_percentile,
                 "num_elements_x": num_elements_x,
                 "num_elements_y": num_elements_y,
                 "spacing_wl": spacing_wl,
@@ -6475,9 +6505,8 @@ def globe():
                     atmospheric_mode=atmospheric_mode,
                     availability_percent=availability_percent,
                     aperture_radius_wl=aperture_radius_wl,
-                    clutter_enable=clutter_enable,
-                    clutter_values=rf.get("clutter_values"),
-                    clutter_fallback=rf.get("clutter_fallback"),
+                    clutter_mode=clutter_mode,
+                    clutter_percentile=clutter_percentile,
                     num_elements_x=num_elements_x,
                     num_elements_y=num_elements_y,
                     spacing_wl=spacing_wl,
@@ -6532,6 +6561,7 @@ def globe():
             "bounds": bounds,
             "boundary": boundary,
             "altKm": alt_km,  # Satellite altitude for camera positioning
+            "clutter": _run_clutter_envelope(clutter_mode, clutter_percentile, frequency_hz, us.progress),
         }
 
         if area_mode == "polygon" and polygons_bucket:
@@ -6570,6 +6600,7 @@ def globe():
             us.progress.complete = True
             us.progress.add_message("Ready! Loading visualization...")
             response = {"ready": True}
+            response["clutter"] = payload["clutter"]
             if run_id:
                 response["run_id"] = run_id
             return jsonify(response)
@@ -6610,7 +6641,7 @@ def globe():
         cinr_floor_db=cached_cinr_floor,
         attribution_context=_build_attribution_context(
             {
-                "clutter_enable": clutter_enable,
+                "clutter_mode": clutter_mode,
                 "tle_source": attribution_tle_source,
             },
             const_mode,
@@ -6674,9 +6705,8 @@ def poll():
         atmospheric_mode = us.coverage_aoi.get("atmospheric_mode", "disable")
         availability_percent = float(us.coverage_aoi.get("availability_percent", 99.0))
         aperture_radius_wl = float(us.coverage_aoi.get("aperture_radius_wl", 10.0))
-        clutter_enable = us.coverage_aoi.get("clutter_enable", True)
-        clutter_values = us.coverage_aoi.get("clutter_values")
-        clutter_fallback = us.coverage_aoi.get("clutter_fallback")
+        clutter_mode = us.coverage_aoi.get("clutter_mode", CLUTTER_MODE_DISABLED)
+        clutter_percentile = us.coverage_aoi.get("clutter_percentile")
         # Phased array parameters
         num_elements_x = int(us.coverage_aoi.get("num_elements_x", 8))
         num_elements_y = int(us.coverage_aoi.get("num_elements_y", 8))
@@ -6769,9 +6799,7 @@ def poll():
             "max_gain_dbi": max_gain_dbi,
             "ln_db": ln_db,
             "ellipticity_ratio": ellipticity_ratio,
-            "clutter_enable": clutter_enable,
-            "clutter_values": clutter_values,
-            "clutter_fallback": clutter_fallback,
+            **_clutter_fields(clutter_mode, clutter_percentile),
             "atmospheric_mode": atmospheric_mode,
             "availability_percent": availability_percent,
             "aperture_radius_wl": aperture_radius_wl,
@@ -6827,9 +6855,8 @@ def poll():
             max_gain_dbi=max_gain_dbi,
             ln_db=ln_db,
             ellipticity_ratio=ellipticity_ratio,
-            clutter_enable=clutter_enable,
-            clutter_values=clutter_values,
-            clutter_fallback=clutter_fallback,
+            clutter_mode=clutter_mode,
+            clutter_percentile=clutter_percentile,
             atmospheric_mode=atmospheric_mode,
             availability_percent=availability_percent,
             aperture_radius_wl=aperture_radius_wl,
@@ -6911,6 +6938,12 @@ def poll():
         "points": all_sats,
         "grid": _slim_grid(grid),
         "bounds": bounds,
+        "clutter": _run_clutter_envelope(
+            us.cached_rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+            us.cached_rf_params.get("clutter_percentile"),
+            frequency_hz,
+            us.progress,
+        ),
         "sim_time_iso": sim_time.isoformat(),
         "session_active": us.live_session_active if const_mode == "live" else None,
         "elapsed_seconds": elapsed_seconds if const_mode == "live" else None,
@@ -7157,6 +7190,7 @@ def view_poll():
                 out_path=out_path,
                 rf_params=us.point_analysis_rf_params,
             )
+            _record_clutter_job_result(us.progress, point_result)
             us.live_point_analysis_timesteps.append(
                 {
                     "time_iso": time_iso,
@@ -7187,6 +7221,13 @@ def view_poll():
             "error": write_error,
             "cn_metrics": cn_metrics,
             "satellite_rx": satellite_rx,
+            "clutter": _run_clutter_envelope(
+                us.point_analysis_rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED)
+                if us.point_analysis_rf_params else CLUTTER_MODE_DISABLED,
+                us.point_analysis_rf_params.get("clutter_percentile") if us.point_analysis_rf_params else None,
+                us.point_analysis_rf_params.get("freq_hz", 0.0) if us.point_analysis_rf_params else 0.0,
+                us.progress,
+            ),
         }
     )
 
@@ -8559,8 +8600,9 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                 },
                 # Store RF settings used during recording for reference
                 "rf_settings": {
-                    "clutter_enabled": us.cached_rf_params.get("clutter_enable", False),
-                    "clutter_enable": us.cached_rf_params.get("clutter_enable", False),
+                    "rf_schema_version": us.cached_rf_params.get("rf_schema_version", RF_SCHEMA_VERSION),
+                    "clutter_mode": us.cached_rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                    "clutter_percentile": us.cached_rf_params.get("clutter_percentile"),
                     "atmospheric_mode": us.cached_rf_params.get("atmospheric_mode", "disable"),
                     "antenna_model": us.cached_rf_params.get("antenna_model", "gaussian"),
                     "custom_antenna": us.cached_rf_params.get("custom_antenna"),
@@ -9120,6 +9162,17 @@ def load_project(name):
     try:
         with open(config_path, encoding="utf-8") as f:
             data = json.load(f)
+        try:
+            data["rf"] = _load_saved_rf_settings(data.get("rf", {}), label="rf")
+            build_clutter_config(data["rf"])
+            if "clutter" in data:
+                fields = _load_saved_clutter_fields(data.get("clutter"))
+                data["clutter"] = {
+                    "mode": fields["clutter_mode"],
+                    "percentile": fields["clutter_percentile"],
+                }
+        except ClutterConfigError as exc:
+            return jsonify({"error": str(exc)}), 422
         _normalize_project_custom_antenna_payload(data, hydrate=True, project_dir=project_dir)
 
         # Polygon-Based Coverage Prediction: config.json only ever stores each
@@ -9870,7 +9923,10 @@ def load_replay(name):
                                 sat["name"] = name_by_key[sat_id]
             except (OSError, json.JSONDecodeError) as e:
                 print(f"[LoadReplay] Warning: Could not enrich satellite names from config.json: {e}")
-        us.cached_rf_params = data.get("rf_settings", {}) or {}
+        us.cached_rf_params = _load_saved_rf_settings(
+            data.get("rf_settings", {}) or {},
+            label="rf_settings",
+        )
         if data.get("step_s") is not None:
             us.cached_polling_interval = data.get("step_s")
 
@@ -9922,6 +9978,8 @@ def load_replay(name):
                 "state": state,
             }
         )
+    except ClutterConfigError as exc:
+        return jsonify({"error": "invalid_clutter_config", "detail": str(exc)}), 422
     except json.JSONDecodeError:
         return jsonify({"error": "Invalid replay file format"}), 400
     except OSError as e:
@@ -9959,7 +10017,13 @@ def load_footprint_replay(name: str):
 
     us.precomputed_footprints = data.get("timesteps", [])
     us.footprint_rx_power_threshold = data.get("rx_power_threshold_dbm", -110.0)
-    us.footprint_rf_params = data.get("rf_settings", {})
+    try:
+        us.footprint_rf_params = _load_saved_rf_settings(
+            data.get("rf_settings", {}) or {},
+            label="rf_settings",
+        )
+    except ClutterConfigError as exc:
+        return jsonify({"error": "invalid_clutter_config", "detail": str(exc)}), 422
     us.cached_footprint_polling_interval = data.get("step_s", 5)
 
     epoch_str = data.get("epoch_iso")
@@ -10021,9 +10085,6 @@ def footprint_progress():
 @login_required
 def footprint():
     """Satellite footprint viewer - shows coverage polygons for each satellite."""
-    if not USE_ENGINE_HTTP:
-        return jsonify({"error": "Radio engine HTTP routing is disabled", "detail": "Set USE_ENGINE_HTTP=1"}), 503
-
     user_id = get_user_id()
     us = get_user_state(user_id)
     params = _hydrate_current_custom_antenna_params(
@@ -10094,6 +10155,8 @@ def footprint():
     if invalid_rf_response is not None:
         return invalid_rf_response
     rf = parse_rf_params(params)
+    if not USE_ENGINE_HTTP:
+        return jsonify({"error": "Radio engine HTTP routing is disabled", "detail": "Set USE_ENGINE_HTTP=1"}), 503
     rf_params = {
         "eirp_dbw": rf["eirp_dbw"],
         "rx_gain_dbi": rf["rx_gain_dbi"],
@@ -10113,12 +10176,9 @@ def footprint():
         "polarization_loss_db": rf["polarization_loss_db"],
         "system_noise_temp_k": rf["system_noise_temp_k"],
         "bandwidth_hz": rf["bandwidth_hz"],
-        "clutter_enable": rf["clutter_enable"],
-        # The switch is useless without the values it switches on: _rf_to_payload
-        # forwards these, and a run that omits them silently uses the default
-        # table instead of the user's.
-        "clutter_values": rf["clutter_values"],
-        "clutter_fallback": rf["clutter_fallback"],
+        "rf_schema_version": rf["rf_schema_version"],
+        "clutter_mode": rf["clutter_mode"],
+        "clutter_percentile": rf["clutter_percentile"],
         "modulation": rf["modulation"],
         "data_rate_bps": rf["data_rate_bps"],
         "code_rate": rf["code_rate"],
@@ -10541,10 +10601,8 @@ def footprint():
                             freq_hz=rf_params.get("freq_hz", 12e9),
                             antenna_model=rf_params.get("antenna_model", "gaussian"),
                             min_el_deg=5.0,
-                            # The engine computes clutter; a callable cannot cross HTTP (D-6).
-                            clutter_enable=bool(rf_params.get("clutter_enable")),
-                            clutter_values=rf_params.get("clutter_values"),
-                            clutter_fallback=rf_params.get("clutter_fallback"),
+                            clutter_mode=rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                            clutter_percentile=rf_params.get("clutter_percentile"),
                             max_gain_dbi=rf_params.get("max_gain_dbi", 30.0),
                             ln_db=rf_params.get("ln_db", -20.0),
                             ellipticity_ratio=rf_params.get("ellipticity_ratio", 1.0),

@@ -13,10 +13,12 @@
         "rx_gain_dbi": 0,
         "beamwidth_deg": 4.5,
         "antenna_model": "gaussian",
-        "clutter_mode": "disable",
+        "clutter_mode": "disabled",
         "atmospheric_mode": "disable",
         "additional_losses_db": 0,
-        "polarization_loss_db": 0
+        "polarization_loss_db": 0,
+        "rf_schema_version": 1,
+        "clutter_percentile": null
     },
     "analysis": {
         "mode": "coverage",

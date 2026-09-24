@@ -1428,9 +1428,40 @@ function getRfLossLimits() {
     return {
         additional_losses_db: { min: 0, max: 20 },
         polarization_loss_db: { min: 0, max: 10 },
-        clutter_loss_db: { min: 0, max: 30 },
     };
 }
+
+function updateClutterNoticeBand(runNotices = []) {
+    const band = document.getElementById('clutter-notice-band');
+    if (!band) return;
+    const mode = document.querySelector('[name="clutter_mode"]')?.value;
+    const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
+    if (mode !== 'worldcover_p2108_p833' || analysisMode === 'footprint') {
+        band.replaceChildren();
+        band.hidden = true;
+        return;
+    }
+    const frequency = Number(document.querySelector('[name="frequency_ghz"]')?.value);
+    let frequencyCode = null;
+    if (Number.isFinite(frequency) && frequency < 0.5) frequencyCode = 'clutter.below_0p5ghz';
+    else if (Number.isFinite(frequency) && frequency > 100) frequencyCode = 'clutter.above_100ghz';
+    else if (Number.isFinite(frequency) && frequency < 10) frequencyCode = 'clutter.interim_sub10ghz';
+    const notices = frequencyCode ? [CLUTTER_NOTICE_TEXTS[frequencyCode]] : [];
+    notices.push(...runNotices.filter(n => n.code === 'clutter.data_unavailable' || n.code === 'clutter.rasterio_unavailable').map(n => n.message));
+    band.replaceChildren(...notices.map(message => {
+        const line = document.createElement('div');
+        line.textContent = message;
+        return line;
+    }));
+    band.hidden = notices.length === 0;
+}
+
+document.querySelector('[name="frequency_ghz"]')?.addEventListener('input', () => updateClutterNoticeBand());
+document.querySelector('[name="clutter_mode"]')?.addEventListener('change', () => updateClutterNoticeBand());
+document.querySelectorAll('input[name="analysis_mode"]').forEach(input => {
+    input.addEventListener('change', () => updateClutterNoticeBand());
+});
+updateClutterNoticeBand();
 
 function validateNumberInRange(input, label, min, max) {
     if (!input) return true;
@@ -1600,30 +1631,6 @@ function validateRfLossInputs() {
         limits.polarization_loss_db.max
     )) {
         return false;
-    }
-
-    const clutterEnabled = document.querySelector('[name="clutter_mode"]')?.value === 'enable';
-    if (clutterEnabled) {
-        if (!validateNumberInRange(
-            document.getElementById('clutter_fallback'),
-            'Clutter fallback',
-            limits.clutter_loss_db.min,
-            limits.clutter_loss_db.max
-        )) {
-            return false;
-        }
-
-        const clutterInputs = document.querySelectorAll('#clutter-table-body input[data-class-id]');
-        for (const input of clutterInputs) {
-            if (!validateNumberInRange(
-                input,
-                'Clutter loss',
-                limits.clutter_loss_db.min,
-                limits.clutter_loss_db.max
-            )) {
-                return false;
-            }
-        }
     }
 
     return true;
@@ -2118,7 +2125,7 @@ function updateSettingsVisibility() {
     if (clutterModeField) clutterModeField.style.display = '';
     if (atmosphericModeField) atmosphericModeField.style.display = '';
     if (clutterSelect) {
-        if (isFootprint) clutterSelect.value = 'disable';
+        if (isFootprint) clutterSelect.value = 'disabled';
         clutterSelect.disabled = isFootprint;
         clutterSelect.style.opacity = isFootprint ? '0.5' : '';
         clutterSelect.style.cursor = isFootprint ? 'not-allowed' : '';
@@ -2170,58 +2177,7 @@ function updateSettingsVisibility() {
             atmNotice.style.display = 'none';
         }
     }
-
-    // Clutter values section: show when clutter is enabled
-    const clutterSection = document.getElementById('clutter-values-section');
-    if (clutterSection) {
-        const clutterMode = document.getElementById('clutter_mode')?.value;
-        clutterSection.style.display = !isFootprint && clutterMode === 'enable' ? '' : 'none';
-    }
 }
-
-// Clutter mode change listener — toggle clutter values section visibility
-document.getElementById('clutter_mode')?.addEventListener('change', (e) => {
-    const clutterSection = document.getElementById('clutter-values-section');
-    if (clutterSection) {
-        const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
-        clutterSection.style.display = analysisMode !== 'footprint' && e.target.value === 'enable' ? '' : 'none';
-    }
-});
-
-// Build clutter table rows from server-injected defaults
-function initClutterTable() {
-    const tbody = document.getElementById('clutter-table-body');
-    if (!tbody || typeof CLUTTER_DEFAULTS === 'undefined') return;
-
-    // Sort class IDs for consistent display
-    const classIds = Object.keys(CLUTTER_DEFAULTS).map(Number).sort((a, b) => a - b);
-    classIds.forEach(classId => {
-        const label = (typeof CLUTTER_LABELS !== 'undefined' && CLUTTER_LABELS[classId]) || `Class ${classId}`;
-        const defaultVal = CLUTTER_DEFAULTS[classId];
-        const clutterMax = getRfLossLimits().clutter_loss_db.max;
-        const tr = document.createElement('tr');
-        tr.innerHTML = `<td>${label} (${classId})</td>` +
-            `<td><input type="number" name="clutter_class_${classId}" data-class-id="${classId}" ` +
-            `value="${defaultVal}" min="0" max="${clutterMax}" step="any"></td>`;
-        tbody.appendChild(tr);
-    });
-}
-
-// Reset clutter values to server-provided defaults
-function resetClutterDefaults() {
-    if (typeof CLUTTER_DEFAULTS === 'undefined') return;
-    Object.keys(CLUTTER_DEFAULTS).forEach(classId => {
-        const input = document.querySelector(`[data-class-id="${classId}"]`);
-        if (input) input.value = CLUTTER_DEFAULTS[classId];
-    });
-    const fallbackInput = document.getElementById('clutter_fallback');
-    if (fallbackInput && typeof CLUTTER_FALLBACK_DEFAULT !== 'undefined') {
-        fallbackInput.value = CLUTTER_FALLBACK_DEFAULT;
-    }
-}
-
-// Initialize clutter table on load
-initClutterTable();
 
 // Initialize settings visibility on page load
 updateSettingsVisibility();
@@ -2241,10 +2197,10 @@ function updateFootprintWarnings() {
     }
 
     // Check if clutter or atmospheric are enabled
-    const clutterEnabled = document.querySelector('[name="clutter_mode"]')?.value === 'enable';
+    const usesWorldCoverClutter = document.querySelector('[name="clutter_mode"]')?.value === 'worldcover_p2108_p833';
     const atmEnabled = document.querySelector('[name="atmospheric_mode"]')?.value === 'enable';
     if (lossWarning) {
-        lossWarning.style.display = (clutterEnabled || atmEnabled) ? '' : 'none';
+        lossWarning.style.display = (usesWorldCoverClutter || atmEnabled) ? '' : 'none';
     }
 
     // Check if antenna model has sidelobes (Bessel, phased_array, itu_s672)
@@ -2962,20 +2918,9 @@ if (runBtn) {
         params.set('num_elements_y', document.querySelector('[name="num_elements_y"]')?.value || '8');
         params.set('spacing_wl', document.querySelector('[name="spacing_wl"]')?.value || '0.5');
         params.set('element_exponent', document.querySelector('[name="element_exponent"]')?.value || '1.3');
-        params.set('clutter_mode', analysisMode === 'footprint' ? 'disable' : document.querySelector('[name="clutter_mode"]').value);
-        // Custom clutter values (serialize as JSON)
-        const clutterInputs = document.querySelectorAll('#clutter-table-body input[data-class-id]');
-        if (clutterInputs.length > 0) {
-            const clutterValues = {};
-            clutterInputs.forEach(input => {
-                clutterValues[input.dataset.classId] = parseFloat(input.value) || 0;
-            });
-            params.set('clutter_values', JSON.stringify(clutterValues));
-        }
-        const clutterFallback = document.getElementById('clutter_fallback');
-        if (clutterFallback) {
-            params.set('clutter_fallback', clutterFallback.value);
-        }
+        params.set('rf_schema_version', '1');
+        params.set('clutter_mode', analysisMode === 'footprint' ? 'disabled' : document.querySelector('[name="clutter_mode"]').value);
+        params.set('clutter_percentile', document.querySelector('[name="clutter_percentile"]')?.value || '50.0');
         // ITU-R P.618 atmospheric loss parameters
         params.set('atmospheric_mode', analysisMode === 'footprint' ? 'disable' : document.querySelector('[name="atmospheric_mode"]').value);
         params.set('availability_percent', document.querySelector('[name="availability_percent"]').value);

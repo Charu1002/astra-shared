@@ -33,10 +33,8 @@ def compute_multibeam_cinr_grid(
     freq_hz: float = 12e9,
     antenna_model: str = "gaussian",
     min_el_deg: float = 5.0,
-    clutter_func=None,
-    clutter_enable: bool = False,
-    clutter_values: dict | None = None,
-    clutter_fallback: float | None = None,
+    clutter_mode: str = "disabled",
+    clutter_percentile: float | None = 50.0,
     max_gain_dbi: float = 30.0,
     ln_db: float = -20.0,
     ellipticity_ratio: float = 1.0,
@@ -60,9 +58,7 @@ def compute_multibeam_cinr_grid(
 ) -> tuple[list[dict], dict]:
     """Compute CINR grid by delegating to the radio engine over HTTP.
 
-    Clutter is computed by the engine, from the clutter_* arguments below.
-    The local clutter_func argument is retained for the Phase 2 public
-    signature only; it cannot cross HTTP and is ignored here.
+    Clutter is computed by the engine from versioned RF fields.
     """
     if not beams:
         return [], {}
@@ -96,9 +92,9 @@ def compute_multibeam_cinr_grid(
         "pfd_ref_bw_hz": pfd_ref_bw_hz,
         "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
         "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
-        "clutter_enable": bool(clutter_enable),
-        "clutter_values": clutter_values,
-        "clutter_fallback": clutter_fallback,
+        "rf_schema_version": 1,
+        "clutter_mode": clutter_mode,
+        "clutter_percentile": clutter_percentile,
     }
 
     result = _radio_multibeam_cinr_http(

@@ -17,6 +17,9 @@
 <button type="button" class="attribution-button cesium-style-credit-link" data-attribution-button>Credits</button>
 <div id="overlay">
     <h3>NetSim Astra - Point Analysis</h3>
+    {% for notice in config.get('clutter', {}).get('notices', []) %}
+    <div class="info" role="status">{{ notice.message }}</div>
+    {% endfor %}
     <div>{{ const_info_html|safe }}</div>
     <div class="info">Ground: {{ "%.4f"|format(point_lat) }}&deg;, {{ "%.4f"|format(point_lon) }}&deg; | Min Elev: {{ "%.0f"|format(min_el_deg) }}&deg;</div>
     <div class="info">EIRP: {{ "%.0f"|format(eirp_dbw) }} dBW | Rx Gain: {{ "%.0f"|format(rx_gain_dbi) }} dBi | Freq: {{ "%.1f"|format(freq_ghz) }} GHz | G/T: {{ "%.2f"|format(g_over_t_db_per_k) }} dB/K</div>
@@ -41,7 +44,7 @@
 {% set attr = attribution_context|default({}) %}
 <div id="point-config"
      data-config='{{ config|tojson }}'
-     data-clutter-enabled="{{ 'true' if attr.get('clutter_enabled') else 'false' }}"
+     data-clutter-model="{{ attr.get('clutter_model') or 'disabled' }}"
      data-live-data-enabled="{{ 'true' if attr.get('live_data_enabled') else 'false' }}"
      data-orbital-provider="{{ attr.get('orbital_provider') or '' }}"
      style="display:none;"></div>

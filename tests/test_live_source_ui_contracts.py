@@ -155,6 +155,7 @@ def test_feature_flag_off_runtime_preserves_saved_new_mode_project(monkeypatch):
     project_dir.mkdir(parents=True)
     config = {
         "schema_version": 2,
+        "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": None},
         "name": project_name,
         "constellation": {
             "mode": "live",
@@ -266,10 +267,21 @@ def test_n2yo_operator_geo_categories_are_blocked_in_live_ui():
     assert "alert(N2YO_UNSUPPORTED_OPERATOR_GEO_MESSAGE)" not in FORM_MANAGER
 
 
-def test_project_save_preserves_zero_clutter_fallback():
-    assert "clutter_fallback: (() => {" in PROJECT_MANAGER
-    assert "return Number.isFinite(value) ? value : 0.0;" in PROJECT_MANAGER
-    assert "parseFloat(document.getElementById('clutter_fallback')?.value) || 3.0" not in PROJECT_MANAGER
+def test_project_save_uses_versioned_clutter_fields():
+    assert "rf_schema_version: 1" in PROJECT_MANAGER
+    assert "clutter_mode: clutterSettings.mode" in PROJECT_MANAGER
+    assert "clutter: { ...clutterSettings }" in PROJECT_MANAGER
+    assert "data.clutter?.percentile" in PROJECT_MANAGER
+    assert "clutter_fallback" not in PROJECT_MANAGER
+
+
+def test_project_save_does_not_resync_clutter_from_disabled_dom_select():
+    collect_body = PROJECT_MANAGER.split("function collectFormData()", 1)[1].split(
+        "function populateForm", 1
+    )[0]
+    assert "syncClutterSettingsFromForm();" not in collect_body
+    assert "clutter: { ...clutterSettings }" in collect_body
+    assert "clutter_mode: clutterSettings.mode" in collect_body
 
 
 def test_delete_project_confirmation_uses_generic_associated_files_warning():

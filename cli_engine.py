@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from astra_shared.geo_math import ecef_to_geodetic, latlon_to_ecef, teme_to_ecef, teme_vel_to_ecef
+from astra_shared.clutter_config import ClutterTally, build_clutter_envelope
 from astra_shared.param_parsing import _get_float, _get_int
 from sgp4.api import jday
 
@@ -556,7 +557,12 @@ def compute_coverage_timestep(
     if result is None:
         raise RuntimeError("Coverage computation requires the radio engine (USE_ENGINE_HTTP=1)")
     grid, _bounds = result
-    return {"time_iso": sim_time.isoformat(), "grid": grid}
+    return {
+        "time_iso": sim_time.isoformat(),
+        "grid": grid,
+        "clutter": getattr(result, "clutter", None),
+        "clutter_counts": getattr(result, "clutter_counts", None),
+    }
 
 
 def compute_polygon_coverage_timestep(
@@ -593,6 +599,7 @@ def compute_polygon_coverage_timestep(
         return {"time_iso": sim_time.isoformat(), "grid": []}
 
     flat_grid: list[dict] = []
+    clutter_tally = ClutterTally()
     for region in regions:
         region_grid: list[dict] = []
         for comp in region["components"]:
@@ -612,6 +619,7 @@ def compute_polygon_coverage_timestep(
             if result is None:
                 raise RuntimeError("Polygon coverage computation requires the radio engine (USE_ENGINE_HTTP=1)")
             grid, _bounds = result
+            clutter_tally.merge(ClutterTally.from_dict(getattr(result, "clutter_counts", None)))
             for pt in grid:
                 pt["polygon_id"] = region["id"]
                 pt["polygon_name"] = region["name"]
@@ -619,7 +627,27 @@ def compute_polygon_coverage_timestep(
             region_grid.extend(grid)
         flat_grid.extend(filter_points_to_shape(region_grid, region["parts"]))
 
-    return {"time_iso": sim_time.isoformat(), "grid": flat_grid}
+    return {
+        "time_iso": sim_time.isoformat(),
+        "grid": flat_grid,
+        "clutter": build_clutter_envelope(rf_params, clutter_tally),
+        "clutter_counts": clutter_tally.to_dict(),
+    }
+
+
+def aggregate_clutter_timesteps(rf_params: dict, timesteps: list[dict]) -> dict:
+    tally = ClutterTally()
+    for timestep in timesteps:
+        tally.merge(ClutterTally.from_dict(timestep.get("clutter_counts")))
+    return build_clutter_envelope(rf_params, tally)
+
+
+def _log_clutter_notices(envelope: dict | None, log: ProgressCb = None) -> None:
+    logger = log or _noop_progress
+    for notice in (envelope or {}).get("notices", []):
+        message = notice.get("message") or notice.get("code")
+        if message:
+            logger(f"  Clutter notice: {message}")
 
 
 def compute_footprint_timestep(
@@ -646,13 +674,14 @@ def compute_footprint_timestep(
     if not positions:
         return {"timestamp": sim_time.isoformat(), "footprints": []}
 
-    # Footprint computation excludes clutter/atmospheric
+    # Footprint computation excludes atmospheric and PFD fields.  Keep the
+    # versioned clutter keys so the radio-engine payload normalizer can reject
+    # or accept the request through the same path as every other CLI mode.
     fp_rf = {
         k: v
         for k, v in rf_params.items()
         if k
         not in (
-            "clutter_enable",
             "atmospheric_mode",
             "availability_percent",
             "compute_pfd",
@@ -667,7 +696,12 @@ def compute_footprint_timestep(
     if "error" in _fp_result:
         return {"timestamp": sim_time.isoformat(), "footprints": [], "error": _fp_result["error"]}
 
-    return {"timestamp": sim_time.isoformat(), "footprints": _fp_result["footprints"]}
+    return {
+        "timestamp": sim_time.isoformat(),
+        "footprints": _fp_result["footprints"],
+        "clutter": _fp_result.get("clutter"),
+        "clutter_counts": _fp_result.get("clutter_counts"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -819,6 +853,7 @@ def run_coverage(
         log(f"  Timestep {i + 1}/{n_steps} ({pct}%): {len(ts.get('grid', []))} grid points")
 
     write_coverage_grid_csv(timesteps, out_path)
+    _log_clutter_notices(aggregate_clutter_timesteps(rf_params, timesteps), log)
     log(f"Coverage written to {out_path}")
     return out_path
 
@@ -917,6 +952,7 @@ def run_polygon_coverage(
         log(f"  Timestep {i + 1}/{n_steps} ({pct}%): {len(ts.get('grid', []))} grid points")
 
     write_coverage_grid_csv(timesteps, out_path)
+    _log_clutter_notices(aggregate_clutter_timesteps(rf_params, timesteps), log)
     log(f"Coverage written to {out_path}")
     return out_path
 
@@ -1001,6 +1037,7 @@ def run_footprint(
         log(f"  Timestep {i + 1}/{n_steps} ({pct}%): {fp_count} footprints")
 
     write_all_footprints_csv(timesteps, out_path)
+    _log_clutter_notices(aggregate_clutter_timesteps(rf_params, timesteps), log)
     log(f"Footprint written to {out_path}")
     return out_path
 
@@ -1072,9 +1109,9 @@ def run_multibeam_cinr(
 
     # Build rf_kwargs excluding keys not accepted by compute_multibeam_cinr_grid
     _exclude_keys = {
-        "clutter_enable",
-        "clutter_values",
-        "clutter_fallback",
+        "rf_schema_version",
+        "clutter_mode",
+        "clutter_percentile",
         "atmospheric_mode",
         "availability_percent",
         "aperture_radius_wl",
@@ -1082,7 +1119,7 @@ def run_multibeam_cinr(
     }
     rf_kwargs = {k: v for k, v in rf_params.items() if k not in _exclude_keys}
 
-    grid, bounds = compute_multibeam_cinr_grid(
+    result = compute_multibeam_cinr_grid(
         sat_lat=sat["lat"],
         sat_lon=sat["lon"],
         sat_alt_km=sat["alt_km"],
@@ -1095,13 +1132,14 @@ def run_multibeam_cinr(
         step_km=step_km,
         bbox=bbox,
         min_el_deg=min_el_deg,
-        clutter_enable=bool(rf_params.get("clutter_enable")),
-        clutter_values=rf_params.get("clutter_values"),
-        clutter_fallback=rf_params.get("clutter_fallback"),
+        clutter_mode=rf_params.get("clutter_mode", "disabled"),
+        clutter_percentile=rf_params.get("clutter_percentile"),
         progress_callback=log,
         **rf_kwargs,
     )
+    grid, bounds = result
 
+    _log_clutter_notices(getattr(result, "clutter", None), log)
     log(f"  Grid: {len(grid)} points computed")
 
     # Write CSV

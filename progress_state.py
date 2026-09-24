@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 import datetime as _dt
 import threading
 
+from astra_shared.clutter_config import ClutterTally
+
 
 @dataclass
 class ProgressState:
@@ -31,6 +33,8 @@ class ProgressState:
     prepared_payload: dict | None = None
     prepared_boundary: dict | None = None
     prepared_view_data: dict | None = None
+    clutter_tally: ClutterTally = field(default_factory=ClutterTally)
+    clutter_tally_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def add_message(self, msg: str) -> None:
         """Add a progress message and print to console."""
@@ -45,6 +49,8 @@ class ProgressState:
         self.prepared_payload = None
         self.prepared_boundary = None
         self.prepared_view_data = None
+        with self.clutter_tally_lock:
+            self.clutter_tally = ClutterTally()
 
     def to_dict(self, retry_status: dict | None = None) -> dict:
         """Convert to dictionary for JSON response."""

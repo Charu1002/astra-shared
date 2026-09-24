@@ -79,7 +79,7 @@
      data-rx-threshold="{{ rx_power_threshold_dbm }}"
      data-epoch-iso="{{ epoch_iso or '' }}"
      data-multibeam="{{ 'true' if multibeam else 'false' }}"
-     data-clutter-enabled="{{ 'true' if attr.get('clutter_enabled') else 'false' }}"
+     data-clutter-model="{{ attr.get('clutter_model') or 'disabled' }}"
      data-live-data-enabled="{{ 'true' if attr.get('live_data_enabled') else 'false' }}"
      data-orbital-provider="{{ attr.get('orbital_provider') or '' }}"
      style="display:none;"></div>

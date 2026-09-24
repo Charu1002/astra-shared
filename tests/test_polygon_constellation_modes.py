@@ -83,6 +83,12 @@ def _run_globe(client, **params):
     """prepare=1 runs the full computation synchronously; ready=1 renders the
     template from the cached payload — same two-step contract globe_loading.html's
     JS uses in the browser (see globe()'s prepare_mode/ready_mode branches)."""
+    params = {
+        "rf_schema_version": "1",
+        "clutter_mode": "disabled",
+        "clutter_percentile": "",
+        **params,
+    }
     prepare_resp = client.get("/globe", query_string={**params, "prepare": "1"})
     prepare_body = prepare_resp.get_json()
     assert prepare_resp.status_code == 200, prepare_body
@@ -224,7 +230,7 @@ class TestPolygonSatelliteMovement:
             aperture_radius_m=None, antenna_model="isotropic", max_gain_dbi=30.0,
             ln_db=-20.0, ellipticity_ratio=1.0, atmospheric_mode="disable",
             availability_percent=99.5, aperture_radius_wl=0.5,
-            clutter_enable=False, clutter_values=None, clutter_fallback=None,
+            rf_schema_version=1, clutter_mode="disabled", clutter_percentile=None,
             num_elements_x=8, num_elements_y=8, spacing_wl=0.5, element_exponent=1.3,
             additional_losses_db=2.0, polarization_loss_db=0.0,
             system_noise_temp_k=290.0, bandwidth_hz=1e7, modulation="bpsk",
@@ -332,6 +338,9 @@ class TestPolygonMultibeamRejection:
                     "prepare": "1",
                     "const_mode": "geo",
                     "area_of_interest_mode": "polygon",
+                    "rf_schema_version": "1",
+                    "clutter_mode": "disabled",
+                    "clutter_percentile": "",
                     "multibeam_enabled": "1",
                     "multibeam_json": '[{"lat": 0, "lon": 77.5, "beamwidth_deg": 2.0}]',
                 },
@@ -366,6 +375,9 @@ class TestPolygonComputeErrorHandling:
                     "prepare": "1",
                     "const_mode": "fixed",
                     "area_of_interest_mode": "polygon",
+                    "rf_schema_version": "1",
+                    "clutter_mode": "disabled",
+                    "clutter_percentile": "",
                     "fixed_sat_lat": "0",
                     "fixed_sat_lon": "77.5",
                     "fixed_sat_alt_km": "550",
@@ -402,6 +414,9 @@ class TestPolygonComputeErrorHandling:
                     "prepare": "1",
                     "const_mode": "live",
                     "area_of_interest_mode": "polygon",
+                    "rf_schema_version": "1",
+                    "clutter_mode": "disabled",
+                    "clutter_percentile": "",
                     "polling_interval_s": "5",
                     "live_recording_duration_h": "0.1",
                 },
@@ -426,6 +441,9 @@ class TestPolygonComputeErrorHandling:
                     "prepare": "1",
                     "const_mode": "synthetic",
                     "area_of_interest_mode": "polygon",
+                    "rf_schema_version": "1",
+                    "clutter_mode": "disabled",
+                    "clutter_percentile": "",
                     "num_planes": "1",
                     "sats_per_plane": "1",
                     "altitude_km": "550",

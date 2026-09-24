@@ -99,6 +99,9 @@ def _base_params(**overrides):
         "rx_gain_dbi": "30",
         "frequency_ghz": "12",
         "antenna_model": "isotropic",
+        "rf_schema_version": "1",
+        "clutter_mode": "disabled",
+        "clutter_percentile": "",
         "duration_h": "0.1",
         "step_s": "60",
     }
