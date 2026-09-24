@@ -62,6 +62,10 @@
       <div class="spinner"></div>
       <span class="btn-label">Restart Services</span>
     </button>
+    <label class="action-option" title="Before the services start, each service's stdout/stderr log is moved to *.prev.log, so Service Logs shows only this run.">
+      <input type="checkbox" id="opt-clear-logs" checked>
+      Clear service logs before starting
+    </label>
   </div>
 
   <!-- ── Last Known Good ──────────────────────────────────────────────────── -->

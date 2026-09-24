@@ -12,6 +12,12 @@ let _confirmCallback = null;
 
 // ── DOM helpers ───────────────────────────────────────────────────────────────
 const el  = id => document.getElementById(id);
+
+// Body shared by pull / restart / rollback: the "Clear service logs" option.
+const actionBody = (extra = {}) => JSON.stringify({
+  clear_logs: el('opt-clear-logs') ? el('opt-clear-logs').checked : true,
+  ...extra,
+});
 const show = id => el(id).classList.add('visible');
 const hide = id => el(id).classList.remove('visible');
 
@@ -197,7 +203,7 @@ async function pullLatest() {
   renderPending('Connecting to server…');
 
   try {
-    const { ok, status, data } = await apiFetch('/manage/api/pull', { method: 'POST', body: '{}' });
+    const { ok, status, data } = await apiFetch('/manage/api/pull', { method: 'POST', body: actionBody() });
     if (status === 409) {
       // Another deploy is running (possibly a previous request that timed out in the browser
       // but is still executing on the server). Poll until the lock clears, then refresh.
@@ -291,7 +297,7 @@ async function doRestart() {
   renderPending('Restarting services…');
 
   try {
-    const { ok, status, data } = await apiFetch('/manage/api/restart', { method: 'POST', body: '{}' });
+    const { ok, status, data } = await apiFetch('/manage/api/restart', { method: 'POST', body: actionBody() });
     if (status === 409) {
       renderBannerOnly('error', '✗ Another deploy is already in progress. Try again shortly.');
       return;
@@ -325,7 +331,7 @@ async function doRollback(hash) {
   renderPending('Initiating rollback…');
 
   try {
-    const body = JSON.stringify({ commit: hash });
+    const body = actionBody({ commit: hash });
     const { ok, status, data } = await apiFetch('/manage/api/rollback', { method: 'POST', body });
     if (status === 409) {
       renderBannerOnly('error', '✗ Another deploy is already in progress. Try again shortly.');
