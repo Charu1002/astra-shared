@@ -11,7 +11,7 @@ from typing import Any
 
 from astra_shared.custom_antenna_schema import default_custom_antenna, normalize_custom_antenna
 from astra_shared.param_parsing import parse_rf_params
-from astra_shared.worldcover import get_geojson_bounding_box, load_country_boundary
+from astra_shared.worldcover import get_geojson_bounding_box, load_city_boundary, load_country_boundary
 from config_ui import MAX_GRID_POINTS
 
 from polygon_geometry import (
@@ -35,7 +35,6 @@ from polygon_geometry import (
 from polygon_import import MAX_UPLOAD_BYTES, PolygonImportError, parse_geojson_upload, polygon_parts_lonlat
 
 BOUNDARIES_DIR = Path(__file__).parent / "data" / "boundaries"
-from astra_shared.worldcover import get_geojson_bounding_box, load_city_boundary, load_country_boundary
 
 REPO_ROOT = Path(__file__).resolve().parent
 BOUNDARIES_DIR = next(

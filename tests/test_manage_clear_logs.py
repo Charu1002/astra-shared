@@ -14,9 +14,9 @@ from tests.test_manage_engine_token import (  # noqa: F401  (fixtures)
     SERVICES,
     _record_order,
     _signed_in,
-    console,
-    registry,
 )
+
+pytest_plugins = ("tests.test_manage_engine_token",)
 
 
 def _write_logs(console, text="old run\n"):
