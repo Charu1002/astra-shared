@@ -200,16 +200,14 @@ def fill_footprint_form(page: Page, base_url: str) -> None:
 def submit_and_wait_for_csv(page: Page, csv_path: Path, min_rows: int = 1, is_point: bool = False) -> Page:
     """Click Run Simulation, wait for popup, wait for viewer, wait for CSV.
 
-    For coverage/footprint modes the popup goes through a loading page that
-    eventually redirects to ``?ready=1``.  For synthetic point analysis the
-    server computes synchronously and renders the viewer directly — so we
-    wait for the page to finish loading instead.
+    Every mode, point analysis included, goes through a loading page that
+    eventually redirects to ``?ready=1``.
 
     Args:
         page: The form page.
         csv_path: Path to the expected CSV output file.
         min_rows: Minimum data rows expected in the CSV.
-        is_point: True for synthetic point analysis (no ready=1 redirect).
+        is_point: True for point analysis; also waits for the Cesium viewer.
 
     Returns:
         The result page (viewer).
@@ -219,30 +217,27 @@ def submit_and_wait_for_csv(page: Page, csv_path: Path, min_rows: int = 1, is_po
 
     result_page = popup_info.value
 
+    # Loading page redirects to ?ready=1
+    result_page.wait_for_load_state("domcontentloaded", timeout=90000)
+
+    max_wait = 180  # seconds
+    poll_interval = 2
+    waited = 0
+    while waited < max_wait:
+        current_url = result_page.url
+        if "ready=1" in current_url:
+            break
+        if result_page.locator(".error:visible").count() > 0:
+            error_text = result_page.locator(".error").text_content()
+            raise AssertionError(f"Error on loading page: {error_text}")
+        time.sleep(poll_interval)
+        waited += poll_interval
+
+    if waited >= max_wait:
+        raise AssertionError(f"Timeout waiting for viewer ready. Final URL: {result_page.url}")
+
     if is_point:
-        # Synthetic point analysis: the server computes synchronously.
-        # The popup stays at /view?... until the template is rendered.
-        result_page.wait_for_load_state("load", timeout=180000)
         result_page.wait_for_selector("#cesiumContainer", timeout=60000)
-    else:
-        # Coverage / footprint: loading page redirects to ?ready=1
-        result_page.wait_for_load_state("domcontentloaded", timeout=90000)
-
-        max_wait = 180  # seconds
-        poll_interval = 2
-        waited = 0
-        while waited < max_wait:
-            current_url = result_page.url
-            if "ready=1" in current_url:
-                break
-            if result_page.locator(".error:visible").count() > 0:
-                error_text = result_page.locator(".error").text_content()
-                raise AssertionError(f"Error on loading page: {error_text}")
-            time.sleep(poll_interval)
-            waited += poll_interval
-
-        if waited >= max_wait:
-            raise AssertionError(f"Timeout waiting for viewer ready. Final URL: {result_page.url}")
 
     # Wait for CSV to be fully written
     assert wait_for_csv_data(csv_path, min_rows=min_rows, timeout=180), (

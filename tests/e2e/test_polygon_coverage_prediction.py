@@ -106,6 +106,33 @@ class TestPolygonSourceToggle:
         assert page.evaluate("() => document.getElementById('polygonImportFile').files.length") == 0
         assert page.evaluate("() => document.getElementById('polygonImportStatus').textContent") == ""
 
+    def test_clear_button_resets_chosen_file_and_status(self, page: Page, base_url: str, tmp_path):
+        # veeresh (2026-09-22): Import Polygon's file picker/actions were
+        # restyled to match the Custom Pattern (antenna) upload UI, including
+        # a Clear button -- same idea as custom_pattern_clear_btn, scoped to
+        # just resetting the file picker (not any already-imported polygon).
+        _open_polygon_aoi(page, base_url)
+        page.click("label.polygon-source-option:has-text('Import Polygon')")
+
+        geojson_path = tmp_path / "square.geojson"
+        geojson_path.write_text(
+            json.dumps(
+                {
+                    "type": "Feature",
+                    "properties": {"name": "Square"},
+                    "geometry": {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        page.set_input_files("#polygonImportFile", str(geojson_path))
+        assert page.evaluate("() => document.getElementById('polygonImportFile').files.length") == 1
+
+        page.click("#polygonImportClearBtn")
+
+        assert page.evaluate("() => document.getElementById('polygonImportFile').files.length") == 0
+        expect(page.locator("#polygonImportStatus")).to_have_text("Cleared.")
+
 
 def _save_polygon_via_api(page: Page, name: str, coords: list):
     return page.evaluate(

@@ -2844,6 +2844,13 @@ def _build_rx_power_series(columns: list[str] | None, rows: list[list] | None) -
     return series
 
 
+def _rx_power_series_from_result(result: dict | None) -> dict[str, list[list]]:
+    """rx power series from a radio-engine RF-log result, {} for an error result."""
+    if not isinstance(result, dict) or "columns" not in result:
+        return {}
+    return _build_rx_power_series(result.get("columns"), result.get("rows"))
+
+
 def _extract_satellite_rx_map(columns: list[str] | None, rows: list[list] | None) -> dict[str, float]:
     """Map satellite id to received power (dBm) for a single poll snapshot."""
     if not columns or not rows:
@@ -3362,8 +3369,21 @@ def _render_antenna_pattern(params: dict) -> str:
 @login_required
 def index():
     """Main form page."""
-    us = get_user_state()
+    user_id = get_user_id()
+    us = get_user_state(user_id)
     us.active_project_name = None
+    # veeresh (2026-09-22): the polygon list must NOT survive a fresh page
+    # load (reload, or closing and reopening the browser) -- unlike
+    # RF/constellation form parameters, which already always reset to
+    # form.html's defaults on every load, the polygon list was the only piece
+    # of session state actively re-fetched and re-displayed (via GET
+    # /polygon/list on DOMContentLoaded), which made it look like it alone
+    # persisted. Clearing it here (a genuine full navigation/reload hits this
+    # route) makes both behave the same way. Does not affect Load Project or
+    # mid-session polling -- both are AJAX-only and never re-hit this route.
+    for entry in us.coverage_polygons:
+        delete_polygon_geojson(entry["id"], user_id=user_id)
+    us.coverage_polygons = []
     return render_template(
         "form.html",
         city_preset_groups=CITY_PRESET_GROUPS,
@@ -3944,12 +3964,12 @@ def view():
     prepare_mode = params.get("prepare") == "1"
     ready_mode = params.get("ready") == "1"
 
-    # Use the loading/progress flow for live mode and GEO manual entry.
-    if (
-        (const_mode == "live" or (const_mode == "geo" and geo_source == "manual"))
-        and not prepare_mode
-        and not ready_mode
-    ):
+    # Every mode goes through the loading/progress flow, as Coverage does. A
+    # direct /view load ran the whole computation inside the page request, so a
+    # large Synthetic/GEO run outlasted nginx's proxy_read_timeout and the user
+    # got a 504. The loading page survives that: its progress poll still opens
+    # the ready page once prepare finishes, and ready renders from the cache.
+    if not prepare_mode and not ready_mode:
         query_params = _slim_loading_query_params({k: v for k, v in params.items() if k not in ["prepare", "ready"]})
         query_string = "&".join(f"{k}={url_quote(str(v), safe='')}" for k, v in query_params.items())
         return redirect(f"/view_loading?{query_string}")
@@ -4015,12 +4035,33 @@ def view():
     start_dt = _dt.datetime.now(_dt.timezone.utc)
 
     # Check if we can use cached data (skip computation in ready mode)
-    use_cached_data = ready_mode and us.progress.prepared_view_data is not None
+    use_cached_data = (
+        ready_mode
+        and us.progress.prepared_view_data is not None
+        and us.progress.prepared_view_data.get("const_mode") == const_mode
+    )
     sat_data = None
     new_live_payload = None
+    # Non-live ready renders restore what prepare built, rather than calling
+    # the constellation and radio engines a second time. Live keeps its own
+    # cached branch below, since it also starts the polling session.
+    restored_view = us.progress.prepared_view_data if use_cached_data and const_mode != "live" else None
 
     # Build constellation based on mode
-    if const_mode == "live":
+    if restored_view is not None:
+        period = restored_view["period"]
+        start_iso = restored_view["start_iso"]
+        sat_data = restored_view["sat_data"]
+        plane_meta = restored_view["plane_meta"]
+        ring_series = restored_view["ring_series"]
+        constellation_name = restored_view["constellation_name"]
+        alt_km = restored_view["alt_km"]
+        inc_deg = restored_view["inc_deg"]
+        num_planes = restored_view["num_planes"]
+        sats_per_plane = restored_view["sats_per_plane"]
+        fixed_sat_lat = restored_view.get("fixed_sat_lat", 0.0)
+        fixed_sat_lon = restored_view.get("fixed_sat_lon", 0.0)
+    elif const_mode == "live":
         # Live satellite mode
         category_id = _get_int(params, "live_constellation", 52)
         tle_source = _get_str(params, "tle_source", "celestrak")
@@ -4478,8 +4519,9 @@ def view():
             return jsonify({"ready": False, "error": "Failed to build constellation"})
         return "<html><body><h3 style='color:red;'>Failed to build constellation. Check parameters.</h3></body></html>"
 
-    # Write RF log (only for synthetic mode - live mode logs on each poll)
-    if const_mode != "live":
+    # Write RF log (only for synthetic mode - live mode logs on each poll).
+    # A restored ready render skips it: prepare already wrote the CSV.
+    if const_mode != "live" and restored_view is None:
         rf_log_csv = BASE_DIR / "point_analysis.csv"
         out_dir = resolve_output_dir()
         if out_dir is not None:
@@ -4526,19 +4568,27 @@ def view():
     # Prepare mode: finish only after CSV/logging is done, then return JSON for loading page.
     if prepare_mode:
         run_id = _store_new_live_run(params, new_live_payload, us, "point")
-        if const_mode == "live":
-            us.progress.prepared_view_data = {
-                "period": period,
-                "start_iso": start_iso,
-                "sat_data": sat_data,
-                "plane_meta": plane_meta,
-                "ring_series": ring_series,
-                "constellation_name": constellation_name,
-                "alt_km": alt_km,
-                "inc_deg": inc_deg,
-                "num_planes": num_planes,
-                "sats_per_plane": sats_per_plane,
-            }
+        prepared_view_data = {
+            "const_mode": const_mode,
+            "period": period,
+            "start_iso": start_iso,
+            "sat_data": sat_data,
+            "plane_meta": plane_meta,
+            "ring_series": ring_series,
+            "constellation_name": constellation_name,
+            "alt_km": alt_km,
+            "inc_deg": inc_deg,
+            "num_planes": num_planes,
+            "sats_per_plane": sats_per_plane,
+        }
+        if const_mode != "live":
+            # Only the plotted series is kept, not the raw RF rows, which can
+            # be large for a big constellation and are already in the CSV.
+            prepared_view_data["rx_power_series"] = _rx_power_series_from_result(_http_result)
+        if const_mode == "fixed":
+            prepared_view_data["fixed_sat_lat"] = fixed_sat_lat
+            prepared_view_data["fixed_sat_lon"] = fixed_sat_lon
+        us.progress.prepared_view_data = prepared_view_data
         us.progress.complete = True
         us.progress.add_message("Ready! Loading visualization...")
         response = {"ready": True}
@@ -4565,12 +4615,10 @@ def view():
 
     rx_power_series = {}
     satellite_rx_map = {}
-    if const_mode != "live":
-        _http_result_for_rx = locals().get("_http_result")
-        if isinstance(_http_result_for_rx, dict) and "columns" in _http_result_for_rx:
-            rx_power_series = _build_rx_power_series(
-                _http_result_for_rx.get("columns"), _http_result_for_rx.get("rows")
-            )
+    if restored_view is not None:
+        rx_power_series = restored_view.get("rx_power_series") or {}
+    elif const_mode != "live":
+        rx_power_series = _rx_power_series_from_result(locals().get("_http_result"))
     elif locals().get("initial_point_result"):
         satellite_rx_map = _extract_satellite_rx_map(
             initial_point_result.get("columns"), initial_point_result.get("rows")
@@ -4660,7 +4708,7 @@ def cancel_retry() -> str:
 @APP.route("/view_loading")
 @login_required
 def view_loading():
-    """Show loading page for point analysis with live satellites."""
+    """Show loading page for point analysis (all non-replay modes)."""
     user_id = get_user_id()
     us = get_user_state(user_id)
     # Reset progress to prevent stale 'complete' from previous run
