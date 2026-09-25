@@ -11,6 +11,8 @@ PROJECT_MANAGER = (ROOT / "static" / "js" / "project-manager.js").read_text(enco
 LOADING_PROGRESS = (ROOT / "static" / "js" / "loading-progress.js").read_text(encoding="utf-8")
 POINT_ANALYSIS = (ROOT / "static" / "js" / "point-analysis.js").read_text(encoding="utf-8")
 COVERAGE_VIEWER = (ROOT / "static" / "js" / "coverage-viewer.js").read_text(encoding="utf-8")
+CLUTTER_NOTICES = (ROOT / "static" / "js" / "clutter-notices.js").read_text(encoding="utf-8")
+CLUTTER_THRESHOLDS = (ROOT / "static" / "js" / "clutter-thresholds.js").read_text(encoding="utf-8")
 FOOTPRINT_VIEWER = (ROOT / "static" / "js" / "footprint-viewer.js").read_text(encoding="utf-8")
 SATELLITE_PLANNER = (ROOT / "satellite_planner.py").read_text(encoding="utf-8")
 FORM_TEMPLATE = (ROOT / "templates" / "form.html").read_text(encoding="utf-8")
@@ -287,13 +289,14 @@ def test_loading_page_shows_prepare_errors_without_spinning_forever():
 
 def test_live_viewers_update_clutter_notices_from_poll_responses():
     assert "function updateClutterNotices(envelope)" in COVERAGE_VIEWER
+    assert "window.ClutterNotices.updateContainer(container, envelope, 'coords')" in COVERAGE_VIEWER
     assert "updateClutterNotices(data.clutter)" in COVERAGE_VIEWER
     assert "updateClutterNotices(pollData.clutter)" in COVERAGE_VIEWER
     assert "updateClutterNotices(envelope)" in POINT_ANALYSIS
+    assert "window.ClutterNotices.updateContainer(container, envelope, 'info')" in POINT_ANALYSIS
     assert "this.updateClutterNotices(this.config.clutter)" in POINT_ANALYSIS
     assert "this.updateClutterNotices(data.clutter)" in POINT_ANALYSIS
-    assert "data-clutter-notice-code" in COVERAGE_VIEWER
-    assert "data-clutter-notice-code" in POINT_ANALYSIS
+    assert "data-clutter-notice-code" in CLUTTER_NOTICES
     assert "config.get('clutter', {}).get('notices', [])" not in COVERAGE_TEMPLATE
     assert "config.get('clutter', {}).get('notices', [])" not in POINT_TEMPLATE
 
@@ -302,6 +305,8 @@ def test_clutter_notice_band_uses_server_thresholds_and_no_run_notices():
     assert "const CLUTTER_NOTICE_THRESHOLDS_GHZ" in FORM_TEMPLATE
     assert "function updateClutterNoticeBand()" in FORM_MANAGER
     assert "CLUTTER_NOTICE_THRESHOLDS_GHZ" in FORM_MANAGER
+    assert "noticeCodeForFrequency" in CLUTTER_THRESHOLDS
+    assert "window.ClutterThresholds.noticeCodeForFrequency(frequency, thresholds)" in FORM_MANAGER
     assert "runNotices" not in FORM_MANAGER
 
 

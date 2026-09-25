@@ -2079,6 +2079,16 @@ def _clutter_fields(mode: object, percentile: object = 50.0) -> dict:
     })
 
 
+def _restore_disabled_clutter_percentile(raw_percentile: object) -> object:
+    if raw_percentile in (None, "") or isinstance(raw_percentile, bool):
+        return raw_percentile
+    try:
+        percentile = float(raw_percentile)
+    except (TypeError, ValueError):
+        return raw_percentile
+    return percentile if math.isfinite(percentile) else raw_percentile
+
+
 def _load_saved_clutter_fields(block: dict | None) -> dict:
     if not isinstance(block, dict):
         raise ClutterConfigError("saved clutter settings must be an object")
@@ -2097,7 +2107,7 @@ def _load_saved_clutter_fields(block: dict | None) -> dict:
         }
     )
     if normalized["clutter_mode"] == CLUTTER_MODE_DISABLED and raw_percentile not in (None, ""):
-        normalized["clutter_percentile"] = raw_percentile
+        normalized["clutter_percentile"] = _restore_disabled_clutter_percentile(raw_percentile)
     return normalized
 
 
@@ -2108,7 +2118,7 @@ def _load_saved_rf_settings(block: dict | None, *, label: str = "rf_settings") -
     restored = dict(block)
     restored.update(normalized)
     if normalized["clutter_mode"] == CLUTTER_MODE_DISABLED and "clutter_percentile" in block:
-        restored["clutter_percentile"] = block.get("clutter_percentile")
+        restored["clutter_percentile"] = _restore_disabled_clutter_percentile(block.get("clutter_percentile"))
     return restored
 
 

@@ -26,13 +26,7 @@ const PointAnalysis = {
 
     updateClutterNotices(envelope) {
         const container = document.getElementById('clutter-notices');
-        if (!container || !envelope || !Array.isArray(envelope.notices)) return;
-        container.innerHTML = envelope.notices.map((notice) => {
-            const code = this.escapeHtml(notice.code || '');
-            const message = this.escapeHtml(notice.message || notice.code || '');
-            return `<div class="info" role="status" data-clutter-notice-code="${code}">${message}</div>`;
-        }).join('');
-        container.style.display = envelope.notices.length ? '' : 'none';
+        window.ClutterNotices.updateContainer(container, envelope, 'info');
     },
 
     /**

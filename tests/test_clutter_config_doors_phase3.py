@@ -163,6 +163,14 @@ def test_load_project_preserves_disabled_clutter_percentile():
             shutil.rmtree(project_dir)
 
 
+def test_load_project_restores_disabled_percentile_type_without_defaulting_invalid_values():
+    numeric = sp._load_saved_clutter_fields({"mode": "disabled", "percentile": "80.5"})
+    invalid = sp._load_saved_clutter_fields({"mode": "disabled", "percentile": "bad"})
+
+    assert numeric["clutter_percentile"] == 80.5
+    assert invalid["clutter_percentile"] == "bad"
+
+
 def test_load_replay_rejects_unversioned_rf_settings():
     project_name = "Phase3InvalidReplayProject"
     project_dir = sp.get_project_dir(project_name, user_id="dev-local-user")

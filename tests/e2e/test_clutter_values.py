@@ -64,6 +64,7 @@ def run_coverage_simulation(params: dict, timeout: int = 120) -> pd.DataFrame:
         "antenna_model": "gaussian",
         "beamwidth": 3.0,
         "aperture_radius_wl": 10,
+        "rf_schema_version": 1,
         "clutter_mode": "disabled",
         "clutter_percentile": 50.0,
         "additional_losses_db": 0.0,

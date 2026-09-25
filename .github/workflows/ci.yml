@@ -45,10 +45,13 @@ jobs:
           node-version: "20"
 
       - name: Install astra-shared
-        run: pip install "git+https://github.com/NetsimAstra/astra-shared.git"
+        run: pip install "git+https://github.com/NetsimAstra/astra-shared.git@clutter/phase3"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt ruff
+
+      - name: Ruff duplicate and undefined names gate
+        run: python -m ruff check --select F811,F821 .
 
       - name: Run unit tests
         run: python -m pytest tests/ --ignore=tests/e2e --ignore=tests/integration -v
@@ -57,7 +60,7 @@ jobs:
       # These are dependency-free node scripts — no package.json, no install step.
       - name: Check JS syntax
         run: |
-          for f in static/js/coverage-viewer.js static/js/heatmap-generator.js static/js/heatmap-worker.js; do
+          for f in static/js/clutter-notices.js static/js/clutter-thresholds.js static/js/coverage-viewer.js static/js/heatmap-generator.js static/js/heatmap-worker.js; do
             node --check "$f"
           done
 
@@ -65,6 +68,7 @@ jobs:
         run: |
           node tests/js/test_point_value.js
           node tests/js/test_cache_lru.js
+          node tests/js/test_clutter_notices.js
 
       - name: Run integration tests
         run: python -m pytest tests/integration/ -v 2>/dev/null || echo "No integration tests yet"

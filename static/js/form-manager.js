@@ -1443,13 +1443,7 @@ function updateClutterNoticeBand() {
     }
     const frequency = Number(document.querySelector('[name="frequency_ghz"]')?.value);
     const thresholds = typeof CLUTTER_NOTICE_THRESHOLDS_GHZ !== 'undefined' ? CLUTTER_NOTICE_THRESHOLDS_GHZ : {};
-    const minModelGhz = Number(thresholds.min_model_ghz);
-    const interimMaxGhz = Number(thresholds.interim_max_ghz);
-    const maxModelGhz = Number(thresholds.max_model_ghz);
-    let frequencyCode = null;
-    if (Number.isFinite(frequency) && Number.isFinite(minModelGhz) && frequency < minModelGhz) frequencyCode = 'clutter.below_0p5ghz';
-    else if (Number.isFinite(frequency) && Number.isFinite(maxModelGhz) && frequency > maxModelGhz) frequencyCode = 'clutter.above_100ghz';
-    else if (Number.isFinite(frequency) && Number.isFinite(interimMaxGhz) && frequency < interimMaxGhz) frequencyCode = 'clutter.interim_sub10ghz';
+    const frequencyCode = window.ClutterThresholds.noticeCodeForFrequency(frequency, thresholds);
     const notices = frequencyCode ? [CLUTTER_NOTICE_TEXTS[frequencyCode]] : [];
     band.replaceChildren(...notices.map(message => {
         const line = document.createElement('div');

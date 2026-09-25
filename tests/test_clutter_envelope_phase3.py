@@ -1,10 +1,13 @@
 """Phase 3 clutter counts across the engine-to-UI boundary."""
 
-from pathlib import Path
+import json
 
+import csv_writers
+import multibeam_cinr_client
 from engine_client import GridResult
 from progress_state import ProgressState
 from satellite_planner import APP
+import satellite_planner as sp
 from satellite_planner import _record_clutter_grid_result, _run_clutter_envelope
 
 
@@ -94,7 +97,60 @@ def test_form_receives_notice_texts_and_read_only_class_routing():
     assert 'name="clutter_percentile"' in html
 
 
-def test_multibeam_fallback_records_clutter_counts():
-    source = (Path(__file__).resolve().parents[1] / "satellite_planner.py").read_text(encoding="utf-8")
-    assert "_fallback_cinr = _compute_cinr(" in source
-    assert "_record_clutter_grid_result(us.progress, _fallback_cinr)" in source
+def test_multibeam_fallback_records_clutter_counts(monkeypatch):
+    def fake_multibeam_grid(**kwargs):
+        return GridResult(
+            [
+                {
+                    "lat": 12.0,
+                    "lon": 77.0,
+                    "sat_id": "GEO-1",
+                    "beam_id": "B1",
+                    "cinr_db": 12.0,
+                }
+            ],
+            {"min_lat": 12.0, "max_lat": 12.0, "min_lon": 77.0, "max_lon": 77.0},
+            clutter_counts={"total": 4, "data_unavailable": 2},
+        )
+
+    monkeypatch.setattr(sp, "_radio_multibeam_cinr_http", lambda **kwargs: None)
+    monkeypatch.setattr(multibeam_cinr_client, "compute_multibeam_cinr_grid", fake_multibeam_grid)
+    monkeypatch.setattr(csv_writers, "write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+
+    params = {
+        "const_mode": "geo",
+        "analysis_mode": "coverage",
+        "geo_source": "manual",
+        "geo_satellites_json": json.dumps(
+            [{"id": "GEO-1", "name": "GEO-1", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}]
+        ),
+        "multibeam_enabled": "1",
+        "multibeam_json": json.dumps([{"label": "B1", "target_lat": 12.0, "target_lon": 77.0, "freq_group": 1}]),
+        "freq_reuse_factor": "1",
+        "rf_schema_version": "1",
+        "clutter_mode": "worldcover_p2108_p833",
+        "clutter_percentile": "50",
+        "eirp": "70",
+        "rx_gain": "0",
+        "frequency": "12",
+        "antenna_model": "gaussian",
+        "beamwidth": "3",
+        "cov_lat": "12",
+        "cov_lon": "77",
+        "cov_side": "10",
+        "grid_granularity": "10",
+        "min_el_deg": "0",
+        "prepare": "1",
+    }
+
+    with APP.test_client() as client:
+        with client.session_transaction() as session:
+            session["user"] = {"sub": "phase3-multibeam-fallback"}
+        response = client.get("/globe", query_string=params)
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["ready"] is True
+    assert [(notice["code"], notice["count"], notice["total"]) for notice in body["clutter"]["notices"]] == [
+        ("clutter.data_unavailable", 2, 4)
+    ]

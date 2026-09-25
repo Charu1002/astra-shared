@@ -113,13 +113,7 @@
 
     function updateClutterNotices(envelope) {
         const container = document.getElementById('clutter-notices');
-        if (!container || !envelope || !Array.isArray(envelope.notices)) return;
-        container.innerHTML = envelope.notices.map((notice) => {
-            const code = escapeHtml(notice.code || '');
-            const message = escapeHtml(notice.message || notice.code || '');
-            return `<div class="coords" role="status" data-clutter-notice-code="${code}">${message}</div>`;
-        }).join('');
-        container.style.display = envelope.notices.length ? '' : 'none';
+        window.ClutterNotices.updateContainer(container, envelope, 'coords');
     }
 
     function addNumberMetric(lines, label, value, digits, suffix) {

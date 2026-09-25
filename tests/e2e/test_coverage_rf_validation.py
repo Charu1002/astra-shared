@@ -146,6 +146,7 @@ def run_coverage_simulation(params: dict, timeout: int = 120) -> pd.DataFrame:
         "antenna_model": "gaussian",
         "beamwidth": 3.0,
         "aperture_radius_wl": 10,
+        "rf_schema_version": 1,
         "clutter_mode": "disabled",
         # Temporal defaults (minimal for testing)
         "coverage_duration_h": 0.05,  # 3 minutes
@@ -163,7 +164,8 @@ def run_coverage_simulation(params: dict, timeout: int = 120) -> pd.DataFrame:
     run_started_at = time.time()
     try:
         # Trigger computation (this may take a while)
-        requests.get(url, params=full_params, timeout=timeout)
+        response = requests.get(url, params=full_params, timeout=timeout)
+        response.raise_for_status()
 
         # Wait for CSV to be written (computation happens during the request)
         # Use longer timeout for back-to-back simulations
