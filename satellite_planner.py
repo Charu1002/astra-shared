@@ -9362,30 +9362,26 @@ def load_project(name):
         return _filesystem_error("Failed to load the project", e)
 
 
-@APP.route("/delete_project/<name>", methods=["DELETE", "POST"])
-@login_required
-def delete_project(name):
-    """Delete a project folder and all its contents."""
-    us = get_user_state()
-
+def _delete_project_folder(name: str, *, user_id: str, user_state) -> tuple[dict, int]:
+    """Delete one project folder after applying the normal project path checks."""
     # Sanitize name
     safe_name = sanitize_project_name(name)
 
     # SECURITY: Validate not empty after sanitization
     if not safe_name:
-        return jsonify({"error": "Invalid project name"}), 400
+        return {"error": "Invalid project name", "name": name}, 400
 
     try:
-        project_dir = get_project_dir(name, user_id=get_user_id())
+        project_dir = get_project_dir(name, user_id=user_id)
     except RuntimeError:
         project_dir = PROJECTS_DIR / safe_name
 
     # SECURITY: Prevent path traversal - verify inside PROJECTS_DIR
     if not project_dir.resolve().is_relative_to(PROJECTS_DIR.resolve()):
-        return jsonify({"error": "Invalid project path"}), 400
+        return {"error": "Invalid project path", "name": name}, 400
 
     if not project_dir.exists():
-        return jsonify({"error": f"Project '{name}' not found"}), 404
+        return {"error": f"Project '{name}' not found", "name": name}, 404
 
     try:
         # List files being deleted for response
@@ -9404,12 +9400,60 @@ def delete_project(name):
             shutil.rmtree(project_dir)
 
         # Clear active project if it matches
-        if us.active_project_name == safe_name:
-            us.active_project_name = None
+        if user_state.active_project_name == safe_name:
+            user_state.active_project_name = None
 
-        return jsonify({"success": True, "deleted_files": deleted_files, "deleted_folder": safe_name})
+        return {"success": True, "deleted_files": deleted_files, "deleted_folder": safe_name, "name": safe_name}, 200
     except OSError as e:
-        return _filesystem_error("Failed to delete the project", e)
+        ref = uuid.uuid4().hex[:12]
+        APP.logger.error("[%s] Failed to delete the project", ref, exc_info=e)
+        return {"error": f"Failed to delete the project. Reference: {ref}", "name": name}, 500
+
+
+@APP.route("/delete_project/<name>", methods=["DELETE", "POST"])
+@login_required
+def delete_project(name):
+    """Delete a project folder and all its contents."""
+    result, status = _delete_project_folder(name, user_id=get_user_id(), user_state=get_user_state())
+    return jsonify(result), status
+
+
+@APP.route("/delete_projects", methods=["POST"])
+@login_required
+def delete_projects():
+    """Delete multiple project folders in one request."""
+    payload = request.get_json(silent=True) or {}
+    names = payload.get("names")
+    if not isinstance(names, list):
+        return jsonify({"error": "Project names must be provided as a list"}), 400
+
+    unique_names: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        if not isinstance(name, str):
+            continue
+        stripped = name.strip()
+        if not stripped or stripped in seen:
+            continue
+        unique_names.append(stripped)
+        seen.add(stripped)
+
+    if not unique_names:
+        return jsonify({"error": "No valid project names were provided"}), 400
+
+    user_state = get_user_state()
+    user_id = get_user_id()
+    deleted: list[dict] = []
+    failed: list[dict] = []
+
+    for name in unique_names:
+        result, status = _delete_project_folder(name, user_id=user_id, user_state=user_state)
+        if status == 200 and result.get("success"):
+            deleted.append(result)
+        else:
+            failed.append({"name": name, "status": status, "error": result.get("error", "Delete failed")})
+
+    return jsonify({"success": not failed, "deleted": deleted, "failed": failed})
 
 
 @APP.route("/cesium/<path:filename>")
@@ -10186,7 +10230,11 @@ def footprint():
     }
 
     # Footprint specific
-    rx_power_threshold_dbm = _get_float(params, "rx_power_threshold_dbm", -110.0)
+    geo_source_for_threshold = _get_str(params, "geo_source", "manual")
+    default_rx_threshold_dbm = (
+        -115.0 if const_mode == "geo" and geo_source_for_threshold in {"preset", "live"} else -110.0
+    )
+    rx_power_threshold_dbm = _get_float(params, "rx_power_threshold_dbm", default_rx_threshold_dbm)
     us.footprint_rx_power_threshold = rx_power_threshold_dbm
     us.footprint_rf_params = rf_params
     footprint_include_cn_columns = const_mode == "geo" and _get_str(params, "multibeam_enabled", "0") == "1"

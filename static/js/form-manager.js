@@ -1421,6 +1421,29 @@ function isPureFootprintMode() {
     return analysisMode === 'footprint' && !isMultibeamOverlayEnabled();
 }
 
+function shouldUseGeoFootprintThresholdDefault() {
+    const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
+    const constMode = document.querySelector('input[name="const_mode"]:checked')?.value;
+    const geoSource = document.querySelector('input[name="geo_source"]:checked')?.value || 'manual';
+    return analysisMode === 'footprint' && constMode === 'geo' && (geoSource === 'preset' || geoSource === 'live');
+}
+
+function updateFootprintThresholdDefault() {
+    const thresholdInput = document.querySelector('[name="rx_power_threshold_dbm"]');
+    if (!thresholdInput || thresholdInput.dataset.userEdited === '1') return;
+
+    const targetDefault = shouldUseGeoFootprintThresholdDefault() ? '-115' : '-110';
+    const currentValue = String(thresholdInput.value || '').trim();
+    if (currentValue === '' || currentValue === '-110' || currentValue === '-115') {
+        thresholdInput.value = targetDefault;
+    }
+}
+
+document.querySelector('[name="rx_power_threshold_dbm"]')?.addEventListener('input', event => {
+    const value = String(event.target.value || '').trim();
+    event.target.dataset.userEdited = value !== '-110' && value !== '-115' ? '1' : '';
+});
+
 function getRfLossLimits() {
     if (typeof RF_LOSS_LIMITS !== 'undefined') {
         return RF_LOSS_LIMITS;
@@ -2107,6 +2130,7 @@ function updateSettingsVisibility() {
         }
     }
 
+    updateFootprintThresholdDefault();
     updateCnReceiverVisibility();
 
     // Footprint uses theoretical maximum coverage, so these loss controls do
