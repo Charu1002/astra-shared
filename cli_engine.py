@@ -754,6 +754,7 @@ def run_point_analysis(
     else:
         import csv as _csv
 
+        _log_clutter_notices(_http_result.get("clutter"), log)
         with out_path.open("w", newline="", encoding="utf-8") as _f:
             _w = _csv.writer(_f)
             _w.writerow(_http_result["columns"])
@@ -1037,7 +1038,6 @@ def run_footprint(
         log(f"  Timestep {i + 1}/{n_steps} ({pct}%): {fp_count} footprints")
 
     write_all_footprints_csv(timesteps, out_path)
-    _log_clutter_notices(aggregate_clutter_timesteps(rf_params, timesteps), log)
     log(f"Footprint written to {out_path}")
     return out_path
 

@@ -95,8 +95,19 @@ const LoadingProgress = {
      */
     startPreparation() {
         fetch(this.targetUrl + '&prepare=1')
-            .then(r => r.json())
-            .then(data => {
+            .then(r => r.json().then(data => ({ ok: r.ok, status: r.status, data })))
+            .then(({ ok, status, data }) => {
+                if (!ok || data.error) {
+                    const detail = data.detail || data.error || `Request failed with status ${status}`;
+                    const errorEl = document.getElementById('error');
+                    if (errorEl) {
+                        errorEl.textContent = detail;
+                        errorEl.style.display = 'block';
+                    }
+                    const spinner = document.getElementById('spinner');
+                    if (spinner) spinner.style.display = 'none';
+                    return;
+                }
                 if (data.ready) {
                     if (data.run_id) this.completedRunId = data.run_id;
                     window.location.href = this.readyUrl();

@@ -15,6 +15,26 @@ const PointAnalysis = {
     DEBUG_SATELLITES: false,
     satelliteRx: null,
 
+    escapeHtml(value) {
+        return String(value)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    },
+
+    updateClutterNotices(envelope) {
+        const container = document.getElementById('clutter-notices');
+        if (!container || !envelope || !Array.isArray(envelope.notices)) return;
+        container.innerHTML = envelope.notices.map((notice) => {
+            const code = this.escapeHtml(notice.code || '');
+            const message = this.escapeHtml(notice.message || notice.code || '');
+            return `<div class="info" role="status" data-clutter-notice-code="${code}">${message}</div>`;
+        }).join('');
+        container.style.display = envelope.notices.length ? '' : 'none';
+    },
+
     /**
      * Initialize the point analysis viewer
      */
@@ -32,6 +52,7 @@ const PointAnalysis = {
             console.error('Failed to parse point analysis config:', e);
             return;
         }
+        this.updateClutterNotices(this.config.clutter);
         this.updateRunScopedLinks();
 
         // Set Cesium token
@@ -630,6 +651,8 @@ const PointAnalysis = {
                 if (this.DEBUG_SATELLITES) {
                     console.log('[Poll] Received', data.satellites ? data.satellites.length : 0, 'satellites at', data.time_iso);
                 }
+
+                this.updateClutterNotices(data.clutter);
 
                 // Check for write error (e.g., file locked by Excel)
                 if (data.error) {

@@ -169,6 +169,78 @@ def test_cli_coverage_logs_clutter_notices(monkeypatch, tmp_path: Path):
     assert any("Clutter notice:" in msg for msg in messages)
 
 
+def test_cli_point_analysis_logs_clutter_notices(monkeypatch, tmp_path: Path):
+    messages = []
+    envelope = {
+        "model": "worldcover_p2108_p833",
+        "rf_schema_version": 1,
+        "percentile": 50.0,
+        "notices": [{"code": "clutter.data_unavailable", "message": "1 of 1 clutter lookups had no data."}],
+    }
+
+    def fake_rf_log(*args, **kwargs):
+        return {
+            "columns": ["time_iso", "sat_id", "rx_dbm"],
+            "rows": [["2026-01-01T00:00:00Z", "GEO", -95.0]],
+            "clutter": envelope,
+            "clutter_counts": {"total": 1, "data_unavailable": 1, "rasterio_unavailable": False},
+        }
+
+    monkeypatch.setattr(cli_engine, "_radio_rf_log_http", fake_rf_log)
+    state = cli_engine.ConstellationState(
+        epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
+        sat_payload=[{"id": "GEO", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}],
+    )
+    rf_params = {
+        "rf_schema_version": 1,
+        "clutter_mode": "worldcover_p2108_p833",
+        "clutter_percentile": 50.0,
+        "freq_hz": 12e9,
+    }
+    analysis_params = {"lat": 0.0, "lon": 77.0, "min_el": 5.0}
+
+    cli_engine.run_point_analysis(state, {}, rf_params, analysis_params, tmp_path, progress_cb=messages.append)
+
+    assert any("Clutter notice:" in msg for msg in messages)
+
+
+def test_cli_footprint_does_not_log_clutter_notices(monkeypatch, tmp_path: Path):
+    messages = []
+    envelope = {
+        "model": "worldcover_p2108_p833",
+        "rf_schema_version": 1,
+        "percentile": 50.0,
+        "notices": [{"code": "clutter.interim_sub10ghz", "message": "Interim clutter notice"}],
+    }
+
+    def fake_footprint(*args, **kwargs):
+        return {
+            "footprints": [{"has_footprint": True}],
+            "clutter": envelope,
+            "clutter_counts": {"total": 1, "data_unavailable": 0, "rasterio_unavailable": False},
+        }
+
+    monkeypatch.setattr(cli_engine, "_radio_footprint_http", fake_footprint)
+    monkeypatch.setattr(cli_engine, "write_all_footprints_csv", lambda timesteps, out_path: None)
+    state = cli_engine.ConstellationState(
+        epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
+        precomputed_positions={
+            "2026-01-01T00:00:00+00:00": [{"id": "GEO", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}]
+        },
+    )
+    rf_params = {
+        "rf_schema_version": 1,
+        "clutter_mode": "worldcover_p2108_p833",
+        "clutter_percentile": 50.0,
+        "freq_hz": 6e9,
+    }
+    analysis_params = {"duration_h": 1 / 3600, "step_s": 1, "rx_power_threshold_dbm": -110}
+
+    cli_engine.run_footprint(state, {}, rf_params, analysis_params, tmp_path, progress_cb=messages.append)
+
+    assert not any("Clutter notice:" in msg for msg in messages)
+
+
 def test_cli_multibeam_logs_clutter_notices(monkeypatch, tmp_path: Path):
     messages = []
     envelope = {

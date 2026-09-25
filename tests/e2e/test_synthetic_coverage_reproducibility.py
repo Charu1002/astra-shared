@@ -232,7 +232,7 @@ def fill_synthetic_coverage_form(page: Page, base_url: str) -> None:
     page.wait_for_timeout(300)
 
     # Disable clutter (ESA WorldCover can introduce variability)
-    page.select_option("select[name='clutter_mode']", "disable")
+    page.select_option("select[name='clutter_mode']", "disabled")
 
 
 def run_simulation_and_wait(page: Page, csv_path: Path, min_rows: int = 100) -> Page:
@@ -482,7 +482,7 @@ class TestSyntheticCoverageReproducibility:
         page2.fill("input[name='grid_granularity_km']", COVERAGE_STEP_KM)
 
         page2.click("button[data-tab='rf']")
-        page2.select_option("select[name='clutter_mode']", "disable")
+        page2.select_option("select[name='clutter_mode']", "disabled")
 
         result_page = run_simulation_and_wait(page2, csv_path, min_rows=100)
         result_page.close()

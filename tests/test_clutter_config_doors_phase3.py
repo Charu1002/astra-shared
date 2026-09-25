@@ -127,6 +127,42 @@ def test_load_project_rejects_invalid_top_level_clutter(tmp_path):
             shutil.rmtree(project_dir)
 
 
+def test_load_project_preserves_disabled_clutter_percentile():
+    project_name = "Phase3DisabledPercentileProject"
+    project_dir = sp.get_project_dir(project_name, user_id="dev-local-user")
+    project_dir.mkdir(parents=True, exist_ok=True)
+    (project_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "name": project_name,
+                "rf": {
+                    "rf_schema_version": 1,
+                    "clutter_mode": "disabled",
+                    "clutter_percentile": 80.0,
+                },
+                "clutter": {"mode": "disabled", "percentile": 80.0},
+                "constellation": {"mode": "synthetic"},
+                "analysis": {"mode": "coverage", "coverage": {"polygons": []}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    try:
+        with APP.test_client() as client:
+            response = client.get(f"/load_project/{project_name}")
+        assert response.status_code == 200
+        body = response.get_json()
+        assert body["rf"]["clutter_mode"] == "disabled"
+        assert body["rf"]["clutter_percentile"] == 80.0
+        assert body["clutter"] == {"mode": "disabled", "percentile": 80.0}
+    finally:
+        if project_dir.exists():
+            import shutil
+
+            shutil.rmtree(project_dir)
+
+
 def test_load_replay_rejects_unversioned_rf_settings():
     project_name = "Phase3InvalidReplayProject"
     project_dir = sp.get_project_dir(project_name, user_id="dev-local-user")

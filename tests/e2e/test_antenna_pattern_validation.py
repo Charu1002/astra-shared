@@ -190,7 +190,7 @@ def run_coverage_simulation(params: dict, timeout: int = 180) -> pd.DataFrame:
         "antenna_model": "gaussian",
         "beamwidth": 3.0,
         "aperture_radius_wl": 10,
-        "clutter_mode": "disable",
+        "clutter_mode": "disabled",
         # ITU-R S.672 defaults
         "max_gain_dbi": 30.0,
         "ln_db": -20.0,

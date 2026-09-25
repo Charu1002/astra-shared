@@ -1431,7 +1431,7 @@ function getRfLossLimits() {
     };
 }
 
-function updateClutterNoticeBand(runNotices = []) {
+function updateClutterNoticeBand() {
     const band = document.getElementById('clutter-notice-band');
     if (!band) return;
     const mode = document.querySelector('[name="clutter_mode"]')?.value;
@@ -1442,12 +1442,15 @@ function updateClutterNoticeBand(runNotices = []) {
         return;
     }
     const frequency = Number(document.querySelector('[name="frequency_ghz"]')?.value);
+    const thresholds = typeof CLUTTER_NOTICE_THRESHOLDS_GHZ !== 'undefined' ? CLUTTER_NOTICE_THRESHOLDS_GHZ : {};
+    const minModelGhz = Number(thresholds.min_model_ghz);
+    const interimMaxGhz = Number(thresholds.interim_max_ghz);
+    const maxModelGhz = Number(thresholds.max_model_ghz);
     let frequencyCode = null;
-    if (Number.isFinite(frequency) && frequency < 0.5) frequencyCode = 'clutter.below_0p5ghz';
-    else if (Number.isFinite(frequency) && frequency > 100) frequencyCode = 'clutter.above_100ghz';
-    else if (Number.isFinite(frequency) && frequency < 10) frequencyCode = 'clutter.interim_sub10ghz';
+    if (Number.isFinite(frequency) && Number.isFinite(minModelGhz) && frequency < minModelGhz) frequencyCode = 'clutter.below_0p5ghz';
+    else if (Number.isFinite(frequency) && Number.isFinite(maxModelGhz) && frequency > maxModelGhz) frequencyCode = 'clutter.above_100ghz';
+    else if (Number.isFinite(frequency) && Number.isFinite(interimMaxGhz) && frequency < interimMaxGhz) frequencyCode = 'clutter.interim_sub10ghz';
     const notices = frequencyCode ? [CLUTTER_NOTICE_TEXTS[frequencyCode]] : [];
-    notices.push(...runNotices.filter(n => n.code === 'clutter.data_unavailable' || n.code === 'clutter.rasterio_unavailable').map(n => n.message));
     band.replaceChildren(...notices.map(message => {
         const line = document.createElement('div');
         line.textContent = message;

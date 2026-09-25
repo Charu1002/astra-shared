@@ -131,6 +131,7 @@ from astra_shared.clutter_config import (
     CLUTTER_MODE_DISABLED,
     CLUTTER_MODE_WORLDCOVER,
     CLUTTER_NOTICE_TEXTS,
+    CLUTTER_NOTICE_THRESHOLDS_GHZ,
     OLD_CLUTTER_FIELDS,
     RF_SCHEMA_VERSION,
     ClutterTally,
@@ -2087,13 +2088,17 @@ def _load_saved_clutter_fields(block: dict | None) -> dict:
         mode = block.get("clutter_mode")
     else:
         raise ClutterConfigError("clutter_mode is required in saved clutter settings")
-    return normalize_clutter_rf(
+    raw_percentile = block.get("percentile", block.get("clutter_percentile", ""))
+    normalized = normalize_clutter_rf(
         {
             "rf_schema_version": RF_SCHEMA_VERSION,
             "clutter_mode": mode,
-            "clutter_percentile": block.get("percentile", block.get("clutter_percentile", "")),
+            "clutter_percentile": raw_percentile,
         }
     )
+    if normalized["clutter_mode"] == CLUTTER_MODE_DISABLED and raw_percentile not in (None, ""):
+        normalized["clutter_percentile"] = raw_percentile
+    return normalized
 
 
 def _load_saved_rf_settings(block: dict | None, *, label: str = "rf_settings") -> dict:
@@ -2102,6 +2107,8 @@ def _load_saved_rf_settings(block: dict | None, *, label: str = "rf_settings") -
     normalized = normalize_clutter_rf(block)
     restored = dict(block)
     restored.update(normalized)
+    if normalized["clutter_mode"] == CLUTTER_MODE_DISABLED and "clutter_percentile" in block:
+        restored["clutter_percentile"] = block.get("clutter_percentile")
     return restored
 
 
@@ -3395,6 +3402,7 @@ def index():
         cesium_token=_current_cesium_token(),
         config={
             "CLUTTER_NOTICE_TEXTS": CLUTTER_NOTICE_TEXTS,
+            "CLUTTER_NOTICE_THRESHOLDS_GHZ": CLUTTER_NOTICE_THRESHOLDS_GHZ,
             "CLUTTER_ROUTING_ROWS": [
                 {
                     "class_id": class_id,
@@ -6102,7 +6110,7 @@ def globe():
                 grid, bounds = _http_cinr
                 _record_clutter_grid_result(us.progress, _http_cinr)
             else:
-                grid, bounds = _compute_cinr(
+                _fallback_cinr = _compute_cinr(
                     sat_lat=sat["lat"],
                     sat_lon=sat["lon"],
                     sat_alt_km=sat["alt_km"],
@@ -6138,6 +6146,8 @@ def globe():
                     additional_losses_db=additional_losses_db,
                     polarization_loss_db=polarization_loss_db,
                 )
+                grid, bounds = _fallback_cinr
+                _record_clutter_grid_result(us.progress, _fallback_cinr)
             # Both branches return engine-produced bounds; annotate once (GA-015).
             bounds = _annotate_requested_spacing(bounds, step_km, requested_step_km)
             us.progress.add_message(f"CINR grid complete: {len(grid)} points")

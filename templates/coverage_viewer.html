@@ -15,9 +15,7 @@
 
 <div id="info">
     <div class="metrics">{{ constellation_name }} Coverage{% if multibeam %} - CINR{% endif %}</div>
-    {% for notice in config.get('clutter', {}).get('notices', []) %}
-    <div class="coords" role="status">{{ notice.message }}</div>
-    {% endfor %}
+    <div id="clutter-notices"></div>
     {% if country_name %}
     <div class="coords">{{ country_name }}{% if state_name %} - {{ state_name }}{% endif %}</div>
     {% else %}

@@ -13,6 +13,9 @@ POINT_ANALYSIS = (ROOT / "static" / "js" / "point-analysis.js").read_text(encodi
 COVERAGE_VIEWER = (ROOT / "static" / "js" / "coverage-viewer.js").read_text(encoding="utf-8")
 FOOTPRINT_VIEWER = (ROOT / "static" / "js" / "footprint-viewer.js").read_text(encoding="utf-8")
 SATELLITE_PLANNER = (ROOT / "satellite_planner.py").read_text(encoding="utf-8")
+FORM_TEMPLATE = (ROOT / "templates" / "form.html").read_text(encoding="utf-8")
+COVERAGE_TEMPLATE = (ROOT / "templates" / "coverage_viewer.html").read_text(encoding="utf-8")
+POINT_TEMPLATE = (ROOT / "templates" / "point_analysis.html").read_text(encoding="utf-8")
 
 
 def test_tle_list_save_includes_input_satellites_epoch_and_validation_state():
@@ -273,6 +276,33 @@ def test_project_save_uses_versioned_clutter_fields():
     assert "clutter: { ...clutterSettings }" in PROJECT_MANAGER
     assert "data.clutter?.percentile" in PROJECT_MANAGER
     assert "clutter_fallback" not in PROJECT_MANAGER
+
+
+def test_loading_page_shows_prepare_errors_without_spinning_forever():
+    assert "({ ok: r.ok, status: r.status, data })" in LOADING_PROGRESS
+    assert "if (!ok || data.error)" in LOADING_PROGRESS
+    assert "errorEl.textContent = detail" in LOADING_PROGRESS
+    assert "spinner.style.display = 'none'" in LOADING_PROGRESS
+
+
+def test_live_viewers_update_clutter_notices_from_poll_responses():
+    assert "function updateClutterNotices(envelope)" in COVERAGE_VIEWER
+    assert "updateClutterNotices(data.clutter)" in COVERAGE_VIEWER
+    assert "updateClutterNotices(pollData.clutter)" in COVERAGE_VIEWER
+    assert "updateClutterNotices(envelope)" in POINT_ANALYSIS
+    assert "this.updateClutterNotices(this.config.clutter)" in POINT_ANALYSIS
+    assert "this.updateClutterNotices(data.clutter)" in POINT_ANALYSIS
+    assert "data-clutter-notice-code" in COVERAGE_VIEWER
+    assert "data-clutter-notice-code" in POINT_ANALYSIS
+    assert "config.get('clutter', {}).get('notices', [])" not in COVERAGE_TEMPLATE
+    assert "config.get('clutter', {}).get('notices', [])" not in POINT_TEMPLATE
+
+
+def test_clutter_notice_band_uses_server_thresholds_and_no_run_notices():
+    assert "const CLUTTER_NOTICE_THRESHOLDS_GHZ" in FORM_TEMPLATE
+    assert "function updateClutterNoticeBand()" in FORM_MANAGER
+    assert "CLUTTER_NOTICE_THRESHOLDS_GHZ" in FORM_MANAGER
+    assert "runNotices" not in FORM_MANAGER
 
 
 def test_project_save_does_not_resync_clutter_from_disabled_dom_select():

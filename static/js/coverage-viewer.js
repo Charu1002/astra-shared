@@ -111,6 +111,17 @@
         }
     }
 
+    function updateClutterNotices(envelope) {
+        const container = document.getElementById('clutter-notices');
+        if (!container || !envelope || !Array.isArray(envelope.notices)) return;
+        container.innerHTML = envelope.notices.map((notice) => {
+            const code = escapeHtml(notice.code || '');
+            const message = escapeHtml(notice.message || notice.code || '');
+            return `<div class="coords" role="status" data-clutter-notice-code="${code}">${message}</div>`;
+        }).join('');
+        container.style.display = envelope.notices.length ? '' : 'none';
+    }
+
     function addNumberMetric(lines, label, value, digits, suffix) {
         if (value !== null && value !== undefined) {
             lines.push(`<div class="coords">${label}: ${formatFixed(value, digits, suffix)}</div>`);
@@ -199,6 +210,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     }
 
     const data = JSON.parse(configEl.dataset.config);
+    updateClutterNotices(data.clutter);
     const constMode = configEl.dataset.constMode;
     const cesiumToken = configEl.dataset.cesiumToken;
     const refreshSec = parseInt(configEl.dataset.refreshSec, 10) || 5;
@@ -1568,6 +1580,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 const resp = await fetch('/poll' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''));
                 const pollData = await resp.json();
                 if (pollSequence !== latestPollSequence) return;
+
+                updateClutterNotices(pollData.clutter);
 
                 if (pollData.polygons && pollData.polygons.length > 0) {
                     // Polygon-Based Coverage Prediction: Live mode polling for a

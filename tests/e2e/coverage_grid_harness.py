@@ -75,7 +75,7 @@ _VIEWER_HTML = """<!doctype html><html><head><meta charset="utf-8">
 <div id="stopped-panel" style="display:none;"><span id="final-time">00:00:00</span></div>
 <div id="coverage-config" data-config="{config}" data-const-mode="{const_mode}" data-cesium-token=""
      data-refresh-sec="{refresh_sec}" data-duration-h="{duration_h}" data-multibeam="{multibeam}"
-     data-clutter-enabled="false" data-live-data-enabled="false" data-orbital-provider="" style="display:none;"></div>
+     data-clutter-model="disabled" data-live-data-enabled="false" data-orbital-provider="" style="display:none;"></div>
 <script src="/cesium/Cesium.js"></script>
 <script src="/static/js/cesium-helpers.js"></script>
 <script src="/static/js/grid-chunked-renderer.js"></script>

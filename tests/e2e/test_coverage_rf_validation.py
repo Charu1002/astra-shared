@@ -146,7 +146,7 @@ def run_coverage_simulation(params: dict, timeout: int = 120) -> pd.DataFrame:
         "antenna_model": "gaussian",
         "beamwidth": 3.0,
         "aperture_radius_wl": 10,
-        "clutter_mode": "disable",
+        "clutter_mode": "disabled",
         # Temporal defaults (minimal for testing)
         "coverage_duration_h": 0.05,  # 3 minutes
         "coverage_step_s": 60,
@@ -314,7 +314,7 @@ class TestReceivedPowerFormula:
             {
                 "eirp": EIRP_DBW,
                 "rx_gain": RX_GAIN_DBI,
-                "clutter_mode": "disable",  # Zero clutter for clean test
+                "clutter_mode": "disabled",  # Zero clutter for clean test
                 "additional_losses_db": 0.0,  # Explicitly zero for clean formula test
                 "polarization_loss_db": 0.0,
             }
@@ -673,7 +673,7 @@ class TestEndToEnd:
                 "frequency": FREQ_GHZ,
                 "antenna_model": "gaussian",
                 "beamwidth": BEAMWIDTH,
-                "clutter_mode": "disable",
+                "clutter_mode": "disabled",
                 "cov_side": 200,
                 "grid_granularity": 25,
                 "additional_losses_db": 0.0,  # Explicitly zero for clean formula test
