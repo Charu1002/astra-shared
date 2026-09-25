@@ -10182,7 +10182,11 @@ def footprint():
     }
 
     # Footprint specific
-    rx_power_threshold_dbm = _get_float(params, "rx_power_threshold_dbm", -110.0)
+    geo_source_for_threshold = _get_str(params, "geo_source", "manual")
+    default_rx_threshold_dbm = (
+        -115.0 if const_mode == "geo" and geo_source_for_threshold in {"preset", "live"} else -110.0
+    )
+    rx_power_threshold_dbm = _get_float(params, "rx_power_threshold_dbm", default_rx_threshold_dbm)
     us.footprint_rx_power_threshold = rx_power_threshold_dbm
     us.footprint_rf_params = rf_params
     footprint_include_cn_columns = const_mode == "geo" and _get_str(params, "multibeam_enabled", "0") == "1"
