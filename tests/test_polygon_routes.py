@@ -702,6 +702,38 @@ class TestClearCurrentOrphanCleanup:
                 csv_path.unlink()
 
 
+class TestPolygonListClearedOnFreshPageLoad:
+    """veeresh (2026-09-22): the polygon list must NOT survive a fresh page
+    load (a real reload or reopening the browser) -- unlike RF/constellation
+    form parameters, which already always reset to form.html's defaults on
+    every load, GET / used to leave the polygon list (and its backing
+    .geojson files) untouched, and polygon-drawing.js re-fetches and
+    re-displays it unconditionally on DOMContentLoaded, making it look like
+    it alone persisted. GET / now clears both the session's polygon list and
+    its .geojson files, matching that reset-to-default behavior."""
+
+    def test_polygon_list_and_geojson_files_cleared_on_index_load(self):
+        with APP.test_client() as client:
+            save_resp = client.post("/polygon/save", json={"name": "WillBeCleared", "coords": VALID_SQUARE_COORDS})
+            poly_id = save_resp.get_json()["polygon"]["id"]
+            geojson_path = sp.get_polygon_geojson_path(poly_id, user_id=DEV_USER_ID)
+            assert geojson_path.exists()
+
+            us = sp.get_user_state(DEV_USER_ID)
+            assert len(us.coverage_polygons) == 1
+
+            index_resp = client.get("/")
+        assert index_resp.status_code == 200
+
+        us = sp.get_user_state(DEV_USER_ID)
+        assert us.coverage_polygons == []
+        assert not geojson_path.exists()
+
+        with APP.test_client() as client:
+            list_resp = client.get("/polygon/list")
+        assert list_resp.get_json()["polygons"] == []
+
+
 class TestPolygonSuggestGrid:
     def test_suggest_grid_matches_table(self):
         with APP.test_client() as client:

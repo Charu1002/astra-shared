@@ -1187,10 +1187,13 @@
 
                     <div id="polygon-import-fields" class="polygon-source-sub-fields">
                         <div class="polygon-import-row">
-                            <input type="file" id="polygonImportFile" accept=".geojson,.json">
-                            <button type="button" class="polygon-action-btn" id="polygonImportBtn">Import</button>
+                            <input type="file" id="polygonImportFile" class="custom-pattern-file-input" accept=".geojson,.json">
                         </div>
-                        <div class="polygon-hint" id="polygonImportStatus">
+                        <div class="custom-pattern-actions">
+                            <button type="button" id="polygonImportBtn" class="custom-pattern-btn custom-pattern-btn-primary">Import</button>
+                            <button type="button" id="polygonImportClearBtn" class="custom-pattern-btn custom-pattern-btn-secondary">Clear</button>
+                        </div>
+                        <div class="field-hint" id="polygonImportStatus">
                             Supports GeoJSON (.geojson/.json). A file with multiple polygon features becomes multiple
                             named polygons; a single MultiPolygon becomes one polygon. KML/KMZ support is coming in a
                             later release. The imported shape is shown read-only on the globe for confirmation before

@@ -255,6 +255,18 @@
     position: relative;
 }
 
+/* Zoom palette (cesium-navigation-es6) placement override -- the plugin's
+   own CSS defaults it to top-right (top: 210px), colliding with nothing here
+   but requested bottom-right instead. Fullscreen button is disabled on this
+   viewer (see polygon-drawing.js initViewer()), so bottom-right is otherwise
+   unused. Scoped to this container only, never affects the other Cesium
+   viewers even if they add this plugin later. */
+#polygonCesiumContainer .navigation-controls {
+    top: auto;
+    bottom: 30px;
+    right: 30px;
+}
+
 .polygon-draw-errors {
     padding: 10px 12px;
     font-size: 11px;
