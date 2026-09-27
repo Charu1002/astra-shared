@@ -23,7 +23,7 @@ const hide = id => el(id).classList.remove('visible');
 
 function setDeploying(on) {
   _deploying = on;
-  ['btn-pull', 'btn-restart', 'btn-rollback-lkg'].forEach(id => {
+  ['btn-pull', 'btn-restart', 'btn-rollback-lkg', 'btn-nginx-timeout'].forEach(id => {
     const b = el(id);
     if (!b) return;
     b.disabled = on;
@@ -315,6 +315,75 @@ async function doRestart() {
   }
 }
 
+// ── nginx app timeout ─────────────────────────────────────────────────────────
+async function refreshNginx() {
+  const badge = el('nginx-badge');
+  const detail = el('nginx-detail');
+  const btn = el('btn-nginx-timeout');
+  if (!badge) return;
+  const { ok, data } = await apiFetch('/manage/api/nginx');
+  badge.className = 'badge';
+  btn.classList.add('hidden');
+  if (!ok) {
+    badge.classList.add('badge-muted');
+    badge.textContent = 'Unknown';
+    detail.textContent = data.error || 'Could not read the nginx status';
+    return;
+  }
+  detail.textContent = data.message || '';
+  detail.title = data.conf_path || '';
+  if (data.state === 'ok') {
+    badge.classList.add('badge-ok');
+    badge.textContent = `App timeout ≥ ${data.target_s}s`;
+  } else if (data.state === 'needs_fix') {
+    badge.classList.add('badge-behind');
+    badge.textContent = `App timeout below ${data.target_s}s`;
+    btn.classList.remove('hidden');
+  } else {
+    badge.classList.add('badge-stopped');
+    badge.textContent = 'Cannot check';
+  }
+}
+
+function confirmNginxTimeout() {
+  if (_deploying) return;
+  openConfirmModal(
+    'Set nginx app timeout',
+    `nginx.conf will be backed up, <code>proxy_read_timeout 300s</code> set on the
+     location that forwards to the app, the result checked with <code>nginx -t</code>,
+     and nginx reloaded. Nothing else in the file changes.
+     <br><br>
+     A reload does not drop connections and the services are not restarted. If the
+     check or the reload fails, the original file is put back.`,
+    'Yes, Set Timeout',
+    doNginxTimeout,
+  );
+}
+
+async function doNginxTimeout() {
+  if (_deploying) return;
+  setDeploying(true);
+  renderPending('Updating nginx…');
+  try {
+    const { ok, status, data } = await apiFetch('/manage/api/nginx/fix-timeout', { method: 'POST' });
+    if (status === 409) {
+      renderBannerOnly('error', '✗ Another deploy is already in progress. Try again shortly.');
+      return;
+    }
+    if (!ok && !data.steps) {
+      renderBannerOnly('error', `✗ Server error: ${data.error || 'Unknown error'}`);
+      return;
+    }
+    renderResult(data);
+    if (data.status !== 'success') el('result-banner').textContent = `✗ ${data.message || 'nginx update failed'}`;
+  } catch (err) {
+    renderBannerOnly('error', `✗ Request failed: ${err.message}`);
+  } finally {
+    setDeploying(false);
+    await refreshNginx();
+  }
+}
+
 function closeModal() {
   el('modal-overlay').classList.remove('visible');
   _confirmCallback = null;
@@ -372,6 +441,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Static button bindings (no inline onclick — required for CSP)
   el('btn-pull').addEventListener('click', pullLatest);
   el('btn-restart').addEventListener('click', confirmRestart);
+  el('btn-nginx-timeout').addEventListener('click', confirmNginxTimeout);
   el('btn-rollback-lkg').addEventListener('click', rollbackToLastGood);
   el('btn-modal-cancel').addEventListener('click', closeModal);
   el('btn-modal-confirm').addEventListener('click', confirmOk);
@@ -390,5 +460,5 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // Load all panels
   await refreshStatus();
-  await Promise.all([refreshLog(), refreshLastGood()]);
+  await Promise.all([refreshLog(), refreshLastGood(), refreshNginx()]);
 });

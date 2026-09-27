@@ -246,6 +246,18 @@ html, body {
 
 .lkg-panel.hidden { display: none; }
 
+/* ── nginx app timeout ────────────────────────────────────────────────────── */
+.nginx-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.nginx-info { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 13px; }
+.nginx-detail { color: var(--text-muted); font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+#btn-nginx-timeout.hidden { display: none; }
+
 .lkg-info { font-size: 13px; }
 .lkg-info .lkg-title { font-weight: 600; color: var(--green); margin-bottom: 3px; }
 .lkg-info .lkg-hash  { font-family: var(--mono); color: var(--accent); font-size: 12px; }

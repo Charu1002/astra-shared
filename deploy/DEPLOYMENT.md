@@ -832,6 +832,28 @@ nssm set netsim-astra-manage AppEnvironmentExtra ^
 nssm restart netsim-astra-manage
 ```
 
+### Large runs return 504 Gateway Timeout
+nginx waits `proxy_read_timeout` for the app to answer and shows a 504 when it runs
+out, even though the app keeps working. With no value on the app's `location /` it is
+60s. `deploy.ps1` and `ToolConfig/nginx_*.conf` set 300s; servers configured from
+`ToolConfig/` before 27 Sep 2026 do not have it.
+
+The **nginx** card on the dashboard shows the current value. When it is below 300s,
+**Set app timeout to 300s** fixes it without Remote Desktop:
+
+1. backs up `nginx.conf` as `nginx.conf.bak-<date>-<time>` beside it
+2. adds (or raises) `proxy_read_timeout 300s;` in each `location` that proxies to the
+   app (the host:port of `health_url`) — nothing else in the file changes
+3. runs `nginx -t`, then `nginx -s reload` (no services restart, no connections drop)
+
+If `nginx -t` or the reload fails, the original file is put back and the error is
+shown. If the app location cannot be found — for example it lives in an `include`d
+file — nothing is changed; set the value by hand, then `nginx -t` and `nginx -s reload`.
+
+nginx is looked for in `C:\nginx`. For another location, add `"nginx_dir"` to
+`manage_config.json` (or set `NGINX_DIR` on the manage service). The manage service must
+run as LocalSystem (the NSSM default) to write `nginx.conf`.
+
 ### manage_server.py was updated (new version from git)
 The manage service files live in `C:\manage\` — outside the repo — so they are NOT
 updated by a pull. To update the management server itself:
