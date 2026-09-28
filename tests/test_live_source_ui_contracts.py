@@ -299,6 +299,7 @@ def test_live_viewers_update_clutter_notices_from_poll_responses():
     assert "data-clutter-notice-code" in CLUTTER_NOTICES
     assert "js/clutter-notices.js" in COVERAGE_TEMPLATE
     assert "js/clutter-notices.js" in POINT_TEMPLATE
+    assert "js/clutter-thresholds.js" in FORM_TEMPLATE
     assert "config.get('clutter', {}).get('notices', [])" not in COVERAGE_TEMPLATE
     assert "config.get('clutter', {}).get('notices', [])" not in POINT_TEMPLATE
 
