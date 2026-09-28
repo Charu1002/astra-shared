@@ -204,7 +204,13 @@
 
                 <div class="pm-header-row">
                     <input type="text" id="pmSearchInput" class="pm-search-input" placeholder="Search projects">
+                </div>
 
+                <div class="pm-bulk-actions">
+                    <span id="pmBulkDeleteSummary" class="pm-bulk-summary">No projects selected</span>
+                    <button type="button" id="pmBulkDeleteBtn" class="pm-btn pm-btn-danger pm-bulk-delete-btn" disabled>
+                        Delete Selected
+                    </button>
                 </div>
 
                 <div class="pm-table-wrapper">
@@ -235,7 +241,12 @@
                                 </th>
                                 <th aria-label="Downloads"></th>
 								<th aria-label="Load"></th>
-                                <th aria-label="Delete"></th>
+                                <th aria-label="Delete">
+                                    <label class="pm-delete-select-all">
+                                        <input type="checkbox" id="pmSelectAllProjects" aria-label="Select all visible projects for deletion">
+                                        <span>Select All</span>
+                                    </label>
+                                </th>
                             </tr>
                         </thead>
                         <tbody>
@@ -402,7 +413,7 @@
                     <div class="field">
                         <label>Epoch (UTC)</label>
                         <div class="epoch-input-group">
-                            <input type="text" name="epoch" id="epochInput" placeholder="2025-01-13T00:00:00Z">
+                            <input type="text" name="epoch" id="epochInput" placeholder="2025-01-13T00:00:00Z" title="Full Epoch (UTC)">
                             <button type="button" class="epoch-reset-btn" id="epochResetBtn"
                                 title="Reset epoch to current time">Now</button>
                         </div>
@@ -1180,10 +1191,13 @@
 
                     <div id="polygon-import-fields" class="polygon-source-sub-fields">
                         <div class="polygon-import-row">
-                            <input type="file" id="polygonImportFile" accept=".geojson,.json">
-                            <button type="button" class="polygon-action-btn" id="polygonImportBtn">Import</button>
+                            <input type="file" id="polygonImportFile" class="custom-pattern-file-input" accept=".geojson,.json">
                         </div>
-                        <div class="polygon-hint" id="polygonImportStatus">
+                        <div class="custom-pattern-actions">
+                            <button type="button" id="polygonImportBtn" class="custom-pattern-btn custom-pattern-btn-primary">Import</button>
+                            <button type="button" id="polygonImportClearBtn" class="custom-pattern-btn custom-pattern-btn-secondary">Clear</button>
+                        </div>
+                        <div class="field-hint" id="polygonImportStatus">
                             Supports GeoJSON (.geojson/.json). A file with multiple polygon features becomes multiple
                             named polygons; a single MultiPolygon becomes one polygon. KML/KMZ support is coming in a
                             later release. The imported shape is shown read-only on the globe for confirmation before

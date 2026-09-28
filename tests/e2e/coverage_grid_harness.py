@@ -80,6 +80,7 @@ _VIEWER_HTML = """<!doctype html><html><head><meta charset="utf-8">
 <script src="/static/js/cesium-helpers.js"></script>
 <script src="/static/js/grid-chunked-renderer.js"></script>
 <script src="/static/js/heatmap-generator.js"></script>
+<script src="/static/js/clutter-notices.js"></script>
 <script src="/static/js/coverage-viewer.js"></script>
 </body></html>"""
 

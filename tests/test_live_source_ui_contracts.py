@@ -289,14 +289,16 @@ def test_loading_page_shows_prepare_errors_without_spinning_forever():
 
 def test_live_viewers_update_clutter_notices_from_poll_responses():
     assert "function updateClutterNotices(envelope)" in COVERAGE_VIEWER
-    assert "window.ClutterNotices.updateContainer(container, envelope, 'coords')" in COVERAGE_VIEWER
+    assert "window.ClutterNotices?.updateContainer(container, envelope, 'coords')" in COVERAGE_VIEWER
     assert "updateClutterNotices(data.clutter)" in COVERAGE_VIEWER
     assert "updateClutterNotices(pollData.clutter)" in COVERAGE_VIEWER
     assert "updateClutterNotices(envelope)" in POINT_ANALYSIS
-    assert "window.ClutterNotices.updateContainer(container, envelope, 'info')" in POINT_ANALYSIS
+    assert "window.ClutterNotices?.updateContainer(container, envelope, 'info')" in POINT_ANALYSIS
     assert "this.updateClutterNotices(this.config.clutter)" in POINT_ANALYSIS
     assert "this.updateClutterNotices(data.clutter)" in POINT_ANALYSIS
     assert "data-clutter-notice-code" in CLUTTER_NOTICES
+    assert "js/clutter-notices.js" in COVERAGE_TEMPLATE
+    assert "js/clutter-notices.js" in POINT_TEMPLATE
     assert "config.get('clutter', {}).get('notices', [])" not in COVERAGE_TEMPLATE
     assert "config.get('clutter', {}).get('notices', [])" not in POINT_TEMPLATE
 

@@ -15,18 +15,9 @@ const PointAnalysis = {
     DEBUG_SATELLITES: false,
     satelliteRx: null,
 
-    escapeHtml(value) {
-        return String(value)
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;');
-    },
-
     updateClutterNotices(envelope) {
         const container = document.getElementById('clutter-notices');
-        window.ClutterNotices.updateContainer(container, envelope, 'info');
+        window.ClutterNotices?.updateContainer(container, envelope, 'info');
     },
 
     /**
@@ -141,16 +132,30 @@ const PointAnalysis = {
         this.viewer.clock.currentTime = start.clone();
 
         // Guard against degenerate clock (start == stop) which causes infinite loop
+        let finalStop;
         if (Cesium.JulianDate.equalsEpsilon(start, stop, 1)) {
-            const extendedStop = Cesium.JulianDate.addHours(start, 1, new Cesium.JulianDate());
-            this.viewer.clock.stopTime = extendedStop;
+            finalStop = Cesium.JulianDate.addHours(start, 1, new Cesium.JulianDate());
+            this.viewer.clock.stopTime = finalStop;
             this.viewer.clock.shouldAnimate = false;
         } else {
-            this.viewer.clock.stopTime = stop.clone();
+            finalStop = stop.clone();
+            this.viewer.clock.stopTime = finalStop;
             this.viewer.clock.shouldAnimate = true;
         }
         this.viewer.clock.clockRange = Cesium.ClockRange.LOOP_STOP;
         this.viewer.clock.multiplier = 30;
+
+        // veeresh (2026-09-22): the clock's currentTime (the Animation
+        // widget's digital label) was already correct, but the Timeline
+        // widget's own visible calendar range is separate state Cesium never
+        // auto-syncs to the clock -- without this, the timeline bar kept
+        // showing wherever it defaulted (today), even though the label and
+        // the actual propagated satellite positions used the right epoch.
+        // coverage-viewer.js and footprint-viewer.js already do this; this
+        // was the one viewer missing it.
+        if (this.viewer.timeline) {
+            this.viewer.timeline.zoomTo(start, finalStop);
+        }
     },
 
     /**

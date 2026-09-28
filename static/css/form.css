@@ -1040,13 +1040,13 @@ body {
     display: flex;
     align-items: center;
     gap: 8px;
-    max-width: 360px;
+    width: min(100%, 460px);
 }
 
 .epoch-input-group input {
     flex: 1;
     max-width: none;
-    min-width: 0;
+    min-width: 260px;
 }
 
 .epoch-reset-btn {
@@ -1954,7 +1954,8 @@ a:hover {
     display: none;
 }
 
-#custom-upload-field .custom-pattern-file-input {
+#custom-upload-field .custom-pattern-file-input,
+#polygon-import-fields .custom-pattern-file-input {
     max-width: 240px;
     padding: 6px;
     background: var(--color-bg-elevated, #070f1f);
@@ -1969,6 +1970,8 @@ a:hover {
 @supports not (color: color-mix(in srgb, #000 50%, #fff)) {
     #custom-upload-field .custom-pattern-file-input,
     #custom-upload-field .custom-pattern-file-input::file-selector-button,
+    #polygon-import-fields .custom-pattern-file-input,
+    #polygon-import-fields .custom-pattern-file-input::file-selector-button,
     .custom-pattern-btn-secondary {
         background: #070f1f;
         border-color: #26c6da;
@@ -1982,13 +1985,15 @@ a:hover {
     }
 }
 
-#custom-upload-field .custom-pattern-file-input:hover {
+#custom-upload-field .custom-pattern-file-input:hover,
+#polygon-import-fields .custom-pattern-file-input:hover {
     border-color: var(--color-accent, #26c6da);
     border-color: color-mix(in srgb, var(--color-accent, #26c6da) 52%, var(--color-border-subtle, #101827) 48%);
     color: var(--color-text, #e5f0ff);
 }
 
-#custom-upload-field .custom-pattern-file-input::file-selector-button {
+#custom-upload-field .custom-pattern-file-input::file-selector-button,
+#polygon-import-fields .custom-pattern-file-input::file-selector-button {
     min-height: 28px;
     margin-right: 10px;
     padding: 0 12px;
@@ -2004,7 +2009,8 @@ a:hover {
     transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
-#custom-upload-field .custom-pattern-file-input::file-selector-button:hover {
+#custom-upload-field .custom-pattern-file-input::file-selector-button:hover,
+#polygon-import-fields .custom-pattern-file-input::file-selector-button:hover {
     border-color: var(--color-accent, #26c6da);
     background: var(--color-bg-elevated, #070f1f);
     background: color-mix(in srgb, var(--color-accent, #26c6da) 22%, var(--color-bg-elevated, #070f1f) 78%);

@@ -121,6 +121,28 @@
         return window.__polygonCesiumLoadPromise;
     }
 
+    // Zoom palette (cesium-navigation-es6, vendored under static/js/vendor/) --
+    // loaded the same lazy way as Cesium itself, right after it, since the
+    // plugin's UMD factory reads window.Cesium at script-execution time.
+    function ensureCesiumNavigationLoaded() {
+        if (window.CesiumNavigation) return Promise.resolve();
+        if (window.__polygonCesiumNavLoadPromise) return window.__polygonCesiumNavLoadPromise;
+
+        window.__polygonCesiumNavLoadPromise = new Promise((resolve, reject) => {
+            const cssLink = document.createElement('link');
+            cssLink.rel = 'stylesheet';
+            cssLink.href = '/static/js/vendor/cesium-navigation/cesium-navigation.css';
+            document.head.appendChild(cssLink);
+
+            const script = document.createElement('script');
+            script.src = '/static/js/vendor/cesium-navigation/CesiumNavigation.umd.js';
+            script.onload = () => resolve();
+            script.onerror = () => reject(new Error('Failed to load cesium-navigation'));
+            document.head.appendChild(script);
+        });
+        return window.__polygonCesiumNavLoadPromise;
+    }
+
     // ---- Panel open/close ----
     function openDrawPanel(mode) {
         const myGeneration = ++panelGeneration;
@@ -133,6 +155,7 @@
 
         return refreshCfg()
             .then(ensureCesiumLoaded)
+            .then(ensureCesiumNavigationLoaded)
             .then(() => {
                 // Superseded by a close (e.g. the Draw/Import source toggle) or a
                 // newer open while Cesium was still loading — don't resurrect a
@@ -283,6 +306,18 @@
         cesiumViewer.scene.globe.enableLighting = false;
         if (window.CesiumHelpers && typeof window.CesiumHelpers.fixLabelRendering === 'function') {
             window.CesiumHelpers.fixLabelRendering(cesiumViewer);
+        }
+
+        // Zoom palette: +/- controls only (no compass/distance-legend) for
+        // this drawing/preview globe, matching the earlier scoped request.
+        // cesium-navigation-es6 is a constructor, not a Viewer.extend() mixin
+        // -- new CesiumNavigation(viewer, options) is its documented usage.
+        if (window.CesiumNavigation) {
+            new window.CesiumNavigation(cesiumViewer, {
+                enableZoomControls: true,
+                enableCompass: false,
+                enableDistanceLegend: false,
+            });
         }
 
         clickHandler = new window.Cesium.ScreenSpaceEventHandler(cesiumViewer.scene.canvas);
@@ -1261,6 +1296,16 @@
                 return;
             }
             importPolygonFile(file);
+        });
+
+        // Clear button: resets the file picker only (matches Custom Pattern's
+        // Clear behavior) -- it doesn't remove any polygon already imported
+        // into the list/globe, which stays available via the polygon list's
+        // own per-entry delete.
+        document.getElementById('polygonImportClearBtn')?.addEventListener('click', () => {
+            const fileInput = document.getElementById('polygonImportFile');
+            if (fileInput) fileInput.value = '';
+            setImportStatus('Cleared.');
         });
 
         // Draw Polygon / Import Polygon / Manual Coordinates toggle

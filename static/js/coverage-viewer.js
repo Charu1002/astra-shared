@@ -113,7 +113,7 @@
 
     function updateClutterNotices(envelope) {
         const container = document.getElementById('clutter-notices');
-        window.ClutterNotices.updateContainer(container, envelope, 'coords');
+        window.ClutterNotices?.updateContainer(container, envelope, 'coords');
     }
 
     function addNumberMetric(lines, label, value, digits, suffix) {
