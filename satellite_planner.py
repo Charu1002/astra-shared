@@ -4179,7 +4179,6 @@ def view():
     )
     sat_data = None
     new_live_payload = None
-    # Ready renders use only the preparation identified by run ID and request fingerprint.
     restored_view = prepared_view_data if use_cached_data and const_mode != "live" else None
 
     # Build constellation based on mode
