@@ -277,6 +277,13 @@ def test_delete_project_confirmation_uses_generic_associated_files_warning():
     assert "This will also delete any associated replay recording." not in PROJECT_MANAGER
 
 
+def test_bulk_delete_resets_active_project_only_after_successful_delete():
+    assert "const deletedNames = new Set(deleted.map((item) => item && item.name).filter(Boolean));" in PROJECT_MANAGER
+    assert "if (currentProjectName && deletedNames.has(currentProjectName))" in PROJECT_MANAGER
+    assert "const deletedNames = new Set(projects.map((project) => project.name));" not in PROJECT_MANAGER
+    assert "deletedFilenames.has(currentProjectName)" not in PROJECT_MANAGER
+
+
 def test_loading_progress_preserves_run_id_from_prepare_response():
     assert "if (data.run_id) this.completedRunId = data.run_id;" in LOADING_PROGRESS
     assert "url += '&run_id=' + encodeURIComponent(this.completedRunId);" in LOADING_PROGRESS
