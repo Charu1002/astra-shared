@@ -116,6 +116,7 @@ class UserState:
     point_analysis_rf_params: dict | None = None
     precomputed_point_analysis_timesteps: list = field(default_factory=list)
     live_point_analysis_timesteps: list = field(default_factory=list)
+    point_live_sessions_by_run: dict[str, dict] = field(default_factory=dict)
 
     # Footprint
     footprint_session_active: bool = False

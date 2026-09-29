@@ -55,3 +55,12 @@ def test_multipolygon_feature_also_gets_wrapped():
     result = _as_boundary_feature_collection(multi_feature)
     assert result["type"] == "FeatureCollection"
     assert result["features"][0]["geometry"]["type"] == "MultiPolygon"
+
+
+def test_bare_polygon_geometry_gets_wrapped_as_a_feature():
+    geometry = FEATURE["geometry"]
+    result = _as_boundary_feature_collection(geometry)
+    assert result == {
+        "type": "FeatureCollection",
+        "features": [{"type": "Feature", "properties": {}, "geometry": geometry}],
+    }

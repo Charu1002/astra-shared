@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures as _cf
+import copy
 import csv
 import datetime as _dt
 import html
@@ -1608,17 +1609,66 @@ def resolve_output_dir(project_name: str | None = None) -> Path | None:
     return ensure_project_folder(CURRENT_PROJECT_FOLDER, user_id=user_id)
 
 
-def resolve_run_output_dir(run_id: str | None = None) -> Path | None:
+def resolve_run_output_dir(run_id: str | None = None, *, create: bool = True) -> Path | None:
     """Return a per-run output folder when a new live-source run_id is present."""
     out_dir = resolve_output_dir()
     if out_dir is None or not run_id:
         return out_dir
     safe_run_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id))[:64]
     if not safe_run_id:
-        return out_dir
+        return None
     run_dir = out_dir / "runs" / safe_run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
+    if create:
+        run_dir.mkdir(parents=True, exist_ok=True)
     return run_dir
+
+
+def _copy_point_analysis_csv_to_run(run_id: str | None) -> None:
+    output_dir = resolve_output_dir()
+    run_output_dir = resolve_run_output_dir(run_id)
+    if output_dir is None or run_output_dir is None:
+        return
+    point_csv = output_dir / "point_analysis.csv"
+    if point_csv.is_file():
+        shutil.copy2(point_csv, run_output_dir / point_csv.name)
+
+
+def _capture_point_live_session(us: UserState, run_id: str) -> None:
+    us.point_live_sessions_by_run[run_id] = {
+        "constellation_sats": [dict(sat) for sat in us.constellation_sats],
+        "constellation_epoch": us.constellation_epoch,
+        "using_saved_epoch": us.using_saved_epoch,
+        "sim_start_time": us.sim_start_time,
+        "cached_rf_params": copy.deepcopy(us.cached_rf_params),
+        "session_tles": copy.deepcopy(us.session_tles),
+        "point_analysis_session_active": us.point_analysis_session_active,
+        "point_analysis_session_start": us.point_analysis_session_start,
+        "point_analysis_session_duration": us.point_analysis_session_duration,
+        "point_analysis_ground": us.point_analysis_ground,
+        "point_analysis_rf_params": copy.deepcopy(us.point_analysis_rf_params),
+        "live_point_analysis_timesteps": copy.deepcopy(us.live_point_analysis_timesteps),
+    }
+    while len(us.point_live_sessions_by_run) > 5:
+        us.point_live_sessions_by_run.pop(next(iter(us.point_live_sessions_by_run)))
+
+
+def _restore_point_live_session(us: UserState, run_id: str) -> bool:
+    snapshot = us.point_live_sessions_by_run.get(run_id)
+    if snapshot is None:
+        return False
+    us.constellation_sats = [dict(sat) for sat in snapshot["constellation_sats"]]
+    us.constellation_epoch = snapshot["constellation_epoch"]
+    us.using_saved_epoch = snapshot["using_saved_epoch"]
+    us.sim_start_time = snapshot["sim_start_time"]
+    us.cached_rf_params = copy.deepcopy(snapshot["cached_rf_params"])
+    us.session_tles = copy.deepcopy(snapshot["session_tles"])
+    us.point_analysis_session_active = snapshot["point_analysis_session_active"]
+    us.point_analysis_session_start = snapshot["point_analysis_session_start"]
+    us.point_analysis_session_duration = snapshot["point_analysis_session_duration"]
+    us.point_analysis_ground = snapshot["point_analysis_ground"]
+    us.point_analysis_rf_params = copy.deepcopy(snapshot["point_analysis_rf_params"])
+    us.live_point_analysis_timesteps = copy.deepcopy(snapshot["live_point_analysis_timesteps"])
+    return True
 
 
 def _remove_stale_last_run_config_from_current() -> None:
@@ -2206,6 +2256,19 @@ def _point_view_cache_fingerprint(params: dict, rf: dict, const_mode: str) -> st
         sort_keys=True,
         separators=(",", ":"),
         default=str,
+    )
+
+
+def _ready_run_error_page(message: str, status: int):
+    return Response(
+        "<!doctype html><html lang='en'><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        "<title>Point Analysis unavailable</title>"
+        "<main style='font:16px system-ui,sans-serif;max-width:38rem;margin:12vh auto;padding:1.5rem'>"
+        "<h1 style='font-size:1.4rem'>Point Analysis needs to be prepared again</h1>"
+        f"<p>{message}</p><p><a href='/'>Return to the Point Analysis form</a></p></main></html>",
+        status=status,
+        mimetype="text/html",
     )
 
 
@@ -4177,6 +4240,13 @@ def view():
         and prepared_view_data.get("fingerprint") == view_cache_fingerprint
         and prepared_view_data.get("const_mode") == const_mode
     )
+    if ready_mode and not view_run_id:
+        return _ready_run_error_page("This viewer link is missing its run ID. Start a new preparation.", 400)
+    if ready_mode:
+        if not prepared_view_data:
+            return _ready_run_error_page("This prepared run has expired. Start a new preparation.", 410)
+        if not use_cached_data:
+            return _ready_run_error_page("The request changed after preparation. Start a new preparation.", 409)
     sat_data = None
     new_live_payload = None
     restored_view = prepared_view_data if use_cached_data and const_mode != "live" else None
@@ -4676,16 +4746,10 @@ def view():
                 _w = _csv.writer(_f)
                 _w.writerow(_http_result["columns"])
                 _w.writerows(_http_result["rows"])
-
     # Prepare mode: finish only after CSV/logging is done, then return JSON for loading page.
     if prepare_mode:
         run_id = _store_new_live_run(params, new_live_payload, us, "point") or uuid.uuid4().hex
-        output_dir = resolve_output_dir()
-        run_output_dir = resolve_run_output_dir(run_id)
-        if output_dir is not None and run_output_dir is not None:
-            point_csv = output_dir / "point_analysis.csv"
-            if point_csv.is_file():
-                shutil.copy2(point_csv, run_output_dir / point_csv.name)
+        _copy_point_analysis_csv_to_run(run_id)
         point_result = initial_point_result if const_mode == "live" else _http_result
         prepared_tally = ClutterTally.from_dict((point_result or {}).get("clutter_counts"))
         prepared_view_data = {
@@ -4716,6 +4780,8 @@ def view():
         us.progress.prepared_view_data_by_run[run_id] = prepared_view_data
         with us.progress.clutter_tally_lock:
             us.progress.point_clutter_tally_by_run[run_id] = ClutterTally.from_dict(prepared_tally.to_dict())
+        if const_mode == "live":
+            _capture_point_live_session(us, run_id)
         while len(us.progress.prepared_view_data_by_run) > 5:
             oldest_run_id = next(iter(us.progress.prepared_view_data_by_run))
             us.progress.prepared_view_data_by_run.pop(oldest_run_id)
@@ -4888,9 +4954,16 @@ def _as_boundary_feature_collection(geojson: dict) -> dict:
     else, e.g. a bare Feature). Without this, the heatmap silently renders the
     full bbox rectangle instead of being clipped to the drawn shape.
     """
-    if geojson.get("type") == "FeatureCollection":
+    geojson_type = geojson.get("type")
+    if geojson_type == "FeatureCollection":
         return geojson
-    return {"type": "FeatureCollection", "features": [geojson]}
+    if geojson_type == "Feature":
+        feature = geojson
+    elif geojson_type in {"Polygon", "MultiPolygon"}:
+        feature = {"type": "Feature", "properties": {}, "geometry": geojson}
+    else:
+        raise ValueError(f"Unsupported polygon boundary GeoJSON type: {geojson_type!r}")
+    return {"type": "FeatureCollection", "features": [feature]}
 
 
 def _build_polygon_regions(us, user_id: str | None, emit_progress: bool = True) -> tuple[list[dict], str | None]:
@@ -7320,6 +7393,8 @@ def view_poll():
     user_id = get_user_id()
     us = get_user_state(user_id)
     run_id, run = _restore_new_live_run_from_request(us, "point")
+    if run_id and run is None and not _restore_point_live_session(us, run_id):
+        return jsonify({"error": "Unknown or expired point-analysis run_id"}), 404
 
     if not us.constellation_sats:
         return jsonify({"satellites": [], "time_iso": "", "session_active": False})
@@ -7384,6 +7459,8 @@ def view_poll():
     params_payload = _run_params_payload(run)
     if params_payload[0] is not None:
         _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "point")
+    if run_id:
+        _capture_point_live_session(us, run_id)
 
     return jsonify(
         {
@@ -7412,6 +7489,8 @@ def stop_point_analysis():
     """Stop live point analysis recording session."""
     us = get_user_state()
     run_id, run = _restore_new_live_run_from_request(us, "point")
+    if run_id and run is None and not _restore_point_live_session(us, run_id):
+        return jsonify({"error": "Unknown or expired point-analysis run_id"}), 404
 
     elapsed_seconds = 0.0
     if us.point_analysis_session_start:
@@ -7582,7 +7661,7 @@ def rf_log():
     # Determine preferred output directory (active project or user's Current folder)
     out_dir = None
     try:
-        out_dir = resolve_run_output_dir(run_id)
+        out_dir = resolve_run_output_dir(run_id, create=False)
     except Exception:
         out_dir = None
 
@@ -7607,6 +7686,11 @@ def rf_log():
     candidates.append(BASE_DIR)
 
     filename = "point_analysis.csv"
+    if run_id:
+        if out_dir is not None and (Path(out_dir) / filename).exists():
+            return send_from_directory(str(Path(out_dir)), filename, as_attachment=True)
+        return ("Point analysis file not found for this run.", 404)
+
     for folder in candidates:
         path = Path(folder) / filename
         if path.exists():
@@ -7626,22 +7710,27 @@ def access_report():
     run_id = request.args.get("run_id")
     out_dir = None
     try:
-        out_dir = resolve_run_output_dir(run_id)
+        out_dir = resolve_run_output_dir(run_id, create=False)
     except Exception:
         out_dir = None
 
     candidates: list[Path] = []
     if out_dir is not None:
         candidates.append(out_dir)
-    if us.active_project_name:
-        try:
-            active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
+    if run_id:
+        candidates = candidates[:1]
+        if not candidates:
+            return ("Point analysis not found for this run.", 404)
+    else:
+        if us.active_project_name:
+            try:
+                active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
 
-            if out_dir is None or Path(active_dir) != Path(out_dir):
-                candidates.append(active_dir)
-        except RuntimeError:
-            pass
-    candidates.append(BASE_DIR)
+                if out_dir is None or Path(active_dir) != Path(out_dir):
+                    candidates.append(active_dir)
+            except RuntimeError:
+                pass
+        candidates.append(BASE_DIR)
 
     csv_path = find_output_csv("point_analysis.csv", candidates)
     if csv_path is None:
@@ -7677,22 +7766,27 @@ def time_series_plot():
     run_id = request.args.get("run_id")
     out_dir = None
     try:
-        out_dir = resolve_run_output_dir(run_id)
+        out_dir = resolve_run_output_dir(run_id, create=False)
     except Exception:
         out_dir = None
 
     candidates: list[Path] = []
     if out_dir is not None:
         candidates.append(out_dir)
-    if us.active_project_name:
-        try:
-            active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
+    if run_id:
+        candidates = candidates[:1]
+        if not candidates:
+            return ("Point analysis not found for this run.", 404)
+    else:
+        if us.active_project_name:
+            try:
+                active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
 
-            if out_dir is None or Path(active_dir) != Path(out_dir):
-                candidates.append(active_dir)
-        except RuntimeError:
-            pass
-    candidates.append(BASE_DIR)
+                if out_dir is None or Path(active_dir) != Path(out_dir):
+                    candidates.append(active_dir)
+            except RuntimeError:
+                pass
+        candidates.append(BASE_DIR)
 
     csv_path = find_output_csv("point_analysis.csv", candidates)
     if csv_path is None:
@@ -7711,23 +7805,26 @@ def coverage_log():
     # Use same candidate lookup as rf_log
     out_dir = None
     try:
-        out_dir = resolve_run_output_dir(run_id)
+        out_dir = resolve_run_output_dir(run_id, create=False)
     except Exception:
         out_dir = None
 
     candidates = []
     if out_dir is not None:
         candidates.append(out_dir)
-    if us.active_project_name:
-        try:
-            active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
+    if run_id:
+        candidates = candidates[:1]
+    else:
+        if us.active_project_name:
+            try:
+                active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
 
-            if out_dir is None or Path(active_dir) != Path(out_dir):
-                candidates.append(active_dir)
-        except RuntimeError:
-            pass
+                if out_dir is None or Path(active_dir) != Path(out_dir):
+                    candidates.append(active_dir)
+            except RuntimeError:
+                pass
 
-    candidates.append(BASE_DIR)
+        candidates.append(BASE_DIR)
 
     filename = "coverage_grid.csv"
     for folder in candidates:
@@ -11400,19 +11497,22 @@ def footprint_log():
     # Serve footprint CSV as downloadable attachment from user's Current/project folder or fallback
     out_dir = None
     try:
-        out_dir = resolve_run_output_dir(run_id)
+        out_dir = resolve_run_output_dir(run_id, create=False)
     except Exception:
         out_dir = None
 
     candidates = []
     if out_dir is not None:
         candidates.append(out_dir)
-    if us.active_project_name:
-        try:
-            candidates.insert(0, get_project_dir(us.active_project_name, user_id=get_user_id()))
-        except RuntimeError:
-            pass  # No authenticated user; skip user-scoped path
-    candidates.append(REPO_ROOT)
+    if run_id:
+        candidates = candidates[:1]
+    else:
+        if us.active_project_name:
+            try:
+                candidates.insert(0, get_project_dir(us.active_project_name, user_id=get_user_id()))
+            except RuntimeError:
+                pass  # No authenticated user; skip user-scoped path
+        candidates.append(REPO_ROOT)
 
     filename = "satellite_footprint.csv"
     for folder in candidates:

@@ -112,6 +112,12 @@ class TestSyntheticPolygonRun:
             assert prepare_body.get("ready") is True, prepare_body
             assert ready_resp.status_code == 200
             assert b"SyntheticModeTest" in ready_resp.data
+            html = ready_resp.data.decode("utf-8")
+            match = re.search(r'data-config=\'(.*?)\'\s+cesium-token', html) or re.search(r"data-config='(.*?)'", html)
+            assert match, "coverage config not found in rendered polygon viewer"
+            config = json.loads(match.group(1))
+            assert config["polygons"][0]["boundary"]["type"] == "FeatureCollection"
+            assert len(config["polygons"][0]["boundary"]["features"]) == 1
 
     def test_synthetic_scattered_multipolygon_import_uses_single_whole_bbox_component(self):
         # 2026-08-25: imported polygons were changed to compute like a country

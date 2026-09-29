@@ -161,8 +161,76 @@ class TestReadyRestoresPreparedView:
         body = response.data.decode("utf-8").replace("\r\n", "\n")
         assert body == "timestamp,sat_id,received_power_dbm\n2020-03-15T00:00:00Z,SAT-1,-95.0\n"
 
+    def test_category_live_prepare_snapshot_is_used_by_poll(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sp, "HAS_SGP4", True)
+        monkeypatch.setattr(sp, "resolve_output_dir", lambda: tmp_path)
+
+        def build_live(**kwargs):
+            state = sp.get_user_state(kwargs["user_id"])
+            state.constellation_sats = [{"id": "PREPARED-SAT"}]
+            state.session_tles = {"source": "category", "satellites": [{"norad_id": 123}]}
+            state.constellation_epoch = sp._dt.datetime(2026, 9, 29, tzinfo=sp._dt.timezone.utc)
+            return [{"id": "PREPARED-SAT"}]
+
+        monkeypatch.setattr(sp, "build_live_coverage_constellation", build_live)
+        monkeypatch.setattr(sp, "propagate_satellite_positions", lambda *_a, **_kw: [{"id": "PREPARED-SAT"}])
+        written_runs = []
+
+        def write_live_csv(**kwargs):
+            written_runs.append((kwargs["ground_lat"], kwargs["ground_lon"], kwargs["rf_params"]["clutter_mode"], kwargs["rf_params"]["clutter_percentile"]))
+            return {
+                "columns": ["timestamp", "sat_id", "cn_db"],
+                "rows": [],
+                "clutter_counts": {"total": 1, "data_unavailable": 1},
+            }
+
+        monkeypatch.setattr(
+            sp,
+            "write_point_analysis_live_csv",
+            write_live_csv,
+        )
+
+        params = _params(
+            const_mode="live",
+            live_source="category",
+            live_constellation="52",
+            max_sats="10",
+            tle_source="celestrak",
+            clutter_mode="worldcover_p2108_p833",
+            clutter_percentile="80",
+        )
+        with APP.test_client() as client:
+            prepared = client.get("/view", query_string={**params, "prepare": "1"}).get_json()
+            assert prepared["ready"] is True, prepared
+            state = sp.get_user_state()
+            run_id = prepared["run_id"]
+            assert state.point_live_sessions_by_run[run_id]["constellation_sats"][0]["id"] == "PREPARED-SAT"
+
+            state.constellation_sats = [{"id": "OTHER-RUN-SAT"}]
+            state.point_analysis_ground = (1.0, 2.0)
+            state.point_analysis_rf_params = {"clutter_mode": "disabled", "clutter_percentile": None}
+            response = client.get(f"/view_poll?run_id={run_id}")
+
+        assert response.status_code == 200
+        assert response.get_json()["satellites"] == [{"id": "PREPARED-SAT"}]
+        assert state.point_analysis_ground == (12.9716, 77.5946)
+        assert state.point_analysis_rf_params["clutter_mode"] == "worldcover_p2108_p833"
+        assert state.point_analysis_rf_params["clutter_percentile"] == 80.0
+        assert written_runs == [
+            (12.9716, 77.5946, "worldcover_p2108_p833", 80.0),
+            (12.9716, 77.5946, "worldcover_p2108_p833", 80.0),
+        ]
+
 
 class TestCacheIsModeSpecific:
+    def test_ready_request_without_run_id_is_rejected_without_recompute(self, engine_calls):
+        with APP.test_client() as client:
+            response = client.get("/view", query_string={**_params(), "ready": "1"})
+
+        assert response.status_code == 400
+        assert b"missing its run ID" in response.data
+        assert engine_calls == {"build": 0, "geo": 0, "rf": 0}
+
     def test_other_mode_cache_is_not_reused(self, engine_calls):
         geo_params = _params(
             const_mode="geo",
@@ -172,10 +240,11 @@ class TestCacheIsModeSpecific:
         with APP.test_client() as client:
             client.get("/view", query_string={**_params(), "prepare": "1"})
             ready_resp = client.get("/view", query_string={**geo_params, "ready": "1", "run_id": "missing-run"})
-        assert ready_resp.status_code == 200
-        assert engine_calls["geo"] == 1, "a Synthetic cache must not stand in for a GEO ready render"
+        assert ready_resp.status_code == 410
+        assert b"Return to the Point Analysis form" in ready_resp.data
+        assert engine_calls["geo"] == 0, "an unissued run id must not start a recompute"
 
-    def test_ready_request_with_changed_inputs_recomputes_its_own_clutter(self, engine_calls, monkeypatch):
+    def test_ready_request_with_changed_inputs_cannot_mutate_run_csv(self, engine_calls, monkeypatch, tmp_path):
         def _rf_log(sat_data, ground_lat_deg, ground_lon_deg, rf_params, **kwargs):
             marker = float(ground_lat_deg)
             return {
@@ -189,20 +258,52 @@ class TestCacheIsModeSpecific:
             }
 
         monkeypatch.setattr(sp, "_radio_rf_log_http", _rf_log)
-        original_params = _params(clutter_mode="worldcover_p2108_p833")
-        changed_params = _params(lat="19", clutter_mode="worldcover_p2108_p833")
+        monkeypatch.setattr(sp, "resolve_output_dir", lambda: tmp_path)
+        params = _params(clutter_mode="worldcover_p2108_p833")
         with APP.test_client() as client:
-            prepared = client.get("/view", query_string={**original_params, "prepare": "1"}).get_json()
-            html = client.get(
+            prepared = client.get("/view", query_string={**params, "prepare": "1"}).get_json()
+            run_csv = tmp_path / "runs" / prepared["run_id"] / "point_analysis.csv"
+            original_csv = run_csv.read_bytes()
+            changed_resp = client.get(
                 "/view",
-                query_string={**changed_params, "ready": "1", "run_id": prepared["run_id"]},
+                query_string={**_params(lat="19", clutter_mode="worldcover_p2108_p833"), "ready": "1", "run_id": prepared["run_id"]},
+            )
+            original_html = client.get(
+                "/view", query_string={**params, "ready": "1", "run_id": prepared["run_id"]}
             ).data.decode("utf-8")
+            csv_response = client.get(f"/rf_log?project=current&run_id={prepared['run_id']}")
 
-        config = _extract_config(html)
-        assert engine_calls["build"] == 2
-        assert config["rxPowerSeries"]["SAT-1"][0][1] == 19.0
-        assert config["clutter"]["notices"][-1]["count"] == 19
-        assert config["clutter"]["notices"][-1]["total"] == 19
+        config = _extract_config(original_html)
+        assert changed_resp.status_code == 409
+        assert b"The request changed after preparation" in changed_resp.data
+        assert b"Return to the Point Analysis form" in changed_resp.data
+        assert run_csv.read_bytes() == original_csv
+        assert csv_response.status_code == 200
+        assert csv_response.data == original_csv
+        assert engine_calls["build"] == 1
+        assert config["rxPowerSeries"]["SAT-1"][0][1] == float(params["lat"])
+
+    def test_evicted_ready_is_refused_and_run_csv_untouched(self, engine_calls, monkeypatch, tmp_path):
+        monkeypatch.setattr(sp, "resolve_output_dir", lambda: tmp_path)
+        params = _params()
+        with APP.test_client() as client:
+            prepared = client.get("/view", query_string={**params, "prepare": "1"}).get_json()
+            run_csv = tmp_path / "runs" / prepared["run_id"] / "point_analysis.csv"
+            original_csv = run_csv.read_bytes()
+            for state in sp._USER_STATES.values():
+                state.progress.prepared_view_data_by_run.pop(prepared["run_id"], None)
+            recompute = {**params, "lat": "23", "ready": "1", "run_id": prepared["run_id"]}
+            response = client.get("/view", query_string=recompute)
+            csv_response = client.get(f"/rf_log?run_id={prepared['run_id']}")
+
+        assert response.status_code == 410
+        assert b"This prepared run has expired" in response.data
+        assert b"Return to the Point Analysis form" in response.data
+        assert run_csv.read_bytes() == original_csv
+        assert csv_response.status_code == 200
+        assert csv_response.data == original_csv
+        assert engine_calls["build"] == 1
+        assert engine_calls["rf"] == 1
 
     def test_interleaved_preparations_keep_run_data_and_match_fingerprint(self, engine_calls, monkeypatch):
         def _rf_log(sat_data, ground_lat_deg, ground_lon_deg, rf_params, **kwargs):
@@ -234,16 +335,20 @@ class TestCacheIsModeSpecific:
                 "/view", query_string={**params_b, "ready": "1", "run_id": prepared_b["run_id"]}
             ).data.decode("utf-8")
             changed_a = _params(clutter_mode="worldcover_p2108_p833", clutter_percentile="60")
-            html_changed_a = client.get(
+            changed_response = client.get(
                 "/view",
                 query_string={**changed_a, "ready": "1", "run_id": prepared_a["run_id"]},
+            )
+            html_a_again = client.get(
+                "/view", query_string={**params_a, "ready": "1", "run_id": prepared_a["run_id"]}
             ).data.decode("utf-8")
 
         config_a = _extract_config(html_a)
         config_b = _extract_config(html_b)
-        config_changed_a = _extract_config(html_changed_a)
-        assert engine_calls["build"] == 3
-        assert engine_calls["rf"] == 3
+        config_a_again = _extract_config(html_a_again)
+        assert changed_response.status_code == 409
+        assert engine_calls["build"] == 2
+        assert engine_calls["rf"] == 2
         assert config_a["rxPowerSeries"]["SAT-1"][0][1] == 11.0
         assert config_b["rxPowerSeries"]["SAT-1"][0][1] == 22.0
         assert config_a["clutter"]["notices"][-1]["count"] == 11
@@ -252,6 +357,5 @@ class TestCacheIsModeSpecific:
         assert config_b["clutter"]["notices"][-1]["count"] == 22
         assert config_b["clutter"]["notices"][-1]["total"] == 22
         assert config_b["clutter"]["percentile"] == 80.0
-        assert config_changed_a["rxPowerSeries"]["SAT-1"][0][1] == 33.0
-        assert config_changed_a["clutter"]["notices"][-1]["count"] == 33
-        assert config_changed_a["clutter"]["percentile"] == 60.0
+        assert config_a_again["rxPowerSeries"]["SAT-1"][0][1] == 11.0
+        assert config_a_again["clutter"]["percentile"] == 50.0

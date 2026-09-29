@@ -518,6 +518,7 @@ class TestPointAnalysisViewPollCnMetrics:
             "clutter_percentile": 50,
         }
         run_id = uuid.uuid4().hex
+        sp._capture_point_live_session(us, run_id)
 
         with (
             patch.object(sp, "propagate_satellite_positions", return_value=[]),
@@ -545,6 +546,92 @@ class TestPointAnalysisViewPollCnMetrics:
         )
         assert (first_notice["count"], first_notice["total"]) == (1, 1)
         assert (second_notice["count"], second_notice["total"]) == (2, 2)
+
+    def test_category_live_polls_restore_their_own_run_configuration(self, client, monkeypatch, tmp_path):
+        us = sp.get_user_state(USER_ID)
+        configurations = {
+            "run-a": {"sat_id": "SAT-A", "ground": (11.0, 21.0), "percentile": 50},
+            "run-b": {"sat_id": "SAT-B", "ground": (22.0, 32.0), "percentile": 80},
+        }
+        for run_id, config in configurations.items():
+            us.constellation_sats = [{"id": config["sat_id"]}]
+            us.point_analysis_session_active = True
+            us.point_analysis_session_start = dt.datetime.now(dt.timezone.utc)
+            us.point_analysis_session_duration = 1800.0
+            us.point_analysis_ground = config["ground"]
+            us.point_analysis_rf_params = {
+                "freq_hz": 12e9,
+                "rf_schema_version": 1,
+                "clutter_mode": "worldcover_p2108_p833",
+                "clutter_percentile": config["percentile"],
+            }
+            sp._capture_point_live_session(us, run_id)
+
+        observed = []
+
+        def propagate(_sim_time, user_id=None):
+            return [{"id": sp.get_user_state(user_id).constellation_sats[0]["id"]}]
+
+        def write_live_csv(**kwargs):
+            rf_params = kwargs["rf_params"]
+            marker = int(rf_params["clutter_percentile"])
+            observed.append((kwargs["satellites"][0]["id"], kwargs["ground_lat"], kwargs["ground_lon"], marker, kwargs["out_path"].parent.name))
+            return {
+                "columns": ["timestamp", "sat_id", "cn_db"],
+                "rows": [["2026-01-01T00:00:00Z", kwargs["satellites"][0]["id"], 18.2]],
+                "clutter_counts": {"total": 1, "data_unavailable": 1},
+            }
+
+        monkeypatch.setattr(sp, "propagate_satellite_positions", propagate)
+        monkeypatch.setattr(sp, "write_point_analysis_live_csv", write_live_csv)
+        monkeypatch.setattr(sp, "resolve_run_output_dir", lambda run_id: tmp_path / run_id)
+
+        poll_notices = []
+        for run_id in ("run-a", "run-b", "run-a"):
+            response = client.get(f"/view_poll?run_id={run_id}")
+            assert response.status_code == 200
+            assert response.get_json()["satellites"][0]["id"] == configurations[run_id]["sat_id"]
+            poll_notices.append(
+                next(
+                    notice
+                    for notice in response.get_json()["clutter"]["notices"]
+                    if notice["code"] == "clutter.data_unavailable"
+                )
+            )
+
+        assert observed == [
+            ("SAT-A", 11.0, 21.0, 50, "run-a"),
+            ("SAT-B", 22.0, 32.0, 80, "run-b"),
+            ("SAT-A", 11.0, 21.0, 50, "run-a"),
+        ]
+        assert [(notice["count"], notice["total"]) for notice in poll_notices] == [
+            (1, 1),
+            (1, 1),
+            (2, 2),
+        ]
+
+    def test_view_poll_rejects_unknown_run_id(self, client, monkeypatch):
+        us = sp.get_user_state(USER_ID)
+        us.constellation_sats = [{"id": "CURRENT-SESSION-SAT"}]
+        monkeypatch.setattr(
+            sp,
+            "propagate_satellite_positions",
+            lambda *_args, **_kwargs: pytest.fail("unknown run must not use the current session"),
+        )
+        response = client.get("/view_poll?run_id=unknown-run")
+        assert response.status_code == 404
+        assert response.get_json()["error"] == "Unknown or expired point-analysis run_id"
+
+    def test_stop_point_analysis_rejects_unknown_run_id_without_stopping_current_session(self, client):
+        us = sp.get_user_state(USER_ID)
+        us.constellation_sats = [{"id": "CURRENT-SESSION-SAT"}]
+        us.point_analysis_session_active = True
+
+        response = client.post("/stop_point_analysis?run_id=unknown-run")
+
+        assert response.status_code == 404
+        assert response.get_json()["error"] == "Unknown or expired point-analysis run_id"
+        assert us.point_analysis_session_active is True
 
     def test_view_poll_without_run_id_keeps_a_separate_cumulative_tally(self, client):
         us = sp.get_user_state(USER_ID)
