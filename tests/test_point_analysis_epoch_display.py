@@ -114,9 +114,10 @@ class TestPointAnalysisEpochDisplay:
         with APP.test_client() as client:
             params = _base_params()
             prepare_resp = client.get("/view", query_string={**params, "prepare": "1"})
-            assert prepare_resp.get_json().get("ready") is True, prepare_resp.get_json()
+            body = prepare_resp.get_json()
+            assert body.get("ready") is True, body
 
-            ready_resp = client.get("/view", query_string={**params, "ready": "1"})
+            ready_resp = client.get("/view", query_string={**params, "ready": "1", "run_id": body["run_id"]})
             assert ready_resp.status_code == 200
             config = _extract_config(ready_resp.data.decode("utf-8"))
 
@@ -134,7 +135,7 @@ class TestPointAnalysisEpochDisplay:
             body = prepare_resp.get_json()
             assert body.get("ready") is True, body
 
-            ready_resp = client.get("/view", query_string={**params, "ready": "1"})
+            ready_resp = client.get("/view", query_string={**params, "ready": "1", "run_id": body["run_id"]})
             assert ready_resp.status_code == 200
             config = _extract_config(ready_resp.data.decode("utf-8"))
 
