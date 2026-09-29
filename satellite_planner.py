@@ -4680,6 +4680,12 @@ def view():
     # Prepare mode: finish only after CSV/logging is done, then return JSON for loading page.
     if prepare_mode:
         run_id = _store_new_live_run(params, new_live_payload, us, "point") or uuid.uuid4().hex
+        output_dir = resolve_output_dir()
+        run_output_dir = resolve_run_output_dir(run_id)
+        if output_dir is not None and run_output_dir is not None:
+            point_csv = output_dir / "point_analysis.csv"
+            if point_csv.is_file():
+                shutil.copy2(point_csv, run_output_dir / point_csv.name)
         point_result = initial_point_result if const_mode == "live" else _http_result
         prepared_tally = ClutterTally.from_dict((point_result or {}).get("clutter_counts"))
         prepared_view_data = {

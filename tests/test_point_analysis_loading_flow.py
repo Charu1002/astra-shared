@@ -146,6 +146,21 @@ class TestReadyRestoresPreparedView:
         assert engine_calls["rf"] == 1
         assert "(10.50, 80.25)" in html
 
+    def test_prepared_rf_log_is_available_from_run_scoped_download(self, engine_calls, tmp_path, monkeypatch):
+        monkeypatch.setattr(sp, "resolve_output_dir", lambda: tmp_path)
+        params = _params(const_mode="fixed", fixed_sat_lat="10.5", fixed_sat_lon="80.25")
+
+        with APP.test_client() as client:
+            prepared = client.get("/view", query_string={**params, "prepare": "1"}).get_json()
+            run_csv = tmp_path / "runs" / prepared["run_id"] / "point_analysis.csv"
+            assert run_csv.is_file()
+
+            response = client.get(f"/rf_log?project=current&run_id={prepared['run_id']}")
+
+        assert response.status_code == 200
+        body = response.data.decode("utf-8").replace("\r\n", "\n")
+        assert body == "timestamp,sat_id,received_power_dbm\n2020-03-15T00:00:00Z,SAT-1,-95.0\n"
+
 
 class TestCacheIsModeSpecific:
     def test_other_mode_cache_is_not_reused(self, engine_calls):
