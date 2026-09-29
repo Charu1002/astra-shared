@@ -428,6 +428,166 @@ class TestPointAnalysisViewPollCnMetrics:
         assert metrics["cn_db"] is None
         assert metrics["g_over_t_db_per_k"]["mean"] == pytest.approx(-24.6)
 
+    def test_view_poll_keeps_clutter_tallies_isolated_by_run_id(self, client):
+        us = sp.get_user_state(USER_ID)
+        us.progress.clutter_tally.total = 900
+        us.progress.clutter_tally.data_unavailable = 800
+        session_start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=1)
+        run_ids = {}
+
+        for label, percentile, tally in (
+            ("a", 50, {"total": 5, "data_unavailable": 2}),
+            ("b", 80, {"total": 20, "data_unavailable": 9}),
+        ):
+            run_ids[label] = live_source_store.store_run(
+                {
+                    "kind": "live_source_selection_v2",
+                    "analysis_mode": "point",
+                    "live_source": "tle_list",
+                    "provider": "user_tle",
+                    "scenario_epoch": "2026-07-09T05:42:30Z",
+                    "using_saved_epoch": False,
+                    "sim_start_time": session_start.isoformat(),
+                    "satellites": [{"norad_id": 25544, "satname": "ISS", "line1": ISS_L1, "line2": ISS_L2}],
+                    "point_analysis": {
+                        "session_active": True,
+                        "session_start": session_start.isoformat(),
+                        "session_duration": 1800,
+                        "ground": [12.97, 77.59],
+                        "rf_params": {
+                            "freq_hz": 12e9,
+                            "rf_schema_version": 1,
+                            "clutter_mode": "worldcover_p2108_p833",
+                            "clutter_percentile": percentile,
+                        },
+                        "timesteps": [],
+                        "clutter_tally": tally,
+                    },
+                    "coverage": {},
+                    "footprint": {},
+                    "cached_rf_params": {},
+                    "session_tles": {},
+                }
+            )
+
+        def point_result(**kwargs):
+            percentile = kwargs["rf_params"]["clutter_percentile"]
+            count = 1 if percentile == 50 else 2
+            return {
+                "columns": ["timestamp", "sat_id", "cn_db"],
+                "rows": [["2026-01-01T00:00:00Z", "SAT-A", 18.2]],
+                "clutter_counts": {"total": count, "data_unavailable": count},
+            }
+
+        with (
+            patch.object(sp, "propagate_satellite_positions", return_value=[]),
+            patch.object(sp, "write_point_analysis_live_csv", side_effect=point_result),
+        ):
+            results = {}
+            for label in ("a", "b"):
+                response = client.get(f"/view_poll?run_id={run_ids[label]}")
+                assert response.status_code == 200
+                notices = json.loads(response.data)["clutter"]["notices"]
+                results[(label, len([key for key in results if key[0] == label]))] = next(
+                    notice for notice in notices if notice["code"] == "clutter.data_unavailable"
+                )
+            restored_state = UserState()
+            with patch.object(sp, "get_user_state", return_value=restored_state):
+                response = client.get(f"/view_poll?run_id={run_ids['a']}")
+            assert response.status_code == 200
+            notices = json.loads(response.data)["clutter"]["notices"]
+            results[("a", 1)] = next(
+                notice for notice in notices if notice["code"] == "clutter.data_unavailable"
+            )
+
+        assert (results[("a", 0)]["count"], results[("a", 0)]["total"]) == (3, 6)
+        assert (results[("b", 0)]["count"], results[("b", 0)]["total"]) == (11, 22)
+        assert (results[("a", 1)]["count"], results[("a", 1)]["total"]) == (4, 7)
+
+    def test_category_live_poll_accumulates_without_stored_live_run(self, client):
+        us = sp.get_user_state(USER_ID)
+        us.constellation_sats = [{"id": "SAT-A"}]
+        us.point_analysis_session_active = True
+        us.point_analysis_session_start = dt.datetime.now(dt.timezone.utc)
+        us.point_analysis_session_duration = 1800.0
+        us.point_analysis_ground = (12.97, 77.59)
+        us.point_analysis_rf_params = {
+            "freq_hz": 12e9,
+            "rf_schema_version": 1,
+            "clutter_mode": "worldcover_p2108_p833",
+            "clutter_percentile": 50,
+        }
+        run_id = uuid.uuid4().hex
+
+        with (
+            patch.object(sp, "propagate_satellite_positions", return_value=[]),
+            patch.object(
+                sp,
+                "write_point_analysis_live_csv",
+                return_value={
+                    "columns": ["timestamp", "sat_id", "cn_db"],
+                    "rows": [],
+                    "clutter_counts": {"total": 1, "data_unavailable": 1},
+                },
+            ),
+        ):
+            first = client.get(f"/view_poll?run_id={run_id}")
+            second = client.get(f"/view_poll?run_id={run_id}")
+
+        assert live_source_store.retrieve_run(run_id) is None
+        first_notice = next(
+            notice for notice in json.loads(first.data)["clutter"]["notices"]
+            if notice["code"] == "clutter.data_unavailable"
+        )
+        second_notice = next(
+            notice for notice in json.loads(second.data)["clutter"]["notices"]
+            if notice["code"] == "clutter.data_unavailable"
+        )
+        assert (first_notice["count"], first_notice["total"]) == (1, 1)
+        assert (second_notice["count"], second_notice["total"]) == (2, 2)
+
+    def test_view_poll_without_run_id_keeps_a_separate_cumulative_tally(self, client):
+        us = sp.get_user_state(USER_ID)
+        us.constellation_sats = [{"id": "SAT-A"}]
+        us.point_analysis_session_active = True
+        us.point_analysis_session_start = dt.datetime.now(dt.timezone.utc)
+        us.point_analysis_session_duration = 1800.0
+        us.point_analysis_ground = (12.97, 77.59)
+        us.point_analysis_rf_params = {
+            "freq_hz": 12e9,
+            "rf_schema_version": 1,
+            "clutter_mode": "worldcover_p2108_p833",
+            "clutter_percentile": 50,
+        }
+        us.progress.clutter_tally.total = 900
+        us.progress.clutter_tally.data_unavailable = 800
+
+        with (
+            patch.object(sp, "propagate_satellite_positions", return_value=[]),
+            patch.object(
+                sp,
+                "write_point_analysis_live_csv",
+                return_value={
+                    "columns": ["timestamp", "sat_id", "cn_db"],
+                    "rows": [],
+                    "clutter_counts": {"total": 1, "data_unavailable": 1},
+                },
+            ),
+        ):
+            first = client.get("/view_poll")
+            second = client.get("/view_poll")
+
+        first_notice = next(
+            notice for notice in json.loads(first.data)["clutter"]["notices"]
+            if notice["code"] == "clutter.data_unavailable"
+        )
+        second_notice = next(
+            notice for notice in json.loads(second.data)["clutter"]["notices"]
+            if notice["code"] == "clutter.data_unavailable"
+        )
+        assert (first_notice["count"], first_notice["total"]) == (1, 1)
+        assert (second_notice["count"], second_notice["total"]) == (2, 2)
+
 
 class TestNewLiveRunState:
     @pytest.fixture

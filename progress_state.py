@@ -32,7 +32,9 @@ class ProgressState:
     error: str | None = None
     prepared_payload: dict | None = None
     prepared_boundary: dict | None = None
-    prepared_view_data: dict | None = None
+    prepared_view_data_by_run: dict[str, dict] = field(default_factory=dict)
+    point_clutter_tally_by_run: dict[str, ClutterTally] = field(default_factory=dict)
+    point_clutter_tally_without_run_id: ClutterTally = field(default_factory=ClutterTally)
     clutter_tally: ClutterTally = field(default_factory=ClutterTally)
     clutter_tally_lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -48,8 +50,8 @@ class ProgressState:
         self.error = None
         self.prepared_payload = None
         self.prepared_boundary = None
-        self.prepared_view_data = None
         with self.clutter_tally_lock:
+            self.point_clutter_tally_without_run_id = ClutterTally()
             self.clutter_tally = ClutterTally()
 
     def to_dict(self, retry_status: dict | None = None) -> dict:

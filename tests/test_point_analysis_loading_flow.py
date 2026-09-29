@@ -11,11 +11,10 @@ Fix: every non-replay /view request redirects to /view_loading, and prepare
 caches the built view for all modes so the ready render restores it instead of
 calling the constellation and radio engines a second time.
 
-These tests prove: (a) a direct Synthetic /view load redirects to the loading
-page, (b) prepare + ready calls each engine exactly once and the ready page
-carries the prepared satellites and rx series, (c) Fixed mode restores its
-satellite position for the header, and (d) a cache from a different mode is
-never reused.
+These tests prove: direct loads use the loading page, matching run-ID and
+fingerprint caches avoid duplicate engine calls, Fixed mode restores its
+satellite position, stale/mismatched preparations are recomputed, and
+interleaved preparations retain their own RF series and clutter envelope.
 """
 
 import json
@@ -100,8 +99,9 @@ def _params(**overrides):
 
 def _prepare_then_ready(client, params):
     prepare_resp = client.get("/view", query_string={**params, "prepare": "1"})
-    assert prepare_resp.get_json().get("ready") is True, prepare_resp.get_json()
-    ready_resp = client.get("/view", query_string={**params, "ready": "1"})
+    prepared = prepare_resp.get_json()
+    assert prepared.get("ready") is True, prepared
+    ready_resp = client.get("/view", query_string={**params, "ready": "1", "run_id": prepared["run_id"]})
     assert ready_resp.status_code == 200
     return ready_resp.data.decode("utf-8")
 
@@ -156,6 +156,87 @@ class TestCacheIsModeSpecific:
         )
         with APP.test_client() as client:
             client.get("/view", query_string={**_params(), "prepare": "1"})
-            ready_resp = client.get("/view", query_string={**geo_params, "ready": "1"})
+            ready_resp = client.get("/view", query_string={**geo_params, "ready": "1", "run_id": "missing-run"})
         assert ready_resp.status_code == 200
         assert engine_calls["geo"] == 1, "a Synthetic cache must not stand in for a GEO ready render"
+
+    def test_ready_request_with_changed_inputs_recomputes_its_own_clutter(self, engine_calls, monkeypatch):
+        def _rf_log(sat_data, ground_lat_deg, ground_lon_deg, rf_params, **kwargs):
+            marker = float(ground_lat_deg)
+            return {
+                "columns": RF_COLUMNS,
+                "rows": [[EPOCH, "SAT-1", marker]],
+                "clutter_counts": {
+                    "total": int(marker),
+                    "data_unavailable": int(marker),
+                    "rasterio_unavailable": False,
+                },
+            }
+
+        monkeypatch.setattr(sp, "_radio_rf_log_http", _rf_log)
+        original_params = _params(clutter_mode="worldcover_p2108_p833")
+        changed_params = _params(lat="19", clutter_mode="worldcover_p2108_p833")
+        with APP.test_client() as client:
+            prepared = client.get("/view", query_string={**original_params, "prepare": "1"}).get_json()
+            html = client.get(
+                "/view",
+                query_string={**changed_params, "ready": "1", "run_id": prepared["run_id"]},
+            ).data.decode("utf-8")
+
+        config = _extract_config(html)
+        assert engine_calls["build"] == 2
+        assert config["rxPowerSeries"]["SAT-1"][0][1] == 19.0
+        assert config["clutter"]["notices"][-1]["count"] == 19
+        assert config["clutter"]["notices"][-1]["total"] == 19
+
+    def test_interleaved_preparations_keep_run_data_and_match_fingerprint(self, engine_calls, monkeypatch):
+        def _rf_log(sat_data, ground_lat_deg, ground_lon_deg, rf_params, **kwargs):
+            engine_calls["rf"] += 1
+            marker = {50.0: 11.0, 60.0: 33.0, 80.0: 22.0}[float(rf_params["clutter_percentile"])]
+            return {
+                "columns": RF_COLUMNS,
+                "rows": [[EPOCH, "SAT-1", marker]],
+                "clutter_counts": {
+                    "total": int(marker),
+                    "data_unavailable": int(marker),
+                    "rasterio_unavailable": False,
+                },
+            }
+
+        monkeypatch.setattr(sp, "_radio_rf_log_http", _rf_log)
+        with APP.test_client() as client:
+            params_a = _params(clutter_mode="worldcover_p2108_p833", clutter_percentile="50")
+            params_b = _params(
+                clutter_mode="worldcover_p2108_p833",
+                clutter_percentile="80",
+            )
+            prepared_a = client.get("/view", query_string={**params_a, "prepare": "1"}).get_json()
+            prepared_b = client.get("/view", query_string={**params_b, "prepare": "1"}).get_json()
+            html_a = client.get(
+                "/view", query_string={**params_a, "ready": "1", "run_id": prepared_a["run_id"]}
+            ).data.decode("utf-8")
+            html_b = client.get(
+                "/view", query_string={**params_b, "ready": "1", "run_id": prepared_b["run_id"]}
+            ).data.decode("utf-8")
+            changed_a = _params(clutter_mode="worldcover_p2108_p833", clutter_percentile="60")
+            html_changed_a = client.get(
+                "/view",
+                query_string={**changed_a, "ready": "1", "run_id": prepared_a["run_id"]},
+            ).data.decode("utf-8")
+
+        config_a = _extract_config(html_a)
+        config_b = _extract_config(html_b)
+        config_changed_a = _extract_config(html_changed_a)
+        assert engine_calls["build"] == 3
+        assert engine_calls["rf"] == 3
+        assert config_a["rxPowerSeries"]["SAT-1"][0][1] == 11.0
+        assert config_b["rxPowerSeries"]["SAT-1"][0][1] == 22.0
+        assert config_a["clutter"]["notices"][-1]["count"] == 11
+        assert config_a["clutter"]["notices"][-1]["total"] == 11
+        assert config_a["clutter"]["percentile"] == 50.0
+        assert config_b["clutter"]["notices"][-1]["count"] == 22
+        assert config_b["clutter"]["notices"][-1]["total"] == 22
+        assert config_b["clutter"]["percentile"] == 80.0
+        assert config_changed_a["rxPowerSeries"]["SAT-1"][0][1] == 33.0
+        assert config_changed_a["clutter"]["notices"][-1]["count"] == 33
+        assert config_changed_a["clutter"]["percentile"] == 60.0

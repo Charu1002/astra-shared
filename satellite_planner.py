@@ -2147,12 +2147,66 @@ def _record_clutter_job_result(progress, result: dict | None) -> None:
             progress.clutter_tally.merge(ClutterTally.from_dict(result.get("clutter_counts")))
 
 
+def _trim_point_run_clutter_tallies(progress, preserve_run_id: str) -> None:
+    while len(progress.point_clutter_tally_by_run) > 5:
+        oldest_run_id = next(
+            run_id for run_id in progress.point_clutter_tally_by_run if run_id != preserve_run_id
+        )
+        progress.point_clutter_tally_by_run.pop(oldest_run_id)
+
+
+def _record_point_run_clutter_result(progress, run_id: str | None, result: dict | None) -> ClutterTally:
+    with progress.clutter_tally_lock:
+        tally = (
+            progress.point_clutter_tally_by_run.setdefault(run_id, ClutterTally())
+            if run_id else progress.point_clutter_tally_without_run_id
+        )
+        if run_id:
+            _trim_point_run_clutter_tallies(progress, run_id)
+        if result:
+            tally.merge(ClutterTally.from_dict(result.get("clutter_counts")))
+        return ClutterTally.from_dict(tally.to_dict())
+
+
+def _get_point_run_clutter_tally(progress, run_id: str | None) -> ClutterTally:
+    with progress.clutter_tally_lock:
+        if not run_id:
+            return ClutterTally.from_dict(progress.point_clutter_tally_without_run_id.to_dict())
+        tally = progress.point_clutter_tally_by_run.setdefault(run_id, ClutterTally())
+        _trim_point_run_clutter_tallies(progress, run_id)
+        return ClutterTally.from_dict(tally.to_dict())
+
+
+def _run_clutter_envelope_from_tally(
+    mode: object,
+    percentile: object,
+    frequency_hz: float,
+    tally: ClutterTally,
+) -> dict:
+    return build_clutter_envelope(
+        {**_clutter_fields(mode, percentile), "freq_hz": frequency_hz},
+        tally,
+    )
+
+
 def _run_clutter_envelope(mode: object, percentile: object, frequency_hz: float, progress) -> dict:
     with progress.clutter_tally_lock:
-        return build_clutter_envelope(
-            {**_clutter_fields(mode, percentile), "freq_hz": frequency_hz},
+        return _run_clutter_envelope_from_tally(
+            mode,
+            percentile,
+            frequency_hz,
             progress.clutter_tally,
         )
+
+
+def _point_view_cache_fingerprint(params: dict, rf: dict, const_mode: str) -> str:
+    relevant_params = {key: value for key, value in params.items() if key not in {"prepare", "ready", "run_id"}}
+    return json.dumps(
+        {"const_mode": const_mode, "params": relevant_params, "rf": rf},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
 
 
 def _legal_doc_filename(*candidates: str) -> str:
@@ -3659,7 +3713,14 @@ def _new_live_run_enabled(params: dict) -> bool:
     }
 
 
-def _new_live_run_record(params: dict, payload: dict, us: UserState, analysis_mode: str) -> dict:
+def _new_live_run_record(
+    params: dict, payload: dict, us: UserState, analysis_mode: str, run_id: str | None = None
+) -> dict:
+    with us.progress.clutter_tally_lock:
+        if run_id and run_id in us.progress.point_clutter_tally_by_run:
+            point_clutter_tally = us.progress.point_clutter_tally_by_run[run_id].to_dict()
+        else:
+            point_clutter_tally = ClutterTally().to_dict()
     return {
         "kind": "live_source_selection_v2",
         "analysis_mode": analysis_mode,
@@ -3679,6 +3740,7 @@ def _new_live_run_record(params: dict, payload: dict, us: UserState, analysis_mo
             "ground": _jsonable(us.point_analysis_ground),
             "rf_params": _jsonable(us.point_analysis_rf_params),
             "timesteps": _jsonable(us.live_point_analysis_timesteps),
+            "clutter_tally": point_clutter_tally,
         },
         "coverage": {
             "session_active": us.live_session_active,
@@ -3719,7 +3781,7 @@ def _update_new_live_run(
     if not run_id or not payload:
         return
     try:
-        live_source_store.update_run(run_id, _new_live_run_record(params, payload, us, analysis_mode))
+        live_source_store.update_run(run_id, _new_live_run_record(params, payload, us, analysis_mode, run_id))
     except Exception as exc:
         APP.logger.warning("live run update skipped for %s: %s", run_id, exc)
 
@@ -3783,6 +3845,11 @@ def _restore_new_live_run_from_request(
         if point_rf else {}
     )
     us.live_point_analysis_timesteps = point.get("timesteps") or []
+    with us.progress.clutter_tally_lock:
+        us.progress.point_clutter_tally_by_run.setdefault(
+            run_id, ClutterTally.from_dict(point.get("clutter_tally"))
+        )
+        _trim_point_run_clutter_tallies(us.progress, run_id)
 
     coverage = run.get("coverage") or {}
     us.live_session_active = bool(coverage.get("session_active"))
@@ -4015,6 +4082,9 @@ def view():
             attribution_context=_build_attribution_context(us.cached_rf_params, "replay"),
         )
 
+    _http_result = None
+    initial_point_result = None
+
     # Check for SGP4
     if not HAS_SGP4:
         return "<html><body><h3 style='color:red;'>SGP4 not installed. Run: pip install sgp4</h3></body></html>"
@@ -4098,17 +4168,19 @@ def view():
     start_dt = _dt.datetime.now(_dt.timezone.utc)
 
     # Check if we can use cached data (skip computation in ready mode)
-    use_cached_data = (
+    view_cache_fingerprint = _point_view_cache_fingerprint(params, rf, const_mode)
+    view_run_id = str(params.get("run_id") or "") if ready_mode else ""
+    prepared_view_data = us.progress.prepared_view_data_by_run.get(view_run_id)
+    use_cached_data = bool(
         ready_mode
-        and us.progress.prepared_view_data is not None
-        and us.progress.prepared_view_data.get("const_mode") == const_mode
+        and prepared_view_data
+        and prepared_view_data.get("fingerprint") == view_cache_fingerprint
+        and prepared_view_data.get("const_mode") == const_mode
     )
     sat_data = None
     new_live_payload = None
-    # Non-live ready renders restore what prepare built, rather than calling
-    # the constellation and radio engines a second time. Live keeps its own
-    # cached branch below, since it also starts the polling session.
-    restored_view = us.progress.prepared_view_data if use_cached_data and const_mode != "live" else None
+    # Ready renders use only the preparation identified by run ID and request fingerprint.
+    restored_view = prepared_view_data if use_cached_data and const_mode != "live" else None
 
     # Build constellation based on mode
     if restored_view is not None:
@@ -4145,7 +4217,7 @@ def view():
 
         # Use cached data if available
         if use_cached_data:
-            cached = us.progress.prepared_view_data
+            cached = prepared_view_data
             period = cached["period"]
             start_iso = cached["start_iso"]
             plane_meta = cached["plane_meta"]
@@ -4548,12 +4620,10 @@ def view():
         # clock/animation start time, not the engine's own echoed start_iso.
         # veeresh reported: loading a saved Point Analysis case and running it
         # correctly used the saved epoch for the simulation itself, but the
-        # animation time scale showed today's date instead. Root cause: unlike
-        # Coverage (globe()), which caches the "prepare" step's full payload
-        # and reuses it unconditionally on "ready" (use_cached_data check
-        # above), Point Analysis only caches for const_mode == "live" -- so
-        # Synthetic/GEO's "ready" render re-calls the constellation engine a
-        # second time with the SAME requested epoch, and the engine's own
+        # animation time scale showed today's date instead. Point Analysis
+        # restores matching preparation data by run ID and request fingerprint,
+        # so Synthetic/GEO ready renders do not call the constellation engine
+        # a second time with the same requested epoch, and the engine's own
         # start_iso field isn't guaranteed to be a faithful echo of that
         # request (it can reflect when that particular call ran instead) even
         # though the satellite positions it returns are still correctly
@@ -4610,8 +4680,11 @@ def view():
 
     # Prepare mode: finish only after CSV/logging is done, then return JSON for loading page.
     if prepare_mode:
-        run_id = _store_new_live_run(params, new_live_payload, us, "point")
+        run_id = _store_new_live_run(params, new_live_payload, us, "point") or uuid.uuid4().hex
+        point_result = initial_point_result if const_mode == "live" else _http_result
+        prepared_tally = ClutterTally.from_dict((point_result or {}).get("clutter_counts"))
         prepared_view_data = {
+            "fingerprint": view_cache_fingerprint,
             "const_mode": const_mode,
             "period": period,
             "start_iso": start_iso,
@@ -4623,6 +4696,10 @@ def view():
             "inc_deg": inc_deg,
             "num_planes": num_planes,
             "sats_per_plane": sats_per_plane,
+            "clutter_tally": prepared_tally.to_dict(),
+            "clutter": _run_clutter_envelope_from_tally(
+                point_clutter_mode, point_clutter_percentile, freq_hz, prepared_tally
+            ),
         }
         if const_mode != "live":
             # Only the plotted series is kept, not the raw RF rows, which can
@@ -4631,15 +4708,21 @@ def view():
         if const_mode == "fixed":
             prepared_view_data["fixed_sat_lat"] = fixed_sat_lat
             prepared_view_data["fixed_sat_lon"] = fixed_sat_lon
-        us.progress.prepared_view_data = prepared_view_data
+        us.progress.prepared_view_data_by_run[run_id] = prepared_view_data
+        with us.progress.clutter_tally_lock:
+            us.progress.point_clutter_tally_by_run[run_id] = ClutterTally.from_dict(prepared_tally.to_dict())
+        while len(us.progress.prepared_view_data_by_run) > 5:
+            oldest_run_id = next(iter(us.progress.prepared_view_data_by_run))
+            us.progress.prepared_view_data_by_run.pop(oldest_run_id)
+            with us.progress.clutter_tally_lock:
+                us.progress.point_clutter_tally_by_run.pop(oldest_run_id, None)
+        if new_live_payload:
+            _update_new_live_run(run_id, params, new_live_payload, us, "point")
         us.progress.complete = True
         us.progress.add_message("Ready! Loading visualization...")
         response = {"ready": True}
-        response["clutter"] = _run_clutter_envelope(
-            point_clutter_mode, point_clutter_percentile, freq_hz, us.progress
-        )
-        if run_id:
-            response["run_id"] = run_id
+        response["clutter"] = prepared_view_data["clutter"]
+        response["run_id"] = run_id
         return jsonify(response)
 
     # Cesium paths - use the /cesium/ route which serves from CESIUM_LOCAL
@@ -4664,13 +4747,30 @@ def view():
     if restored_view is not None:
         rx_power_series = restored_view.get("rx_power_series") or {}
     elif const_mode != "live":
-        rx_power_series = _rx_power_series_from_result(locals().get("_http_result"))
-    elif locals().get("initial_point_result"):
+        rx_power_series = _rx_power_series_from_result(_http_result)
+    elif initial_point_result:
         satellite_rx_map = _extract_satellite_rx_map(
             initial_point_result.get("columns"), initial_point_result.get("rows")
         )
 
     g_over_t_db_per_k = rx_gain_dbi - 10.0 * math.log10(system_noise_temp_k)
+
+    point_result_for_render = (
+        initial_point_result if const_mode == "live" else _http_result
+    )
+    if ready_mode and use_cached_data:
+        point_clutter_envelope = prepared_view_data["clutter"]
+    elif point_result_for_render is not None:
+        point_clutter_envelope = _run_clutter_envelope_from_tally(
+            point_clutter_mode,
+            point_clutter_percentile,
+            freq_hz,
+            ClutterTally.from_dict(point_result_for_render.get("clutter_counts")),
+        )
+    else:
+        point_clutter_envelope = _run_clutter_envelope_from_tally(
+            point_clutter_mode, point_clutter_percentile, freq_hz, ClutterTally()
+        )
 
     # Build config for JavaScript
     js_config = {
@@ -4708,7 +4808,7 @@ def view():
         "gOverTDbPerK": g_over_t_db_per_k,
         "rxPowerSeries": rx_power_series,
         "satelliteRx": satellite_rx_map,
-        "clutter": _run_clutter_envelope(point_clutter_mode, point_clutter_percentile, freq_hz, us.progress),
+        "clutter": point_clutter_envelope,
     }
 
     return render_template(
@@ -7237,6 +7337,7 @@ def view_poll():
     write_error = None
     cn_metrics = {}
     satellite_rx = {}
+    point_clutter_tally = _get_point_run_clutter_tally(us.progress, run_id)
 
     if us.point_analysis_session_start:
         elapsed_seconds = (wall_clock_now - us.point_analysis_session_start).total_seconds()
@@ -7258,7 +7359,7 @@ def view_poll():
                 out_path=out_path,
                 rf_params=us.point_analysis_rf_params,
             )
-            _record_clutter_job_result(us.progress, point_result)
+            point_clutter_tally = _record_point_run_clutter_result(us.progress, run_id, point_result)
             us.live_point_analysis_timesteps.append(
                 {
                     "time_iso": time_iso,
@@ -7289,12 +7390,12 @@ def view_poll():
             "error": write_error,
             "cn_metrics": cn_metrics,
             "satellite_rx": satellite_rx,
-            "clutter": _run_clutter_envelope(
+            "clutter": _run_clutter_envelope_from_tally(
                 us.point_analysis_rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED)
                 if us.point_analysis_rf_params else CLUTTER_MODE_DISABLED,
                 us.point_analysis_rf_params.get("clutter_percentile") if us.point_analysis_rf_params else None,
                 us.point_analysis_rf_params.get("freq_hz", 0.0) if us.point_analysis_rf_params else 0.0,
-                us.progress,
+                point_clutter_tally,
             ),
         }
     )
