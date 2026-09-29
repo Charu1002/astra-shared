@@ -46,7 +46,7 @@ jobs:
 
       # Temporary Phase 3 pin: remove after astra-shared clutter/phase3 merges to main.
       - name: Install astra-shared
-        run: pip install "git+https://github.com/NetsimAstra/astra-shared.git@285425e54b4af5f033f6d7421155386f99058feb"
+        run: pip install "git+https://github.com/NetsimAstra/astra-shared.git@065352a051237e98df1a37a01b95fb98104c29c7"
 
       - name: Install dependencies
         run: pip install -r requirements.txt ruff
