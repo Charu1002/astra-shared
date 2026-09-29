@@ -390,8 +390,9 @@ function closeModal() {
 }
 
 function confirmOk() {
+  const callback = _confirmCallback;
   closeModal();
-  if (_confirmCallback) _confirmCallback();
+  if (callback) callback();
 }
 
 async function doRollback(hash) {
