@@ -2387,9 +2387,8 @@ refreshProjectList();
                     }
                 }
 
-                const deletedNames = new Set(projects.map((project) => project.name));
-                const deletedFilenames = new Set(deleted.map((item) => item && item.name).filter(Boolean));
-                if (currentProjectName && (deletedNames.has(currentProjectName) || deletedFilenames.has(currentProjectName))) {
+                const deletedNames = new Set(deleted.map((item) => item && item.name).filter(Boolean));
+                if (currentProjectName && deletedNames.has(currentProjectName)) {
                     shouldResetAfterDelete = true;
                 }
 
