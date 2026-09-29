@@ -2352,6 +2352,14 @@ refreshProjectList();
         await deleteProjectBatch(selected);
     }
 
+    function shouldResetActiveProjectAfterBulkDelete(currentProjectName, projects, deleted) {
+        const deletedFilenames = new Set(deleted.map((item) => item && item.name).filter(Boolean));
+        const deletedDisplayNames = new Set(
+            projects.filter((project) => deletedFilenames.has(project.filename)).map((project) => project.name)
+        );
+        return Boolean(currentProjectName && deletedDisplayNames.has(currentProjectName));
+    }
+
     async function deleteProjectBatch(projects) {
         const preview = projects.slice(0, 5).map((project) => `  \u2022 ${project.name}`).join("\n");
         const more = projects.length > 5 ? `\n  \u2022 ...and ${projects.length - 5} more` : "";
@@ -2387,8 +2395,7 @@ refreshProjectList();
                     }
                 }
 
-                const deletedNames = new Set(deleted.map((item) => item && item.name).filter(Boolean));
-                if (currentProjectName && deletedNames.has(currentProjectName)) {
+                if (shouldResetActiveProjectAfterBulkDelete(currentProjectName, projects, deleted)) {
                     shouldResetAfterDelete = true;
                 }
 

@@ -278,8 +278,9 @@ def test_delete_project_confirmation_uses_generic_associated_files_warning():
 
 
 def test_bulk_delete_resets_active_project_only_after_successful_delete():
-    assert "const deletedNames = new Set(deleted.map((item) => item && item.name).filter(Boolean));" in PROJECT_MANAGER
-    assert "if (currentProjectName && deletedNames.has(currentProjectName))" in PROJECT_MANAGER
+    assert "function shouldResetActiveProjectAfterBulkDelete" in PROJECT_MANAGER
+    assert "deletedFilenames.has(project.filename)" in PROJECT_MANAGER
+    assert "shouldResetActiveProjectAfterBulkDelete(currentProjectName, projects, deleted)" in PROJECT_MANAGER
     assert "const deletedNames = new Set(projects.map((project) => project.name));" not in PROJECT_MANAGER
     assert "deletedFilenames.has(currentProjectName)" not in PROJECT_MANAGER
 
