@@ -1,8 +1,8 @@
 """Regression tests for run-scoped output retention and Project Save."""
 
 import json
-
-from astra_shared import live_source_store
+import os
+import time
 
 import satellite_planner as sp
 
@@ -103,38 +103,30 @@ def test_pruning_ignores_locked_folder_errors(tmp_path, monkeypatch):
     assert run_dir.exists()
 
 
-def _live_run_record(analysis_mode: str) -> dict:
-    """The minimum a live run record needs to resolve in the store."""
-    return {
-        "kind": "live_source_selection_v2",
-        "analysis_mode": analysis_mode,
-        "live_source": "tle_list",
-        "provider": "tle_list",
-        "satellites": [],
-    }
+def _age_run_dir(run_dir, seconds: float) -> None:
+    """Backdate every mtime in a run folder, as an idle run's folder would be."""
+    stamp = time.time() - seconds
+    for entry in run_dir.iterdir():
+        os.utime(entry, (stamp, stamp))
+    os.utime(run_dir, (stamp, stamp))
 
 
-def test_prune_keeps_live_coverage_and_footprint_run_folders(tmp_path, monkeypatch):
-    """PH3-50: the keep-set is point-only, so the store has to cover the other two.
+def test_prune_keeps_live_coverage_and_footprint_run_folders(tmp_path):
+    """PH3-50: the keep-set is point-only, so recency has to cover the other two.
 
     A live coverage or footprint run appears in none of the point dictionaries
     while poll()/footprint_poll() are still appending to its folder. Pruning it
     loses every row recorded so far, because the next poll re-creates the
     directory and writes a fresh header.
     """
-    live_source_store.init_schema()
     us = sp.UserState()
-
     # point run: active live session, evicted from the prepared-view cache
     us.point_live_sessions_by_run["point-live"] = {"active": True}
-    coverage_run = live_source_store.store_run(_live_run_record("coverage"))
-    footprint_run = live_source_store.store_run(_live_run_record("footprint"))
 
     for run_id, name, body in (
         ("point-live", "point_analysis.csv", "scope\npoint\n"),
-        (coverage_run, "coverage_grid.csv", "scope\ncoverage-row-1\n"),
-        (footprint_run, "satellite_footprint.csv", "scope\nfootprint-row-1\n"),
-        ("stale-run", "coverage_grid.csv", "scope\nstale\n"),
+        ("coverage-live", "coverage_grid.csv", "scope\ncoverage-row-1\n"),
+        ("footprint-live", "satellite_footprint.csv", "scope\nfootprint-row-1\n"),
     ):
         run_dir = tmp_path / "runs" / run_id
         run_dir.mkdir(parents=True)
@@ -143,27 +135,73 @@ def test_prune_keeps_live_coverage_and_footprint_run_folders(tmp_path, monkeypat
     sp._prune_run_output_dirs(us, output_dir=tmp_path)
 
     assert (tmp_path / "runs" / "point-live").is_dir()
-    assert (tmp_path / "runs" / coverage_run / "coverage_grid.csv").read_text(
+    assert (tmp_path / "runs" / "coverage-live" / "coverage_grid.csv").read_text(
         encoding="utf-8"
     ) == "scope\ncoverage-row-1\n"
-    assert (tmp_path / "runs" / footprint_run / "satellite_footprint.csv").read_text(
+    assert (tmp_path / "runs" / "footprint-live" / "satellite_footprint.csv").read_text(
         encoding="utf-8"
     ) == "scope\nfootprint-row-1\n"
-    # a run the store no longer knows is still pruned -- the bound still works
-    assert not (tmp_path / "runs" / "stale-run").exists()
 
 
-def test_prune_keeps_folder_when_live_run_lookup_fails(tmp_path, monkeypatch):
-    """A store error must not be read as "this run is over"."""
-    run_dir = tmp_path / "runs" / "unknown-run"
+def test_prune_removes_idle_run_folders_of_every_mode(tmp_path):
+    """The upper bound: once nothing is appending, the folder does go away.
+
+    Without this, keeping live runs would degenerate into keeping everything --
+    nothing else removes these folders, because clear_current() skips
+    directories.
+    """
+    for run_id, name in (
+        ("idle-point", "point_analysis.csv"),
+        ("idle-coverage", "coverage_grid.csv"),
+        ("idle-footprint", "satellite_footprint.csv"),
+    ):
+        run_dir = tmp_path / "runs" / run_id
+        run_dir.mkdir(parents=True)
+        (run_dir / name).write_text("scope\nold\n", encoding="utf-8")
+        _age_run_dir(run_dir, sp.RUN_OUTPUT_IDLE_GRACE_SECONDS + 60)
+
+    sp._prune_run_output_dirs(sp.UserState(), output_dir=tmp_path)
+
+    assert sorted(p.name for p in (tmp_path / "runs").iterdir()) == []
+
+
+def test_prune_keeps_idle_folder_that_is_still_in_the_keep_set(tmp_path):
+    """Recency is an additional reason to keep, never a reason to delete."""
+    us = sp.UserState()
+    us.point_live_sessions_by_run["idle-but-registered"] = {"active": True}
+    run_dir = tmp_path / "runs" / "idle-but-registered"
+    run_dir.mkdir(parents=True)
+    (run_dir / "point_analysis.csv").write_text("scope\nrows\n", encoding="utf-8")
+    _age_run_dir(run_dir, sp.RUN_OUTPUT_IDLE_GRACE_SECONDS + 60)
+
+    sp._prune_run_output_dirs(us, output_dir=tmp_path)
+
+    assert (run_dir / "point_analysis.csv").exists()
+
+
+def test_prune_keeps_folder_when_its_write_time_cannot_be_read(tmp_path, monkeypatch):
+    """An unreadable folder must not be read as "this run is over"."""
+    run_dir = tmp_path / "runs" / "unreadable-run"
     run_dir.mkdir(parents=True)
     (run_dir / "coverage_grid.csv").write_text("scope\nrows\n", encoding="utf-8")
-
-    def _boom(_run_id):
-        raise RuntimeError("database is locked")
-
-    monkeypatch.setattr(sp.live_source_store, "retrieve_run", _boom)
+    _age_run_dir(run_dir, sp.RUN_OUTPUT_IDLE_GRACE_SECONDS + 60)
+    monkeypatch.setattr(sp, "_run_output_last_write", lambda _run_dir: None)
 
     sp._prune_run_output_dirs(sp.UserState(), output_dir=tmp_path)
 
     assert (run_dir / "coverage_grid.csv").exists()
+
+
+def test_run_output_last_write_survives_an_unreadable_entry(tmp_path):
+    """One unstattable entry must not hide a recent write elsewhere in the folder."""
+    run_dir = tmp_path / "runs" / "partly-readable"
+    run_dir.mkdir(parents=True)
+    (run_dir / "coverage_grid.csv").write_text("scope\nrows\n", encoding="utf-8")
+    _age_run_dir(run_dir, sp.RUN_OUTPUT_IDLE_GRACE_SECONDS + 60)
+    fresh = run_dir / "point_analysis.csv"
+    fresh.write_text("scope\nfresh\n", encoding="utf-8")
+    # only the file is recent -- creating it also touched the directory
+    stale = time.time() - sp.RUN_OUTPUT_IDLE_GRACE_SECONDS - 60
+    os.utime(run_dir, (stale, stale))
+
+    assert sp._run_output_is_active(run_dir, time.time())

@@ -14,6 +14,7 @@ and reads/writes state via ``sp.get_user_state(USER_ID)``.
 import datetime as dt
 import inspect
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -619,6 +620,17 @@ class TestPointAnalysisViewPollCnMetrics:
             run_dir = runs_dir / run_id
             run_dir.mkdir(parents=True)
             (run_dir / "point_analysis.csv").write_text(content, encoding="utf-8")
+
+        # The prune also spares any folder written to within
+        # RUN_OUTPUT_IDLE_GRACE_SECONDS, which is how live coverage and footprint
+        # runs -- registered in none of the point dictionaries -- keep their
+        # folders while their polls are still appending (PH3-50). So the run this
+        # test expects to be pruned has to look idle, as a finished run does.
+        stale = time.time() - sp.RUN_OUTPUT_IDLE_GRACE_SECONDS - 60
+        stale_dir = runs_dir / stale_run_id
+        for entry in stale_dir.iterdir():
+            os.utime(entry, (stale, stale))
+        os.utime(stale_dir, (stale, stale))
 
         us.constellation_sats = [{"id": "SAT-A"}]
         us.point_analysis_session_active = True

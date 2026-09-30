@@ -1686,25 +1686,49 @@ def _run_output_keep_set(us: UserState) -> set[str]:
     return set(us.progress.prepared_view_data_by_run) | set(us.point_live_sessions_by_run) | in_flight
 
 
-def _run_output_is_live(run_id: str) -> bool:
-    """Whether a run id still resolves in the live-source store.
+# A live poll writes one timestep per interval, and the longest interval any live
+# mode can be configured with is the 600 s point step_s (see _get_float() calls in
+# view()). An hour is six times that, so a folder idle this long has no poll still
+# appending to it. Raise this if that clamp is ever raised.
+RUN_OUTPUT_IDLE_GRACE_SECONDS = 3600
+
+
+def _run_output_last_write(run_dir: Path) -> float | None:
+    """Newest mtime in a run folder, or None when it cannot be read."""
+    try:
+        newest = run_dir.stat().st_mtime
+        for entry in run_dir.iterdir():
+            try:
+                newest = max(newest, entry.stat().st_mtime)
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return newest
+
+
+def _run_output_is_active(run_dir: Path, now: float) -> bool:
+    """Whether a run folder was written to recently enough to still be in use.
 
     _run_output_keep_set() only knows the point-analysis dictionaries, but live
     coverage (poll()) and live footprint (footprint_poll()) append a timestep at
-    a time into runs/<run_id>/ as well, and neither is registered there. The
-    store covers all three: every live poll retrieves its own run record, and a
-    retrieve slides the run TTL, so a record exists for as long as the run is
-    still polling. It is also what /coverage_log and friends resolve against, so
-    keeping the folder while the record resolves keeps the two consistent.
+    a time into runs/<run_id>/ as well and register in none of them. Write
+    recency covers all three modes without a registry, and it reads the folder
+    itself rather than an id, so it is also unaffected by the sanitising
+    resolve_run_output_dir() applies to folder names.
 
-    A lookup failure keeps the folder: losing rows from a recording in progress
-    is worse than leaving a directory until the next eviction.
+    Deliberately not a live_source_store lookup: retrieve_run() slides the run
+    TTL, so probing from the prune would renew the record of a run that has
+    stopped and keep its folder until the 24 h hard cap -- and nothing else
+    removes these folders (clear_current() skips directories).
+
+    An unreadable folder counts as active: losing rows from a recording in
+    progress is worse than leaving a directory until the next eviction.
     """
-    try:
-        return live_source_store.retrieve_run(run_id) is not None
-    except Exception as exc:
-        logging.warning("Keeping run output %s: live run lookup failed (%s)", run_id, exc)
+    newest = _run_output_last_write(run_dir)
+    if newest is None:
         return True
+    return (now - newest) < RUN_OUTPUT_IDLE_GRACE_SECONDS
 
 
 def _prune_run_output_dirs(us: UserState, output_dir: Path | None = None) -> None:
@@ -1713,7 +1737,7 @@ def _prune_run_output_dirs(us: UserState, output_dir: Path | None = None) -> Non
     A live session may outlast its prepared-view cache entry, so its folder is
     retained independently of the prepared-view LRU -- for point analysis via
     _run_output_keep_set(), and for every live analysis mode via
-    _run_output_is_live().
+    _run_output_is_active().
     """
     output_dir = output_dir or resolve_output_dir()
     if output_dir is None:
@@ -1723,10 +1747,11 @@ def _prune_run_output_dirs(us: UserState, output_dir: Path | None = None) -> Non
         return
 
     keep = _run_output_keep_set(us)
+    now = time.time()
     for run_dir in runs_dir.iterdir():
         if not run_dir.is_dir() or run_dir.name in keep:
             continue
-        if _run_output_is_live(run_dir.name):
+        if _run_output_is_active(run_dir, now):
             continue
         try:
             shutil.rmtree(run_dir)
