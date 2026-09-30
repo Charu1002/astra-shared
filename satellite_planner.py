@@ -1686,11 +1686,34 @@ def _run_output_keep_set(us: UserState) -> set[str]:
     return set(us.progress.prepared_view_data_by_run) | set(us.point_live_sessions_by_run) | in_flight
 
 
+def _run_output_is_live(run_id: str) -> bool:
+    """Whether a run id still resolves in the live-source store.
+
+    _run_output_keep_set() only knows the point-analysis dictionaries, but live
+    coverage (poll()) and live footprint (footprint_poll()) append a timestep at
+    a time into runs/<run_id>/ as well, and neither is registered there. The
+    store covers all three: every live poll retrieves its own run record, and a
+    retrieve slides the run TTL, so a record exists for as long as the run is
+    still polling. It is also what /coverage_log and friends resolve against, so
+    keeping the folder while the record resolves keeps the two consistent.
+
+    A lookup failure keeps the folder: losing rows from a recording in progress
+    is worse than leaving a directory until the next eviction.
+    """
+    try:
+        return live_source_store.retrieve_run(run_id) is not None
+    except Exception as exc:
+        logging.warning("Keeping run output %s: live run lookup failed (%s)", run_id, exc)
+        return True
+
+
 def _prune_run_output_dirs(us: UserState, output_dir: Path | None = None) -> None:
     """Best-effort removal of inactive per-run output folders.
 
     A live session may outlast its prepared-view cache entry, so its folder is
-    retained independently of the prepared-view LRU.
+    retained independently of the prepared-view LRU -- for point analysis via
+    _run_output_keep_set(), and for every live analysis mode via
+    _run_output_is_live().
     """
     output_dir = output_dir or resolve_output_dir()
     if output_dir is None:
@@ -1702,6 +1725,8 @@ def _prune_run_output_dirs(us: UserState, output_dir: Path | None = None) -> Non
     keep = _run_output_keep_set(us)
     for run_dir in runs_dir.iterdir():
         if not run_dir.is_dir() or run_dir.name in keep:
+            continue
+        if _run_output_is_live(run_dir.name):
             continue
         try:
             shutil.rmtree(run_dir)

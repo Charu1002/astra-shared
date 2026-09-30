@@ -2,6 +2,8 @@
 
 import json
 
+from astra_shared import live_source_store
+
 import satellite_planner as sp
 
 
@@ -99,3 +101,69 @@ def test_pruning_ignores_locked_folder_errors(tmp_path, monkeypatch):
     sp._prune_run_output_dirs(sp.UserState(), output_dir=tmp_path)
 
     assert run_dir.exists()
+
+
+def _live_run_record(analysis_mode: str) -> dict:
+    """The minimum a live run record needs to resolve in the store."""
+    return {
+        "kind": "live_source_selection_v2",
+        "analysis_mode": analysis_mode,
+        "live_source": "tle_list",
+        "provider": "tle_list",
+        "satellites": [],
+    }
+
+
+def test_prune_keeps_live_coverage_and_footprint_run_folders(tmp_path, monkeypatch):
+    """PH3-50: the keep-set is point-only, so the store has to cover the other two.
+
+    A live coverage or footprint run appears in none of the point dictionaries
+    while poll()/footprint_poll() are still appending to its folder. Pruning it
+    loses every row recorded so far, because the next poll re-creates the
+    directory and writes a fresh header.
+    """
+    live_source_store.init_schema()
+    us = sp.UserState()
+
+    # point run: active live session, evicted from the prepared-view cache
+    us.point_live_sessions_by_run["point-live"] = {"active": True}
+    coverage_run = live_source_store.store_run(_live_run_record("coverage"))
+    footprint_run = live_source_store.store_run(_live_run_record("footprint"))
+
+    for run_id, name, body in (
+        ("point-live", "point_analysis.csv", "scope\npoint\n"),
+        (coverage_run, "coverage_grid.csv", "scope\ncoverage-row-1\n"),
+        (footprint_run, "satellite_footprint.csv", "scope\nfootprint-row-1\n"),
+        ("stale-run", "coverage_grid.csv", "scope\nstale\n"),
+    ):
+        run_dir = tmp_path / "runs" / run_id
+        run_dir.mkdir(parents=True)
+        (run_dir / name).write_text(body, encoding="utf-8")
+
+    sp._prune_run_output_dirs(us, output_dir=tmp_path)
+
+    assert (tmp_path / "runs" / "point-live").is_dir()
+    assert (tmp_path / "runs" / coverage_run / "coverage_grid.csv").read_text(
+        encoding="utf-8"
+    ) == "scope\ncoverage-row-1\n"
+    assert (tmp_path / "runs" / footprint_run / "satellite_footprint.csv").read_text(
+        encoding="utf-8"
+    ) == "scope\nfootprint-row-1\n"
+    # a run the store no longer knows is still pruned -- the bound still works
+    assert not (tmp_path / "runs" / "stale-run").exists()
+
+
+def test_prune_keeps_folder_when_live_run_lookup_fails(tmp_path, monkeypatch):
+    """A store error must not be read as "this run is over"."""
+    run_dir = tmp_path / "runs" / "unknown-run"
+    run_dir.mkdir(parents=True)
+    (run_dir / "coverage_grid.csv").write_text("scope\nrows\n", encoding="utf-8")
+
+    def _boom(_run_id):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(sp.live_source_store, "retrieve_run", _boom)
+
+    sp._prune_run_output_dirs(sp.UserState(), output_dir=tmp_path)
+
+    assert (run_dir / "coverage_grid.csv").exists()
