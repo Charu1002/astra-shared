@@ -1697,9 +1697,10 @@ RUN_OUTPUT_IDLE_GRACE_SECONDS = 3600
 def _run_output_last_write(run_dir: Path) -> float | None:
     """Newest mtime in a run folder, or None when it cannot be read.
 
-    The directory's own mtime is part of the max deliberately: creating a file in
-    it bumps the directory, which covers a folder whose only file was seeded by
-    _copy_point_analysis_csv_to_run()'s copy2() and therefore carries the source
+    The directory's own mtime is part of the max deliberately, so that a folder
+    resolve_run_output_dir(create=True) has just made but nothing has appended to
+    yet still counts as recent. It also covers a folder whose only file was seeded
+    by _copy_point_analysis_csv_to_run()'s copy2(), which propagates the source
     CSV's older mtime.
     """
     try:
@@ -1730,7 +1731,19 @@ def _run_output_is_active(run_dir: Path, now: float) -> bool:
     removes these folders (clear_current() skips directories).
 
     An unreadable folder counts as active: losing rows from a recording in
-    progress is worse than leaving a directory until the next eviction.
+    progress is worse than leaving a directory until the next eviction. A future
+    mtime -- a corrected clock, a restored snapshot -- keeps the folder for the
+    same reason, and does so for as long as the clock trails it. Clamping the age
+    at zero would not change that; treating an implausible timestamp as stale
+    would put an in-progress recording at risk to reclaim one directory.
+
+    Note the clamps bound the interval a live poll is *scheduled* at, which is
+    not quite the same as the folder being written to. A viewer whose device
+    sleeps, or a coverage poll that finds no satellites above the horizon
+    (poll() returns before the append), can leave a live run's folder idle for
+    longer than the grace. The exposure is a pruned prefix on resume, which is
+    bounded by the 2 h duration clamp and is strictly better than the
+    unconditional loss this replaces.
     """
     newest = _run_output_last_write(run_dir)
     if newest is None:
@@ -4110,8 +4123,12 @@ def _restore_new_live_run_from_request(
         if footprint_rf else {}
     )
     us.footprint_rx_power_threshold = float(footprint.get("rx_power_threshold") or us.footprint_rx_power_threshold)
-    us.cached_footprint_polling_interval = int(
-        footprint.get("polling_interval") or us.cached_footprint_polling_interval
+    us.cached_footprint_polling_interval = _get_int(
+        footprint,
+        "polling_interval",
+        int(us.cached_footprint_polling_interval or 5),
+        min_val=5,
+        max_val=60,
     )
     us.footprint_replay_epoch = _parse_run_dt(footprint.get("replay_epoch"))
     return run_id, run

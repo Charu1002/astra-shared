@@ -98,10 +98,20 @@ def test_pruning_ignores_locked_folder_errors(tmp_path, monkeypatch):
     run_dir = tmp_path / "runs" / "stale-run"
     run_dir.mkdir(parents=True)
     (run_dir / "point_analysis.csv").write_text("scope\nstale\n", encoding="utf-8")
-    monkeypatch.setattr(sp.shutil, "rmtree", lambda _path: (_ for _ in ()).throw(OSError("locked")))
+    # Must look idle, or the recency check skips the folder before rmtree is
+    # reached and this test passes without exercising the handler at all.
+    _age_run_dir(run_dir, sp.RUN_OUTPUT_IDLE_GRACE_SECONDS + 60)
+    attempted = []
+
+    def _locked(path):
+        attempted.append(path)
+        raise OSError("locked")
+
+    monkeypatch.setattr(sp.shutil, "rmtree", _locked)
 
     sp._prune_run_output_dirs(sp.UserState(), output_dir=tmp_path)
 
+    assert attempted == [run_dir]
     assert run_dir.exists()
 
 
@@ -271,10 +281,10 @@ def test_live_footprint_clamps_its_poll_interval_and_duration():
     """
     # Driving /footprint?prepare=1 needs a live engine and a TLE fetch, so this
     # pins the parse itself: footprint() must not read either value raw again.
-    source = inspect.getsource(sp.footprint)
+    source = " ".join(inspect.getsource(sp.footprint).split())
     assert 'int(params.get("polling_interval_s"' not in source
     assert 'float(params.get("live_recording_duration_h"' not in source
-    assert '_get_int(\n            params, "polling_interval_s", 5, min_val=5, max_val=60\n        )' in source
+    assert '"polling_interval_s", 5, min_val=5, max_val=60' in source
     assert '"live_recording_duration_h", 0.5, min_val=0.1, max_val=2.0' in source
 
     params = {"polling_interval_s": "4000", "live_recording_duration_h": "9"}
@@ -282,3 +292,55 @@ def test_live_footprint_clamps_its_poll_interval_and_duration():
     assert sp._get_float(params, "live_recording_duration_h", 0.5, min_val=0.1, max_val=2.0) == 2.0
     # and the grace has to out-wait the clamped cadence
     assert sp.RUN_OUTPUT_IDLE_GRACE_SECONDS > 60
+
+
+def test_prune_keeps_a_run_folder_that_has_no_output_yet(tmp_path):
+    """resolve_run_output_dir(create=True) makes the folder before the first append.
+
+    Nothing in it to date the folder by, so the directory's own mtime has to
+    count -- otherwise a run is pruned in the window between preparing and its
+    first poll.
+    """
+    run_dir = tmp_path / "runs" / "just-created"
+    run_dir.mkdir(parents=True)
+
+    sp._prune_run_output_dirs(sp.UserState(), output_dir=tmp_path)
+
+    assert run_dir.is_dir()
+
+
+def test_prune_removes_an_empty_run_folder_once_it_is_idle(tmp_path):
+    """The other half: an empty folder nobody ever wrote to still goes away."""
+    run_dir = tmp_path / "runs" / "abandoned"
+    run_dir.mkdir(parents=True)
+    _age_run_dir(run_dir, sp.RUN_OUTPUT_IDLE_GRACE_SECONDS + 60)
+
+    sp._prune_run_output_dirs(sp.UserState(), output_dir=tmp_path)
+
+    assert not run_dir.exists()
+
+
+def test_prune_keeps_a_folder_whose_mtime_is_in_the_future(tmp_path):
+    """A timestamp we cannot trust keeps the folder, deliberately.
+
+    A corrected clock or a restored snapshot can date a file ahead of now. The
+    cost is one directory left on disk until the clock catches up; treating the
+    timestamp as stale instead would risk deleting a recording in progress.
+    """
+    run_dir = tmp_path / "runs" / "future-dated"
+    run_dir.mkdir(parents=True)
+    csv = run_dir / "coverage_grid.csv"
+    csv.write_text("scope\nrows\n", encoding="utf-8")
+    ahead = time.time() + 86400
+    os.utime(csv, (ahead, ahead))
+
+    sp._prune_run_output_dirs(sp.UserState(), output_dir=tmp_path)
+
+    assert csv.exists()
+
+
+def test_restoring_a_live_footprint_run_clamps_a_stored_poll_interval():
+    """A record minted before the clamp must not restore an out-of-range cadence."""
+    source = " ".join(inspect.getsource(sp._restore_new_live_run_from_request).split())
+    assert 'int( footprint.get("polling_interval")' not in source
+    assert '"polling_interval", int(us.cached_footprint_polling_interval or 5), min_val=5, max_val=60' in source
