@@ -1399,6 +1399,7 @@ function saveProject(name, overwrite = false) {
         return;
     }
     formData.name = name;
+    if (window.currentProjectRunId) formData.run_id = window.currentProjectRunId;
     if (overwrite) formData.overwrite = true;
 
     // Start save operation
@@ -3034,6 +3035,11 @@ window.storeFetchedTles = function(tles, source) {
         satellites: tles
     };
     console.log(`[ProjectManager] Stored ${tles.length} TLEs for project save`);
+};
+
+window.storeCurrentRunId = function(runId) {
+    if (typeof runId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(runId)) return;
+    window.currentProjectRunId = runId;
 };
 
 /**

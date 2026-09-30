@@ -1666,7 +1666,10 @@ def resolve_run_output_dir(run_id: str | None = None, *, create: bool = True) ->
     return run_dir
 
 
-def _copy_point_analysis_csv_to_run(run_id: str | None) -> None:
+def _copy_point_analysis_csv_to_run(run_id: str | None, *, seed: bool) -> None:
+    """Seed a prepared non-live run from the CSV it just produced."""
+    if not seed:
+        return
     output_dir = resolve_output_dir()
     run_output_dir = resolve_run_output_dir(run_id)
     if output_dir is None or run_output_dir is None:
@@ -1674,6 +1677,36 @@ def _copy_point_analysis_csv_to_run(run_id: str | None) -> None:
     point_csv = output_dir / "point_analysis.csv"
     if point_csv.is_file():
         shutil.copy2(point_csv, run_output_dir / point_csv.name)
+
+
+def _run_output_keep_set(us: UserState) -> set[str]:
+    """Return run ids whose output folders are still in active use."""
+    with us.progress.point_preparations_lock:
+        in_flight = set(us.progress.point_preparations_by_run)
+    return set(us.progress.prepared_view_data_by_run) | set(us.point_live_sessions_by_run) | in_flight
+
+
+def _prune_run_output_dirs(us: UserState, output_dir: Path | None = None) -> None:
+    """Best-effort removal of inactive per-run output folders.
+
+    A live session may outlast its prepared-view cache entry, so its folder is
+    retained independently of the prepared-view LRU.
+    """
+    output_dir = output_dir or resolve_output_dir()
+    if output_dir is None:
+        return
+    runs_dir = output_dir / "runs"
+    if not runs_dir.is_dir():
+        return
+
+    keep = _run_output_keep_set(us)
+    for run_dir in runs_dir.iterdir():
+        if not run_dir.is_dir() or run_dir.name in keep:
+            continue
+        try:
+            shutil.rmtree(run_dir)
+        except OSError as exc:
+            logging.warning("Could not prune inactive run output %s: %s", run_dir, exc)
 
 
 def _capture_point_live_session(us: UserState, run_id: str) -> None:
@@ -2254,10 +2287,15 @@ def _trim_point_run_clutter_tallies(progress, preserve_run_id: str) -> None:
         progress.point_clutter_tally_by_run.pop(oldest_run_id)
 
 
-def _trim_prepared_point_view_cache(progress) -> None:
+def _trim_prepared_point_view_cache(us: UserState) -> None:
+    progress = us.progress
+    evicted = False
     while len(progress.prepared_view_data_by_run) > 5:
         oldest_run_id = next(iter(progress.prepared_view_data_by_run))
         progress.prepared_view_data_by_run.pop(oldest_run_id)
+        evicted = True
+    if evicted:
+        _prune_run_output_dirs(us)
 
 
 def _record_point_run_clutter_result(progress, run_id: str | None, result: dict | None) -> ClutterTally:
@@ -4860,7 +4898,7 @@ def view():
         run_id = _store_new_live_run(
             params, new_live_payload, us, "point", run_id=preparation_run_id
         ) or preparation_run_id
-        _copy_point_analysis_csv_to_run(run_id)
+        _copy_point_analysis_csv_to_run(run_id, seed=const_mode != "live")
         point_result = initial_point_result if const_mode == "live" else _http_result
         prepared_tally = ClutterTally.from_dict((point_result or {}).get("clutter_counts"))
         prepared_view_data = {
@@ -4893,7 +4931,7 @@ def view():
             us.progress.point_clutter_tally_by_run[run_id] = ClutterTally.from_dict(prepared_tally.to_dict())
         if const_mode == "live":
             _capture_point_live_session(us, run_id)
-        _trim_prepared_point_view_cache(us.progress)
+        _trim_prepared_point_view_cache(us)
         if new_live_payload:
             _update_new_live_run(run_id, params, new_live_payload, us, "point")
         us.progress.complete = True
@@ -8942,6 +8980,7 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
             print(f"[Save] Warning: Failed to update config status to {status}: {e}")
 
     try:
+        save_run_id = data.pop("run_id", None)
         project_name = data.get("name", "").strip()
         safe_name = sanitize_project_name(project_name)
         if user_id:
@@ -9076,12 +9115,27 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                     print(f"Warning: Failed to remove stale footprint replay file: {e}")
             data["has_footprint_replay"] = False
 
-        # Copy CSVs from the user's Current folder into the saved project folder.
-        # If a file isn't present in Current, fall back to BASE_DIR.
+        # Live output is isolated by run id. The caller explicitly supplies the
+        # id it opened, so save never guesses from shared UserState.
+        current_folder = None
+        run_output_dir = None
+        if user_id:
+            try:
+                current_folder = get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id)
+                if isinstance(save_run_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", save_run_id):
+                    candidate = current_folder / "runs" / save_run_id
+                    if candidate.is_dir():
+                        run_output_dir = candidate
+            except Exception:
+                current_folder = None
+
+        # Copy CSVs from the selected run when it has live output. If a file is
+        # not present there, retain the existing Current/ then BASE_DIR fallback.
         # Clear any existing files in the saved project folder so overwrites
         # replace previous outputs instead of leaving stale files behind.
 
         csv_files_copied = []
+        run_scoped_csvs = {"point_analysis.csv", "coverage_grid.csv", "satellite_footprint.csv"}
         for csv_name in [
             "point_analysis.csv",
             "coverage_grid.csv",
@@ -9090,14 +9144,14 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
             "multibeam_footprint.csv",
         ]:
             src_csv = None
-            if user_id:
-                try:
-                    current_folder = get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id)
-                    candidate = current_folder / csv_name
-                    if candidate.exists():
-                        src_csv = candidate
-                except Exception:
-                    src_csv = None
+            if run_output_dir is not None and csv_name in run_scoped_csvs:
+                candidate = run_output_dir / csv_name
+                if candidate.exists():
+                    src_csv = candidate
+            if src_csv is None and current_folder is not None:
+                candidate = current_folder / csv_name
+                if candidate.exists():
+                    src_csv = candidate
 
             # Fallback to BASE_DIR if not present in Current
             if src_csv is None:
