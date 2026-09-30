@@ -1704,6 +1704,23 @@ LIVE_RECORDING_DURATION_MAX_H = 2.0
 RUN_OUTPUT_IDLE_GRACE_SECONDS = 60 * LIVE_POLL_INTERVAL_MAX_S
 
 
+def _clamp_restored_session_duration(raw: object) -> float:
+    """Seconds a restored live recording may still run for.
+
+    A record minted before the duration bounds existed can carry a multi-hour
+    session -- footprint read live_recording_duration_h straight from the query
+    string -- and that window is what bounds the residual exposure
+    _run_output_is_active() appeals to. Zero means "no session", so it is kept.
+    """
+    try:
+        seconds = float(raw or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if seconds <= 0.0:
+        return 0.0
+    return min(seconds, LIVE_RECORDING_DURATION_MAX_H * 3600.0)
+
+
 def _run_output_last_write(run_dir: Path) -> float | None:
     """Newest mtime in a run folder, or None when it cannot be read.
 
@@ -4125,7 +4142,9 @@ def _restore_new_live_run_from_request(
     footprint = run.get("footprint") or {}
     us.footprint_session_active = bool(footprint.get("session_active"))
     us.footprint_session_start = _parse_run_dt(footprint.get("session_start"))
-    us.footprint_session_duration = float(footprint.get("session_duration") or 0.0)
+    us.footprint_session_duration = _clamp_restored_session_duration(
+        footprint.get("session_duration")
+    )
     us.live_footprint_timesteps = footprint.get("timesteps") or []
     us.precomputed_footprints = footprint.get("precomputed_footprints") or []
     footprint_rf = footprint.get("rf_params")
@@ -4147,13 +4166,23 @@ def _restore_new_live_run_from_request(
     # the gap between two appends outlasts RUN_OUTPUT_IDLE_GRACE_SECONDS the prune
     # deletes the folder mid-recording, which is PH3-50. Clamp it here; for a live
     # footprint run the prepare path sets the two to the same value anyway.
-    if isinstance(us.cached_rf_params, dict) and "refresh_sec" in us.cached_rf_params:
+    if "refresh_sec" in us.cached_rf_params:
         us.cached_rf_params["refresh_sec"] = _get_int(
             us.cached_rf_params,
             "refresh_sec",
             LIVE_POLL_INTERVAL_DEFAULT_S,
             min_val=LIVE_POLL_INTERVAL_MIN_S,
             max_val=LIVE_POLL_INTERVAL_MAX_S,
+        )
+    # The duration half of the same pair: it is what /footprint?ready=1 renders and
+    # what bounds the window the grace's docstring appeals to.
+    if "duration_h" in us.cached_rf_params:
+        us.cached_rf_params["duration_h"] = _get_float(
+            us.cached_rf_params,
+            "duration_h",
+            LIVE_RECORDING_DURATION_DEFAULT_H,
+            min_val=LIVE_RECORDING_DURATION_MIN_H,
+            max_val=LIVE_RECORDING_DURATION_MAX_H,
         )
     us.footprint_replay_epoch = _parse_run_dt(footprint.get("replay_epoch"))
     return run_id, run

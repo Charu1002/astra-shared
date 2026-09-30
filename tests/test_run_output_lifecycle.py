@@ -1,9 +1,10 @@
 """Regression tests for run-scoped output retention and Project Save."""
 
+import ast
 import inspect
 import json
 import os
-import re
+import textwrap
 import time
 from pathlib import Path
 from unittest import mock
@@ -294,24 +295,41 @@ def test_every_live_mode_clamps_its_cadence_through_the_named_bounds():
     live engine and a TLE fetch, so this pins the parse: each must reference the
     shared bounds, and none may read either value raw.
     """
-    keys = {
-        "polling_interval_s": "LIVE_POLL_INTERVAL",
-        "live_recording_duration_h": "LIVE_RECORDING_DURATION",
+    expected = {
+        "polling_interval_s": ("LIVE_POLL_INTERVAL_MIN_S", "LIVE_POLL_INTERVAL_MAX_S"),
+        "live_recording_duration_h": (
+            "LIVE_RECORDING_DURATION_MIN_H",
+            "LIVE_RECORDING_DURATION_MAX_H",
+        ),
     }
     for route in (sp.view, sp.globe, sp.footprint):
         name = route.__name__
-        source = " ".join(inspect.getsource(route).split())
-        for key, prefix in keys.items():
-            occurrences = re.findall(rf'"{re.escape(key)}"(.{{0,200}})', source)
-            assert occurrences, f"{name} never parses {key}"
-            for tail in occurrences:
-                # the bounds right after the key must be the shared constants, and a
-                # literal there is exactly what would go unnoticed by the test above
-                assert f"{prefix}_MIN" in tail, (name, key, tail[:120])
-                assert f"{prefix}_MAX" in tail, (name, key, tail[:120])
-                assert not re.search(r"m(in|ax)_val=[0-9]", tail), (name, key, tail[:120])
-            assert f'int(params.get("{key}"' not in source, (name, key)
-            assert f'float(params.get("{key}"' not in source, (name, key)
+        tree = ast.parse(textwrap.dedent(inspect.getsource(route)))
+        for key, (want_min, want_max) in expected.items():
+            calls = [
+                node
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in {"_get_int", "_get_float"}
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == key
+            ]
+            assert calls, f"{name} never parses {key}"
+            for call in calls:
+                bounds = {kw.arg: kw.value for kw in call.keywords}
+                for arg, want in (("min_val", want_min), ("max_val", want_max)):
+                    node = bounds.get(arg)
+                    assert node is not None, (name, key, arg, "no bound at all")
+                    # float(CONST) is the same name, one call deep
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                            and node.func.id in {"float", "int"} and len(node.args) == 1:
+                        node = node.args[0]
+                    # a bare Name and nothing else: arithmetic on the constant, a
+                    # literal, or the other bound in its place all fail here
+                    assert isinstance(node, ast.Name), (name, key, arg, ast.dump(node)[:120])
+                    assert node.id == want, (name, key, arg, node.id)
 
 
 def test_live_footprint_clamps_its_poll_interval_and_duration():
@@ -379,6 +397,10 @@ def test_prune_keeps_a_folder_whose_mtime_is_in_the_future(tmp_path):
     run_dir.mkdir(parents=True)
     csv = run_dir / "coverage_grid.csv"
     csv.write_text("scope\nrows\n", encoding="utf-8")
+    # Age everything first, so the future timestamp is the only thing keeping this
+    # folder. Left fresh, the directory's own mtime carries the assertion and a
+    # "treat an implausible timestamp as stale" variant passes unnoticed.
+    _age_run_dir(run_dir, sp.RUN_OUTPUT_IDLE_GRACE_SECONDS + 60)
     ahead = time.time() + 86400
     os.utime(csv, (ahead, ahead))
 
@@ -439,3 +461,43 @@ def test_restoring_a_live_run_without_a_cached_refresh_sec_adds_none():
 
     assert "refresh_sec" not in us.cached_rf_params
     assert us.cached_footprint_polling_interval == sp.LIVE_POLL_INTERVAL_DEFAULT_S
+
+
+def test_restoring_a_live_footprint_run_clamps_a_legacy_recording_duration(monkeypatch):
+    """The duration half of the pair, for the same reason as the cadence half.
+
+    Footprint read live_recording_duration_h straight from the query string before
+    these bounds existed, so a legacy record can carry a 9 h session -- and that
+    window is what bounds the residual exposure _run_output_is_active() appeals to.
+    """
+    record = {
+        "kind": "live_source_selection_v2",
+        "analysis_mode": "footprint",
+        "live_source": "tle_list",
+        "satellites": [],
+        "cached_rf_params": {
+            "rf_schema_version": 1,
+            "clutter_mode": "disabled",
+            "clutter_percentile": None,
+            "duration_h": 9.0,
+        },
+        "footprint": {"session_duration": 9 * 3600},
+    }
+    monkeypatch.setattr(sp, "_retrieve_live_run", lambda _run_id: record)
+    us = sp.UserState()
+
+    with sp.APP.test_request_context("/footprint_poll?run_id=legacy-duration"):
+        sp._restore_new_live_run_from_request(us, "footprint")
+
+    assert us.footprint_session_duration == sp.LIVE_RECORDING_DURATION_MAX_H * 3600
+    assert us.cached_rf_params["duration_h"] == sp.LIVE_RECORDING_DURATION_MAX_H
+
+
+def test_restored_session_duration_of_zero_stays_zero():
+    """Zero means "no session" and must not become the maximum."""
+    assert sp._clamp_restored_session_duration(None) == 0.0
+    assert sp._clamp_restored_session_duration(0) == 0.0
+    assert sp._clamp_restored_session_duration("") == 0.0
+    assert sp._clamp_restored_session_duration("not a number") == 0.0
+    assert sp._clamp_restored_session_duration(-5) == 0.0
+    assert sp._clamp_restored_session_duration(600) == 600.0
