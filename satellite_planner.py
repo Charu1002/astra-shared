@@ -1686,15 +1686,22 @@ def _run_output_keep_set(us: UserState) -> set[str]:
     return set(us.progress.prepared_view_data_by_run) | set(us.point_live_sessions_by_run) | in_flight
 
 
-# A live poll writes one timestep per interval, and the longest interval any live
-# mode can be configured with is the 600 s point step_s (see _get_float() calls in
-# view()). An hour is six times that, so a folder idle this long has no poll still
-# appending to it. Raise this if that clamp is ever raised.
+# A live poll writes one timestep per interval, and every live mode clamps its
+# polling_interval_s to 5-60 s: point at view()'s _get_float(), coverage in
+# globe(), footprint in footprint(). An hour is sixty times the longest of them,
+# so a folder idle this long has no poll still appending to it. Raise this if any
+# of those three clamps is ever raised.
 RUN_OUTPUT_IDLE_GRACE_SECONDS = 3600
 
 
 def _run_output_last_write(run_dir: Path) -> float | None:
-    """Newest mtime in a run folder, or None when it cannot be read."""
+    """Newest mtime in a run folder, or None when it cannot be read.
+
+    The directory's own mtime is part of the max deliberately: creating a file in
+    it bumps the directory, which covers a folder whose only file was seeded by
+    _copy_point_analysis_csv_to_run()'s copy2() and therefore carries the source
+    CSV's older mtime.
+    """
     try:
         newest = run_dir.stat().st_mtime
         for entry in run_dir.iterdir():
@@ -10763,7 +10770,9 @@ def footprint():
         category_id = int(params.get("live_constellation", 52))
         max_sats = int(params.get("max_sats", 100))
         tle_source = params.get("tle_source", "celestrak")
-        recording_duration_h = float(params.get("live_recording_duration_h", 0.5))
+        recording_duration_h = _get_float(
+            params, "live_recording_duration_h", 0.5, min_val=0.1, max_val=2.0
+        )
         live_source = str(params.get("live_source") or "category")
         if live_source in {"tle_list", "ids_names"}:
             try:
@@ -10842,7 +10851,9 @@ def footprint():
 
         # Initialize footprint replay accumulator
         us.live_footprint_timesteps = []
-        us.cached_footprint_polling_interval = int(params.get("polling_interval_s", 5))
+        us.cached_footprint_polling_interval = _get_int(
+            params, "polling_interval_s", 5, min_val=5, max_val=60
+        )
         us.footprint_replay_epoch = us.constellation_epoch
 
         # Propagate satellites to current time
@@ -10923,7 +10934,7 @@ def footprint():
             **rf_params,
             "const_mode": const_mode,
             "constellation_name": constellation_name,
-            "refresh_sec": int(params.get("polling_interval_s", 5)),
+            "refresh_sec": us.cached_footprint_polling_interval,
             "duration_h": recording_duration_h,
             "tle_source": tle_source,
             "footprint_include_cn_columns": footprint_include_cn_columns,

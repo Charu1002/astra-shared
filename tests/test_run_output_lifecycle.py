@@ -1,8 +1,10 @@
 """Regression tests for run-scoped output retention and Project Save."""
 
+import inspect
 import json
 import os
 import time
+from pathlib import Path
 
 import satellite_planner as sp
 
@@ -192,8 +194,8 @@ def test_prune_keeps_folder_when_its_write_time_cannot_be_read(tmp_path, monkeyp
     assert (run_dir / "coverage_grid.csv").exists()
 
 
-def test_run_output_last_write_survives_an_unreadable_entry(tmp_path):
-    """One unstattable entry must not hide a recent write elsewhere in the folder."""
+def test_run_output_last_write_prefers_a_recent_file_over_a_stale_directory(tmp_path):
+    """A fresh CSV keeps the folder even when the directory mtime is old."""
     run_dir = tmp_path / "runs" / "partly-readable"
     run_dir.mkdir(parents=True)
     (run_dir / "coverage_grid.csv").write_text("scope\nrows\n", encoding="utf-8")
@@ -205,3 +207,78 @@ def test_run_output_last_write_survives_an_unreadable_entry(tmp_path):
     os.utime(run_dir, (stale, stale))
 
     assert sp._run_output_is_active(run_dir, time.time())
+
+
+def test_run_output_last_write_skips_an_unstattable_entry(tmp_path, monkeypatch):
+    """One entry that cannot be stat-ed must not hide a recent write beside it."""
+    run_dir = tmp_path / "runs" / "partly-unreadable"
+    run_dir.mkdir(parents=True)
+    (run_dir / "coverage_grid.csv").write_text("scope\nrows\n", encoding="utf-8")
+    (run_dir / "point_analysis.csv").write_text("scope\nfresh\n", encoding="utf-8")
+    stale = time.time() - sp.RUN_OUTPUT_IDLE_GRACE_SECONDS - 60
+    os.utime(run_dir / "coverage_grid.csv", (stale, stale))
+    os.utime(run_dir, (stale, stale))
+
+    real_stat = Path.stat
+
+    def _stat(self, *args, **kwargs):
+        if self.name == "coverage_grid.csv":
+            raise OSError("cannot stat")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _stat)
+
+    # Assert the recent write was actually seen. Without the inner handler the
+    # OSError reaches the outer one, _run_output_last_write() returns None and the
+    # folder is kept for the *wrong* reason -- which _run_output_is_active() alone
+    # cannot tell apart.
+    newest = sp._run_output_last_write(run_dir)
+    assert newest is not None
+    assert time.time() - newest < 60
+    assert sp._run_output_is_active(run_dir, time.time())
+
+
+def test_prune_keeps_a_folder_idle_for_longer_than_one_poll_interval(tmp_path):
+    """The grace has to exceed a live poll interval, not merely be non-zero.
+
+    Every live mode clamps polling_interval_s to at most 60 s, so a folder last
+    written a few minutes ago may still have a poll appending to it. This pins
+    the magnitude of RUN_OUTPUT_IDLE_GRACE_SECONDS: the other keep tests write
+    milliseconds before pruning, so they would pass with a 1 s grace.
+    """
+    run_dir = tmp_path / "runs" / "between-polls"
+    run_dir.mkdir(parents=True)
+    (run_dir / "coverage_grid.csv").write_text("scope\nrows\n", encoding="utf-8")
+    _age_run_dir(run_dir, 300)  # five minutes: five times the longest live interval
+
+    sp._prune_run_output_dirs(sp.UserState(), output_dir=tmp_path)
+
+    assert (run_dir / "coverage_grid.csv").exists()
+
+
+def test_run_output_idle_grace_exceeds_the_longest_live_poll_interval():
+    """A floor on the constant itself, so shrinking it cannot pass silently."""
+    longest_live_poll_interval_s = 60
+    assert sp.RUN_OUTPUT_IDLE_GRACE_SECONDS >= 10 * longest_live_poll_interval_s
+
+
+def test_live_footprint_clamps_its_poll_interval_and_duration():
+    """PH3-50's grace assumes no live mode can out-wait it.
+
+    Live footprint read polling_interval_s and live_recording_duration_h straight
+    from the query string, so polling_interval_s=4000 made the gap between two
+    appends exceed the grace and the prune deleted a recording in progress.
+    """
+    # Driving /footprint?prepare=1 needs a live engine and a TLE fetch, so this
+    # pins the parse itself: footprint() must not read either value raw again.
+    source = inspect.getsource(sp.footprint)
+    assert 'int(params.get("polling_interval_s"' not in source
+    assert 'float(params.get("live_recording_duration_h"' not in source
+    assert '_get_int(\n            params, "polling_interval_s", 5, min_val=5, max_val=60\n        )' in source
+    assert '"live_recording_duration_h", 0.5, min_val=0.1, max_val=2.0' in source
+
+    params = {"polling_interval_s": "4000", "live_recording_duration_h": "9"}
+    assert sp._get_int(params, "polling_interval_s", 5, min_val=5, max_val=60) == 60
+    assert sp._get_float(params, "live_recording_duration_h", 0.5, min_val=0.1, max_val=2.0) == 2.0
+    # and the grace has to out-wait the clamped cadence
+    assert sp.RUN_OUTPUT_IDLE_GRACE_SECONDS > 60
