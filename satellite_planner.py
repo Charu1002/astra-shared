@@ -3929,18 +3929,27 @@ def _run_params_payload(run: dict | None) -> tuple[dict, dict] | tuple[None, Non
     return params, payload
 
 
+def _retrieve_live_run(run_id: str) -> dict | None:
+    if not run_id:
+        return None
+    try:
+        run = live_source_store.retrieve_run(run_id)
+    except Exception as exc:
+        APP.logger.warning("live run retrieve skipped for %s: %s", run_id, exc)
+        return None
+    if not run or run.get("kind") != "live_source_selection_v2":
+        return None
+    return run
+
+
 def _restore_new_live_run_from_request(
     us: UserState, expected_analysis: str | None = None
 ) -> tuple[str | None, dict | None]:
     run_id = str(request.args.get("run_id") or "")
     if not run_id:
         return None, None
-    try:
-        run = live_source_store.retrieve_run(run_id)
-    except Exception as exc:
-        APP.logger.warning("live run restore skipped for %s: %s", run_id, exc)
-        return run_id, None
-    if not run or run.get("kind") != "live_source_selection_v2":
+    run = _retrieve_live_run(run_id)
+    if not run:
         return run_id, None
     if expected_analysis and run.get("analysis_mode") != expected_analysis:
         return run_id, None
@@ -5736,6 +5745,7 @@ def _compute_polygon_coverage(
 
 @APP.route("/globe")
 @login_required
+@_serialize_point_live_state
 def globe():
     """Coverage viewer (Cesium + heatmap)."""
 
@@ -6997,6 +7007,7 @@ def globe():
 
 @APP.route("/poll")
 @login_required
+@_serialize_point_live_state
 def poll():
     """Real-time coverage updates (AJAX) - uses accelerated simulation time for synthetic, real-time for live."""
 
@@ -7315,6 +7326,7 @@ def poll():
 
 @APP.route("/timestep/<int:index>")
 @login_required
+@_serialize_point_live_state
 def get_timestep(index: int):
     """Return a specific pre-computed timestep by index (for synthetic + coverage playback).
 
@@ -7440,6 +7452,7 @@ def reset_timesteps():
 
 @APP.route("/stop_recording", methods=["POST"])
 @login_required
+@_serialize_point_live_state
 def stop_recording():
     """Stop live coverage recording session."""
     us = get_user_state()
@@ -7708,19 +7721,21 @@ def get_session_tles():
     TLEs for saving with the project.
     """
     us = get_user_state()
-    _restore_new_live_run_from_request(us)
-    if us.session_tles is None:
+    run_id = str(request.args.get("run_id") or "")
+    run = _retrieve_live_run(run_id) if run_id else None
+    session_tles = (run or {}).get("session_tles") if run_id else us.session_tles
+    if session_tles is None:
         return jsonify({"success": False, "error": "No session TLEs available"}), 404
 
     return jsonify(
         {
             "success": True,
-            "captured_at": us.session_tles.get("captured_at"),
-            "source": us.session_tles.get("source"),
-            "tle_source": us.session_tles.get("source"),
-            "category_id": us.session_tles.get("category_id"),
-            "count": len(us.session_tles.get("satellites", [])),
-            "satellites": us.session_tles.get("satellites", []),
+            "captured_at": session_tles.get("captured_at"),
+            "source": session_tles.get("source"),
+            "tle_source": session_tles.get("source"),
+            "category_id": session_tles.get("category_id"),
+            "count": len(session_tles.get("satellites", [])),
+            "satellites": session_tles.get("satellites", []),
         }
     )
 
@@ -10504,6 +10519,7 @@ def footprint_progress():
 
 @APP.route("/footprint")
 @login_required
+@_serialize_point_live_state
 def footprint():
     """Satellite footprint viewer - shows coverage polygons for each satellite."""
     user_id = get_user_id()
@@ -11345,6 +11361,7 @@ def footprint():
 
 @APP.route("/footprint_poll")
 @login_required
+@_serialize_point_live_state
 def footprint_poll():
     """Poll endpoint for live footprint updates."""
     us = get_user_state()
@@ -11501,6 +11518,7 @@ def footprint_poll():
 
 @APP.route("/footprint_timestep/<int:index>")
 @login_required
+@_serialize_point_live_state
 def footprint_timestep(index: int):
     """Return pre-computed footprint data for a specific timestep."""
     us = get_user_state()
@@ -11557,6 +11575,7 @@ def footprint_timestep(index: int):
 
 @APP.route("/stop_footprint_recording", methods=["POST"])
 @login_required
+@_serialize_point_live_state
 def stop_footprint_recording():
     """Stop live footprint recording session."""
     us = get_user_state()

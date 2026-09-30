@@ -113,6 +113,22 @@ async function testPrepareReadyWithoutRunIdKeepsLegacyRedirect() {
     if (context.window.location.href !== '/globe?x=1&ready=1') throw new Error('legacy prepare-ready path did not redirect');
 }
 
+async function testPrepareReadyWithoutPreallocatedRunIdAdoptsResponseRunId() {
+    const { loading, context, elements } = setup(url => url.includes('prepare=1')
+        ? response({ ready: true, run_id: 'coverage-run-1' })
+        : response({ messages: [], complete: false, error: null }));
+    loading.init({
+        targetUrl: '/globe?x=1',
+        progressEndpoint: '/globe_progress',
+        runId: '',
+    });
+    await tick();
+    if (elements.error.textContent) throw new Error('coverage prepare-ready path showed a run-id error');
+    if (context.window.location.href !== '/globe?x=1&ready=1&run_id=coverage-run-1') {
+        throw new Error('coverage prepare-ready path did not adopt response run_id');
+    }
+}
+
 async function testProgressCompleteWithoutRunIdKeepsLegacyRedirect() {
     const { loading, context, elements } = setup(url => url.includes('prepare=1')
         ? new Promise(() => {})
@@ -134,6 +150,7 @@ async function testProgressCompleteWithoutRunIdKeepsLegacyRedirect() {
     await testOtherTabCannotRedirectThisPreparation();
     await testOtherTabProgressCannotRedirectThisPreparation();
     await testPrepareReadyWithoutRunIdKeepsLegacyRedirect();
+    await testPrepareReadyWithoutPreallocatedRunIdAdoptsResponseRunId();
     await testProgressCompleteWithoutRunIdKeepsLegacyRedirect();
     console.log('loading progress run-id checks passed');
 })().catch(error => {

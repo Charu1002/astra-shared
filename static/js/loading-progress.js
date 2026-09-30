@@ -109,10 +109,11 @@ const LoadingProgress = {
                     return;
                 }
                 if (data.ready) {
-                    if (this.completedRunId && data.run_id !== this.completedRunId) {
+                    if (this.completedRunId && data.run_id && data.run_id !== this.completedRunId) {
                         this.showError('Preparation returned a different run ID. Please reload the form.');
                         return;
                     }
+                    if (!this.completedRunId && data.run_id) this.completedRunId = data.run_id;
                     window.location.href = this.readyUrl();
                 }
             })

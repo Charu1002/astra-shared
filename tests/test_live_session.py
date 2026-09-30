@@ -1012,6 +1012,60 @@ class TestNewLiveRunState:
         assert us.constellation_epoch == dt.datetime(2026, 6, 12, 10, 0, tzinfo=dt.timezone.utc)
         assert us.point_analysis_session_active is True
 
+    def test_get_session_tles_reads_run_without_restoring_point_state(self, client):
+        us = sp.get_user_state(USER_ID)
+        us.point_analysis_ground = (12.9, 77.6)
+        us.point_analysis_rf_params = {
+            "freq_hz": 12e9,
+            "rf_schema_version": 1,
+            "clutter_mode": "worldcover_p2108_p833",
+            "clutter_percentile": 50,
+        }
+        us.session_tles = {"source": "current-session", "satellites": [{"norad_id": 1}]}
+        run = {
+            "kind": "live_source_selection_v2",
+            "analysis_mode": "point",
+            "live_source": "tle_list",
+            "payload_id": "payload-1",
+            "provider": "user_tle",
+            "scenario_epoch": "2026-06-12T10:00:00Z",
+            "using_saved_epoch": True,
+            "sim_start_time": "2026-06-12T10:01:00Z",
+            "satellites": [{"norad_id": 25544, "satname": "ISS", "line1": "1 X", "line2": "2 X"}],
+            "point_analysis": {
+                "session_active": True,
+                "session_start": "2026-06-12T10:01:00Z",
+                "session_duration": 30,
+                "ground": [19.0, 73.0],
+                "rf_params": {
+                    "freq_hz": 12e9,
+                    "rf_schema_version": 1,
+                    "clutter_mode": "worldcover_p2108_p833",
+                    "clutter_percentile": 80,
+                },
+            },
+            "coverage": {},
+            "footprint": {},
+            "cached_rf_params": {},
+            "session_tles": {
+                "source": "tle_list",
+                "category_id": "cat-a",
+                "satellites": [{"norad_id": 25544, "satname": "ISS"}],
+            },
+        }
+        run_id = live_source_store.store_run(run)
+
+        response = client.get(f"/get_session_tles?run_id={run_id}")
+        data = response.get_json()
+
+        assert response.status_code == 200
+        assert data["source"] == "tle_list"
+        assert data["category_id"] == "cat-a"
+        assert data["count"] == 1
+        assert us.point_analysis_ground == (12.9, 77.6)
+        assert us.point_analysis_rf_params["clutter_percentile"] == 50
+        assert us.session_tles["source"] == "current-session"
+
     def test_saved_replay_epoch_uses_scenario_epoch_not_captured_at(self):
         epoch = sp._resolve_scenario_epoch(
             {},
