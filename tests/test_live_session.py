@@ -624,13 +624,16 @@ class TestPointAnalysisViewPollCnMetrics:
         # The prune also spares any folder written to within
         # RUN_OUTPUT_IDLE_GRACE_SECONDS, which is how live coverage and footprint
         # runs -- registered in none of the point dictionaries -- keep their
-        # folders while their polls are still appending (PH3-50). So the run this
-        # test expects to be pruned has to look idle, as a finished run does.
-        stale = time.time() - sp.RUN_OUTPUT_IDLE_GRACE_SECONDS - 60
-        stale_dir = runs_dir / stale_run_id
-        for entry in stale_dir.iterdir():
-            os.utime(entry, (stale, stale))
-        os.utime(stale_dir, (stale, stale))
+        # folders while their polls are still appending (PH3-50). Age *every*
+        # fixture: the stale one so it is eligible for pruning at all, and the
+        # other three so that what keeps them is the keep-set this test is named
+        # for rather than the fact that the fixture was just written.
+        idle = time.time() - sp.RUN_OUTPUT_IDLE_GRACE_SECONDS - 60
+        for run_id in (active_run_id, in_flight_run_id, retained_run_id, stale_run_id):
+            run_dir = runs_dir / run_id
+            for entry in run_dir.iterdir():
+                os.utime(entry, (idle, idle))
+            os.utime(run_dir, (idle, idle))
 
         us.constellation_sats = [{"id": "SAT-A"}]
         us.point_analysis_session_active = True

@@ -3,8 +3,10 @@
 import inspect
 import json
 import os
+import re
 import time
 from pathlib import Path
+from unittest import mock
 
 import satellite_planner as sp
 
@@ -144,6 +146,11 @@ def test_prune_keeps_live_coverage_and_footprint_run_folders(tmp_path):
         run_dir.mkdir(parents=True)
         (run_dir / name).write_text(body, encoding="utf-8")
 
+    # The point run is kept by the keep-set, so age it -- left fresh, its
+    # assertion would be carried by recency and pin nothing. The other two are
+    # deliberately fresh: recency is the whole mechanism under test for them.
+    _age_run_dir(tmp_path / "runs" / "point-live", sp.RUN_OUTPUT_IDLE_GRACE_SECONDS + 60)
+
     sp._prune_run_output_dirs(us, output_dir=tmp_path)
 
     assert (tmp_path / "runs" / "point-live").is_dir()
@@ -266,10 +273,45 @@ def test_prune_keeps_a_folder_idle_for_longer_than_one_poll_interval(tmp_path):
     assert (run_dir / "coverage_grid.csv").exists()
 
 
-def test_run_output_idle_grace_exceeds_the_longest_live_poll_interval():
-    """A floor on the constant itself, so shrinking it cannot pass silently."""
-    longest_live_poll_interval_s = 60
-    assert sp.RUN_OUTPUT_IDLE_GRACE_SECONDS >= 10 * longest_live_poll_interval_s
+def test_run_output_idle_grace_is_derived_from_the_live_poll_ceiling():
+    """The grace and the cadence ceiling must not be able to drift apart.
+
+    This is the whole basis of the guard: a folder idle for longer than any live
+    poll can be scheduled has nothing appending to it. Asserting the relation
+    rather than the number means raising the ceiling raises the grace with it, and
+    pinning the multiple means the margin cannot be quietly shaved.
+    """
+    assert sp.RUN_OUTPUT_IDLE_GRACE_SECONDS == 60 * sp.LIVE_POLL_INTERVAL_MAX_S
+    assert sp.LIVE_POLL_INTERVAL_MIN_S <= sp.LIVE_POLL_INTERVAL_MAX_S
+    assert sp.RUN_OUTPUT_IDLE_GRACE_SECONDS >= 10 * sp.LIVE_POLL_INTERVAL_MAX_S
+
+
+def test_every_live_mode_clamps_its_cadence_through_the_named_bounds():
+    """No live mode may clamp to a literal of its own.
+
+    A literal ceiling is invisible to the test above, so a mode raised on its own
+    would break the grace's invariant silently. Driving the three routes needs a
+    live engine and a TLE fetch, so this pins the parse: each must reference the
+    shared bounds, and none may read either value raw.
+    """
+    keys = {
+        "polling_interval_s": "LIVE_POLL_INTERVAL",
+        "live_recording_duration_h": "LIVE_RECORDING_DURATION",
+    }
+    for route in (sp.view, sp.globe, sp.footprint):
+        name = route.__name__
+        source = " ".join(inspect.getsource(route).split())
+        for key, prefix in keys.items():
+            occurrences = re.findall(rf'"{re.escape(key)}"(.{{0,200}})', source)
+            assert occurrences, f"{name} never parses {key}"
+            for tail in occurrences:
+                # the bounds right after the key must be the shared constants, and a
+                # literal there is exactly what would go unnoticed by the test above
+                assert f"{prefix}_MIN" in tail, (name, key, tail[:120])
+                assert f"{prefix}_MAX" in tail, (name, key, tail[:120])
+                assert not re.search(r"m(in|ax)_val=[0-9]", tail), (name, key, tail[:120])
+            assert f'int(params.get("{key}"' not in source, (name, key)
+            assert f'float(params.get("{key}"' not in source, (name, key)
 
 
 def test_live_footprint_clamps_its_poll_interval_and_duration():
@@ -284,14 +326,20 @@ def test_live_footprint_clamps_its_poll_interval_and_duration():
     source = " ".join(inspect.getsource(sp.footprint).split())
     assert 'int(params.get("polling_interval_s"' not in source
     assert 'float(params.get("live_recording_duration_h"' not in source
-    assert '"polling_interval_s", 5, min_val=5, max_val=60' in source
-    assert '"live_recording_duration_h", 0.5, min_val=0.1, max_val=2.0' in source
+    assert '"polling_interval_s", LIVE_POLL_INTERVAL_DEFAULT_S' in source
+    assert '"live_recording_duration_h", LIVE_RECORDING_DURATION_DEFAULT_H' in source
 
     params = {"polling_interval_s": "4000", "live_recording_duration_h": "9"}
-    assert sp._get_int(params, "polling_interval_s", 5, min_val=5, max_val=60) == 60
-    assert sp._get_float(params, "live_recording_duration_h", 0.5, min_val=0.1, max_val=2.0) == 2.0
-    # and the grace has to out-wait the clamped cadence
-    assert sp.RUN_OUTPUT_IDLE_GRACE_SECONDS > 60
+    clamped = sp._get_int(
+        params,
+        "polling_interval_s",
+        sp.LIVE_POLL_INTERVAL_DEFAULT_S,
+        min_val=sp.LIVE_POLL_INTERVAL_MIN_S,
+        max_val=sp.LIVE_POLL_INTERVAL_MAX_S,
+    )
+    assert clamped == sp.LIVE_POLL_INTERVAL_MAX_S
+    # and the grace has to out-wait the clamped cadence by a wide margin
+    assert sp.RUN_OUTPUT_IDLE_GRACE_SECONDS >= 10 * clamped
 
 
 def test_prune_keeps_a_run_folder_that_has_no_output_yet(tmp_path):
@@ -339,8 +387,55 @@ def test_prune_keeps_a_folder_whose_mtime_is_in_the_future(tmp_path):
     assert csv.exists()
 
 
-def test_restoring_a_live_footprint_run_clamps_a_stored_poll_interval():
-    """A record minted before the clamp must not restore an out-of-range cadence."""
-    source = " ".join(inspect.getsource(sp._restore_new_live_run_from_request).split())
-    assert 'int( footprint.get("polling_interval")' not in source
-    assert '"polling_interval", int(us.cached_footprint_polling_interval or 5), min_val=5, max_val=60' in source
+def test_restoring_a_live_footprint_run_clamps_the_cadence_the_viewer_polls_at(monkeypatch):
+    """A record minted before the clamp must not restore an out-of-range cadence.
+
+    The live footprint viewer polls at cached_rf_params["refresh_sec"], which
+    _load_saved_rf_settings copies through verbatim -- not at
+    cached_footprint_polling_interval. Both have to come back clamped, or the gap
+    between two appends outlasts the grace and the prune deletes the folder
+    mid-recording, which is PH3-50.
+    """
+    record = {
+        "kind": "live_source_selection_v2",
+        "analysis_mode": "footprint",
+        "live_source": "tle_list",
+        "satellites": [],
+        "cached_rf_params": {
+            "rf_schema_version": 1,
+            "clutter_mode": "disabled",
+            "clutter_percentile": None,
+            "refresh_sec": 4000,
+            "duration_h": 9.0,
+        },
+        "footprint": {"polling_interval": 4000},
+    }
+    monkeypatch.setattr(sp, "_retrieve_live_run", lambda _run_id: record)
+    us = sp.UserState()
+
+    with sp.APP.test_request_context("/footprint_poll?run_id=restored-run"):
+        sp._restore_new_live_run_from_request(us, "footprint")
+
+    assert us.cached_footprint_polling_interval == sp.LIVE_POLL_INTERVAL_MAX_S
+    assert us.cached_rf_params["refresh_sec"] == sp.LIVE_POLL_INTERVAL_MAX_S
+    assert sp.RUN_OUTPUT_IDLE_GRACE_SECONDS > us.cached_rf_params["refresh_sec"]
+
+
+def test_restoring_a_live_run_without_a_cached_refresh_sec_adds_none():
+    """Absent means absent -- the clamp must not invent a cadence."""
+    us = sp.UserState()
+    us.cached_rf_params = {"rf_schema_version": 1, "clutter_mode": "disabled"}
+    record = {
+        "kind": "live_source_selection_v2",
+        "analysis_mode": "footprint",
+        "live_source": "tle_list",
+        "satellites": [],
+        "footprint": {},
+    }
+
+    with sp.APP.test_request_context("/footprint_poll?run_id=no-refresh"):
+        with mock.patch.object(sp, "_retrieve_live_run", lambda _run_id: record):
+            sp._restore_new_live_run_from_request(us, "footprint")
+
+    assert "refresh_sec" not in us.cached_rf_params
+    assert us.cached_footprint_polling_interval == sp.LIVE_POLL_INTERVAL_DEFAULT_S

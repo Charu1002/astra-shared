@@ -1686,12 +1686,22 @@ def _run_output_keep_set(us: UserState) -> set[str]:
     return set(us.progress.prepared_view_data_by_run) | set(us.point_live_sessions_by_run) | in_flight
 
 
-# A live poll writes one timestep per interval, and every live mode clamps its
-# polling_interval_s to 5-60 s: point at view()'s _get_float(), coverage in
-# globe(), footprint in footprint(). An hour is sixty times the longest of them,
-# so a folder idle this long has no poll still appending to it. Raise this if any
-# of those three clamps is ever raised.
-RUN_OUTPUT_IDLE_GRACE_SECONDS = 3600
+# The bounds every live mode clamps its poll cadence and recording duration to:
+# point in view(), coverage in globe(), footprint in footprint(), and the live-run
+# restore path. Named here so the run-output grace below can be derived from the
+# ceiling rather than restated next to it.
+LIVE_POLL_INTERVAL_DEFAULT_S = 5
+LIVE_POLL_INTERVAL_MIN_S = 5
+LIVE_POLL_INTERVAL_MAX_S = 60
+LIVE_RECORDING_DURATION_DEFAULT_H = 0.5
+LIVE_RECORDING_DURATION_MIN_H = 0.1
+LIVE_RECORDING_DURATION_MAX_H = 2.0
+
+# A live poll writes one timestep per interval, so a folder idle for many times
+# the longest interval any live mode can be configured with has no poll still
+# appending to it. Derived rather than written out, so raising the cadence ceiling
+# cannot leave this behind: that pairing is the whole basis of PH3-50's guard.
+RUN_OUTPUT_IDLE_GRACE_SECONDS = 60 * LIVE_POLL_INTERVAL_MAX_S
 
 
 def _run_output_last_write(run_dir: Path) -> float | None:
@@ -1739,11 +1749,12 @@ def _run_output_is_active(run_dir: Path, now: float) -> bool:
 
     Note the clamps bound the interval a live poll is *scheduled* at, which is
     not quite the same as the folder being written to. A viewer whose device
-    sleeps, or a coverage poll that finds no satellites above the horizon
-    (poll() returns before the append), can leave a live run's folder idle for
-    longer than the grace. The exposure is a pruned prefix on resume, which is
-    bounded by the 2 h duration clamp and is strictly better than the
-    unconditional loss this replaces.
+    sleeps, or a run whose propagation keeps returning nothing (poll() returns
+    before the append when the satellite list is empty), can leave a live run's
+    folder idle for longer than the grace. The exposure is a pruned prefix on
+    resume, it needs an eviction inside that same window, and it is bounded by
+    the 2 h duration clamp -- strictly better than the unconditional loss this
+    replaces.
     """
     newest = _run_output_last_write(run_dir)
     if newest is None:
@@ -4126,10 +4137,24 @@ def _restore_new_live_run_from_request(
     us.cached_footprint_polling_interval = _get_int(
         footprint,
         "polling_interval",
-        int(us.cached_footprint_polling_interval or 5),
-        min_val=5,
-        max_val=60,
+        LIVE_POLL_INTERVAL_DEFAULT_S,
+        min_val=LIVE_POLL_INTERVAL_MIN_S,
+        max_val=LIVE_POLL_INTERVAL_MAX_S,
     )
+    # A record minted before these bounds existed can carry an out-of-range cadence,
+    # and refresh_sec -- not cached_footprint_polling_interval -- is what
+    # /footprint?ready=1 renders into data-refresh-sec and the viewer polls at. If
+    # the gap between two appends outlasts RUN_OUTPUT_IDLE_GRACE_SECONDS the prune
+    # deletes the folder mid-recording, which is PH3-50. Clamp it here; for a live
+    # footprint run the prepare path sets the two to the same value anyway.
+    if isinstance(us.cached_rf_params, dict) and "refresh_sec" in us.cached_rf_params:
+        us.cached_rf_params["refresh_sec"] = _get_int(
+            us.cached_rf_params,
+            "refresh_sec",
+            LIVE_POLL_INTERVAL_DEFAULT_S,
+            min_val=LIVE_POLL_INTERVAL_MIN_S,
+            max_val=LIVE_POLL_INTERVAL_MAX_S,
+        )
     us.footprint_replay_epoch = _parse_run_dt(footprint.get("replay_epoch"))
     return run_id, run
 
@@ -4439,8 +4464,20 @@ def view():
     # Time parameters (different for synthetic vs live mode)
     if const_mode == "live":
         # Live mode: polling interval and recording duration
-        polling_interval_s = _get_float(params, "polling_interval_s", 5.0, min_val=5.0, max_val=60.0)
-        duration_h = _get_float(params, "live_recording_duration_h", 0.5, min_val=0.1, max_val=2.0)
+        polling_interval_s = _get_float(
+            params,
+            "polling_interval_s",
+            float(LIVE_POLL_INTERVAL_DEFAULT_S),
+            min_val=float(LIVE_POLL_INTERVAL_MIN_S),
+            max_val=float(LIVE_POLL_INTERVAL_MAX_S),
+        )
+        duration_h = _get_float(
+            params,
+            "live_recording_duration_h",
+            LIVE_RECORDING_DURATION_DEFAULT_H,
+            min_val=LIVE_RECORDING_DURATION_MIN_H,
+            max_val=LIVE_RECORDING_DURATION_MAX_H,
+        )
         step_s = polling_interval_s
     else:
         # Synthetic mode: simulation duration and time step
@@ -6066,8 +6103,20 @@ def globe():
         # Temporal coverage parameters depend on mode
         if const_mode == "live":
             # Live mode: polling interval and recording duration
-            refresh_sec = _get_int(params, "polling_interval_s", 5, min_val=5, max_val=60)
-            duration_h = _get_float(params, "live_recording_duration_h", 0.5, min_val=0.1, max_val=2.0)
+            refresh_sec = _get_int(
+                params,
+                "polling_interval_s",
+                LIVE_POLL_INTERVAL_DEFAULT_S,
+                min_val=LIVE_POLL_INTERVAL_MIN_S,
+                max_val=LIVE_POLL_INTERVAL_MAX_S,
+            )
+            duration_h = _get_float(
+                params,
+                "live_recording_duration_h",
+                LIVE_RECORDING_DURATION_DEFAULT_H,
+                min_val=LIVE_RECORDING_DURATION_MIN_H,
+                max_val=LIVE_RECORDING_DURATION_MAX_H,
+            )
             step_s = 60  # Not used in live mode (no pre-computation)
             time_multiplier = 1.0  # Not used in live mode (real-time)
         elif const_mode == "geo":
@@ -10788,7 +10837,11 @@ def footprint():
         max_sats = int(params.get("max_sats", 100))
         tle_source = params.get("tle_source", "celestrak")
         recording_duration_h = _get_float(
-            params, "live_recording_duration_h", 0.5, min_val=0.1, max_val=2.0
+            params,
+            "live_recording_duration_h",
+            LIVE_RECORDING_DURATION_DEFAULT_H,
+            min_val=LIVE_RECORDING_DURATION_MIN_H,
+            max_val=LIVE_RECORDING_DURATION_MAX_H,
         )
         live_source = str(params.get("live_source") or "category")
         if live_source in {"tle_list", "ids_names"}:
@@ -10869,7 +10922,11 @@ def footprint():
         # Initialize footprint replay accumulator
         us.live_footprint_timesteps = []
         us.cached_footprint_polling_interval = _get_int(
-            params, "polling_interval_s", 5, min_val=5, max_val=60
+            params,
+            "polling_interval_s",
+            LIVE_POLL_INTERVAL_DEFAULT_S,
+            min_val=LIVE_POLL_INTERVAL_MIN_S,
+            max_val=LIVE_POLL_INTERVAL_MAX_S,
         )
         us.footprint_replay_epoch = us.constellation_epoch
 
