@@ -3100,6 +3100,8 @@ if (runBtn) {
  */
 function openViewerWithConfig(route, params) {
     const configData = collectFormData();
+    // A save during this preparation must not reuse a previous viewer's output.
+    window.currentProjectRunId = null;
     params.set('run_token', `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
     // Clear user's Current folder of old CSV/JSON files before running
     return fetch('/clear_current', { method: 'POST' })

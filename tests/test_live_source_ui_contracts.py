@@ -342,6 +342,15 @@ def test_loading_progress_preserves_run_id_from_prepare_response():
     assert "runId: '{{ run_id }}'" in (ROOT / "templates" / "loading.html").read_text(encoding="utf-8")
 
 
+def test_project_save_carries_the_explicit_viewer_run_id():
+    assert "if (window.currentProjectRunId) formData.run_id = window.currentProjectRunId;" in PROJECT_MANAGER
+    assert "window.storeCurrentRunId = function(runId)" in PROJECT_MANAGER
+    assert "window.opener.storeCurrentRunId(runId)" in POINT_ANALYSIS
+    assert "window.opener.storeCurrentRunId(openedRunId)" in COVERAGE_VIEWER
+    assert "window.opener.storeCurrentRunId(openedRunId)" in FOOTPRINT_VIEWER
+    assert "window.currentProjectRunId = null;" in FORM_MANAGER
+
+
 def test_live_viewers_send_run_id_to_followup_routes():
     assert "'/view_poll?_=' + Date.now() + (runId ? '&run_id=' + encodeURIComponent(runId) : '')" in POINT_ANALYSIS
     assert "fetch('/poll' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''))" in COVERAGE_VIEWER

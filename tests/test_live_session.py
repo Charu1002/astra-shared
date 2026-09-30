@@ -14,6 +14,7 @@ and reads/writes state via ``sp.get_user_state(USER_ID)``.
 import datetime as dt
 import inspect
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -587,7 +588,7 @@ class TestPointAnalysisViewPollCnMetrics:
                 us.progress.prepared_view_data_by_run[f"other-run-{index}"] = {
                     "fingerprint": f"other-run-{index}"
                 }
-            sp._trim_prepared_point_view_cache(us.progress)
+            sp._trim_prepared_point_view_cache(us)
             second = client.get(f"/view_poll?run_id={run_id}")
 
         assert run_id not in us.progress.prepared_view_data_by_run
@@ -601,6 +602,63 @@ class TestPointAnalysisViewPollCnMetrics:
         )
         assert (first_notice["count"], first_notice["total"]) == (3, 6)
         assert (second_notice["count"], second_notice["total"]) == (4, 7)
+
+    def test_pruning_keeps_active_and_in_flight_run_output(self, client, monkeypatch, tmp_path):
+        us = sp.get_user_state(USER_ID)
+        active_run_id = "active-run"
+        in_flight_run_id = "in-flight-run"
+        retained_run_id = "retained-run"
+        stale_run_id = "stale-run"
+        runs_dir = tmp_path / "runs"
+
+        for run_id, content in {
+            active_run_id: "timestamp,sat_id\nold-row,SAT-A\n",
+            in_flight_run_id: "timestamp,sat_id\nin-flight,SAT-B\n",
+            retained_run_id: "timestamp,sat_id\nretained,SAT-D\n",
+            stale_run_id: "timestamp,sat_id\nstale,SAT-C\n",
+        }.items():
+            run_dir = runs_dir / run_id
+            run_dir.mkdir(parents=True)
+            (run_dir / "point_analysis.csv").write_text(content, encoding="utf-8")
+
+        # The prune also spares any folder written to within
+        # RUN_OUTPUT_IDLE_GRACE_SECONDS, which is how live coverage and footprint
+        # runs -- registered in none of the point dictionaries -- keep their
+        # folders while their polls are still appending (PH3-50). Age *every*
+        # fixture: the stale one so it is eligible for pruning at all, and the
+        # other three so that what keeps them is the keep-set this test is named
+        # for rather than the fact that the fixture was just written.
+        idle = time.time() - sp.RUN_OUTPUT_IDLE_GRACE_SECONDS - 60
+        for run_id in (active_run_id, in_flight_run_id, retained_run_id, stale_run_id):
+            run_dir = runs_dir / run_id
+            for entry in run_dir.iterdir():
+                os.utime(entry, (idle, idle))
+            os.utime(run_dir, (idle, idle))
+
+        us.constellation_sats = [{"id": "SAT-A"}]
+        us.point_analysis_session_active = True
+        us.point_analysis_session_start = dt.datetime.now(dt.timezone.utc)
+        us.point_analysis_session_duration = 1800.0
+        us.point_analysis_ground = (12.97, 77.59)
+        us.point_analysis_rf_params = {"freq_hz": 12e9, "clutter_mode": "disabled"}
+        sp._capture_point_live_session(us, active_run_id)
+        us.progress.point_preparations_by_run[in_flight_run_id] = {"complete": False}
+        us.progress.prepared_view_data_by_run[active_run_id] = {"fingerprint": active_run_id}
+        us.progress.prepared_view_data_by_run[retained_run_id] = {"fingerprint": retained_run_id}
+        for index in range(4):
+            us.progress.prepared_view_data_by_run[f"new-run-{index}"] = {"fingerprint": f"new-run-{index}"}
+
+        monkeypatch.setattr(sp, "resolve_output_dir", lambda: tmp_path)
+        sp._trim_prepared_point_view_cache(us)
+
+        assert active_run_id not in us.progress.prepared_view_data_by_run
+        assert (runs_dir / active_run_id / "point_analysis.csv").read_text(encoding="utf-8") == (
+            "timestamp,sat_id\nold-row,SAT-A\n"
+        )
+        assert (runs_dir / in_flight_run_id).is_dir()
+        assert (runs_dir / retained_run_id).is_dir()
+        assert not (runs_dir / stale_run_id).exists()
+        assert client.get(f"/rf_log?run_id={stale_run_id}").status_code == 404
 
     def test_category_live_polls_restore_their_own_run_configuration(self, client, monkeypatch, tmp_path):
         us = sp.get_user_state(USER_ID)

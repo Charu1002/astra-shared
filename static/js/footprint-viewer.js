@@ -20,6 +20,8 @@ const NUM_TIMESTEPS = parseInt(configEl.dataset.numTimesteps || '0', 10);
 const RX_THRESHOLD = parseFloat(configEl.dataset.rxThreshold || '-110');
 const EPOCH_ISO = configEl.dataset.epochIso || null;
 const IS_MULTIBEAM = configEl.dataset.multibeam === 'true';
+const openedRunId = new URLSearchParams(window.location.search).get('run_id');
+if (openedRunId && window.opener?.storeCurrentRunId) window.opener.storeCurrentRunId(openedRunId);
 
 function positionFootprintPanels() {
     const info = document.getElementById('info');

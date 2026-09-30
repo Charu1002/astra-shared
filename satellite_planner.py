@@ -1666,7 +1666,10 @@ def resolve_run_output_dir(run_id: str | None = None, *, create: bool = True) ->
     return run_dir
 
 
-def _copy_point_analysis_csv_to_run(run_id: str | None) -> None:
+def _copy_point_analysis_csv_to_run(run_id: str | None, *, seed: bool) -> None:
+    """Seed a prepared non-live run from the CSV it just produced."""
+    if not seed:
+        return
     output_dir = resolve_output_dir()
     run_output_dir = resolve_run_output_dir(run_id)
     if output_dir is None or run_output_dir is None:
@@ -1674,6 +1677,134 @@ def _copy_point_analysis_csv_to_run(run_id: str | None) -> None:
     point_csv = output_dir / "point_analysis.csv"
     if point_csv.is_file():
         shutil.copy2(point_csv, run_output_dir / point_csv.name)
+
+
+def _run_output_keep_set(us: UserState) -> set[str]:
+    """Return run ids whose output folders are still in active use."""
+    with us.progress.point_preparations_lock:
+        in_flight = set(us.progress.point_preparations_by_run)
+    return set(us.progress.prepared_view_data_by_run) | set(us.point_live_sessions_by_run) | in_flight
+
+
+# The bounds every live mode clamps its poll cadence and recording duration to:
+# point in view(), coverage in globe(), footprint in footprint(), and the live-run
+# restore path. Named here so the run-output grace below can be derived from the
+# ceiling rather than restated next to it.
+LIVE_POLL_INTERVAL_DEFAULT_S = 5
+LIVE_POLL_INTERVAL_MIN_S = 5
+LIVE_POLL_INTERVAL_MAX_S = 60
+LIVE_RECORDING_DURATION_DEFAULT_H = 0.5
+LIVE_RECORDING_DURATION_MIN_H = 0.1
+LIVE_RECORDING_DURATION_MAX_H = 2.0
+
+# A live poll writes one timestep per interval, so a folder idle for many times
+# the longest interval any live mode can be configured with has no poll still
+# appending to it. Derived rather than written out, so raising the cadence ceiling
+# cannot leave this behind: that pairing is the whole basis of PH3-50's guard.
+RUN_OUTPUT_IDLE_GRACE_SECONDS = 60 * LIVE_POLL_INTERVAL_MAX_S
+
+
+def _clamp_restored_session_duration(raw: object) -> float:
+    """Seconds a restored live recording may still run for.
+
+    A record minted before the duration bounds existed can carry a multi-hour
+    session -- footprint read live_recording_duration_h straight from the query
+    string -- and that window is what bounds the residual exposure
+    _run_output_is_active() appeals to. Zero means "no session", so it is kept.
+    """
+    try:
+        seconds = float(raw or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not seconds > 0.0:  # also rejects NaN, which min() would pass through
+        return 0.0
+    return min(seconds, LIVE_RECORDING_DURATION_MAX_H * 3600.0)
+
+
+def _run_output_last_write(run_dir: Path) -> float | None:
+    """Newest mtime in a run folder, or None when it cannot be read.
+
+    The directory's own mtime is part of the max deliberately, so that a folder
+    resolve_run_output_dir(create=True) has just made but nothing has appended to
+    yet still counts as recent. It also covers a folder whose only file was seeded
+    by _copy_point_analysis_csv_to_run()'s copy2(), which propagates the source
+    CSV's older mtime.
+    """
+    try:
+        newest = run_dir.stat().st_mtime
+        for entry in run_dir.iterdir():
+            try:
+                newest = max(newest, entry.stat().st_mtime)
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return newest
+
+
+def _run_output_is_active(run_dir: Path, now: float) -> bool:
+    """Whether a run folder was written to recently enough to still be in use.
+
+    _run_output_keep_set() only knows the point-analysis dictionaries, but live
+    coverage (poll()) and live footprint (footprint_poll()) append a timestep at
+    a time into runs/<run_id>/ as well and register in none of them. Write
+    recency covers all three modes without a registry, and it reads the folder
+    itself rather than an id, so it is also unaffected by the sanitising
+    resolve_run_output_dir() applies to folder names.
+
+    Deliberately not a live_source_store lookup: retrieve_run() slides the run
+    TTL, so probing from the prune would renew the record of a run that has
+    stopped and keep its folder until the 24 h hard cap -- and nothing else
+    removes these folders (clear_current() skips directories).
+
+    An unreadable folder counts as active: losing rows from a recording in
+    progress is worse than leaving a directory until the next eviction. A future
+    mtime -- a corrected clock, a restored snapshot -- keeps the folder for the
+    same reason, and does so for as long as the clock trails it. Clamping the age
+    at zero would not change that; treating an implausible timestamp as stale
+    would put an in-progress recording at risk to reclaim one directory.
+
+    Note the clamps bound the interval a live poll is *scheduled* at, which is
+    not quite the same as the folder being written to. A viewer whose device
+    sleeps, or a run whose propagation keeps returning nothing (poll() returns
+    before the append when the satellite list is empty), can leave a live run's
+    folder idle for longer than the grace. The exposure is a pruned prefix on
+    resume, it needs an eviction inside that same window, and it is bounded by
+    the 2 h duration clamp -- strictly better than the unconditional loss this
+    replaces.
+    """
+    newest = _run_output_last_write(run_dir)
+    if newest is None:
+        return True
+    return (now - newest) < RUN_OUTPUT_IDLE_GRACE_SECONDS
+
+
+def _prune_run_output_dirs(us: UserState, output_dir: Path | None = None) -> None:
+    """Best-effort removal of inactive per-run output folders.
+
+    A live session may outlast its prepared-view cache entry, so its folder is
+    retained independently of the prepared-view LRU -- for point analysis via
+    _run_output_keep_set(), and for every live analysis mode via
+    _run_output_is_active().
+    """
+    output_dir = output_dir or resolve_output_dir()
+    if output_dir is None:
+        return
+    runs_dir = output_dir / "runs"
+    if not runs_dir.is_dir():
+        return
+
+    keep = _run_output_keep_set(us)
+    now = time.time()
+    for run_dir in runs_dir.iterdir():
+        if not run_dir.is_dir() or run_dir.name in keep:
+            continue
+        if _run_output_is_active(run_dir, now):
+            continue
+        try:
+            shutil.rmtree(run_dir)
+        except OSError as exc:
+            logging.warning("Could not prune inactive run output %s: %s", run_dir, exc)
 
 
 def _capture_point_live_session(us: UserState, run_id: str) -> None:
@@ -2254,10 +2385,15 @@ def _trim_point_run_clutter_tallies(progress, preserve_run_id: str) -> None:
         progress.point_clutter_tally_by_run.pop(oldest_run_id)
 
 
-def _trim_prepared_point_view_cache(progress) -> None:
+def _trim_prepared_point_view_cache(us: UserState) -> None:
+    progress = us.progress
+    evicted = False
     while len(progress.prepared_view_data_by_run) > 5:
         oldest_run_id = next(iter(progress.prepared_view_data_by_run))
         progress.prepared_view_data_by_run.pop(oldest_run_id)
+        evicted = True
+    if evicted:
+        _prune_run_output_dirs(us)
 
 
 def _record_point_run_clutter_result(progress, run_id: str | None, result: dict | None) -> ClutterTally:
@@ -4006,7 +4142,9 @@ def _restore_new_live_run_from_request(
     footprint = run.get("footprint") or {}
     us.footprint_session_active = bool(footprint.get("session_active"))
     us.footprint_session_start = _parse_run_dt(footprint.get("session_start"))
-    us.footprint_session_duration = float(footprint.get("session_duration") or 0.0)
+    us.footprint_session_duration = _clamp_restored_session_duration(
+        footprint.get("session_duration")
+    )
     us.live_footprint_timesteps = footprint.get("timesteps") or []
     us.precomputed_footprints = footprint.get("precomputed_footprints") or []
     footprint_rf = footprint.get("rf_params")
@@ -4015,9 +4153,40 @@ def _restore_new_live_run_from_request(
         if footprint_rf else {}
     )
     us.footprint_rx_power_threshold = float(footprint.get("rx_power_threshold") or us.footprint_rx_power_threshold)
-    us.cached_footprint_polling_interval = int(
-        footprint.get("polling_interval") or us.cached_footprint_polling_interval
+    us.cached_footprint_polling_interval = _get_int(
+        footprint,
+        "polling_interval",
+        LIVE_POLL_INTERVAL_DEFAULT_S,
+        min_val=LIVE_POLL_INTERVAL_MIN_S,
+        max_val=LIVE_POLL_INTERVAL_MAX_S,
     )
+    # A record minted before these bounds existed can carry an out-of-range cadence,
+    # and refresh_sec -- not cached_footprint_polling_interval -- is what
+    # /footprint?ready=1 renders into data-refresh-sec and the viewer polls at. If
+    # the gap between two appends outlasts RUN_OUTPUT_IDLE_GRACE_SECONDS the prune
+    # deletes the folder mid-recording, which is PH3-50. Clamp it here; for a live
+    # footprint run the prepare path sets the two to the same value anyway.
+    if "refresh_sec" in us.cached_rf_params:
+        us.cached_rf_params["refresh_sec"] = _get_int(
+            us.cached_rf_params,
+            "refresh_sec",
+            LIVE_POLL_INTERVAL_DEFAULT_S,
+            min_val=LIVE_POLL_INTERVAL_MIN_S,
+            max_val=LIVE_POLL_INTERVAL_MAX_S,
+        )
+    # The duration half of the same pair: it is what /footprint?ready=1 renders and
+    # what bounds the window the grace's docstring appeals to. Floored, unlike
+    # footprint_session_duration above, because this one is a duration *setting*
+    # rendered to the viewer rather than a remaining-time budget where zero has to
+    # keep meaning "no session". Session end stays server-authoritative either way.
+    if "duration_h" in us.cached_rf_params:
+        us.cached_rf_params["duration_h"] = _get_float(
+            us.cached_rf_params,
+            "duration_h",
+            LIVE_RECORDING_DURATION_DEFAULT_H,
+            min_val=LIVE_RECORDING_DURATION_MIN_H,
+            max_val=LIVE_RECORDING_DURATION_MAX_H,
+        )
     us.footprint_replay_epoch = _parse_run_dt(footprint.get("replay_epoch"))
     return run_id, run
 
@@ -4327,8 +4496,20 @@ def view():
     # Time parameters (different for synthetic vs live mode)
     if const_mode == "live":
         # Live mode: polling interval and recording duration
-        polling_interval_s = _get_float(params, "polling_interval_s", 5.0, min_val=5.0, max_val=60.0)
-        duration_h = _get_float(params, "live_recording_duration_h", 0.5, min_val=0.1, max_val=2.0)
+        polling_interval_s = _get_float(
+            params,
+            "polling_interval_s",
+            float(LIVE_POLL_INTERVAL_DEFAULT_S),
+            min_val=float(LIVE_POLL_INTERVAL_MIN_S),
+            max_val=float(LIVE_POLL_INTERVAL_MAX_S),
+        )
+        duration_h = _get_float(
+            params,
+            "live_recording_duration_h",
+            LIVE_RECORDING_DURATION_DEFAULT_H,
+            min_val=LIVE_RECORDING_DURATION_MIN_H,
+            max_val=LIVE_RECORDING_DURATION_MAX_H,
+        )
         step_s = polling_interval_s
     else:
         # Synthetic mode: simulation duration and time step
@@ -4860,7 +5041,7 @@ def view():
         run_id = _store_new_live_run(
             params, new_live_payload, us, "point", run_id=preparation_run_id
         ) or preparation_run_id
-        _copy_point_analysis_csv_to_run(run_id)
+        _copy_point_analysis_csv_to_run(run_id, seed=const_mode != "live")
         point_result = initial_point_result if const_mode == "live" else _http_result
         prepared_tally = ClutterTally.from_dict((point_result or {}).get("clutter_counts"))
         prepared_view_data = {
@@ -4893,7 +5074,7 @@ def view():
             us.progress.point_clutter_tally_by_run[run_id] = ClutterTally.from_dict(prepared_tally.to_dict())
         if const_mode == "live":
             _capture_point_live_session(us, run_id)
-        _trim_prepared_point_view_cache(us.progress)
+        _trim_prepared_point_view_cache(us)
         if new_live_payload:
             _update_new_live_run(run_id, params, new_live_payload, us, "point")
         us.progress.complete = True
@@ -5954,8 +6135,20 @@ def globe():
         # Temporal coverage parameters depend on mode
         if const_mode == "live":
             # Live mode: polling interval and recording duration
-            refresh_sec = _get_int(params, "polling_interval_s", 5, min_val=5, max_val=60)
-            duration_h = _get_float(params, "live_recording_duration_h", 0.5, min_val=0.1, max_val=2.0)
+            refresh_sec = _get_int(
+                params,
+                "polling_interval_s",
+                LIVE_POLL_INTERVAL_DEFAULT_S,
+                min_val=LIVE_POLL_INTERVAL_MIN_S,
+                max_val=LIVE_POLL_INTERVAL_MAX_S,
+            )
+            duration_h = _get_float(
+                params,
+                "live_recording_duration_h",
+                LIVE_RECORDING_DURATION_DEFAULT_H,
+                min_val=LIVE_RECORDING_DURATION_MIN_H,
+                max_val=LIVE_RECORDING_DURATION_MAX_H,
+            )
             step_s = 60  # Not used in live mode (no pre-computation)
             time_multiplier = 1.0  # Not used in live mode (real-time)
         elif const_mode == "geo":
@@ -8942,6 +9135,7 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
             print(f"[Save] Warning: Failed to update config status to {status}: {e}")
 
     try:
+        save_run_id = data.pop("run_id", None)
         project_name = data.get("name", "").strip()
         safe_name = sanitize_project_name(project_name)
         if user_id:
@@ -9076,12 +9270,27 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                     print(f"Warning: Failed to remove stale footprint replay file: {e}")
             data["has_footprint_replay"] = False
 
-        # Copy CSVs from the user's Current folder into the saved project folder.
-        # If a file isn't present in Current, fall back to BASE_DIR.
+        # Live output is isolated by run id. The caller explicitly supplies the
+        # id it opened, so save never guesses from shared UserState.
+        current_folder = None
+        run_output_dir = None
+        if user_id:
+            try:
+                current_folder = get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id)
+                if isinstance(save_run_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", save_run_id):
+                    candidate = current_folder / "runs" / save_run_id
+                    if candidate.is_dir():
+                        run_output_dir = candidate
+            except Exception:
+                current_folder = None
+
+        # Copy CSVs from the selected run when it has live output. If a file is
+        # not present there, retain the existing Current/ then BASE_DIR fallback.
         # Clear any existing files in the saved project folder so overwrites
         # replace previous outputs instead of leaving stale files behind.
 
         csv_files_copied = []
+        run_scoped_csvs = {"point_analysis.csv", "coverage_grid.csv", "satellite_footprint.csv"}
         for csv_name in [
             "point_analysis.csv",
             "coverage_grid.csv",
@@ -9090,14 +9299,14 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
             "multibeam_footprint.csv",
         ]:
             src_csv = None
-            if user_id:
-                try:
-                    current_folder = get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id)
-                    candidate = current_folder / csv_name
-                    if candidate.exists():
-                        src_csv = candidate
-                except Exception:
-                    src_csv = None
+            if run_output_dir is not None and csv_name in run_scoped_csvs:
+                candidate = run_output_dir / csv_name
+                if candidate.exists():
+                    src_csv = candidate
+            if src_csv is None and current_folder is not None:
+                candidate = current_folder / csv_name
+                if candidate.exists():
+                    src_csv = candidate
 
             # Fallback to BASE_DIR if not present in Current
             if src_csv is None:
@@ -10659,7 +10868,13 @@ def footprint():
         category_id = int(params.get("live_constellation", 52))
         max_sats = int(params.get("max_sats", 100))
         tle_source = params.get("tle_source", "celestrak")
-        recording_duration_h = float(params.get("live_recording_duration_h", 0.5))
+        recording_duration_h = _get_float(
+            params,
+            "live_recording_duration_h",
+            LIVE_RECORDING_DURATION_DEFAULT_H,
+            min_val=LIVE_RECORDING_DURATION_MIN_H,
+            max_val=LIVE_RECORDING_DURATION_MAX_H,
+        )
         live_source = str(params.get("live_source") or "category")
         if live_source in {"tle_list", "ids_names"}:
             try:
@@ -10738,7 +10953,13 @@ def footprint():
 
         # Initialize footprint replay accumulator
         us.live_footprint_timesteps = []
-        us.cached_footprint_polling_interval = int(params.get("polling_interval_s", 5))
+        us.cached_footprint_polling_interval = _get_int(
+            params,
+            "polling_interval_s",
+            LIVE_POLL_INTERVAL_DEFAULT_S,
+            min_val=LIVE_POLL_INTERVAL_MIN_S,
+            max_val=LIVE_POLL_INTERVAL_MAX_S,
+        )
         us.footprint_replay_epoch = us.constellation_epoch
 
         # Propagate satellites to current time
@@ -10819,7 +11040,7 @@ def footprint():
             **rf_params,
             "const_mode": const_mode,
             "constellation_name": constellation_name,
-            "refresh_sec": int(params.get("polling_interval_s", 5)),
+            "refresh_sec": us.cached_footprint_polling_interval,
             "duration_h": recording_duration_h,
             "tle_source": tle_source,
             "footprint_include_cn_columns": footprint_include_cn_columns,
