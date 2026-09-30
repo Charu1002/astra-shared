@@ -906,13 +906,14 @@ def get_user_id() -> str:
 
 
 def _serialize_point_live_state(fn):
-    """Keep point prepare, poll, and Stop from interleaving shared UserState."""
+    """Keep live-run restore routes from interleaving shared UserState."""
     @wraps(fn)
     def wrapper(*args, **kwargs):
         user_state = get_user_state(get_user_id())
         with user_state.point_live_session_lock:
             return fn(*args, **kwargs)
 
+    wrapper._serializes_point_live_state = True
     return wrapper
 
 
@@ -2708,6 +2709,7 @@ def build_coverage_grid(
     max_gain_dbi: float = 30.0,
     ln_db: float = -20.0,
     ellipticity_ratio: float = 1.0,
+    rf_schema_version: int = RF_SCHEMA_VERSION,
     clutter_mode: str = CLUTTER_MODE_DISABLED,
     clutter_percentile: float | None = 50.0,
     atmospheric_mode: str = "disable",
@@ -2801,7 +2803,13 @@ def build_coverage_grid(
         "pfd_ref_bw_hz": pfd_ref_bw_hz,
         "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
         "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
-        **_clutter_fields(clutter_mode, clutter_percentile),
+        **normalize_clutter_rf(
+            {
+                "rf_schema_version": rf_schema_version,
+                "clutter_mode": clutter_mode,
+                "clutter_percentile": clutter_percentile,
+            }
+        ),
     }
 
     def _progress_cb(pct_or_msg, stage=None):
@@ -3159,6 +3167,7 @@ def compute_temporal_coverage_grid(
     atmospheric_mode: str = "disable",
     availability_percent: float = 99.0,
     aperture_radius_wl: float = 10.0,
+    rf_schema_version: int = RF_SCHEMA_VERSION,
     clutter_mode: str = CLUTTER_MODE_DISABLED,
     clutter_percentile: float | None = 50.0,
     num_elements_x: int = 8,
@@ -3339,6 +3348,7 @@ def compute_temporal_coverage_grid(
             atmospheric_mode=atmospheric_mode,
             availability_percent=availability_percent,
             aperture_radius_wl=aperture_radius_wl,
+            rf_schema_version=rf_schema_version,
             clutter_mode=clutter_mode,
             clutter_percentile=clutter_percentile,
             num_elements_x=num_elements_x,

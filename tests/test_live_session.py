@@ -12,6 +12,7 @@ and reads/writes state via ``sp.get_user_state(USER_ID)``.
 """
 
 import datetime as dt
+import inspect
 import json
 import sqlite3
 import threading
@@ -1065,6 +1066,35 @@ class TestNewLiveRunState:
         assert us.point_analysis_ground == (12.9, 77.6)
         assert us.point_analysis_rf_params["clutter_percentile"] == 50
         assert us.session_tles["source"] == "current-session"
+
+    def test_live_run_restore_routes_are_serialized(self):
+        expected_endpoints = {
+            "view",
+            "globe",
+            "poll",
+            "get_timestep",
+            "stop_recording",
+            "view_poll",
+            "stop_point_analysis",
+            "footprint",
+            "footprint_poll",
+            "footprint_timestep",
+            "stop_footprint_recording",
+        }
+        restoring_endpoints = set()
+        unlocked_endpoints = []
+
+        for rule in sp.APP.url_map.iter_rules():
+            view_func = sp.APP.view_functions[rule.endpoint]
+            source = inspect.getsource(inspect.unwrap(view_func))
+            if "_restore_new_live_run_from_request(" not in source:
+                continue
+            restoring_endpoints.add(rule.endpoint)
+            if not getattr(view_func, "_serializes_point_live_state", False):
+                unlocked_endpoints.append(rule.endpoint)
+
+        assert expected_endpoints <= restoring_endpoints
+        assert unlocked_endpoints == []
 
     def test_saved_replay_epoch_uses_scenario_epoch_not_captured_at(self):
         epoch = sp._resolve_scenario_epoch(
