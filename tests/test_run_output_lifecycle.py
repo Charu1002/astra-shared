@@ -317,6 +317,22 @@ def test_every_live_mode_clamps_its_cadence_through_the_named_bounds():
                 and node.args[1].value == key
             ]
             assert calls, f"{name} never parses {key}"
+            # A compliant call is not enough: a raw params.get() of the same key,
+            # before or after it, overwrites the clamped value and is invisible to
+            # the bound checks below.
+            raw_reads = [
+                node
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "params"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == key
+            ]
+            assert not raw_reads, (name, key, "params.get() bypasses the clamp")
             for call in calls:
                 bounds = {kw.arg: kw.value for kw in call.keywords}
                 for arg, want in (("min_val", want_min), ("max_val", want_max)):
@@ -341,12 +357,9 @@ def test_live_footprint_clamps_its_poll_interval_and_duration():
     """
     # Driving /footprint?prepare=1 needs a live engine and a TLE fetch, so this
     # pins the parse itself: footprint() must not read either value raw again.
-    source = " ".join(inspect.getsource(sp.footprint).split())
-    assert 'int(params.get("polling_interval_s"' not in source
-    assert 'float(params.get("live_recording_duration_h"' not in source
-    assert '"polling_interval_s", LIVE_POLL_INTERVAL_DEFAULT_S' in source
-    assert '"live_recording_duration_h", LIVE_RECORDING_DURATION_DEFAULT_H' in source
-
+    # The bounds and the absence of a raw read are pinned for all three routes by
+    # test_every_live_mode_clamps_its_cadence_through_the_named_bounds; what is left
+    # worth asserting here is that the clamp yields what PH3-50 needs.
     params = {"polling_interval_s": "4000", "live_recording_duration_h": "9"}
     clamped = sp._get_int(
         params,
@@ -501,3 +514,19 @@ def test_restored_session_duration_of_zero_stays_zero():
     assert sp._clamp_restored_session_duration("not a number") == 0.0
     assert sp._clamp_restored_session_duration(-5) == 0.0
     assert sp._clamp_restored_session_duration(600) == 600.0
+
+
+def test_restored_session_duration_is_total():
+    """The helper runs inside a poll, so no stored value may make it raise.
+
+    A record is JSON from disk: it can hold an integer too large for a float, or a
+    NaN, and min(nan, cap) is nan -- which would leave the session with no end and
+    defeat the bound _run_output_is_active()'s docstring appeals to.
+    """
+    assert sp._clamp_restored_session_duration(10**309) == 0.0
+    assert sp._clamp_restored_session_duration(float("nan")) == 0.0
+    assert sp._clamp_restored_session_duration(float("inf")) == (
+        sp.LIVE_RECORDING_DURATION_MAX_H * 3600
+    )
+    assert sp._clamp_restored_session_duration({}) == 0.0
+    assert sp._clamp_restored_session_duration("9000") == sp.LIVE_RECORDING_DURATION_MAX_H * 3600

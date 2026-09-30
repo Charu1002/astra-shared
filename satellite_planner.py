@@ -1714,9 +1714,9 @@ def _clamp_restored_session_duration(raw: object) -> float:
     """
     try:
         seconds = float(raw or 0.0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
-    if seconds <= 0.0:
+    if not seconds > 0.0:  # also rejects NaN, which min() would pass through
         return 0.0
     return min(seconds, LIVE_RECORDING_DURATION_MAX_H * 3600.0)
 
@@ -4175,7 +4175,10 @@ def _restore_new_live_run_from_request(
             max_val=LIVE_POLL_INTERVAL_MAX_S,
         )
     # The duration half of the same pair: it is what /footprint?ready=1 renders and
-    # what bounds the window the grace's docstring appeals to.
+    # what bounds the window the grace's docstring appeals to. Floored, unlike
+    # footprint_session_duration above, because this one is a duration *setting*
+    # rendered to the viewer rather than a remaining-time budget where zero has to
+    # keep meaning "no session". Session end stays server-authoritative either way.
     if "duration_h" in us.cached_rf_params:
         us.cached_rf_params["duration_h"] = _get_float(
             us.cached_rf_params,
