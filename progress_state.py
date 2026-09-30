@@ -35,6 +35,8 @@ class ProgressState:
     prepared_view_data_by_run: dict[str, dict] = field(default_factory=dict)
     point_clutter_tally_by_run: dict[str, ClutterTally] = field(default_factory=dict)
     point_clutter_tally_without_run_id: ClutterTally = field(default_factory=ClutterTally)
+    point_preparations_by_run: dict[str, dict] = field(default_factory=dict)
+    point_preparations_lock: threading.RLock = field(default_factory=threading.RLock)
     clutter_tally: ClutterTally = field(default_factory=ClutterTally)
     clutter_tally_lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -117,6 +119,7 @@ class UserState:
     precomputed_point_analysis_timesteps: list = field(default_factory=list)
     live_point_analysis_timesteps: list = field(default_factory=list)
     point_live_sessions_by_run: dict[str, dict] = field(default_factory=dict)
+    point_live_session_lock: threading.RLock = field(default_factory=threading.RLock)
 
     # Footprint
     footprint_session_active: bool = False

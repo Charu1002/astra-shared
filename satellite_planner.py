@@ -63,6 +63,7 @@ from flask import (
     Flask,
     Response,
     abort,
+    after_this_request,
     jsonify,
     redirect,
     render_template,
@@ -904,6 +905,47 @@ def get_user_id() -> str:
     return str(session["user"]["sub"])
 
 
+def _serialize_point_live_state(fn):
+    """Keep point prepare, poll, and Stop from interleaving shared UserState."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        user_state = get_user_state(get_user_id())
+        with user_state.point_live_session_lock:
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def _register_point_preparation(us: UserState, run_id: str) -> None:
+    with us.progress.point_preparations_lock:
+        us.progress.point_preparations_by_run.pop(run_id, None)
+        us.progress.point_preparations_by_run[run_id] = {
+            "complete": False,
+            "error": None,
+            "run_id": run_id,
+        }
+        while len(us.progress.point_preparations_by_run) > 5:
+            us.progress.point_preparations_by_run.pop(next(iter(us.progress.point_preparations_by_run)))
+
+
+def _get_point_preparation_status(us: UserState, run_id: str) -> dict | None:
+    with us.progress.point_preparations_lock:
+        status = us.progress.point_preparations_by_run.pop(run_id, None)
+        if status is not None:
+            us.progress.point_preparations_by_run[run_id] = status
+            return dict(status)
+        return None
+
+
+def _finish_point_preparation(us: UserState, run_id: str, *, error: str | None = None) -> None:
+    with us.progress.point_preparations_lock:
+        status = us.progress.point_preparations_by_run.get(run_id)
+        if status is not None:
+            status["error"] = error
+            status["run_id"] = run_id
+            status["complete"] = True
+
+
 def _current_user_id_or_none() -> str | None:
     """Return the current user's subject identifier, or None when unauthenticated.
 
@@ -1634,6 +1676,7 @@ def _copy_point_analysis_csv_to_run(run_id: str | None) -> None:
 
 
 def _capture_point_live_session(us: UserState, run_id: str) -> None:
+    us.point_live_sessions_by_run.pop(run_id, None)
     us.point_live_sessions_by_run[run_id] = {
         "constellation_sats": [dict(sat) for sat in us.constellation_sats],
         "constellation_epoch": us.constellation_epoch,
@@ -1647,15 +1690,17 @@ def _capture_point_live_session(us: UserState, run_id: str) -> None:
         "point_analysis_ground": us.point_analysis_ground,
         "point_analysis_rf_params": copy.deepcopy(us.point_analysis_rf_params),
         "live_point_analysis_timesteps": copy.deepcopy(us.live_point_analysis_timesteps),
+        "precomputed_point_analysis_timesteps": copy.deepcopy(us.precomputed_point_analysis_timesteps),
     }
     while len(us.point_live_sessions_by_run) > 5:
         us.point_live_sessions_by_run.pop(next(iter(us.point_live_sessions_by_run)))
 
 
 def _restore_point_live_session(us: UserState, run_id: str) -> bool:
-    snapshot = us.point_live_sessions_by_run.get(run_id)
+    snapshot = us.point_live_sessions_by_run.pop(run_id, None)
     if snapshot is None:
         return False
+    us.point_live_sessions_by_run[run_id] = snapshot
     us.constellation_sats = [dict(sat) for sat in snapshot["constellation_sats"]]
     us.constellation_epoch = snapshot["constellation_epoch"]
     us.using_saved_epoch = snapshot["using_saved_epoch"]
@@ -1668,6 +1713,9 @@ def _restore_point_live_session(us: UserState, run_id: str) -> bool:
     us.point_analysis_ground = snapshot["point_analysis_ground"]
     us.point_analysis_rf_params = copy.deepcopy(snapshot["point_analysis_rf_params"])
     us.live_point_analysis_timesteps = copy.deepcopy(snapshot["live_point_analysis_timesteps"])
+    us.precomputed_point_analysis_timesteps = copy.deepcopy(
+        snapshot.get("precomputed_point_analysis_timesteps", [])
+    )
     return True
 
 
@@ -2205,12 +2253,19 @@ def _trim_point_run_clutter_tallies(progress, preserve_run_id: str) -> None:
         progress.point_clutter_tally_by_run.pop(oldest_run_id)
 
 
+def _trim_prepared_point_view_cache(progress) -> None:
+    while len(progress.prepared_view_data_by_run) > 5:
+        oldest_run_id = next(iter(progress.prepared_view_data_by_run))
+        progress.prepared_view_data_by_run.pop(oldest_run_id)
+
+
 def _record_point_run_clutter_result(progress, run_id: str | None, result: dict | None) -> ClutterTally:
     with progress.clutter_tally_lock:
-        tally = (
-            progress.point_clutter_tally_by_run.setdefault(run_id, ClutterTally())
-            if run_id else progress.point_clutter_tally_without_run_id
-        )
+        if run_id:
+            tally = progress.point_clutter_tally_by_run.pop(run_id, ClutterTally())
+            progress.point_clutter_tally_by_run[run_id] = tally
+        else:
+            tally = progress.point_clutter_tally_without_run_id
         if run_id:
             _trim_point_run_clutter_tallies(progress, run_id)
         if result:
@@ -2222,7 +2277,8 @@ def _get_point_run_clutter_tally(progress, run_id: str | None) -> ClutterTally:
     with progress.clutter_tally_lock:
         if not run_id:
             return ClutterTally.from_dict(progress.point_clutter_tally_without_run_id.to_dict())
-        tally = progress.point_clutter_tally_by_run.setdefault(run_id, ClutterTally())
+        tally = progress.point_clutter_tally_by_run.pop(run_id, ClutterTally())
+        progress.point_clutter_tally_by_run[run_id] = tally
         _trim_point_run_clutter_tallies(progress, run_id)
         return ClutterTally.from_dict(tally.to_dict())
 
@@ -3803,6 +3859,7 @@ def _new_live_run_record(
             "ground": _jsonable(us.point_analysis_ground),
             "rf_params": _jsonable(us.point_analysis_rf_params),
             "timesteps": _jsonable(us.live_point_analysis_timesteps),
+            "replay_timesteps": _jsonable(us.precomputed_point_analysis_timesteps),
             "clutter_tally": point_clutter_tally,
         },
         "coverage": {
@@ -3827,11 +3884,17 @@ def _new_live_run_record(
     }
 
 
-def _store_new_live_run(params: dict, payload: dict | None, us: UserState, analysis_mode: str) -> str | None:
+def _store_new_live_run(
+    params: dict,
+    payload: dict | None,
+    us: UserState,
+    analysis_mode: str,
+    run_id: str | None = None,
+) -> str | None:
     if not payload or not _new_live_run_enabled(params):
         return None
-    run = _new_live_run_record(params, payload, us, analysis_mode)
-    run_id = live_source_store.store_run(run)
+    run = _new_live_run_record(params, payload, us, analysis_mode, run_id)
+    run_id = live_source_store.store_run(run, run_id=run_id)
     payload_id = run.get("payload_id")
     if payload_id:
         live_source_store.mark_payload_consumed(payload_id, run_id)
@@ -3908,6 +3971,7 @@ def _restore_new_live_run_from_request(
         if point_rf else {}
     )
     us.live_point_analysis_timesteps = point.get("timesteps") or []
+    us.precomputed_point_analysis_timesteps = point.get("replay_timesteps") or []
     with us.progress.clutter_tally_lock:
         us.progress.point_clutter_tally_by_run.setdefault(
             run_id, ClutterTally.from_dict(point.get("clutter_tally"))
@@ -4047,6 +4111,7 @@ def upload_custom_antenna_ffd():
 
 @APP.route("/view")
 @login_required
+@_serialize_point_live_state
 def view():
     """Point analysis viewer (Cesium + RSSI plot)."""
     user_id = get_user_id()
@@ -4159,6 +4224,28 @@ def view():
     prepare_mode = params.get("prepare") == "1"
     ready_mode = params.get("ready") == "1"
 
+    preparation_run_id = ""
+    if prepare_mode:
+        preparation_run_id = str(params.get("run_id") or uuid.uuid4().hex)
+        params["run_id"] = preparation_run_id
+        _register_point_preparation(us, preparation_run_id)
+
+        @after_this_request
+        def _publish_preparation_result(response):
+            payload = response.get_json(silent=True)
+            error = payload.get("error") if isinstance(payload, dict) else None
+            if response.status_code >= 400 or error:
+                _finish_point_preparation(
+                    us,
+                    preparation_run_id,
+                    error=error or f"Preparation failed with status {response.status_code}",
+                )
+            elif isinstance(payload, dict) and payload.get("ready"):
+                _finish_point_preparation(us, preparation_run_id)
+            elif us.progress.complete:
+                _finish_point_preparation(us, preparation_run_id, error=us.progress.error)
+            return response
+
     # Every mode goes through the loading/progress flow, as Coverage does. A
     # direct /view load ran the whole computation inside the page request, so a
     # large Synthetic/GEO run outlasted nginx's proxy_read_timeout and the user
@@ -4234,6 +4321,9 @@ def view():
     view_cache_fingerprint = _point_view_cache_fingerprint(params, rf, const_mode)
     view_run_id = str(params.get("run_id") or "") if ready_mode else ""
     prepared_view_data = us.progress.prepared_view_data_by_run.get(view_run_id)
+    if prepared_view_data is not None:
+        us.progress.prepared_view_data_by_run.pop(view_run_id)
+        us.progress.prepared_view_data_by_run[view_run_id] = prepared_view_data
     use_cached_data = bool(
         ready_mode
         and prepared_view_data
@@ -4748,7 +4838,9 @@ def view():
                 _w.writerows(_http_result["rows"])
     # Prepare mode: finish only after CSV/logging is done, then return JSON for loading page.
     if prepare_mode:
-        run_id = _store_new_live_run(params, new_live_payload, us, "point") or uuid.uuid4().hex
+        run_id = _store_new_live_run(
+            params, new_live_payload, us, "point", run_id=preparation_run_id
+        ) or preparation_run_id
         _copy_point_analysis_csv_to_run(run_id)
         point_result = initial_point_result if const_mode == "live" else _http_result
         prepared_tally = ClutterTally.from_dict((point_result or {}).get("clutter_counts"))
@@ -4782,11 +4874,7 @@ def view():
             us.progress.point_clutter_tally_by_run[run_id] = ClutterTally.from_dict(prepared_tally.to_dict())
         if const_mode == "live":
             _capture_point_live_session(us, run_id)
-        while len(us.progress.prepared_view_data_by_run) > 5:
-            oldest_run_id = next(iter(us.progress.prepared_view_data_by_run))
-            us.progress.prepared_view_data_by_run.pop(oldest_run_id)
-            with us.progress.clutter_tally_lock:
-                us.progress.point_clutter_tally_by_run.pop(oldest_run_id, None)
+        _trim_prepared_point_view_cache(us.progress)
         if new_live_payload:
             _update_new_live_run(run_id, params, new_live_payload, us, "point")
         us.progress.complete = True
@@ -4912,7 +5000,14 @@ def view():
 def view_progress() -> str:
     """Return current progress messages for point analysis loading page."""
     us = get_user_state()
-    return jsonify(us.progress.to_dict(retry_status=get_retry_status()))
+    payload = us.progress.to_dict(retry_status=get_retry_status())
+    run_id = str(request.args.get("run_id") or "")
+    status = _get_point_preparation_status(us, run_id) if run_id else None
+    if run_id and status is not None:
+        payload["complete"] = bool(status["complete"])
+        payload["error"] = status["error"]
+        payload["run_id"] = status["run_id"]
+    return jsonify(payload)
 
 
 @APP.route("/cancel_retry", methods=["POST"])
@@ -4925,6 +5020,7 @@ def cancel_retry() -> str:
 
 @APP.route("/view_loading")
 @login_required
+@_serialize_point_live_state
 def view_loading():
     """Show loading page for point analysis (all non-replay modes)."""
     user_id = get_user_id()
@@ -4934,6 +5030,9 @@ def view_loading():
     us.engine_cancel_event.clear()
 
     params = _slim_loading_query_params(request.args)
+    run_id = uuid.uuid4().hex
+    params["run_id"] = run_id
+    _register_point_preparation(us, run_id)
     # URL-encode parameter values to prevent XSS attacks
     query_string = "&".join(f"{k}={url_quote(str(v), safe='')}" for k, v in params.items())
 
@@ -4942,7 +5041,8 @@ def view_loading():
         title="Loading Point Analysis...",
         heading="Preparing Point Analysis",
         target_url=f"/view?{query_string}",
-        progress_endpoint="/view_progress",
+        progress_endpoint=f"/view_progress?run_id={url_quote(run_id, safe='')}",
+        run_id=run_id,
     )
 
 
@@ -7379,6 +7479,7 @@ def stop_recording():
 
 @APP.route("/view_poll")
 @login_required
+@_serialize_point_live_state
 def view_poll():
     """Real-time satellite position updates for point analysis (live mode).
 
@@ -7485,6 +7586,7 @@ def view_poll():
 
 @APP.route("/stop_point_analysis", methods=["POST"])
 @login_required
+@_serialize_point_live_state
 def stop_point_analysis():
     """Stop live point analysis recording session."""
     us = get_user_state()
@@ -7504,6 +7606,8 @@ def stop_point_analysis():
         us.precomputed_point_analysis_timesteps = us.live_point_analysis_timesteps.copy()
         us.live_point_analysis_timesteps = []
         print(f"[StopPointAnalysis] Transferred {num_timesteps} timesteps to point-analysis replay")
+    elif us.precomputed_point_analysis_timesteps:
+        num_timesteps = len(us.precomputed_point_analysis_timesteps)
 
     if was_active:
         print(f"[StopPointAnalysis] Session stopped manually after {elapsed_seconds:.1f}s")
@@ -7511,6 +7615,8 @@ def stop_point_analysis():
     params_payload = _run_params_payload(run)
     if params_payload[0] is not None:
         _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "point")
+    if run_id:
+        _capture_point_live_session(us, run_id)
 
     return jsonify(
         {
@@ -7518,7 +7624,7 @@ def stop_point_analysis():
             "was_active": was_active,
             "elapsed_seconds": elapsed_seconds,
             "num_timesteps": num_timesteps,
-            "replay_available": num_timesteps > 0,
+            "replay_available": bool(us.precomputed_point_analysis_timesteps),
         }
     )
 

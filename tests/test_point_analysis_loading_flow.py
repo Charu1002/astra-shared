@@ -20,6 +20,7 @@ interleaved preparations retain their own RF series and clutter envelope.
 import json
 import os
 import re
+from urllib.parse import parse_qs, urlparse
 
 os.environ["TESTING"] = "1"
 
@@ -230,6 +231,37 @@ class TestCacheIsModeSpecific:
         assert response.status_code == 400
         assert b"missing its run ID" in response.data
         assert engine_calls == {"build": 0, "geo": 0, "rf": 0}
+
+    def test_loading_page_binds_progress_and_prepare_to_one_run_id(self, engine_calls):
+        with APP.test_client() as client:
+            loading = client.get("/view_loading", query_string=_params())
+            html = loading.data.decode("utf-8")
+            target = re.search(r"targetUrl: '([^']+)'", html).group(1)
+            progress = re.search(r"progressEndpoint: '([^']+)'", html).group(1)
+            template_run_id = re.search(r"runId: '([^']+)'", html).group(1)
+            target_query = parse_qs(urlparse(target).query)
+            run_id = target_query["run_id"][0]
+            progress_query = parse_qs(urlparse(progress).query)
+
+            waiting = client.get(progress).get_json()
+            prepared = client.get(
+                "/view",
+                query_string={key: value[0] for key, value in target_query.items()} | {"prepare": "1"},
+            ).get_json()
+            finished = client.get(progress).get_json()
+            ready = client.get(
+                "/view", query_string={**_params(), "ready": "1", "run_id": run_id}
+            )
+
+        assert waiting["complete"] is False
+        assert template_run_id == run_id
+        assert progress_query["run_id"][0] == run_id
+        assert prepared["run_id"] == run_id
+        assert finished["complete"] is True
+        assert finished["run_id"] == run_id
+        assert ready.status_code == 200
+        assert engine_calls["build"] == 1
+        assert engine_calls["rf"] == 1
 
     def test_other_mode_cache_is_not_reused(self, engine_calls):
         geo_params = _params(

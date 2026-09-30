@@ -336,8 +336,10 @@ def test_bulk_delete_resets_active_project_only_after_successful_delete():
 
 
 def test_loading_progress_preserves_run_id_from_prepare_response():
-    assert "if (data.run_id) this.completedRunId = data.run_id;" in LOADING_PROGRESS
+    assert "this.completedRunId = config.runId || '';" in LOADING_PROGRESS
+    assert "this.completedRunId && data.run_id !== this.completedRunId" in LOADING_PROGRESS
     assert "url += '&run_id=' + encodeURIComponent(this.completedRunId);" in LOADING_PROGRESS
+    assert "runId: '{{ run_id }}'" in (ROOT / "templates" / "loading.html").read_text(encoding="utf-8")
 
 
 def test_live_viewers_send_run_id_to_followup_routes():

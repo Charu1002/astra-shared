@@ -14,6 +14,8 @@ and reads/writes state via ``sp.get_user_state(USER_ID)``.
 import datetime as dt
 import json
 import sqlite3
+import threading
+import time
 import uuid
 from pathlib import Path
 from unittest.mock import patch
@@ -547,6 +549,58 @@ class TestPointAnalysisViewPollCnMetrics:
         assert (first_notice["count"], first_notice["total"]) == (1, 1)
         assert (second_notice["count"], second_notice["total"]) == (2, 2)
 
+    def test_prepared_view_eviction_does_not_reset_live_run_tally(self, client):
+        us = sp.get_user_state(USER_ID)
+        us.constellation_sats = [{"id": "SAT-A"}]
+        us.point_analysis_session_active = True
+        us.point_analysis_session_start = dt.datetime.now(dt.timezone.utc)
+        us.point_analysis_session_duration = 1800.0
+        us.point_analysis_ground = (12.97, 77.59)
+        us.point_analysis_rf_params = {
+            "freq_hz": 12e9,
+            "rf_schema_version": 1,
+            "clutter_mode": "worldcover_p2108_p833",
+            "clutter_percentile": 50,
+        }
+        run_id = "run-a"
+        sp._capture_point_live_session(us, run_id)
+        us.progress.prepared_view_data_by_run[run_id] = {"fingerprint": "run-a"}
+        us.progress.point_clutter_tally_by_run[run_id] = sp.ClutterTally.from_dict(
+            {"total": 5, "data_unavailable": 2}
+        )
+
+        with (
+            patch.object(sp, "propagate_satellite_positions", return_value=[]),
+            patch.object(
+                sp,
+                "write_point_analysis_live_csv",
+                return_value={
+                    "columns": ["timestamp", "sat_id", "cn_db"],
+                    "rows": [],
+                    "clutter_counts": {"total": 1, "data_unavailable": 1},
+                },
+            ),
+        ):
+            first = client.get(f"/view_poll?run_id={run_id}")
+            for index in range(5):
+                us.progress.prepared_view_data_by_run[f"other-run-{index}"] = {
+                    "fingerprint": f"other-run-{index}"
+                }
+            sp._trim_prepared_point_view_cache(us.progress)
+            second = client.get(f"/view_poll?run_id={run_id}")
+
+        assert run_id not in us.progress.prepared_view_data_by_run
+        first_notice = next(
+            notice for notice in json.loads(first.data)["clutter"]["notices"]
+            if notice["code"] == "clutter.data_unavailable"
+        )
+        second_notice = next(
+            notice for notice in json.loads(second.data)["clutter"]["notices"]
+            if notice["code"] == "clutter.data_unavailable"
+        )
+        assert (first_notice["count"], first_notice["total"]) == (3, 6)
+        assert (second_notice["count"], second_notice["total"]) == (4, 7)
+
     def test_category_live_polls_restore_their_own_run_configuration(self, client, monkeypatch, tmp_path):
         us = sp.get_user_state(USER_ID)
         configurations = {
@@ -609,6 +663,217 @@ class TestPointAnalysisViewPollCnMetrics:
             (1, 1),
             (2, 2),
         ]
+
+    def test_live_session_cache_eviction_uses_recent_access(self):
+        us = UserState()
+        us.constellation_sats = [{"id": "SAT-A"}]
+        sp._capture_point_live_session(us, "run-a")
+        for run_id in ("run-0", "run-1", "run-2", "run-3"):
+            us.constellation_sats = [{"id": run_id}]
+            sp._capture_point_live_session(us, run_id)
+
+        assert sp._restore_point_live_session(us, "run-a") is True
+        us.constellation_sats = [{"id": "run-new"}]
+        sp._capture_point_live_session(us, "run-new")
+
+        assert len(us.point_live_sessions_by_run) == 5
+        assert "run-a" in us.point_live_sessions_by_run
+        assert "run-0" not in us.point_live_sessions_by_run
+
+    def test_stop_persists_inactive_category_run_and_keeps_replay_timesteps(self, client, monkeypatch):
+        us = sp.get_user_state(USER_ID)
+        us.constellation_sats = [{"id": "SAT-A"}]
+        us.point_analysis_session_active = True
+        us.point_analysis_session_start = dt.datetime.now(dt.timezone.utc)
+        us.point_analysis_session_duration = 1800.0
+        us.point_analysis_ground = (12.0, 77.0)
+        us.point_analysis_rf_params = {"freq_hz": 12e9, "clutter_mode": "disabled"}
+        us.live_point_analysis_timesteps = [{"time_iso": "t1", "points": [{"id": "SAT-A"}]}]
+        run_id = "category-stop-run"
+        sp._capture_point_live_session(us, run_id)
+        writes = []
+        monkeypatch.setattr(sp, "propagate_satellite_positions", lambda *_a, **_kw: [{"id": "SAT-A"}])
+        monkeypatch.setattr(
+            sp,
+            "write_point_analysis_live_csv",
+            lambda **kwargs: writes.append(kwargs) or {"columns": [], "rows": [], "clutter_counts": {"total": 1}},
+        )
+
+        stopped = client.post(f"/stop_point_analysis?run_id={run_id}").get_json()
+        saved_snapshot = us.point_live_sessions_by_run[run_id]
+        first_poll = client.get(f"/view_poll?run_id={run_id}").get_json()
+        stopped_again = client.post(f"/stop_point_analysis?run_id={run_id}").get_json()
+
+        assert stopped["stopped"] and stopped["was_active"]
+        assert stopped["replay_available"] is True
+        assert saved_snapshot["point_analysis_session_active"] is False
+        assert saved_snapshot["precomputed_point_analysis_timesteps"] == [
+            {"time_iso": "t1", "points": [{"id": "SAT-A"}]}
+        ]
+        assert first_poll["session_active"] is False
+        assert writes == []
+        assert stopped_again["was_active"] is False
+        assert stopped_again["replay_available"] is True
+
+    def test_poll_started_before_stop_cannot_write_after_stop(self, client, monkeypatch):
+        us = sp.get_user_state(USER_ID)
+        us.constellation_sats = [{"id": "SAT-A"}]
+        us.point_analysis_session_active = True
+        us.point_analysis_session_start = dt.datetime.now(dt.timezone.utc)
+        us.point_analysis_session_duration = 1800.0
+        us.point_analysis_ground = (12.0, 77.0)
+        us.point_analysis_rf_params = {"freq_hz": 12e9, "clutter_mode": "disabled"}
+        run_id = "category-poll-stop-run"
+        sp._capture_point_live_session(us, run_id)
+        propagation_entered = threading.Event()
+        release_poll = threading.Event()
+        writes = []
+
+        def propagate(*_args, **_kwargs):
+            propagation_entered.set()
+            assert release_poll.wait(5), "test did not release the poll"
+            return [{"id": "SAT-A"}]
+
+        monkeypatch.setattr(sp, "propagate_satellite_positions", propagate)
+        monkeypatch.setattr(
+            sp,
+            "write_point_analysis_live_csv",
+            lambda **kwargs: writes.append(kwargs) or {"columns": [], "rows": [], "clutter_counts": {}},
+        )
+        poll_client = sp.APP.test_client()
+        stop_client = sp.APP.test_client()
+        for test_client in (poll_client, stop_client):
+            with test_client.session_transaction() as flask_session:
+                flask_session["user"] = {"sub": USER_ID}
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            poll_future = pool.submit(poll_client.get, f"/view_poll?run_id={run_id}")
+            assert propagation_entered.wait(5), "poll did not enter propagation"
+            stop_future = pool.submit(stop_client.post, f"/stop_point_analysis?run_id={run_id}")
+            time.sleep(0.05)
+            release_poll.set()
+            poll_response = poll_future.result(timeout=5)
+            stop_response = stop_future.result(timeout=5)
+
+        assert poll_response.status_code == stop_response.status_code == 200
+        assert len(writes) == 1
+        assert us.point_live_sessions_by_run[run_id]["point_analysis_session_active"] is False
+        poll_after_stop = client.get(f"/view_poll?run_id={run_id}").get_json()
+        assert poll_after_stop["session_active"] is False
+        assert len(writes) == 1
+
+    def test_overlapping_point_polls_are_serialized_per_user(self, monkeypatch, tmp_path):
+        sp._USER_STATES.pop(USER_ID, None)
+        us = sp.get_user_state(USER_ID)
+        for run_id, sat_id, ground, percentile in (
+            ("run-a", "SAT-A", (11.0, 21.0), 50),
+            ("run-b", "SAT-B", (22.0, 32.0), 80),
+        ):
+            us.constellation_sats = [{"id": sat_id}]
+            us.point_analysis_session_active = True
+            us.point_analysis_session_start = dt.datetime.now(dt.timezone.utc)
+            us.point_analysis_session_duration = 1800.0
+            us.point_analysis_ground = ground
+            us.point_analysis_rf_params = {
+                "freq_hz": 12e9,
+                "clutter_mode": "worldcover_p2108_p833",
+                "clutter_percentile": percentile,
+            }
+            sp._capture_point_live_session(us, run_id)
+
+        a_inside = threading.Event()
+        release_a = threading.Event()
+        b_started = threading.Event()
+        observed = []
+
+        def propagate(_sim_time, user_id=None):
+            state = sp.get_user_state(user_id)
+            if state.constellation_sats[0]["id"] == "SAT-A":
+                a_inside.set()
+                assert release_a.wait(5), "test did not release run A"
+            return [{"id": state.constellation_sats[0]["id"]}]
+
+        def write_live_csv(**kwargs):
+            observed.append((
+                kwargs["satellites"][0]["id"],
+                kwargs["ground_lat"],
+                kwargs["ground_lon"],
+                kwargs["rf_params"]["clutter_percentile"],
+                kwargs["out_path"].parent.name,
+            ))
+            return {"columns": [], "rows": [], "clutter_counts": {"total": 1}}
+
+        monkeypatch.setattr(sp, "propagate_satellite_positions", propagate)
+        monkeypatch.setattr(sp, "write_point_analysis_live_csv", write_live_csv)
+        monkeypatch.setattr(sp, "resolve_run_output_dir", lambda run_id: tmp_path / run_id)
+        client_a = sp.APP.test_client()
+        client_b = sp.APP.test_client()
+        for test_client in (client_a, client_b):
+            with test_client.session_transaction() as flask_session:
+                flask_session["user"] = {"sub": USER_ID}
+
+        def poll_a():
+            return client_a.get("/view_poll?run_id=run-a")
+
+        def poll_b():
+            b_started.set()
+            return client_b.get("/view_poll?run_id=run-b")
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            future_a = pool.submit(poll_a)
+            assert a_inside.wait(5), "run A did not reach the propagation barrier"
+            future_b = pool.submit(poll_b)
+            assert b_started.wait(5)
+            time.sleep(0.05)
+            release_a.set()
+            response_a = future_a.result(timeout=5)
+            response_b = future_b.result(timeout=5)
+
+        assert response_a.status_code == response_b.status_code == 200
+        assert observed == [
+            ("SAT-A", 11.0, 21.0, 50, "run-a"),
+            ("SAT-B", 22.0, 32.0, 80, "run-b"),
+        ]
+        assert response_a.get_json()["satellites"] == [{"id": "SAT-A"}]
+        assert response_b.get_json()["satellites"] == [{"id": "SAT-B"}]
+        assert response_a.get_json()["clutter"]["percentile"] == 50.0
+        assert response_b.get_json()["clutter"]["percentile"] == 80.0
+        assert us.point_live_sessions_by_run["run-a"]["point_analysis_ground"] == (11.0, 21.0)
+        assert us.point_live_sessions_by_run["run-b"]["point_analysis_ground"] == (22.0, 32.0)
+
+    def test_stopping_one_point_run_leaves_another_run_active(self, client, monkeypatch):
+        us = sp.get_user_state(USER_ID)
+        for run_id, sat_id, ground in (
+            ("run-a", "SAT-A", (11.0, 21.0)),
+            ("run-b", "SAT-B", (22.0, 32.0)),
+        ):
+            us.constellation_sats = [{"id": sat_id}]
+            us.point_analysis_session_active = True
+            us.point_analysis_session_start = dt.datetime.now(dt.timezone.utc)
+            us.point_analysis_session_duration = 1800.0
+            us.point_analysis_ground = ground
+            us.point_analysis_rf_params = {"freq_hz": 12e9, "clutter_mode": "disabled"}
+            sp._capture_point_live_session(us, run_id)
+
+        monkeypatch.setattr(sp, "propagate_satellite_positions", lambda *_a, **_kw: [{"id": "SAT-B"}])
+        writes = []
+        monkeypatch.setattr(
+            sp,
+            "write_point_analysis_live_csv",
+            lambda **kwargs: writes.append(kwargs) or {"columns": [], "rows": [], "clutter_counts": {}},
+        )
+        stopped = client.post("/stop_point_analysis?run_id=run-a")
+        poll_b = client.get("/view_poll?run_id=run-b")
+
+        assert stopped.status_code == 200
+        assert poll_b.status_code == 200
+        assert poll_b.get_json()["session_active"] is True
+        assert writes[0]["satellites"] == [{"id": "SAT-B"}]
+        assert writes[0]["ground_lat"] == 22.0
 
     def test_view_poll_rejects_unknown_run_id(self, client, monkeypatch):
         us = sp.get_user_state(USER_ID)
