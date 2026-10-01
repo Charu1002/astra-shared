@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FORM_MANAGER = (ROOT / "static" / "js" / "form-manager.js").read_text(encoding="utf-8")
 PROJECT_MANAGER = (ROOT / "static" / "js" / "project-manager.js").read_text(encoding="utf-8")
+POINT_ANALYSIS_TEMPLATE = (ROOT / "templates" / "point_analysis.html").read_text(encoding="utf-8")
 LOADING_PROGRESS = (ROOT / "static" / "js" / "loading-progress.js").read_text(encoding="utf-8")
 POINT_ANALYSIS = (ROOT / "static" / "js" / "point-analysis.js").read_text(encoding="utf-8")
 COVERAGE_VIEWER = (ROOT / "static" / "js" / "coverage-viewer.js").read_text(encoding="utf-8")
@@ -334,3 +335,15 @@ def test_ui_does_not_start_duplicate_live_source_sweeper():
     startup_block = SATELLITE_PLANNER.split("APP.secret_key =", 1)[0]
     assert "def _start_live_source_sweeper()" in startup_block
     assert "\n_start_live_source_sweeper()\n" not in startup_block
+
+
+def test_additional_losses_zero_is_not_replaced_by_default_on_save_or_request():
+    assert "Number.isFinite(value) ? value : 2.0" in PROJECT_MANAGER
+    assert "parseFloat(document.querySelector('[name=\"additional_losses_db\"]')?.value) || 2.0" not in PROJECT_MANAGER
+    assert "Number.isFinite(additionalLossesValue) ? String(additionalLossesValue) : '2.0'" in FORM_MANAGER
+    assert "document.querySelector('[name='additional_losses_db']')?.value || '2.0'" not in FORM_MANAGER
+
+
+def test_point_analysis_reports_are_available_for_geo_runs():
+    assert "const_mode in ('synthetic', 'live')" in POINT_ANALYSIS_TEMPLATE
+    assert "const_mode in ('synthetic', 'live', 'geo', 'fixed')" in POINT_ANALYSIS_TEMPLATE

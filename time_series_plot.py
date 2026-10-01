@@ -182,11 +182,11 @@ def build_pfd_analysis_data(df: pd.DataFrame, config: dict | None = None) -> dic
                 }
             )
 
-    l0, l25 = _pfd_limit_values(work, config or {})
+    l0, l25, shape = _pfd_limit_values(work, config or {})
     limit_line = []
     if l0 is not None and l25 is not None:
         for deg in range(0, 91):
-            limit_line.append({"elevation": deg, "limit": _pfd_limit_at_angle(deg, l0, l25)})
+            limit_line.append({"elevation": deg, "limit": _pfd_limit_at_angle(deg, l0, l25, shape)})
 
     return {
         "available": True,
@@ -226,7 +226,7 @@ def _num_or_none(value) -> float | None:
     return float(value)
 
 
-def _pfd_limit_values(df: pd.DataFrame, config: dict) -> tuple[float | None, float | None]:
+def _pfd_limit_values(df: pd.DataFrame, config: dict) -> tuple[float | None, float | None, str | None]:
     rf = config.get("rf", {}) if isinstance(config, dict) else {}
     band = None
     if "pfd_limit_band" in df.columns:
@@ -257,7 +257,13 @@ def _pfd_limit_values(df: pd.DataFrame, config: dict) -> tuple[float | None, flo
         "Q-42000-42500-GSO": (-127.0, -105.0),
     }
     if band in presets:
-        return presets[band]
+        shapes = {
+            "Q-37500-40000-GSO": "q_gso_127",
+            "Q-40500-42000-GSO": "q_gso_120",
+            "Q-42000-42500-GSO": "q_gso_127",
+        }
+        l0, l25 = presets[band]
+        return l0, l25, shapes.get(band)
 
     l0 = rf.get("pfd_l0_dbw_m2")
     l25 = rf.get("pfd_l25_dbw_m2")
@@ -265,12 +271,35 @@ def _pfd_limit_values(df: pd.DataFrame, config: dict) -> tuple[float | None, flo
         return (
             float(l0) if l0 is not None else None,
             float(l25) if l25 is not None else None,
+            None,
         )
     except (TypeError, ValueError):
-        return None, None
+        return None, None, None
 
 
-def _pfd_limit_at_angle(elevation_deg: float, l0: float, l25: float) -> float:
+def _pfd_limit_at_angle(
+    elevation_deg: float,
+    l0: float,
+    l25: float,
+    shape: str | None = None,
+) -> float:
+    d = min(max(float(elevation_deg), 0.0), 90.0)
+    if shape == "q_gso_127":
+        if d <= 5.0:
+            return -127.0
+        if d <= 20.0:
+            return -127.0 + (4.0 / 3.0) * (d - 5.0)
+        if d <= 25.0:
+            return -107.0 + 0.4 * (d - 20.0)
+        return -105.0
+    if shape == "q_gso_120":
+        if d <= 5.0:
+            return -120.0
+        if d <= 15.0:
+            return -120.0 + (d - 5.0)
+        if d <= 25.0:
+            return -110.0 + 0.5 * (d - 15.0)
+        return -105.0
     if elevation_deg <= 5.0:
         return float(l0)
     if elevation_deg >= 25.0:
