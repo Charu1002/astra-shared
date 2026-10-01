@@ -69,6 +69,8 @@ MULTIBEAM_PFD_COLUMNS = [
     "per_beam_pfd_dbw_m2",
 ]
 
+ANTENNA_FRAME_COLUMNS = ["antenna_psi_deg", "antenna_phi_deg"]
+
 
 # Excel/Sheets treat a cell starting with one of these as a formula, not text.
 # polygon_name/polygon_id are user/import-controlled and land directly in a
@@ -300,6 +302,17 @@ def write_coverage_grid_csv(
     # polygon_id/polygon_name for the same reason (N2): never insert mid-row.
     headers.extend(["polygon_id", "polygon_name", "effective_granularity_km"])
 
+    # The radio engine adds these fields only for phased-array results. Keep
+    # them absent for other antenna models so their CSV schema is unchanged.
+    include_antenna_frame = any(
+        key in point
+        for timestep in timesteps
+        for point in timestep.get("grid", [])
+        for key in ANTENNA_FRAME_COLUMNS
+    )
+    if include_antenna_frame:
+        headers.extend(ANTENNA_FRAME_COLUMNS)
+
     final_path = Path(out_path)
     if output_dir is not None:
         final_path = Path(output_dir) / Path(out_path).name
@@ -370,6 +383,13 @@ def write_coverage_grid_csv(
                 row.append(_sanitize_csv_field(pt.get("polygon_name", "")))
                 effective_granularity_km = pt.get("effective_granularity_km")
                 row.append(f"{effective_granularity_km:.4f}" if effective_granularity_km is not None else "")
+                if include_antenna_frame:
+                    row.extend(
+                        [
+                            _fmt_or_default(pt.get("antenna_psi_deg"), 0, ".2f"),
+                            _fmt_or_default(pt.get("antenna_phi_deg"), 0, ".2f"),
+                        ]
+                    )
                 writer.writerow(row)
 
     if append:
