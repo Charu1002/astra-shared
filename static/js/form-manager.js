@@ -2738,6 +2738,10 @@ if (runBtn) {
             return;
         }
 
+        if (constMode === 'synthetic' && !validateNativeInputs(['[name="num_planes"]', '[name="sats_per_plane"]'])) {
+            return;
+        }
+
         if (constMode === 'synthetic' && !validateTotalSatelliteCount()) {
             return;
         }

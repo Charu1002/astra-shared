@@ -144,6 +144,41 @@ class TestReadyRestoresPreparedView:
         assert "(10.50, 80.25)" in html
 
 
+class TestGeoEngineUnavailableMarksRunFailed:
+    """Background_prepare_504_fix_review.md, "GEO preset can spin forever":
+    a bare `raise RuntimeError(...)` when _constellation_geo_build_http
+    returns None never set us.progress.error/complete, so the loading
+    page's poll loop (which only checks those two fields via /progress)
+    had nothing to detect and spun forever. Covers both GEO preset and GEO
+    manual, since both share the same code path in view()."""
+
+    @staticmethod
+    def _geo_build_unavailable(**kwargs):
+        return None
+
+    @pytest.mark.parametrize("geo_source", ["preset", "manual"])
+    def test_prepare_marks_progress_failed_instead_of_raising(self, monkeypatch, geo_source):
+        monkeypatch.setattr(sp, "_constellation_geo_build_http", self._geo_build_unavailable)
+        params = _params(const_mode="geo", geo_source=geo_source)
+        if geo_source == "manual":
+            params["geo_satellites_json"] = json.dumps([{"name": "GEO-1", "lon": 74.0, "inc": 0.0}])
+
+        with APP.test_client() as client:
+            resp = client.get("/view", query_string={**params, "prepare": "1"})
+            us = sp.get_user_state(sp.DEV_BYPASS_USER["sub"])
+
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert body.get("ready") is False, body
+        assert "engine unavailable" in body.get("error", "").lower()
+        # The actual regression: the loading page polls exactly these two
+        # fields to know the run finished. Before the fix, a bare raise never
+        # touched them, so they stayed at their initial "not complete" state
+        # forever from the poller's point of view.
+        assert us.progress.complete is True
+        assert us.progress.error and "engine unavailable" in us.progress.error.lower()
+
+
 class TestCacheIsModeSpecific:
     def test_other_mode_cache_is_not_reused(self, engine_calls):
         geo_params = _params(

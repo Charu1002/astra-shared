@@ -167,6 +167,8 @@ from config_ui import (
     GEO_ALTITUDE_KM,
     GEO_PRESETS,
     IMPORT_CONFIG_MAX_BYTES,
+    IMPORT_PROJECT_ZIP_CONTENT_MAX_BYTES,
+    IMPORT_PROJECT_ZIP_MAX_ENTRIES,
     INDIA_STATES,
     MAX_GRID_POINTS,
     MAX_TIMESTEPS,
@@ -203,6 +205,7 @@ from polygon_geometry import (
     clip_against_existing,
     coarsen_polygons_to_budget,
     component_area_ratio,
+    dedupe_polygon_filename_stem,
     dedupe_polygon_name,
     estimate_point_count,
     filter_points_to_shape,
@@ -213,6 +216,7 @@ from polygon_geometry import (
     refine_for_min_points,
     repair_self_intersections_multipart,
     sanitize_imported_polygon_name,
+    sanitize_polygon_filename_stem,
     suggest_grid_granularity_km,
     validate_multipart_polygon,
     validate_polygon_geometry,
@@ -408,20 +412,36 @@ APP.config.update(
     PERMANENT_SESSION_LIFETIME=_dt.timedelta(minutes=SESSION_IDLE_MINUTES),
     SESSION_REFRESH_EACH_REQUEST=True,
     # Global request-body limit (SEC-015). nginx enforces client_max_body_size
-    # 10M in front of this, but that only protects requests that arrive through
+    # in front of this, but that only protects requests that arrive through
     # nginx: the service listens on 8000 and anything reaching it directly --
     # loopback, a misconfigured proxy, a container port mapping -- was
     # previously unbounded. Matched to the nginx value so the two agree; if one
     # is raised, raise both.
-    MAX_CONTENT_LENGTH=int(os.environ.get("MAX_CONTENT_LENGTH_BYTES", str(10 * 1024 * 1024))),
+    #
+    # veeresh (2026-09-30): raised from 10 MB to 500 MB to allow a project zip
+    # (Download ZIP / /import_project) that bundles a real coverage run's CSV
+    # output, which can legitimately run into the hundreds of MB. SEC-015's
+    # protection is kept intact -- still a hard, finite cap, not removed.
+    # IMPORTANT: nginx's own client_max_body_size must be raised to match (it
+    # currently isn't, in this repo's ToolConfig/nginx_*.conf) or nginx will
+    # reject a >10 MB body before it ever reaches this app.
+    MAX_CONTENT_LENGTH=int(os.environ.get("MAX_CONTENT_LENGTH_BYTES", str(500 * 1024 * 1024))),
 )
 
 
 @APP.errorhandler(413)
 def _request_entity_too_large(_err):
     """Answer an oversized upload without a stack trace or a raw exception."""
-    message = "Upload is too large. The maximum request size is 10 MB."
-    if request.path.startswith("/api/") or request.is_json:
+    limit_mb = (APP.config.get("MAX_CONTENT_LENGTH") or 0) // (1024 * 1024)
+    if request.path == "/import_project":
+        message = (
+            f"Upload is too large (max {limit_mb} MB). Try excluding large CSV output files when "
+            "downloading/zipping the project -- import only needs config.json and the polygon "
+            ".geojson files to restore it."
+        )
+    else:
+        message = f"Upload is too large. The maximum request size is {limit_mb} MB."
+    if request.path.startswith("/api/") or request.path == "/import_project" or request.is_json:
         return jsonify({"error": message}), 413
     return message, 413
 
@@ -1522,23 +1542,32 @@ def ensure_project_folder(project_name: str, user_id: str | None = None) -> Path
 
 
 def get_polygon_geojson_path(
-    polygon_id: str, project_name: str = CURRENT_PROJECT_FOLDER, user_id: str | None = None
+    file_stem: str, project_name: str = CURRENT_PROJECT_FOLDER, user_id: str | None = None
 ) -> Path:
-    """Path to a polygon's GeoJSON file: projects/{user_id}/{project_name}/{polygon_id}.geojson.
+    """Path to a polygon's GeoJSON file: projects/{user_id}/{project_name}/{file_stem}.geojson.
 
     Polygon-Based Coverage Prediction stores each polygon's geometry as its own
     file rather than inline in config.json (same treatment as coverage_grid.csv,
     replay.json etc.) — see get_project_dir/ensure_project_folder above for the
     established convention this follows.
+
+    veeresh (2026-09-30): `file_stem` is NOT necessarily a polygon id. In the
+    live Current/ folder it's the polygon's sanitized/deduped NAME
+    (sanitize_polygon_filename_stem, dedupe_polygon_filename_stem — see
+    _polygon_geojson_key for looking this up from an id); in an archived
+    saved-project folder it's still the id, unchanged (see
+    is_safe_polygon_filename_component's docstring for why that one case
+    stays id-only). Callers must pass whichever is correct for the folder
+    they're targeting — never assume id == filename.
     """
-    return get_project_dir(project_name, user_id=user_id) / f"{polygon_id}.geojson"
+    return get_project_dir(project_name, user_id=user_id) / f"{file_stem}.geojson"
 
 
 def save_polygon_geojson(
-    polygon_id: str, geojson: dict, project_name: str = CURRENT_PROJECT_FOLDER, user_id: str | None = None
+    file_stem: str, geojson: dict, project_name: str = CURRENT_PROJECT_FOLDER, user_id: str | None = None
 ) -> Path:
     """Write a polygon's GeoJSON to disk, creating the containing folder if needed."""
-    path = get_polygon_geojson_path(polygon_id, project_name=project_name, user_id=user_id)
+    path = get_polygon_geojson_path(file_stem, project_name=project_name, user_id=user_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(geojson, f)
@@ -1546,10 +1575,10 @@ def save_polygon_geojson(
 
 
 def load_polygon_geojson(
-    polygon_id: str, project_name: str = CURRENT_PROJECT_FOLDER, user_id: str | None = None
+    file_stem: str, project_name: str = CURRENT_PROJECT_FOLDER, user_id: str | None = None
 ) -> dict | None:
     """Read a polygon's GeoJSON back from disk. Returns None if the file is missing/unreadable."""
-    path = get_polygon_geojson_path(polygon_id, project_name=project_name, user_id=user_id)
+    path = get_polygon_geojson_path(file_stem, project_name=project_name, user_id=user_id)
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
@@ -1558,10 +1587,10 @@ def load_polygon_geojson(
 
 
 def delete_polygon_geojson(
-    polygon_id: str, project_name: str = CURRENT_PROJECT_FOLDER, user_id: str | None = None
+    file_stem: str, project_name: str = CURRENT_PROJECT_FOLDER, user_id: str | None = None
 ) -> None:
     """Remove a polygon's GeoJSON file, if present. Silent no-op if already gone."""
-    path = get_polygon_geojson_path(polygon_id, project_name=project_name, user_id=user_id)
+    path = get_polygon_geojson_path(file_stem, project_name=project_name, user_id=user_id)
     try:
         path.unlink()
     except OSError:
@@ -1624,6 +1653,50 @@ def _remove_stale_last_run_config_from_current() -> None:
         logging.warning("Could not remove stale LastRunConfig.json from Current: %s", exc)
 
 
+def _polygon_geojson_display_names_from_config(config: dict) -> dict[str, str]:
+    """Map each polygon's actual archived filename ("{id}.geojson") to a
+    human-readable display filename ("{sanitized name}.geojson"), from an
+    already-parsed project config dict.
+
+    veeresh (2026-09-30): used ONLY for what's shown/served to the user --
+    the Project Manager's download list, ZIP arcnames, single-file download
+    names -- and (inverted) for matching an uploaded project zip's geometry
+    files back to the polygon they belong to on /import_project. Never for
+    the actual on-disk path: the archived project folder stays id-based
+    ("{id}.geojson", see is_safe_polygon_filename_component's docstring for
+    why); this just presents/recognizes a friendlier name at the boundary,
+    the same way Current/'s live filename already does.
+    """
+    polygons = config.get("analysis", {}).get("coverage", {}).get("polygons", [])
+    if not isinstance(polygons, list):
+        return {}
+    display_names: dict[str, str] = {}
+    used_stems: list[str] = []
+    for poly in polygons:
+        if not isinstance(poly, dict):
+            continue
+        geojson_file = poly.get("geojson_file")
+        if not isinstance(geojson_file, str):
+            continue
+        stem = dedupe_polygon_filename_stem(
+            sanitize_polygon_filename_stem(poly.get("name") or "Polygon"), used_stems
+        )
+        used_stems.append(stem)
+        display_names[geojson_file] = f"{stem}.geojson"
+    return display_names
+
+
+def _project_polygon_geojson_display_names(project_dir: Path) -> dict[str, str]:
+    """Same as _polygon_geojson_display_names_from_config, reading the config
+    from a saved project's own config.json on disk."""
+    try:
+        with open(project_dir / "config.json", encoding="utf-8") as fp:
+            config = json.load(fp)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return _polygon_geojson_display_names_from_config(config)
+
+
 @APP.route("/user_files/<project_name>/<path:filename>")
 @login_required
 def user_files(project_name: str, filename: str):
@@ -1643,8 +1716,13 @@ def user_files(project_name: str, filename: str):
         return "Not found", 404
     # send_from_directory expects the directory and filename relative to it.
     # Use as_attachment=True so JSON and other files download instead of
-    # opening inline in a new tab.
-    return send_from_directory(str(folder), filename, as_attachment=True)
+    # opening inline in a new tab. download_name presents a polygon .geojson
+    # under its human-readable name (see _project_polygon_geojson_display_
+    # names) without touching the actual id-based on-disk path.
+    display_names = _project_polygon_geojson_display_names(folder)
+    return send_from_directory(
+        str(folder), filename, as_attachment=True, download_name=display_names.get(filename, filename)
+    )
 
 
 @APP.route("/user_files/<project_name>/download_zip", methods=["POST"])
@@ -1690,10 +1768,11 @@ def user_files_zip(project_name: str):
     if not selected_files:
         return jsonify({"error": "No downloadable files selected"}), 400
 
+    display_names = _project_polygon_geojson_display_names(folder)
     zip_buffer = BytesIO()
     with zipfile.ZipFile(zip_buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for file_path, archive_name in selected_files:
-            archive.write(file_path, arcname=archive_name)
+            archive.write(file_path, arcname=display_names.get(archive_name, archive_name))
 
     zip_buffer.seek(0)
     zip_name = f"{sanitize_project_name(project_name) or 'project'}_files.zip"
@@ -3382,7 +3461,7 @@ def index():
     # route) makes both behave the same way. Does not affect Load Project or
     # mid-session polling -- both are AJAX-only and never re-hit this route.
     for entry in us.coverage_polygons:
-        delete_polygon_geojson(entry["id"], user_id=user_id)
+        delete_polygon_geojson(Path(entry["geojson_file"]).stem, user_id=user_id)
     us.coverage_polygons = []
     return render_template(
         "form.html",
@@ -4425,7 +4504,20 @@ def view():
                 epoch_iso=start_dt.isoformat(),
             )
             if _geo_result is None:
-                raise RuntimeError("Constellation engine unavailable (USE_ENGINE_HTTP=1 required)")
+                # veeresh (2026-09-28, Background_prepare_504_fix_review.md
+                # "GEO preset can spin forever"): a bare raise here never sets
+                # us.progress.error/complete, so the loading page's poll loop
+                # -- which only checks those two fields -- has nothing to
+                # detect and polls forever. Mirrors the Synthetic branch
+                # (this function, "_result is None" case) and the GEO-live
+                # branch's except block, both of which already mark the run
+                # failed before returning. Covers GEO preset and GEO manual,
+                # since both share this code path.
+                us.progress.error = "Constellation engine unavailable (USE_ENGINE_HTTP=1 required)"
+                us.progress.complete = True
+                if prepare_mode:
+                    return jsonify({"ready": False, "error": us.progress.error})
+                return f"<html><body><h3 style='color:red;'>{us.progress.error}</h3></body></html>", 503
             period, start_iso, sat_data, plane_meta, ring_series = (
                 _geo_result["period_s"],
                 _geo_result["start_iso"],
@@ -4445,7 +4537,7 @@ def view():
     else:
         # Synthetic constellation mode
         num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=5000)
-        sats_per_plane = _get_int(params, "sats_per_plane", 11, min_val=1, max_val=360)
+        sats_per_plane = _get_int(params, "sats_per_plane", 11, min_val=1, max_val=5000)
         total_sat_error = _total_satellite_count_error(num_planes * sats_per_plane)
         if total_sat_error:
             us.progress.error = total_sat_error
@@ -4795,7 +4887,7 @@ def _build_polygon_regions(us, user_id: str | None, emit_progress: bool = True) 
 
     polygon_regions: list[dict] = []
     for entry in polygon_entries:
-        geojson = load_polygon_geojson(entry["id"], user_id=user_id)
+        geojson = load_polygon_geojson(Path(entry["geojson_file"]).stem, user_id=user_id)
         if geojson is None:
             continue
         p_bbox = get_geojson_bounding_box(geojson)
@@ -5468,7 +5560,7 @@ def globe():
             payload["polygons"] = []
             per_polygon_stats: list[dict] = []
             for p in replay_polygons:
-                geojson = load_polygon_geojson(p["id"], user_id=get_user_id())
+                geojson = load_polygon_geojson(_polygon_geojson_key(us, p["id"]), user_id=get_user_id())
                 boundary = _as_boundary_feature_collection(geojson) if geojson else None
                 raw_grid = p.get("grid", [])
                 payload["polygons"].append(
@@ -5917,7 +6009,7 @@ def globe():
         else:
             # Synthetic constellation
             num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=5000)
-            sats_per_plane = _get_int(params, "sats_per_plane", 11, min_val=1, max_val=360)
+            sats_per_plane = _get_int(params, "sats_per_plane", 11, min_val=1, max_val=5000)
             total_sat_error = _total_satellite_count_error(num_planes * sats_per_plane)
             if total_sat_error:
                 us.progress.error = total_sat_error
@@ -7624,7 +7716,10 @@ def _polygon_entry_public(entry: dict) -> dict:
     frontend can round-trip this exact shape straight into
     analysis.coverage.polygons[] on Save Project (see _do_save_project's polygon
     copy step, which reads poly["id"]/poly["geojson_file"] from that submitted
-    config) without needing to know the backend's <id>.geojson naming convention.
+    config) without needing to know the backend's naming convention -- the
+    live Current/ file is named after the polygon (sanitize_polygon_filename_
+    stem), the archived project copy stays id-based ("{id}.geojson", see
+    is_safe_polygon_filename_component's docstring for why).
     """
     return {
         "id": entry["id"],
@@ -7644,6 +7739,33 @@ def _polygon_entry_public(entry: dict) -> dict:
 
 def _find_polygon_entry(us, polygon_id: str) -> dict | None:
     return next((p for p in us.coverage_polygons if p["id"] == polygon_id), None)
+
+
+def _existing_polygon_file_stems(us, exclude_id: str | None = None) -> list[str]:
+    """Every OTHER live polygon's current filename stem, for deduping a new
+    or renamed one's filename against (see dedupe_polygon_filename_stem)."""
+    return [
+        Path(p["geojson_file"]).stem
+        for p in us.coverage_polygons
+        if p["id"] != exclude_id and p.get("geojson_file")
+    ]
+
+
+def _polygon_geojson_key(us, polygon_id: str) -> str:
+    """Return the current on-disk filename stem (no ".geojson") for a
+    polygon id. The file is named after the polygon's (sanitized, deduped)
+    NAME, not its id, and can change on rename -- callers must never assume
+    id == filename. Looked up fresh from the session's own list every time
+    rather than cached, since a rename can happen between calls. Falls back
+    to the bare id if the entry can't be found (e.g. stale replay data
+    referencing an id whose live entry no longer exists) -- load_polygon_
+    geojson() already handles the resulting "file not found" as None/skip,
+    same as before this lookup existed.
+    """
+    entry = _find_polygon_entry(us, polygon_id)
+    if entry and entry.get("geojson_file"):
+        return Path(entry["geojson_file"]).stem
+    return polygon_id
 
 
 def _live_polygon_session_active(us) -> bool:
@@ -7686,7 +7808,7 @@ def _load_existing_polygon_parts(
     for entry in us.coverage_polygons:
         if entry["id"] == exclude_id:
             continue
-        geojson = load_polygon_geojson(entry["id"], user_id=user_id)
+        geojson = load_polygon_geojson(Path(entry["geojson_file"]).stem, user_id=user_id)
         if geojson is None:
             continue
         result.append((entry["id"], entry["name"], polygon_parts_lonlat(geojson)))
@@ -7798,8 +7920,9 @@ def polygon_validate():
 @login_required
 def polygon_save():
     """Persist a drawn polygon: validate, write its GeoJSON to the user's Current
-    folder as <id>.geojson (see get_polygon_geojson_path), and add a metadata-only
-    entry to the session's polygon list. Body: {"name": str, "coords": [[lon,lat],...]}."""
+    folder as "<sanitized name>.geojson" (see sanitize_polygon_filename_stem /
+    get_polygon_geojson_path), and add a metadata-only entry to the session's
+    polygon list. Body: {"name": str, "coords": [[lon,lat],...]}."""
     try:
         user_id = get_user_id()
     except RuntimeError:
@@ -7844,19 +7967,22 @@ def polygon_save():
         warnings.append(overlap_warning)
 
     poly_id = str(uuid.uuid4())
+    file_stem = dedupe_polygon_filename_stem(
+        sanitize_polygon_filename_stem(name), _existing_polygon_file_stems(us)
+    )
     geojson = {
         "type": "Feature",
         "properties": {"name": name},
         "geometry": _geometry_from_parts(parts),
     }
-    save_polygon_geojson(poly_id, geojson, user_id=user_id)
+    save_polygon_geojson(file_stem, geojson, user_id=user_id)
 
     area = area_km2_multipart(parts)
     entry = {
         "id": poly_id,
         "name": name,
         "source": "draw",
-        "geojson_file": f"{poly_id}.geojson",
+        "geojson_file": f"{file_stem}.geojson",
         "granularity_km": suggest_grid_granularity_km(area),
         "granularity_auto_suggested": True,
         "area_km2": area,
@@ -8061,11 +8187,14 @@ def polygon_import():
     raw_name = first_name if len(parsed) == 1 else Path(upload.filename).stem
     name = sanitize_imported_polygon_name(raw_name)
     name = dedupe_polygon_name(name, [p["name"] for p in us.coverage_polygons])
+    file_stem = dedupe_polygon_filename_stem(
+        sanitize_polygon_filename_stem(name), _existing_polygon_file_stems(us)
+    )
 
     poly_id = str(uuid.uuid4())
     feature = {"type": "Feature", "properties": {"name": name}, "geometry": _geometry_from_parts(all_parts)}
-    validated: list[tuple[str, str, dict, list[list[list[tuple[float, float]]]], list[str]]] = [
-        (poly_id, name, feature, all_parts, sorted(combined_clipped_against))
+    validated: list[tuple[str, str, str, dict, list[list[list[tuple[float, float]]]], list[str]]] = [
+        (poly_id, name, file_stem, feature, all_parts, sorted(combined_clipped_against))
     ]
 
     # CR-11: gate the SAVE phase behind an explicit confirmation once every
@@ -8102,9 +8231,9 @@ def polygon_import():
     # saw a 500 either way, but /polygon/list must not show a partial batch.
     saved_entries = []
     new_entries = []
-    written_ids: list[str] = []
+    written_stems: list[str] = []
     try:
-        for poly_id, name, feature, parts, clipped_against in validated:
+        for poly_id, name, file_stem, feature, parts, clipped_against in validated:
             feature = dict(feature)
             feature.setdefault("properties", {})
             feature["properties"] = {**feature["properties"], "name": name}
@@ -8113,20 +8242,20 @@ def polygon_import():
             # content, so a failure partway through json.dump() (e.g. disk
             # full) still leaves a partially-written file on disk. Appending
             # only on a successful return meant the rollback loop below never
-            # saw this specific id, so its partial file was never cleaned up —
-            # every OTHER already-written file got rolled back, but the one
+            # saw this specific stem, so its partial file was never cleaned up
+            # — every OTHER already-written file got rolled back, but the one
             # that actually failed was the one left orphaned. delete_polygon_
             # geojson() is a silent no-op if nothing was ever created, so
             # recording it unconditionally here is always safe.
-            written_ids.append(poly_id)
-            save_polygon_geojson(poly_id, feature, user_id=user_id)
+            written_stems.append(file_stem)
+            save_polygon_geojson(file_stem, feature, user_id=user_id)
 
             area = area_km2_multipart(parts)
             entry = {
                 "id": poly_id,
                 "name": name,
                 "source": "import",
-                "geojson_file": f"{poly_id}.geojson",
+                "geojson_file": f"{file_stem}.geojson",
                 "granularity_km": suggest_grid_granularity_km(area),
                 "granularity_auto_suggested": True,
                 "area_km2": area,
@@ -8139,8 +8268,8 @@ def polygon_import():
             saved_entries.append({"polygon": _polygon_entry_public(entry), "geojson": feature})
     except OSError:
         logging.exception("Polygon import write phase failed partway through; rolling back")
-        for written_id in written_ids:
-            delete_polygon_geojson(written_id, user_id=user_id)
+        for written_stem in written_stems:
+            delete_polygon_geojson(written_stem, user_id=user_id)
         return jsonify({"errors": ["Failed to save the imported polygon(s). Please try again."]}), 500
 
     us.coverage_polygons.extend(new_entries)
@@ -8188,7 +8317,7 @@ def polygon_detail(polygon_id):
         return jsonify({"error": "Polygon not found"}), 404
 
     if request.method == "GET":
-        geojson = load_polygon_geojson(polygon_id, user_id=user_id)
+        geojson = load_polygon_geojson(Path(entry["geojson_file"]).stem, user_id=user_id)
         if geojson is None:
             return jsonify({"error": "Polygon geometry file missing"}), 404
         return jsonify({"polygon": _polygon_entry_public(entry), "geojson": geojson})
@@ -8213,8 +8342,9 @@ def polygon_detail(polygon_id):
             for p in us.coverage_polygons
             if p["id"] != polygon_id and polygon_id in p.get("clipped_against", [])
         ]
+        file_stem = Path(entry["geojson_file"]).stem
         us.coverage_polygons = [p for p in us.coverage_polygons if p["id"] != polygon_id]
-        delete_polygon_geojson(polygon_id, user_id=user_id)
+        delete_polygon_geojson(file_stem, user_id=user_id)
         response = {"deleted": True}
         if reclaim_affected:
             response["warnings"] = [
@@ -8270,7 +8400,7 @@ def polygon_detail(polygon_id):
             "properties": {"name": entry["name"]},
             "geometry": _geometry_from_parts(parts),
         }
-        save_polygon_geojson(polygon_id, geojson, user_id=user_id)
+        save_polygon_geojson(Path(entry["geojson_file"]).stem, geojson, user_id=user_id)
         entry["area_km2"] = area_km2_multipart(parts)
         entry["results_stale"] = True
         # H8 (warn-only reclaim-on-delete): fully replaced, not merged — an
@@ -8314,13 +8444,30 @@ def polygon_detail(polygon_id):
         # warning instead of either silently leaving the file's name stale
         # with no indication, or crashing the whole request with an
         # unhandled 500 after the rename already took effect in memory.
+        #
+        # veeresh (2026-09-30): the file on disk is now named after the
+        # polygon's own name, so a rename also renames the file -- computed
+        # fresh via sanitize_polygon_filename_stem() (a total function, never
+        # trusts the old geojson_file string, always re-derives from the
+        # validated new name) and deduped case-insensitively against every
+        # OTHER live polygon's current filename. The new file is written
+        # BEFORE the old one is deleted, so a write failure partway through
+        # (disk full, etc.) leaves the old file intact instead of losing data.
+        old_file_stem = Path(entry["geojson_file"]).stem
+        new_file_stem = dedupe_polygon_filename_stem(
+            sanitize_polygon_filename_stem(entry["name"]),
+            _existing_polygon_file_stems(us, exclude_id=polygon_id),
+        )
         try:
-            renamed_geojson = load_polygon_geojson(polygon_id, user_id=user_id)
+            renamed_geojson = load_polygon_geojson(old_file_stem, user_id=user_id)
             if renamed_geojson is None:
                 raise OSError("geometry file missing or unreadable")
             renamed_geojson.setdefault("properties", {})
             renamed_geojson["properties"] = {**renamed_geojson["properties"], "name": entry["name"]}
-            save_polygon_geojson(polygon_id, renamed_geojson, user_id=user_id)
+            save_polygon_geojson(new_file_stem, renamed_geojson, user_id=user_id)
+            if new_file_stem != old_file_stem:
+                delete_polygon_geojson(old_file_stem, user_id=user_id)
+            entry["geojson_file"] = f"{new_file_stem}.geojson"
         except OSError:
             warnings.append(
                 f"Polygon renamed to '{entry['name']}', but its saved geometry file could not be updated "
@@ -8453,13 +8600,19 @@ def list_projects():
     # PROJECT_DOWNLOAD_BLACKLIST are excluded.
     def _compute_downloadables(folder: Path) -> list[dict]:
         items: list[dict] = []
+        # veeresh (2026-09-30): a polygon .geojson's actual on-disk name in an
+        # archived project folder stays id-based (unchanged, see
+        # _project_polygon_geojson_display_names's docstring) -- display_name
+        # is what the Project Manager UI shows/downloads it as instead,
+        # without touching the real filename used for the request.
+        display_names = _project_polygon_geojson_display_names(folder)
         try:
             for entry in folder.iterdir():
                 if not entry.is_file():
                     continue
                 if entry.name in PROJECT_DOWNLOAD_BLACKLIST:
                     continue
-                items.append({"filename": entry.name})
+                items.append({"filename": entry.name, "display_name": display_names.get(entry.name, entry.name)})
         except OSError:
             return []
         # Keep a stable, sorted order for UI
@@ -8731,8 +8884,10 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                 except OSError as e:
                     print(f"Warning: Failed to copy {csv_name}: {e}")
 
-        # Polygon-Based Coverage Prediction: copy each polygon's <id>.geojson from
-        # the user's Current folder into the saved project folder, same treatment
+        # Polygon-Based Coverage Prediction: copy each polygon's geometry file
+        # from the user's Current folder (live, name-based filename) into the
+        # saved project folder as "<id>.geojson" (archived, id-based --
+        # unchanged, see is_safe_polygon_filename_component), same treatment
         # as the CSV copy loop above. config.json only ever holds the filename
         # (polygons[].geojson_file) — the geometry itself always lives in this
         # sibling file, in Current during the session and in the project folder
@@ -8766,11 +8921,21 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
             server_entry = server_polygons_by_id.get(poly_id)
             if server_entry is not None:
                 poly["effective_granularity_km"] = server_entry.get("effective_granularity_km")
-            try:
-                src_geojson = get_polygon_geojson_path(poly_id, project_name=CURRENT_PROJECT_FOLDER, user_id=user_id)
-            except Exception:
-                src_geojson = None
-            if src_geojson is not None and src_geojson.exists():
+            # veeresh (2026-09-30): Current/'s live file is now named after
+            # the polygon's own (server-sanitized, never client-submitted)
+            # name, not its id -- server_entry["geojson_file"] is the only
+            # trustworthy source of that current filename (it was derived
+            # server-side at creation/rename, same trust level as poly_id
+            # itself). The archived copy this writes still uses the id-based
+            # "{id}.geojson" scheme below, unchanged, so project-load's
+            # existing id-only validation never needs to trust a name-shaped
+            # string at all.
+            src_geojson = None
+            if server_entry is not None and server_entry.get("geojson_file"):
+                candidate = get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id) / server_entry["geojson_file"]
+                if candidate.exists():
+                    src_geojson = candidate
+            if src_geojson is not None:
                 update_progress(f"Copying polygon geometry: {geojson_name}...")
                 try:
                     shutil.copy2(str(src_geojson), str(project_dir / geojson_name))
@@ -9052,11 +9217,28 @@ def save_project():
 @APP.route("/import_project", methods=["POST"])
 @login_required
 def import_project():
-    """Import a project from a validated JSON config file.
+    """Import a project from a validated JSON config file, or from a .zip
+    project bundle (config.json + polygon .geojson files, matching what the
+    Project Manager's Download ZIP produces).
 
-    Expects multipart/form-data with a single field 'config_file'. The
-    JSON payload is validated via cli_config.validate_config(), and on
-    success a new project folder is created containing only config.json.
+    Expects multipart/form-data with a single field 'config_file' -- either
+    file type is accepted under that same field. The config JSON payload is
+    validated via cli_config.validate_config() either way; on success a
+    project folder is created containing config.json, plus (for a .zip with
+    matching geometry) each recognized polygon's .geojson file.
+
+    veeresh (2026-09-30): a .zip here is attacker-controlled input, same as a
+    bare config.json always was (CR-01/CODE-08). A geometry member is never
+    written under its own uploaded name -- it's matched by the SAME sanitized
+    display name the zip's own contents are named with
+    (_polygon_geojson_display_names_from_config, inverted), then written
+    under its real, permanent archive name ("{id}.geojson") using the SAME
+    id-is-UUID-shaped check (is_safe_polygon_filename_component) /load_project
+    already applies before trusting anything as a path component. An
+    unmatched member (renamed, or belongs to no polygon in this config) is
+    silently skipped, not an error -- config + geometry is treated as
+    independently-verifiable: a bad/missing geometry file just means that one
+    polygon isn't restorable, same as today's existing load-time handling.
     """
 
     file = request.files.get("config_file")
@@ -9064,20 +9246,83 @@ def import_project():
         return jsonify({"error": "No file provided"}), 400
 
     filename = file.filename
-    if not filename.lower().endswith(".json"):
-        return jsonify({"error": "Only .json config files are supported"}), 400
+    is_zip = filename.lower().endswith(".zip")
+    if not (filename.lower().endswith(".json") or is_zip):
+        return jsonify({"error": "Only .json config files or .zip project bundles are supported"}), 400
 
-    # Read into memory (configs are small) and enforce max size limit
     try:
         raw_bytes = file.read()
     except Exception as exc:  # noqa: BLE001
         return _filesystem_error("Failed to read the uploaded file", exc, 400)
 
     if not raw_bytes:
-        return jsonify({"error": "Empty config file"}), 400
+        return jsonify({"error": "Empty file"}), 400
 
-    if len(raw_bytes) > IMPORT_CONFIG_MAX_BYTES:
-        return jsonify({"error": "Config file too large (max 200 KB)"}), 413
+    # Populated only for a .zip upload: {member filename -> raw bytes} for
+    # every top-level *.geojson entry, matched to a polygon (or discarded)
+    # further down once the config itself has been parsed and validated.
+    geojson_bytes_by_member_name: dict[str, bytes] = {}
+
+    if is_zip:
+        # No cap on the raw upload's own size here, deliberately: a real
+        # coverage run's CSV alone can be hundreds of MB, and Download lets a
+        # user bundle it in even though import never reads it -- gating on
+        # the wrapper's size would reject perfectly good zips for content
+        # this route doesn't even touch. Flask's own MAX_CONTENT_LENGTH
+        # (app-wide, see APP.config's setup) already bounds the absolute
+        # worst case before this handler ever runs. The real, precise gate is
+        # below, counting only what gets read: config.json + *.geojson
+        # members.
+        try:
+            archive = zipfile.ZipFile(BytesIO(raw_bytes))
+        except zipfile.BadZipFile:
+            return jsonify({"error": "Not a valid zip file"}), 400
+
+        infos = archive.infolist()
+        if len(infos) > IMPORT_PROJECT_ZIP_MAX_ENTRIES:
+            return jsonify({"error": "Project zip has too many entries"}), 400
+
+        config_info = next((info for info in infos if Path(info.filename).name == "config.json"), None)
+        if config_info is None:
+            return jsonify({"error": "Zip does not contain a config.json"}), 400
+
+        # Every top-level *.geojson entry -- collected as ZipInfo first (not
+        # yet read) so the content-size gate below can be checked against
+        # actual claimed sizes before a single byte is decompressed.
+        geojson_infos = {}
+        for info in infos:
+            # Path(info.filename).name == info.filename rejects any entry
+            # that isn't a bare top-level filename (no directory traversal
+            # via a crafted zip entry path).
+            member_name = Path(info.filename).name
+            if member_name == info.filename and member_name.lower().endswith(".geojson"):
+                geojson_infos[member_name] = info
+
+        # The real size gate: only what /import_project actually reads --
+        # config.json plus every candidate .geojson member -- counts against
+        # it. A bundled CSV/other file the import ignores never does.
+        relevant_content_bytes = config_info.file_size + sum(info.file_size for info in geojson_infos.values())
+        if relevant_content_bytes > IMPORT_PROJECT_ZIP_CONTENT_MAX_BYTES:
+            return jsonify(
+                {
+                    "error": "config.json + polygon geometry in this zip is too large "
+                    f"(max {IMPORT_PROJECT_ZIP_CONTENT_MAX_BYTES // (1024 * 1024)} MB)"
+                }
+            ), 413
+
+        try:
+            raw_bytes = archive.read(config_info)
+        except (zipfile.BadZipFile, OSError) as exc:
+            return _filesystem_error("Failed to read config.json from the zip", exc, 400)
+
+        for member_name, info in geojson_infos.items():
+            try:
+                geojson_bytes_by_member_name[member_name] = archive.read(info)
+            except (zipfile.BadZipFile, OSError):
+                continue
+    else:
+        if len(raw_bytes) > IMPORT_CONFIG_MAX_BYTES:
+            return jsonify({"error": "Config file too large (max 200 KB)"}), 413
 
     try:
         payload = json.loads(raw_bytes.decode("utf-8"))
@@ -9146,10 +9391,37 @@ def import_project():
         with open(tmp_path, "w", encoding="utf-8") as fp:
             json.dump(payload, fp, indent=2)
         tmp_path.replace(config_path)
+
+        # Match each uploaded geometry member to the polygon it belongs to
+        # (by the same sanitized display name the zip was built with), then
+        # write it under its real, permanent id-based archive name -- never
+        # the uploaded member name itself. project_dir is already confirmed
+        # to resolve inside PROJECTS_DIR above.
+        geometry_restored = 0
+        if geojson_bytes_by_member_name:
+            by_display_name = {
+                display_name: real_filename
+                for real_filename, display_name in _polygon_geojson_display_names_from_config(payload).items()
+            }
+            for member_name, member_bytes in geojson_bytes_by_member_name.items():
+                real_filename = by_display_name.get(member_name)
+                if real_filename is None:
+                    continue  # not a name any polygon in this config expects
+                candidate_id = real_filename[: -len(".geojson")]
+                if not is_safe_polygon_filename_component(candidate_id):
+                    continue
+                geo_path = project_dir / real_filename
+                if not geo_path.resolve().is_relative_to(project_dir.resolve()):
+                    continue
+                try:
+                    geo_path.write_bytes(member_bytes)
+                    geometry_restored += 1
+                except OSError:
+                    continue
     except OSError as exc:
         return _filesystem_error(f"Failed to create project '{safe_name}'", exc)
 
-    return jsonify({"success": True, "name": safe_name})
+    return jsonify({"success": True, "name": safe_name, "geometry_restored": geometry_restored})
 
 
 @APP.route("/load_project/<name>")
@@ -9230,6 +9502,18 @@ def load_project(name):
         # entry apart from a real success and silently drops it from the
         # "could not be restored" warning below.
         restore_succeeded: list[bool] = []
+        # veeresh (2026-09-30): Current/'s live filename is name-based, not
+        # id-based, but this loaded config.json is attacker-controlled input
+        # (CR-01/CODE-08 above) -- so unlike the archive-side "{id}.geojson"
+        # (still derived only from the validated id, unchanged), the LIVE
+        # destination is never taken from any submitted string.
+        # sanitize_polygon_filename_stem() is a TOTAL function -- it always
+        # produces a safe, allowlisted output from whatever the untrusted
+        # "name" field contains, so there's nothing to validate-and-reject
+        # here, only to derive. Deduped within this restore batch (not
+        # against us.coverage_polygons, which this replaces wholesale below)
+        # so two polygons in the same project can't collide on one file.
+        restored_file_stems: list[str] = []
         for poly in polygons_meta:
             poly_id = poly.get("id")
             if not is_safe_polygon_filename_component(poly_id) or poly_id in seen_ids:
@@ -9244,7 +9528,11 @@ def load_project(name):
                 restore_succeeded.append(False)
                 continue
             try:
-                dst = get_polygon_geojson_path(poly_id, project_name=CURRENT_PROJECT_FOLDER, user_id=get_user_id())
+                file_stem = dedupe_polygon_filename_stem(
+                    sanitize_polygon_filename_stem(poly.get("name") or "Polygon"), restored_file_stems
+                )
+                restored_file_stems.append(file_stem)
+                dst = get_project_dir(CURRENT_PROJECT_FOLDER, user_id=get_user_id()) / f"{file_stem}.geojson"
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(str(src), str(dst))
                 restored_polygons.append(
@@ -9252,7 +9540,7 @@ def load_project(name):
                         "id": poly_id,
                         "name": poly.get("name", "Polygon"),
                         "source": poly.get("source", "draw"),
-                        "geojson_file": geojson_name,
+                        "geojson_file": f"{file_stem}.geojson",
                         "granularity_km": poly.get("granularity_km"),
                         "granularity_auto_suggested": poly.get("granularity_auto_suggested", True),
                         "area_km2": poly.get("area_km2"),
@@ -9442,7 +9730,12 @@ def clear_current():
 
     us = get_user_state(user_id)
 
-    active_polygon_ids = {entry["id"] for entry in us.coverage_polygons}
+    # veeresh (2026-09-30): the live .geojson filename is the polygon's
+    # (sanitized) NAME now, not its id -- compare against every active
+    # entry's actual current filename stem, not a set of ids.
+    active_polygon_file_stems = {
+        Path(entry["geojson_file"]).stem for entry in us.coverage_polygons if entry.get("geojson_file")
+    }
 
     current_dir = get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id)
     # Ensure directory exists
@@ -9454,7 +9747,7 @@ def clear_current():
             if not p.is_file():
                 continue
             should_delete = p.suffix.lower() in {".csv", ".json"} or (
-                p.suffix.lower() == ".geojson" and p.stem not in active_polygon_ids
+                p.suffix.lower() == ".geojson" and p.stem not in active_polygon_file_stems
             )
             if should_delete:
                 try:
@@ -10698,7 +10991,7 @@ def footprint():
         else:
             # Synthetic constellation
             num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=5000)
-            sats_per_plane = _get_int(params, "sats_per_plane", 11, min_val=1, max_val=360)
+            sats_per_plane = _get_int(params, "sats_per_plane", 11, min_val=1, max_val=5000)
             total_sat_error = _total_satellite_count_error(num_planes * sats_per_plane)
             if total_sat_error:
                 return jsonify({"error": total_sat_error}), 400
