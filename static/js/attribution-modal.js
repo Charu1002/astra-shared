@@ -30,7 +30,7 @@
         if (options.showCesiumCredit !== false) {
             credits.push(CREDIT_TEXT.cesium);
         }
-        if (options.clutterEnabled === true) {
+        if (options.clutterModel === 'worldcover_p2108_p833') {
             credits.push(CREDIT_TEXT.landCover);
         }
         const provider = options.liveDataEnabled === true ? normalizeProvider(options.orbitalProvider) : null;
@@ -145,7 +145,7 @@
     function readOptionsFromDataset(configEl) {
         return {
             showCesiumCredit: true,
-            clutterEnabled: configEl?.dataset.clutterEnabled === 'true',
+            clutterModel: configEl?.dataset.clutterModel || 'disabled',
             liveDataEnabled: configEl?.dataset.liveDataEnabled === 'true',
             orbitalProvider: configEl?.dataset.orbitalProvider || null
         };

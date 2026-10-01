@@ -32,7 +32,8 @@
 <script>
     LoadingProgress.init({
         targetUrl: '{{ target_url|safe }}',
-        progressEndpoint: '{{ progress_endpoint }}'
+        progressEndpoint: '{{ progress_endpoint }}',
+        runId: '{{ run_id }}'
     });
 </script>
 {% endblock %}

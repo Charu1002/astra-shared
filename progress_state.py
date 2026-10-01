@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 import datetime as _dt
 import threading
 
+from astra_shared.clutter_config import ClutterTally
+
 
 @dataclass
 class ProgressState:
@@ -30,7 +32,19 @@ class ProgressState:
     error: str | None = None
     prepared_payload: dict | None = None
     prepared_boundary: dict | None = None
-    prepared_view_data: dict | None = None
+    prepared_coverage_by_run: dict[str, dict] = field(default_factory=dict)
+    prepared_footprint_by_run: dict[str, dict] = field(default_factory=dict)
+    prepared_view_data_by_run: dict[str, dict] = field(default_factory=dict)
+    coverage_preparations_by_run: dict[str, dict] = field(default_factory=dict)
+    footprint_preparations_by_run: dict[str, dict] = field(default_factory=dict)
+    coverage_clutter_tally_by_run: dict[str, ClutterTally] = field(default_factory=dict)
+    coverage_clutter_tally_target: ClutterTally | None = None
+    point_clutter_tally_by_run: dict[str, ClutterTally] = field(default_factory=dict)
+    point_clutter_tally_without_run_id: ClutterTally = field(default_factory=ClutterTally)
+    point_preparations_by_run: dict[str, dict] = field(default_factory=dict)
+    point_preparations_lock: threading.RLock = field(default_factory=threading.RLock)
+    clutter_tally: ClutterTally = field(default_factory=ClutterTally)
+    clutter_tally_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def add_message(self, msg: str) -> None:
         """Add a progress message and print to console."""
@@ -44,7 +58,10 @@ class ProgressState:
         self.error = None
         self.prepared_payload = None
         self.prepared_boundary = None
-        self.prepared_view_data = None
+        with self.clutter_tally_lock:
+            self.point_clutter_tally_without_run_id = ClutterTally()
+            self.clutter_tally = ClutterTally()
+            self.coverage_clutter_tally_target = None
 
     def to_dict(self, retry_status: dict | None = None) -> dict:
         """Convert to dictionary for JSON response."""
@@ -108,6 +125,8 @@ class UserState:
     point_analysis_rf_params: dict | None = None
     precomputed_point_analysis_timesteps: list = field(default_factory=list)
     live_point_analysis_timesteps: list = field(default_factory=list)
+    point_live_sessions_by_run: dict[str, dict] = field(default_factory=dict)
+    point_live_session_lock: threading.RLock = field(default_factory=threading.RLock)
 
     # Footprint
     footprint_session_active: bool = False

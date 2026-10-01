@@ -98,6 +98,20 @@ function restoreLiveSourceInput(savedTles, liveSource) {
     }
 }
 
+const clutterSettings = { mode: 'disabled', percentile: 50 };
+
+function syncClutterSettingsFromForm() {
+    const modeInput = document.querySelector('[name="clutter_mode"]');
+    const percentileInput = document.querySelector('[name="clutter_percentile"]');
+    if (modeInput) clutterSettings.mode = modeInput.value;
+    if (percentileInput && percentileInput.value !== '') {
+        clutterSettings.percentile = Number(percentileInput.value);
+    }
+}
+
+document.querySelector('[name="clutter_mode"]')?.addEventListener('change', syncClutterSettingsFromForm);
+document.querySelector('[name="clutter_percentile"]')?.addEventListener('input', syncClutterSettingsFromForm);
+
 function handleUnavailableLiveSourceV2(live) {
     const liveSourceSelect = document.getElementById('live_source_select');
     if (!liveSourceSelect && ['tle_list', 'ids_names'].includes(live.source)) {
@@ -156,6 +170,7 @@ function collectFormData() {
 
     const data = {
         schema_version: 2,
+        clutter: { ...clutterSettings },
         constellation: {
             mode: constMode,
             synthetic: {
@@ -215,19 +230,9 @@ function collectFormData() {
             num_elements_y: parseInt(document.querySelector('[name="num_elements_y"]')?.value || 8),
             spacing_wl: parseFloat(document.querySelector('[name="spacing_wl"]')?.value || 0.5),
             element_exponent: parseFloat(document.querySelector('[name="element_exponent"]')?.value || 1.3),
-            clutter_mode: document.querySelector('[name="clutter_mode"]')?.value || 'disable',
-            clutter_values: (() => {
-                const inputs = document.querySelectorAll('#clutter-table-body input[data-class-id]');
-                if (inputs.length === 0) return undefined;
-                const vals = {};
-                inputs.forEach(inp => { vals[inp.dataset.classId] = parseFloat(inp.value) || 0; });
-                return vals;
-            })(),
-            clutter_fallback: (() => {
-                const raw = document.getElementById('clutter_fallback')?.value;
-                const value = parseFloat(raw);
-                return Number.isFinite(value) ? value : 0.0;
-            })(),
+            rf_schema_version: 1,
+            clutter_mode: clutterSettings.mode,
+            clutter_percentile: clutterSettings.percentile,
             // ITU-R P.618 atmospheric parameters
             atmospheric_mode: document.querySelector('[name="atmospheric_mode"]')?.value || 'disable',
             availability_percent: parseFloat(document.querySelector('[name="availability_percent"]')?.value || 99.0),
@@ -623,8 +628,10 @@ function populateForm(data) {
     if (rf.spacing_wl !== undefined) document.querySelector('[name="spacing_wl"]').value = rf.spacing_wl;
     if (rf.element_exponent !== undefined) document.querySelector('[name="element_exponent"]').value = rf.element_exponent;
     if (rf.clutter_mode !== undefined) {
-        document.querySelector('[name="clutter_mode"]').value = rf.clutter_mode;
-        // Dispatch change to show/hide clutter values section BEFORE populating inputs
+        clutterSettings.mode = data.clutter?.mode ?? rf.clutter_mode;
+        clutterSettings.percentile = data.clutter?.percentile ?? rf.clutter_percentile ?? 50;
+        document.querySelector('[name="clutter_mode"]').value = clutterSettings.mode;
+        document.querySelector('[name="clutter_percentile"]').value = clutterSettings.percentile;
         document.getElementById('clutter_mode')?.dispatchEvent(new Event('change'));
     }
     // ITU-R P.618 atmospheric loss. Was never restored at all -- loading a
@@ -640,17 +647,6 @@ function populateForm(data) {
     if (rf.availability_percent !== undefined) {
         const availInput = document.querySelector('[name="availability_percent"]');
         if (availInput) availInput.value = rf.availability_percent;
-    }
-    // Restore custom clutter values (section must be visible first)
-    if (rf.clutter_values !== undefined && typeof rf.clutter_values === 'object') {
-        Object.entries(rf.clutter_values).forEach(([classId, val]) => {
-            const input = document.querySelector(`[data-class-id="${classId}"]`);
-            if (input) input.value = val;
-        });
-    }
-    if (rf.clutter_fallback !== undefined) {
-        const fbInput = document.getElementById('clutter_fallback');
-        if (fbInput) fbInput.value = rf.clutter_fallback;
     }
     // Additional losses
     if (rf.additional_losses_db !== undefined) document.querySelector('[name="additional_losses_db"]').value = rf.additional_losses_db;
@@ -1067,9 +1063,10 @@ function loadProject(filename) {
     }
 
     return fetch('/load_project/' + encodeURIComponent(filename))
-        .then(r => {
-            if (!r.ok) throw new Error('Project not found');
-            return r.json();
+        .then(async r => {
+            const data = await r.json();
+            if (!r.ok) throw new Error(data.error || 'Project could not be loaded');
+            return data;
         })
         .then(data => {
             console.log('[ProjectManager] Loaded data:', data);
@@ -1093,7 +1090,7 @@ function loadProject(filename) {
         })
         .catch(err => {
             console.error('[ProjectManager] Load error:', err);
-            showProjectMessage('Load failed', true);
+            showProjectMessage(err.message || 'Load failed', true);
         })
         .finally(() => {
             if (typeof hideSaveOverlay === 'function') {
@@ -1405,6 +1402,7 @@ function saveProject(name, overwrite = false) {
         return;
     }
     formData.name = name;
+    if (window.currentProjectRunId) formData.run_id = window.currentProjectRunId;
     if (overwrite) formData.overwrite = true;
 
     // Start save operation
@@ -2358,6 +2356,14 @@ refreshProjectList();
         await deleteProjectBatch(selected);
     }
 
+    function shouldResetActiveProjectAfterBulkDelete(currentProjectName, projects, deleted) {
+        const deletedFilenames = new Set(deleted.map((item) => item && item.name).filter(Boolean));
+        const deletedDisplayNames = new Set(
+            projects.filter((project) => deletedFilenames.has(project.filename)).map((project) => project.name)
+        );
+        return Boolean(currentProjectName && deletedDisplayNames.has(currentProjectName));
+    }
+
     async function deleteProjectBatch(projects) {
         const preview = projects.slice(0, 5).map((project) => `  \u2022 ${project.name}`).join("\n");
         const more = projects.length > 5 ? `\n  \u2022 ...and ${projects.length - 5} more` : "";
@@ -2393,9 +2399,7 @@ refreshProjectList();
                     }
                 }
 
-                const deletedNames = new Set(projects.map((project) => project.name));
-                const deletedFilenames = new Set(deleted.map((item) => item && item.name).filter(Boolean));
-                if (currentProjectName && (deletedNames.has(currentProjectName) || deletedFilenames.has(currentProjectName))) {
+                if (shouldResetActiveProjectAfterBulkDelete(currentProjectName, projects, deleted)) {
                     shouldResetAfterDelete = true;
                 }
 
@@ -2900,7 +2904,7 @@ function showReplayOptions(sessionData) {
     const rf = sessionData.rf_settings;
     if (rf) {
         const features = [];
-        if (rf.clutter_enabled) features.push('Clutter');
+        if (rf.clutter_mode === 'worldcover_p2108_p833') features.push('Clutter');
         if (rf.atmospheric_mode && rf.atmospheric_mode !== 'disable') {
             features.push(`Atm: ${rf.atmospheric_mode}`);
         }
@@ -3037,6 +3041,11 @@ window.storeFetchedTles = function(tles, source) {
         satellites: tles
     };
     console.log(`[ProjectManager] Stored ${tles.length} TLEs for project save`);
+};
+
+window.storeCurrentRunId = function(runId) {
+    if (typeof runId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(runId)) return;
+    window.currentProjectRunId = runId;
 };
 
 /**

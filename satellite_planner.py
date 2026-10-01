@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures as _cf
+import copy
 import csv
 import datetime as _dt
 import html
@@ -47,7 +48,7 @@ from functools import wraps
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote as url_quote
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 logging.basicConfig(
     level=logging.INFO,
@@ -62,6 +63,7 @@ from flask import (
     Flask,
     Response,
     abort,
+    after_this_request,
     jsonify,
     redirect,
     render_template,
@@ -126,6 +128,20 @@ if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
 
 from astra_shared import live_source_store
+from astra_shared.clutter import CLASS_TO_BRANCH, ClutterBranch
+from astra_shared.clutter_config import (
+    CLUTTER_MODE_DISABLED,
+    CLUTTER_MODE_WORLDCOVER,
+    CLUTTER_NOTICE_TEXTS,
+    CLUTTER_NOTICE_THRESHOLDS_GHZ,
+    OLD_CLUTTER_FIELDS,
+    RF_SCHEMA_VERSION,
+    ClutterTally,
+    ClutterConfigError,
+    build_clutter_envelope,
+    build_clutter_config,
+    normalize_clutter_rf,
+)
 from astra_shared.custom_antenna_csv_parser import CustomAntennaCsvError, parse_custom_antenna_csv_text
 from astra_shared.custom_antenna_errors import CustomAntennaErrorCode, build_error_payload
 from astra_shared.custom_antenna_ffd_parser import CustomAntennaFfdError, parse_custom_antenna_ffd_text
@@ -134,10 +150,6 @@ from astra_shared.defaults import (
     ADDITIONAL_LOSSES_DB_MAX,
     ADDITIONAL_LOSSES_DB_MIN,
     CLUTTER_CLASS_LABELS,
-    CLUTTER_FALLBACK_DB,
-    CLUTTER_LOSS_DB,
-    CLUTTER_LOSS_DB_MAX,
-    CLUTTER_LOSS_DB_MIN,
     POLARIZATION_LOSS_DB_MAX,
     POLARIZATION_LOSS_DB_MIN,
 )
@@ -259,8 +271,6 @@ import threading as _threading
 from astra_shared.worldcover import (
     clear_clutter_cache,
     clear_tile_cache,
-    clutter_loss_and_class,
-    clutter_loss_db,
     get_geojson_bounding_box,
     load_city_boundary,
     load_country_boundary,
@@ -268,6 +278,7 @@ from astra_shared.worldcover import (
 
 from engine_client import (
     CONSTELLATION_ENGINE_URL,
+    GridResult,
     USE_ENGINE_HTTP,
     is_constellation_available,
 )
@@ -590,6 +601,11 @@ def login_required(fn):
     return wrapper
 
 
+@APP.errorhandler(ClutterConfigError)
+def _handle_clutter_config_error(exc):
+    return jsonify({"error": "invalid_clutter_config", "detail": str(exc)}), 422
+
+
 @APP.get("/health")
 def health():
     """Liveness, plus whether the compute engines are actually being used.
@@ -907,6 +923,86 @@ def get_user_id() -> str:
             return str(DEV_BYPASS_USER["sub"])
         raise RuntimeError("Unauthenticated")
     return str(session["user"]["sub"])
+
+
+def _serialize_point_live_state(fn):
+    """Keep live-run restore routes from interleaving shared UserState."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        user_state = get_user_state(get_user_id())
+        with user_state.point_live_session_lock:
+            return fn(*args, **kwargs)
+
+    wrapper._serializes_point_live_state = True
+    return wrapper
+
+
+def _register_preparation_status(us: UserState, preparations_by_run: dict[str, dict], run_id: str) -> None:
+    with us.progress.point_preparations_lock:
+        preparations_by_run.pop(run_id, None)
+        preparations_by_run[run_id] = {
+            "complete": False,
+            "error": None,
+            "run_id": run_id,
+        }
+        while len(preparations_by_run) > 5:
+            preparations_by_run.pop(next(iter(preparations_by_run)))
+
+
+def _get_preparation_status(us: UserState, preparations_by_run: dict[str, dict], run_id: str) -> dict | None:
+    with us.progress.point_preparations_lock:
+        status = preparations_by_run.pop(run_id, None)
+        if status is not None:
+            preparations_by_run[run_id] = status
+            return dict(status)
+        return None
+
+
+def _finish_preparation_status(
+    us: UserState, preparations_by_run: dict[str, dict], run_id: str, *, error: str | None = None
+) -> None:
+    with us.progress.point_preparations_lock:
+        status = preparations_by_run.get(run_id)
+        if status is not None:
+            status["error"] = error
+            status["run_id"] = run_id
+            status["complete"] = True
+
+
+def _register_point_preparation(us: UserState, run_id: str) -> None:
+    _register_preparation_status(us, us.progress.point_preparations_by_run, run_id)
+
+
+def _get_point_preparation_status(us: UserState, run_id: str) -> dict | None:
+    return _get_preparation_status(us, us.progress.point_preparations_by_run, run_id)
+
+
+def _finish_point_preparation(us: UserState, run_id: str, *, error: str | None = None) -> None:
+    _finish_preparation_status(us, us.progress.point_preparations_by_run, run_id, error=error)
+
+
+def _register_coverage_preparation(us: UserState, run_id: str) -> None:
+    _register_preparation_status(us, us.progress.coverage_preparations_by_run, run_id)
+
+
+def _get_coverage_preparation_status(us: UserState, run_id: str) -> dict | None:
+    return _get_preparation_status(us, us.progress.coverage_preparations_by_run, run_id)
+
+
+def _finish_coverage_preparation(us: UserState, run_id: str, *, error: str | None = None) -> None:
+    _finish_preparation_status(us, us.progress.coverage_preparations_by_run, run_id, error=error)
+
+
+def _register_footprint_preparation(us: UserState, run_id: str) -> None:
+    _register_preparation_status(us, us.progress.footprint_preparations_by_run, run_id)
+
+
+def _get_footprint_preparation_status(us: UserState, run_id: str) -> dict | None:
+    return _get_preparation_status(us, us.progress.footprint_preparations_by_run, run_id)
+
+
+def _finish_footprint_preparation(us: UserState, run_id: str, *, error: str | None = None) -> None:
+    _finish_preparation_status(us, us.progress.footprint_preparations_by_run, run_id, error=error)
 
 
 def _current_user_id_or_none() -> str | None:
@@ -1623,17 +1719,203 @@ def resolve_output_dir(project_name: str | None = None) -> Path | None:
     return ensure_project_folder(CURRENT_PROJECT_FOLDER, user_id=user_id)
 
 
-def resolve_run_output_dir(run_id: str | None = None) -> Path | None:
+def resolve_run_output_dir(run_id: str | None = None, *, create: bool = True) -> Path | None:
     """Return a per-run output folder when a new live-source run_id is present."""
     out_dir = resolve_output_dir()
     if out_dir is None or not run_id:
         return out_dir
     safe_run_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id))[:64]
     if not safe_run_id:
-        return out_dir
+        return None
     run_dir = out_dir / "runs" / safe_run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
+    if create:
+        run_dir.mkdir(parents=True, exist_ok=True)
     return run_dir
+
+
+def _copy_point_analysis_csv_to_run(run_id: str | None, *, seed: bool) -> None:
+    """Seed a prepared non-live run from the CSV it just produced."""
+    if not seed:
+        return
+    output_dir = resolve_output_dir()
+    run_output_dir = resolve_run_output_dir(run_id)
+    if output_dir is None or run_output_dir is None:
+        return
+    point_csv = output_dir / "point_analysis.csv"
+    if point_csv.is_file():
+        shutil.copy2(point_csv, run_output_dir / point_csv.name)
+
+
+def _run_output_keep_set(us: UserState) -> set[str]:
+    """Return run ids whose output folders are still in active use."""
+    with us.progress.point_preparations_lock:
+        in_flight = set(us.progress.point_preparations_by_run)
+    return set(us.progress.prepared_view_data_by_run) | set(us.point_live_sessions_by_run) | in_flight
+
+
+# The bounds every live mode clamps its poll cadence and recording duration to:
+# point in view(), coverage in globe(), footprint in footprint(), and the live-run
+# restore path. Named here so the run-output grace below can be derived from the
+# ceiling rather than restated next to it.
+LIVE_POLL_INTERVAL_DEFAULT_S = 5
+LIVE_POLL_INTERVAL_MIN_S = 5
+LIVE_POLL_INTERVAL_MAX_S = 60
+LIVE_RECORDING_DURATION_DEFAULT_H = 0.5
+LIVE_RECORDING_DURATION_MIN_H = 0.1
+LIVE_RECORDING_DURATION_MAX_H = 2.0
+
+# A live poll writes one timestep per interval, so a folder idle for many times
+# the longest interval any live mode can be configured with has no poll still
+# appending to it. Derived rather than written out, so raising the cadence ceiling
+# cannot leave this behind: that pairing is the whole basis of PH3-50's guard.
+RUN_OUTPUT_IDLE_GRACE_SECONDS = 60 * LIVE_POLL_INTERVAL_MAX_S
+
+
+def _clamp_restored_session_duration(raw: object) -> float:
+    """Seconds a restored live recording may still run for.
+
+    A record minted before the duration bounds existed can carry a multi-hour
+    session -- footprint read live_recording_duration_h straight from the query
+    string -- and that window is what bounds the residual exposure
+    _run_output_is_active() appeals to. Zero means "no session", so it is kept.
+    """
+    try:
+        seconds = float(raw or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not seconds > 0.0:  # also rejects NaN, which min() would pass through
+        return 0.0
+    return min(seconds, LIVE_RECORDING_DURATION_MAX_H * 3600.0)
+
+
+def _run_output_last_write(run_dir: Path) -> float | None:
+    """Newest mtime in a run folder, or None when it cannot be read.
+
+    The directory's own mtime is part of the max deliberately, so that a folder
+    resolve_run_output_dir(create=True) has just made but nothing has appended to
+    yet still counts as recent. It also covers a folder whose only file was seeded
+    by _copy_point_analysis_csv_to_run()'s copy2(), which propagates the source
+    CSV's older mtime.
+    """
+    try:
+        newest = run_dir.stat().st_mtime
+        for entry in run_dir.iterdir():
+            try:
+                newest = max(newest, entry.stat().st_mtime)
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return newest
+
+
+def _run_output_is_active(run_dir: Path, now: float) -> bool:
+    """Whether a run folder was written to recently enough to still be in use.
+
+    _run_output_keep_set() only knows the point-analysis dictionaries, but live
+    coverage (poll()) and live footprint (footprint_poll()) append a timestep at
+    a time into runs/<run_id>/ as well and register in none of them. Write
+    recency covers all three modes without a registry, and it reads the folder
+    itself rather than an id, so it is also unaffected by the sanitising
+    resolve_run_output_dir() applies to folder names.
+
+    Deliberately not a live_source_store lookup: retrieve_run() slides the run
+    TTL, so probing from the prune would renew the record of a run that has
+    stopped and keep its folder until the 24 h hard cap -- and nothing else
+    removes these folders (clear_current() skips directories).
+
+    An unreadable folder counts as active: losing rows from a recording in
+    progress is worse than leaving a directory until the next eviction. A future
+    mtime -- a corrected clock, a restored snapshot -- keeps the folder for the
+    same reason, and does so for as long as the clock trails it. Clamping the age
+    at zero would not change that; treating an implausible timestamp as stale
+    would put an in-progress recording at risk to reclaim one directory.
+
+    Note the clamps bound the interval a live poll is *scheduled* at, which is
+    not quite the same as the folder being written to. A viewer whose device
+    sleeps, or a run whose propagation keeps returning nothing (poll() returns
+    before the append when the satellite list is empty), can leave a live run's
+    folder idle for longer than the grace. The exposure is a pruned prefix on
+    resume, it needs an eviction inside that same window, and it is bounded by
+    the 2 h duration clamp -- strictly better than the unconditional loss this
+    replaces.
+    """
+    newest = _run_output_last_write(run_dir)
+    if newest is None:
+        return True
+    return (now - newest) < RUN_OUTPUT_IDLE_GRACE_SECONDS
+
+
+def _prune_run_output_dirs(us: UserState, output_dir: Path | None = None) -> None:
+    """Best-effort removal of inactive per-run output folders.
+
+    A live session may outlast its prepared-view cache entry, so its folder is
+    retained independently of the prepared-view LRU -- for point analysis via
+    _run_output_keep_set(), and for every live analysis mode via
+    _run_output_is_active().
+    """
+    output_dir = output_dir or resolve_output_dir()
+    if output_dir is None:
+        return
+    runs_dir = output_dir / "runs"
+    if not runs_dir.is_dir():
+        return
+
+    keep = _run_output_keep_set(us)
+    now = time.time()
+    for run_dir in runs_dir.iterdir():
+        if not run_dir.is_dir() or run_dir.name in keep:
+            continue
+        if _run_output_is_active(run_dir, now):
+            continue
+        try:
+            shutil.rmtree(run_dir)
+        except OSError as exc:
+            logging.warning("Could not prune inactive run output %s: %s", run_dir, exc)
+
+
+def _capture_point_live_session(us: UserState, run_id: str) -> None:
+    us.point_live_sessions_by_run.pop(run_id, None)
+    us.point_live_sessions_by_run[run_id] = {
+        "constellation_sats": [dict(sat) for sat in us.constellation_sats],
+        "constellation_epoch": us.constellation_epoch,
+        "using_saved_epoch": us.using_saved_epoch,
+        "sim_start_time": us.sim_start_time,
+        "cached_rf_params": copy.deepcopy(us.cached_rf_params),
+        "session_tles": copy.deepcopy(us.session_tles),
+        "point_analysis_session_active": us.point_analysis_session_active,
+        "point_analysis_session_start": us.point_analysis_session_start,
+        "point_analysis_session_duration": us.point_analysis_session_duration,
+        "point_analysis_ground": us.point_analysis_ground,
+        "point_analysis_rf_params": copy.deepcopy(us.point_analysis_rf_params),
+        "live_point_analysis_timesteps": copy.deepcopy(us.live_point_analysis_timesteps),
+        "precomputed_point_analysis_timesteps": copy.deepcopy(us.precomputed_point_analysis_timesteps),
+    }
+    while len(us.point_live_sessions_by_run) > 5:
+        us.point_live_sessions_by_run.pop(next(iter(us.point_live_sessions_by_run)))
+
+
+def _restore_point_live_session(us: UserState, run_id: str) -> bool:
+    snapshot = us.point_live_sessions_by_run.pop(run_id, None)
+    if snapshot is None:
+        return False
+    us.point_live_sessions_by_run[run_id] = snapshot
+    us.constellation_sats = [dict(sat) for sat in snapshot["constellation_sats"]]
+    us.constellation_epoch = snapshot["constellation_epoch"]
+    us.using_saved_epoch = snapshot["using_saved_epoch"]
+    us.sim_start_time = snapshot["sim_start_time"]
+    us.cached_rf_params = copy.deepcopy(snapshot["cached_rf_params"])
+    us.session_tles = copy.deepcopy(snapshot["session_tles"])
+    us.point_analysis_session_active = snapshot["point_analysis_session_active"]
+    us.point_analysis_session_start = snapshot["point_analysis_session_start"]
+    us.point_analysis_session_duration = snapshot["point_analysis_session_duration"]
+    us.point_analysis_ground = snapshot["point_analysis_ground"]
+    us.point_analysis_rf_params = copy.deepcopy(snapshot["point_analysis_rf_params"])
+    us.live_point_analysis_timesteps = copy.deepcopy(snapshot["live_point_analysis_timesteps"])
+    us.precomputed_point_analysis_timesteps = copy.deepcopy(
+        snapshot.get("precomputed_point_analysis_timesteps", [])
+    )
+    return True
 
 
 def _remove_stale_last_run_config_from_current() -> None:
@@ -2132,12 +2414,339 @@ def _repair_geo_satellite_names_for_multibeam(
     return repaired
 
 
-def _boolish(value: object) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return False
-    return str(value).strip().lower() in {"1", "true", "yes", "on", "enable", "enabled"}
+def _clutter_is_enabled(mode: object) -> bool:
+    return _clutter_fields(mode)["clutter_mode"] == CLUTTER_MODE_WORLDCOVER
+
+
+def _clutter_fields(mode: object, percentile: object = 50.0) -> dict:
+    return normalize_clutter_rf({
+        "rf_schema_version": RF_SCHEMA_VERSION,
+        "clutter_mode": mode or CLUTTER_MODE_DISABLED,
+        "clutter_percentile": percentile,
+    })
+
+
+def _restore_disabled_clutter_percentile(raw_percentile: object) -> object:
+    if raw_percentile in (None, "") or isinstance(raw_percentile, bool):
+        return raw_percentile
+    try:
+        percentile = float(raw_percentile)
+    except (TypeError, ValueError):
+        return raw_percentile
+    return percentile if math.isfinite(percentile) else raw_percentile
+
+
+def _load_saved_clutter_fields(block: dict | None) -> dict:
+    if not isinstance(block, dict):
+        raise ClutterConfigError("saved clutter settings must be an object")
+    if "mode" in block:
+        mode = block.get("mode")
+    elif "clutter_mode" in block:
+        mode = block.get("clutter_mode")
+    else:
+        raise ClutterConfigError("clutter_mode is required in saved clutter settings")
+    raw_percentile = block.get("percentile", block.get("clutter_percentile", ""))
+    normalized = normalize_clutter_rf(
+        {
+            "rf_schema_version": RF_SCHEMA_VERSION,
+            "clutter_mode": mode,
+            "clutter_percentile": raw_percentile,
+        }
+    )
+    if normalized["clutter_mode"] == CLUTTER_MODE_DISABLED and raw_percentile not in (None, ""):
+        normalized["clutter_percentile"] = _restore_disabled_clutter_percentile(raw_percentile)
+    return normalized
+
+
+def _load_saved_rf_settings(block: dict | None, *, label: str = "rf_settings") -> dict:
+    if not isinstance(block, dict) or not block:
+        raise ClutterConfigError(f"{label} must include versioned clutter settings")
+    normalized = normalize_clutter_rf(block)
+    restored = dict(block)
+    restored.update(normalized)
+    if normalized["clutter_mode"] == CLUTTER_MODE_DISABLED and "clutter_percentile" in block:
+        restored["clutter_percentile"] = _restore_disabled_clutter_percentile(block.get("clutter_percentile"))
+    return restored
+
+
+def _validate_saved_aoi_clutter(block: dict | None) -> None:
+    if not isinstance(block, dict):
+        return
+    old_fields = sorted(field for field in OLD_CLUTTER_FIELDS if field in block)
+    if old_fields:
+        raise ClutterConfigError(
+            "old clutter fields are not accepted in saved AOI settings: " + ", ".join(old_fields)
+        )
+    if {"clutter_percentile", "percentile", "mode"}.intersection(block) and "clutter_mode" not in block:
+        raise ClutterConfigError("clutter_mode is required in saved AOI settings")
+    if "clutter_mode" in block:
+        _load_saved_clutter_fields(block)
+
+
+def _validate_project_rf_on_write(data: dict) -> None:
+    """Validate versioned RF/clutter blocks before persisting project data."""
+    rf = data.get("rf")
+    if isinstance(rf, dict) and rf:
+        _load_saved_rf_settings(rf, label="rf")
+    analysis = data.get("analysis")
+    if isinstance(analysis, dict):
+        for mode in ("point", "coverage", "footprint"):
+            block = analysis.get(mode)
+            if isinstance(block, dict):
+                _validate_saved_aoi_clutter(block.get("clutter"))
+
+
+def _record_clutter_grid_result(progress, result) -> None:
+    with progress.clutter_tally_lock:
+        target = getattr(progress, "coverage_clutter_tally_target", None) or progress.clutter_tally
+        target.merge(ClutterTally.from_dict(getattr(result, "clutter_counts", None)))
+
+
+def _record_clutter_job_result(progress, result: dict | None) -> None:
+    if result:
+        with progress.clutter_tally_lock:
+            target = getattr(progress, "coverage_clutter_tally_target", None) or progress.clutter_tally
+            target.merge(ClutterTally.from_dict(result.get("clutter_counts")))
+
+
+def _trim_point_run_clutter_tallies(progress, preserve_run_id: str) -> None:
+    while len(progress.point_clutter_tally_by_run) > 5:
+        oldest_run_id = next(
+            run_id for run_id in progress.point_clutter_tally_by_run if run_id != preserve_run_id
+        )
+        progress.point_clutter_tally_by_run.pop(oldest_run_id)
+
+
+def _trim_prepared_point_view_cache(us: UserState) -> None:
+    progress = us.progress
+    evicted = False
+    while len(progress.prepared_view_data_by_run) > 5:
+        oldest_run_id = next(iter(progress.prepared_view_data_by_run))
+        progress.prepared_view_data_by_run.pop(oldest_run_id)
+        evicted = True
+    if evicted:
+        _prune_run_output_dirs(us)
+
+
+def _trim_prepared_run_cache(us: UserState, cache: dict[str, dict]) -> None:
+    evicted = False
+    while len(cache) > 5:
+        cache.pop(next(iter(cache)))
+        evicted = True
+    if evicted:
+        _prune_run_output_dirs(us)
+
+
+def _prepared_run_fingerprint(params: dict, analysis_mode: str) -> str:
+    relevant_params = {
+        key: value
+        for key, value in params.items()
+        if key not in {"prepare", "ready"}
+    }
+    return json.dumps(
+        {"analysis_mode": analysis_mode, "params": relevant_params},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
+def _store_prepared_run(
+    us: UserState,
+    cache: dict[str, dict],
+    run_id: str,
+    params: dict,
+    analysis_mode: str,
+    entry: dict,
+) -> None:
+    entry["fingerprint"] = _prepared_run_fingerprint(params, analysis_mode)
+    cache.pop(run_id, None)
+    cache[run_id] = entry
+    _trim_prepared_run_cache(us, cache)
+
+
+def _get_prepared_run(
+    cache: dict[str, dict],
+    run_id: str,
+    params: dict,
+    analysis_mode: str,
+) -> tuple[dict | None, Response | None]:
+    if not run_id:
+        return None, _ready_run_error_page(
+            f"{analysis_mode.title()} needs a prepared run id. Please start it from the form again.",
+            400,
+            title=f"{analysis_mode.title()} unavailable",
+            heading=f"{analysis_mode.title()} needs to be prepared again",
+        )
+    prepared = cache.get(run_id)
+    if prepared is None:
+        return None, _ready_run_error_page(
+            f"This {analysis_mode} preparation has expired. Please start it from the form again.",
+            410,
+            title=f"{analysis_mode.title()} unavailable",
+            heading=f"{analysis_mode.title()} needs to be prepared again",
+        )
+    fingerprint = _prepared_run_fingerprint(params, analysis_mode)
+    if prepared.get("fingerprint") != fingerprint:
+        return None, _ready_run_error_page(
+            f"This {analysis_mode} URL no longer matches its prepared run. Please start a new run from the form.",
+            409,
+            title=f"{analysis_mode.title()} unavailable",
+            heading=f"{analysis_mode.title()} needs to be prepared again",
+        )
+    cache.pop(run_id)
+    cache[run_id] = prepared
+    return prepared, None
+
+
+def _trim_coverage_run_clutter_tallies(progress, preserve_run_id: str) -> None:
+    while len(progress.coverage_clutter_tally_by_run) > 5:
+        oldest_run_id = next(
+            run_id for run_id in progress.coverage_clutter_tally_by_run if run_id != preserve_run_id
+        )
+        progress.coverage_clutter_tally_by_run.pop(oldest_run_id)
+
+
+def _record_coverage_run_clutter_result(progress, run_id: str | None, result) -> ClutterTally:
+    with progress.clutter_tally_lock:
+        if run_id:
+            tally = progress.coverage_clutter_tally_by_run.pop(run_id, ClutterTally())
+            progress.coverage_clutter_tally_by_run[run_id] = tally
+            _trim_coverage_run_clutter_tallies(progress, run_id)
+        else:
+            tally = progress.clutter_tally
+        tally.merge(ClutterTally.from_dict(getattr(result, "clutter_counts", None)))
+        return ClutterTally.from_dict(tally.to_dict())
+
+
+def _get_coverage_run_clutter_tally(progress, run_id: str | None) -> ClutterTally:
+    with progress.clutter_tally_lock:
+        if not run_id:
+            return ClutterTally.from_dict(progress.clutter_tally.to_dict())
+        tally = progress.coverage_clutter_tally_by_run.pop(run_id, ClutterTally())
+        progress.coverage_clutter_tally_by_run[run_id] = tally
+        _trim_coverage_run_clutter_tallies(progress, run_id)
+        return ClutterTally.from_dict(tally.to_dict())
+
+
+def _begin_coverage_run_clutter_tally(progress, run_id: str | None) -> None:
+    """Route grid-result accounting to the selected coverage run."""
+    with progress.clutter_tally_lock:
+        if run_id:
+            tally = progress.coverage_clutter_tally_by_run.pop(run_id, ClutterTally())
+            progress.coverage_clutter_tally_by_run[run_id] = tally
+            _trim_coverage_run_clutter_tallies(progress, run_id)
+            progress.coverage_clutter_tally_target = tally
+        else:
+            progress.coverage_clutter_tally_target = None
+
+
+_COVERAGE_RUN_STATE_FIELDS = (
+    "coverage_aoi",
+    "constellation_sats",
+    "constellation_epoch",
+    "using_saved_epoch",
+    "sim_start_time",
+    "cached_rf_params",
+    "live_session_active",
+    "live_session_start",
+    "live_session_duration",
+    "live_session_timesteps",
+    "cached_polling_interval",
+    "precomputed_timesteps",
+)
+
+
+def _capture_coverage_run_state(us: UserState) -> dict:
+    return {
+        name: [dict(sat) for sat in us.constellation_sats]
+        if name == "constellation_sats" else copy.deepcopy(getattr(us, name))
+        for name in _COVERAGE_RUN_STATE_FIELDS
+    }
+
+
+def _restore_coverage_run_state(us: UserState, state: dict | None) -> None:
+    if not state:
+        return
+    for name in _COVERAGE_RUN_STATE_FIELDS:
+        if name in state:
+            value = [dict(sat) for sat in state[name]] if name == "constellation_sats" else copy.deepcopy(state[name])
+            setattr(us, name, value)
+
+
+def _record_point_run_clutter_result(progress, run_id: str | None, result: dict | None) -> ClutterTally:
+    with progress.clutter_tally_lock:
+        if run_id:
+            tally = progress.point_clutter_tally_by_run.pop(run_id, ClutterTally())
+            progress.point_clutter_tally_by_run[run_id] = tally
+        else:
+            tally = progress.point_clutter_tally_without_run_id
+        if run_id:
+            _trim_point_run_clutter_tallies(progress, run_id)
+        if result:
+            tally.merge(ClutterTally.from_dict(result.get("clutter_counts")))
+        return ClutterTally.from_dict(tally.to_dict())
+
+
+def _get_point_run_clutter_tally(progress, run_id: str | None) -> ClutterTally:
+    with progress.clutter_tally_lock:
+        if not run_id:
+            return ClutterTally.from_dict(progress.point_clutter_tally_without_run_id.to_dict())
+        tally = progress.point_clutter_tally_by_run.pop(run_id, ClutterTally())
+        progress.point_clutter_tally_by_run[run_id] = tally
+        _trim_point_run_clutter_tallies(progress, run_id)
+        return ClutterTally.from_dict(tally.to_dict())
+
+
+def _run_clutter_envelope_from_tally(
+    mode: object,
+    percentile: object,
+    frequency_hz: float,
+    tally: ClutterTally,
+) -> dict:
+    return build_clutter_envelope(
+        {**_clutter_fields(mode, percentile), "freq_hz": frequency_hz},
+        tally,
+    )
+
+
+def _run_clutter_envelope(mode: object, percentile: object, frequency_hz: float, progress) -> dict:
+    with progress.clutter_tally_lock:
+        return _run_clutter_envelope_from_tally(
+            mode,
+            percentile,
+            frequency_hz,
+            progress.clutter_tally,
+        )
+
+
+def _point_view_cache_fingerprint(params: dict, rf: dict, const_mode: str) -> str:
+    relevant_params = {key: value for key, value in params.items() if key not in {"prepare", "ready", "run_id"}}
+    return json.dumps(
+        {"const_mode": const_mode, "params": relevant_params, "rf": rf},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
+def _ready_run_error_page(
+    message: str,
+    status: int,
+    *,
+    title: str = "Point Analysis unavailable",
+    heading: str = "Point Analysis needs to be prepared again",
+):
+    return Response(
+        "<!doctype html><html lang='en'><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        f"<title>{title}</title>"
+        "<main style='font:16px system-ui,sans-serif;max-width:38rem;margin:12vh auto;padding:1.5rem'>"
+        f"<h1 style='font-size:1.4rem'>{heading}</h1>"
+        f"<p>{message}</p><p><a href='/'>Return to the Point Analysis form</a></p></main></html>",
+        status=status,
+        mimetype="text/html",
+    )
 
 
 def _legal_doc_filename(*candidates: str) -> str:
@@ -2265,16 +2874,12 @@ def _build_attribution_context(config: dict | None = None, const_mode: str | Non
     """Build viewer credit flags from the simulation state."""
     config = config or {}
     mode = str(const_mode or config.get("const_mode") or config.get("constMode") or "").strip().lower()
-    clutter_enabled = (
-        _boolish(config.get("clutter_enable"))
-        or _boolish(config.get("clutter_enabled"))
-        or str(config.get("clutter_mode", "")).strip().lower() == "enable"
-    )
+    clutter_model = _clutter_fields(config.get("clutter_mode"))["clutter_mode"]
     provider = _normalize_orbital_provider(config.get("tle_source") or config.get("orbital_provider"))
     live_data_enabled = mode in {"live", "geo"} and provider is not None
     return {
         "show_cesium_credit": True,
-        "clutter_enabled": clutter_enabled,
+        "clutter_model": clutter_model,
         "live_data_enabled": live_data_enabled,
         "orbital_provider": provider if live_data_enabled else None,
     }
@@ -2524,9 +3129,9 @@ def build_coverage_grid(
     max_gain_dbi: float = 30.0,
     ln_db: float = -20.0,
     ellipticity_ratio: float = 1.0,
-    clutter_enable: bool = True,
-    clutter_values: dict[int, float] | None = None,
-    clutter_fallback: float | None = None,
+    rf_schema_version: int = RF_SCHEMA_VERSION,
+    clutter_mode: str = CLUTTER_MODE_DISABLED,
+    clutter_percentile: float | None = 50.0,
     atmospheric_mode: str = "disable",
     availability_percent: float = 99.0,
     aperture_radius_wl: float = 10.0,
@@ -2549,6 +3154,7 @@ def build_coverage_grid(
     custom_antenna: dict | None = None,
     user_id: str | None = None,
     requested_step_km: float | None = None,
+    coverage_run_id: str | None = None,
 ) -> tuple[list[dict], dict]:
     """Build coverage grid with per-point satellite selection.
 
@@ -2586,7 +3192,7 @@ def build_coverage_grid(
     if not silent:
         sat_label = "single-sat" if len(satellites) == 1 else f"{len(satellites)} satellites"
         us.progress.add_message(f"Building coverage grid ({sat_label})...")
-        if clutter_enable:
+        if _clutter_is_enabled(clutter_mode):
             us.progress.add_message("Computing clutter losses (WorldCover)...")
         if atmospheric_mode == "enable":
             us.progress.add_message("Atmospheric losses enabled (ITU-R P.618)...")
@@ -2618,9 +3224,13 @@ def build_coverage_grid(
         "pfd_ref_bw_hz": pfd_ref_bw_hz,
         "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
         "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
-        "clutter_enable": clutter_enable,
-        "clutter_values": clutter_values,
-        "clutter_fallback": clutter_fallback,
+        **normalize_clutter_rf(
+            {
+                "rf_schema_version": rf_schema_version,
+                "clutter_mode": clutter_mode,
+                "clutter_percentile": clutter_percentile,
+            }
+        ),
     }
 
     def _progress_cb(pct_or_msg, stage=None):
@@ -2651,10 +3261,19 @@ def build_coverage_grid(
     if result is None:
         raise RuntimeError("Coverage grid requires the radio engine (USE_ENGINE_HTTP=1 with engine running)")
     points, bounds = result
+    if coverage_run_id:
+        _record_coverage_run_clutter_result(us.progress, coverage_run_id, result)
+    else:
+        _record_clutter_grid_result(us.progress, result)
     # The engine does not coarsen, so the effective step is the one sent. With no explicit
     # request, the step this caller asked for is the request.
     requested = step_km if requested_step_km is None else requested_step_km
-    return points, _annotate_requested_spacing(bounds, step_km, requested)
+    return GridResult(
+        points,
+        _annotate_requested_spacing(bounds, step_km, requested),
+        getattr(result, "clutter", None),
+        getattr(result, "clutter_counts", None),
+    )
 
 
 def build_na_grid(
@@ -2972,9 +3591,9 @@ def compute_temporal_coverage_grid(
     atmospheric_mode: str = "disable",
     availability_percent: float = 99.0,
     aperture_radius_wl: float = 10.0,
-    clutter_enable: bool = True,
-    clutter_values: dict[int, float] | None = None,
-    clutter_fallback: float | None = None,
+    rf_schema_version: int = RF_SCHEMA_VERSION,
+    clutter_mode: str = CLUTTER_MODE_DISABLED,
+    clutter_percentile: float | None = 50.0,
     num_elements_x: int = 8,
     num_elements_y: int = 8,
     spacing_wl: float = 0.5,
@@ -3075,7 +3694,7 @@ def compute_temporal_coverage_grid(
 
     _progress(f"Time-series mode: {total_steps} timesteps, est. {estimated_rows:,} CSV rows")
 
-    if clutter_enable:
+    if _clutter_is_enabled(clutter_mode):
         _progress("Clutter losses enabled (WorldCover terrain data)")
     if atmospheric_mode == "enable":
         _progress("Atmospheric attenuation enabled (ITU-R P.618)")
@@ -3153,9 +3772,9 @@ def compute_temporal_coverage_grid(
             atmospheric_mode=atmospheric_mode,
             availability_percent=availability_percent,
             aperture_radius_wl=aperture_radius_wl,
-            clutter_enable=clutter_enable,
-            clutter_values=clutter_values,
-            clutter_fallback=clutter_fallback,
+            rf_schema_version=rf_schema_version,
+            clutter_mode=clutter_mode,
+            clutter_percentile=clutter_percentile,
             num_elements_x=num_elements_x,
             num_elements_y=num_elements_y,
             spacing_wl=spacing_wl,
@@ -3237,61 +3856,6 @@ def find_live_satellites_above(
         return []
 
 
-def compute_live_samples(
-    lat: float,
-    lon: float,
-    min_el_deg: float,
-    eirp_dbw: float,
-    rx_gain_dbi: float,
-    frequency_hz: float,
-    category_id: int = 52,
-) -> list[dict]:
-    """Find live satellites and compute their link budget metrics."""
-    sats = find_live_satellites_above(lat, lon, radius_deg=int(90 - min_el_deg), category_id=category_id)
-    points = []
-
-    for sat in sats:
-        # N2YO API returns satname/satid/satlat/satlng/satalt natively
-        name = sat.get("satname", "SAT")
-        satid = sat.get("satid")
-        az = sat.get("az")
-        el = sat.get("el")
-        alt_km = sat.get("satalt", 550)
-        sat_lat = sat.get("satlat", lat)
-        sat_lon = sat.get("satlng", lon)
-
-        # Calculate slant range if elevation not provided
-        if el is None:
-            el = compute_elevation(lat, lon, sat_lat, sat_lon, alt_km)
-
-        if el < min_el_deg:
-            continue
-
-        slant_km = alt_km / math.sin(math.radians(max(el, 1)))
-        d_m = slant_km * 1000.0
-        path_loss = 20.0 * math.log10(d_m) + 20.0 * math.log10(frequency_hz) - 147.55
-        clutter = clutter_loss_db(lat, lon)
-        # Pattern = 0 for nadir-pointing (assume on-boresight for simplicity)
-        rx_power = eirp_dbw + rx_gain_dbi - path_loss - clutter
-
-        points.append(
-            {
-                "name": name,
-                "id": satid,
-                "az": az,
-                "el": el,
-                "rx_dbw": rx_power,
-                "clutter_db": clutter,
-                "loss_db": path_loss,
-                "lat": sat_lat,
-                "lon": sat_lon,
-                "alt_km": alt_km,
-            }
-        )
-
-    return points
-
-
 # =============================================================================
 # Antenna Pattern Visualization
 # =============================================================================
@@ -3335,6 +3899,9 @@ def _render_antenna_pattern(params: dict) -> str:
     aperture_m = aperture_wl * wavelength_m
 
     radio_payload = {
+        "rf_schema_version": RF_SCHEMA_VERSION,
+        "clutter_mode": CLUTTER_MODE_DISABLED,
+        "clutter_percentile": None,
         "antenna_model": model,
         "beamwidth_deg": beamwidth,
         "aperture_radius_m": aperture_m,
@@ -3471,9 +4038,22 @@ def index():
         cesium_base_url="/cesium/",
         cesium_token=_current_cesium_token(),
         config={
-            "CLUTTER_LOSS_DB": CLUTTER_LOSS_DB,
-            "CLUTTER_CLASS_LABELS": CLUTTER_CLASS_LABELS,
-            "CLUTTER_FALLBACK_DB": CLUTTER_FALLBACK_DB,
+            "CLUTTER_NOTICE_TEXTS": CLUTTER_NOTICE_TEXTS,
+            "CLUTTER_NOTICE_THRESHOLDS_GHZ": CLUTTER_NOTICE_THRESHOLDS_GHZ,
+            "CLUTTER_ROUTING_ROWS": [
+                {
+                    "class_id": class_id,
+                    "class_label": label,
+                    "model": (
+                        "ITU-R P.2108-1 Sec 3.3"
+                        if CLASS_TO_BRANCH.get(class_id) == ClutterBranch.P2108
+                        else "ITU-R P.833-10 Sec 2.2.2"
+                        if CLASS_TO_BRANCH.get(class_id) == ClutterBranch.P833
+                        else "None (0 dB)"
+                    ),
+                }
+                for class_id, label in CLUTTER_CLASS_LABELS.items()
+            ],
             "RF_LOSS_LIMITS": {
                 "additional_losses_db": {
                     "min": ADDITIONAL_LOSSES_DB_MIN,
@@ -3482,10 +4062,6 @@ def index():
                 "polarization_loss_db": {
                     "min": POLARIZATION_LOSS_DB_MIN,
                     "max": POLARIZATION_LOSS_DB_MAX,
-                },
-                "clutter_loss_db": {
-                    "min": CLUTTER_LOSS_DB_MIN,
-                    "max": CLUTTER_LOSS_DB_MAX,
                 },
             },
         },
@@ -3690,7 +4266,14 @@ def _new_live_run_enabled(params: dict) -> bool:
     }
 
 
-def _new_live_run_record(params: dict, payload: dict, us: UserState, analysis_mode: str) -> dict:
+def _new_live_run_record(
+    params: dict, payload: dict, us: UserState, analysis_mode: str, run_id: str | None = None
+) -> dict:
+    with us.progress.clutter_tally_lock:
+        if run_id and run_id in us.progress.point_clutter_tally_by_run:
+            point_clutter_tally = us.progress.point_clutter_tally_by_run[run_id].to_dict()
+        else:
+            point_clutter_tally = ClutterTally().to_dict()
     return {
         "kind": "live_source_selection_v2",
         "analysis_mode": analysis_mode,
@@ -3710,6 +4293,8 @@ def _new_live_run_record(params: dict, payload: dict, us: UserState, analysis_mo
             "ground": _jsonable(us.point_analysis_ground),
             "rf_params": _jsonable(us.point_analysis_rf_params),
             "timesteps": _jsonable(us.live_point_analysis_timesteps),
+            "replay_timesteps": _jsonable(us.precomputed_point_analysis_timesteps),
+            "clutter_tally": point_clutter_tally,
         },
         "coverage": {
             "session_active": us.live_session_active,
@@ -3733,11 +4318,17 @@ def _new_live_run_record(params: dict, payload: dict, us: UserState, analysis_mo
     }
 
 
-def _store_new_live_run(params: dict, payload: dict | None, us: UserState, analysis_mode: str) -> str | None:
+def _store_new_live_run(
+    params: dict,
+    payload: dict | None,
+    us: UserState,
+    analysis_mode: str,
+    run_id: str | None = None,
+) -> str | None:
     if not payload or not _new_live_run_enabled(params):
         return None
-    run = _new_live_run_record(params, payload, us, analysis_mode)
-    run_id = live_source_store.store_run(run)
+    run = _new_live_run_record(params, payload, us, analysis_mode, run_id)
+    run_id = live_source_store.store_run(run, run_id=run_id)
     payload_id = run.get("payload_id")
     if payload_id:
         live_source_store.mark_payload_consumed(payload_id, run_id)
@@ -3750,7 +4341,7 @@ def _update_new_live_run(
     if not run_id or not payload:
         return
     try:
-        live_source_store.update_run(run_id, _new_live_run_record(params, payload, us, analysis_mode))
+        live_source_store.update_run(run_id, _new_live_run_record(params, payload, us, analysis_mode, run_id))
     except Exception as exc:
         APP.logger.warning("live run update skipped for %s: %s", run_id, exc)
 
@@ -3772,18 +4363,27 @@ def _run_params_payload(run: dict | None) -> tuple[dict, dict] | tuple[None, Non
     return params, payload
 
 
+def _retrieve_live_run(run_id: str) -> dict | None:
+    if not run_id:
+        return None
+    try:
+        run = live_source_store.retrieve_run(run_id)
+    except Exception as exc:
+        APP.logger.warning("live run retrieve skipped for %s: %s", run_id, exc)
+        return None
+    if not run or run.get("kind") != "live_source_selection_v2":
+        return None
+    return run
+
+
 def _restore_new_live_run_from_request(
     us: UserState, expected_analysis: str | None = None
 ) -> tuple[str | None, dict | None]:
     run_id = str(request.args.get("run_id") or "")
     if not run_id:
         return None, None
-    try:
-        run = live_source_store.retrieve_run(run_id)
-    except Exception as exc:
-        APP.logger.warning("live run restore skipped for %s: %s", run_id, exc)
-        return run_id, None
-    if not run or run.get("kind") != "live_source_selection_v2":
+    run = _retrieve_live_run(run_id)
+    if not run:
         return run_id, None
     if expected_analysis and run.get("analysis_mode") != expected_analysis:
         return run_id, None
@@ -3792,8 +4392,14 @@ def _restore_new_live_run_from_request(
     us.constellation_epoch = _parse_run_dt(run.get("scenario_epoch"))
     us.using_saved_epoch = bool(run.get("using_saved_epoch"))
     us.sim_start_time = _parse_run_dt(run.get("sim_start_time"))
-    us.coverage_aoi = run.get("coverage_aoi")
-    us.cached_rf_params = run.get("cached_rf_params") or {}
+    coverage_aoi = run.get("coverage_aoi")
+    _validate_saved_aoi_clutter(coverage_aoi)
+    us.coverage_aoi = coverage_aoi
+    cached_rf = run.get("cached_rf_params")
+    us.cached_rf_params = (
+        _load_saved_rf_settings(cached_rf, label="cached_rf_params")
+        if cached_rf else {}
+    )
     us.session_tles = run.get("session_tles")
 
     point = run.get("point_analysis") or {}
@@ -3802,8 +4408,18 @@ def _restore_new_live_run_from_request(
     us.point_analysis_session_duration = float(point.get("session_duration") or 0.0)
     ground = point.get("ground")
     us.point_analysis_ground = tuple(ground) if isinstance(ground, list) else ground
-    us.point_analysis_rf_params = point.get("rf_params") or {}
+    point_rf = point.get("rf_params")
+    us.point_analysis_rf_params = (
+        _load_saved_rf_settings(point_rf, label="point_analysis.rf_params")
+        if point_rf else {}
+    )
     us.live_point_analysis_timesteps = point.get("timesteps") or []
+    us.precomputed_point_analysis_timesteps = point.get("replay_timesteps") or []
+    with us.progress.clutter_tally_lock:
+        us.progress.point_clutter_tally_by_run.setdefault(
+            run_id, ClutterTally.from_dict(point.get("clutter_tally"))
+        )
+        _trim_point_run_clutter_tallies(us.progress, run_id)
 
     coverage = run.get("coverage") or {}
     us.live_session_active = bool(coverage.get("session_active"))
@@ -3814,14 +4430,51 @@ def _restore_new_live_run_from_request(
     footprint = run.get("footprint") or {}
     us.footprint_session_active = bool(footprint.get("session_active"))
     us.footprint_session_start = _parse_run_dt(footprint.get("session_start"))
-    us.footprint_session_duration = float(footprint.get("session_duration") or 0.0)
+    us.footprint_session_duration = _clamp_restored_session_duration(
+        footprint.get("session_duration")
+    )
     us.live_footprint_timesteps = footprint.get("timesteps") or []
     us.precomputed_footprints = footprint.get("precomputed_footprints") or []
-    us.footprint_rf_params = footprint.get("rf_params") or {}
-    us.footprint_rx_power_threshold = float(footprint.get("rx_power_threshold") or us.footprint_rx_power_threshold)
-    us.cached_footprint_polling_interval = int(
-        footprint.get("polling_interval") or us.cached_footprint_polling_interval
+    footprint_rf = footprint.get("rf_params")
+    us.footprint_rf_params = (
+        _load_saved_rf_settings(footprint_rf, label="footprint.rf_params")
+        if footprint_rf else {}
     )
+    us.footprint_rx_power_threshold = float(footprint.get("rx_power_threshold") or us.footprint_rx_power_threshold)
+    us.cached_footprint_polling_interval = _get_int(
+        footprint,
+        "polling_interval",
+        LIVE_POLL_INTERVAL_DEFAULT_S,
+        min_val=LIVE_POLL_INTERVAL_MIN_S,
+        max_val=LIVE_POLL_INTERVAL_MAX_S,
+    )
+    # A record minted before these bounds existed can carry an out-of-range cadence,
+    # and refresh_sec -- not cached_footprint_polling_interval -- is what
+    # /footprint?ready=1 renders into data-refresh-sec and the viewer polls at. If
+    # the gap between two appends outlasts RUN_OUTPUT_IDLE_GRACE_SECONDS the prune
+    # deletes the folder mid-recording, which is PH3-50. Clamp it here; for a live
+    # footprint run the prepare path sets the two to the same value anyway.
+    if "refresh_sec" in us.cached_rf_params:
+        us.cached_rf_params["refresh_sec"] = _get_int(
+            us.cached_rf_params,
+            "refresh_sec",
+            LIVE_POLL_INTERVAL_DEFAULT_S,
+            min_val=LIVE_POLL_INTERVAL_MIN_S,
+            max_val=LIVE_POLL_INTERVAL_MAX_S,
+        )
+    # The duration half of the same pair: it is what /footprint?ready=1 renders and
+    # what bounds the window the grace's docstring appeals to. Floored, unlike
+    # footprint_session_duration above, because this one is a duration *setting*
+    # rendered to the viewer rather than a remaining-time budget where zero has to
+    # keep meaning "no session". Session end stays server-authoritative either way.
+    if "duration_h" in us.cached_rf_params:
+        us.cached_rf_params["duration_h"] = _get_float(
+            us.cached_rf_params,
+            "duration_h",
+            LIVE_RECORDING_DURATION_DEFAULT_H,
+            min_val=LIVE_RECORDING_DURATION_MIN_H,
+            max_val=LIVE_RECORDING_DURATION_MAX_H,
+        )
     us.footprint_replay_epoch = _parse_run_dt(footprint.get("replay_epoch"))
     return run_id, run
 
@@ -3934,6 +4587,7 @@ def upload_custom_antenna_ffd():
 
 @APP.route("/view")
 @login_required
+@_serialize_point_live_state
 def view():
     """Point analysis viewer (Cesium + RSSI plot)."""
     user_id = get_user_id()
@@ -4032,6 +4686,9 @@ def view():
             attribution_context=_build_attribution_context(us.cached_rf_params, "replay"),
         )
 
+    _http_result = None
+    initial_point_result = None
+
     # Check for SGP4
     if not HAS_SGP4:
         return "<html><body><h3 style='color:red;'>SGP4 not installed. Run: pip install sgp4</h3></body></html>"
@@ -4042,6 +4699,28 @@ def view():
     params.get("analysis_mode", "point")
     prepare_mode = params.get("prepare") == "1"
     ready_mode = params.get("ready") == "1"
+
+    preparation_run_id = ""
+    if prepare_mode:
+        preparation_run_id = str(params.get("run_id") or uuid.uuid4().hex)
+        params["run_id"] = preparation_run_id
+        _register_point_preparation(us, preparation_run_id)
+
+        @after_this_request
+        def _publish_preparation_result(response):
+            payload = response.get_json(silent=True)
+            error = payload.get("error") if isinstance(payload, dict) else None
+            if response.status_code >= 400 or error:
+                _finish_point_preparation(
+                    us,
+                    preparation_run_id,
+                    error=error or f"Preparation failed with status {response.status_code}",
+                )
+            elif isinstance(payload, dict) and payload.get("ready"):
+                _finish_point_preparation(us, preparation_run_id)
+            elif us.progress.complete:
+                _finish_point_preparation(us, preparation_run_id, error=us.progress.error)
+            return response
 
     # Every mode goes through the loading/progress flow, as Coverage does. A
     # direct /view load ran the whole computation inside the page request, so a
@@ -4080,7 +4759,8 @@ def view():
     max_gain_dbi = rf["max_gain_dbi"]
     ln_db = rf["ln_db"]
     ellipticity_ratio = rf["ellipticity_ratio"]
-    point_clutter_enable = rf["clutter_enable"]
+    point_clutter_mode = rf["clutter_mode"]
+    point_clutter_percentile = rf["clutter_percentile"]
     additional_losses_db = rf["additional_losses_db"]
     polarization_loss_db = rf["polarization_loss_db"]
     system_noise_temp_k = rf["system_noise_temp_k"]
@@ -4104,8 +4784,20 @@ def view():
     # Time parameters (different for synthetic vs live mode)
     if const_mode == "live":
         # Live mode: polling interval and recording duration
-        polling_interval_s = _get_float(params, "polling_interval_s", 5.0, min_val=5.0, max_val=60.0)
-        duration_h = _get_float(params, "live_recording_duration_h", 0.5, min_val=0.1, max_val=2.0)
+        polling_interval_s = _get_float(
+            params,
+            "polling_interval_s",
+            float(LIVE_POLL_INTERVAL_DEFAULT_S),
+            min_val=float(LIVE_POLL_INTERVAL_MIN_S),
+            max_val=float(LIVE_POLL_INTERVAL_MAX_S),
+        )
+        duration_h = _get_float(
+            params,
+            "live_recording_duration_h",
+            LIVE_RECORDING_DURATION_DEFAULT_H,
+            min_val=LIVE_RECORDING_DURATION_MIN_H,
+            max_val=LIVE_RECORDING_DURATION_MAX_H,
+        )
         step_s = polling_interval_s
     else:
         # Synthetic mode: simulation duration and time step
@@ -4114,17 +4806,28 @@ def view():
     start_dt = _dt.datetime.now(_dt.timezone.utc)
 
     # Check if we can use cached data (skip computation in ready mode)
-    use_cached_data = (
+    view_cache_fingerprint = _point_view_cache_fingerprint(params, rf, const_mode)
+    view_run_id = str(params.get("run_id") or "") if ready_mode else ""
+    prepared_view_data = us.progress.prepared_view_data_by_run.get(view_run_id)
+    if prepared_view_data is not None:
+        us.progress.prepared_view_data_by_run.pop(view_run_id)
+        us.progress.prepared_view_data_by_run[view_run_id] = prepared_view_data
+    use_cached_data = bool(
         ready_mode
-        and us.progress.prepared_view_data is not None
-        and us.progress.prepared_view_data.get("const_mode") == const_mode
+        and prepared_view_data
+        and prepared_view_data.get("fingerprint") == view_cache_fingerprint
+        and prepared_view_data.get("const_mode") == const_mode
     )
+    if ready_mode and not view_run_id:
+        return _ready_run_error_page("This viewer link is missing its run ID. Start a new preparation.", 400)
+    if ready_mode:
+        if not prepared_view_data:
+            return _ready_run_error_page("This prepared run has expired. Start a new preparation.", 410)
+        if not use_cached_data:
+            return _ready_run_error_page("The request changed after preparation. Start a new preparation.", 409)
     sat_data = None
     new_live_payload = None
-    # Non-live ready renders restore what prepare built, rather than calling
-    # the constellation and radio engines a second time. Live keeps its own
-    # cached branch below, since it also starts the polling session.
-    restored_view = us.progress.prepared_view_data if use_cached_data and const_mode != "live" else None
+    restored_view = prepared_view_data if use_cached_data and const_mode != "live" else None
 
     # Build constellation based on mode
     if restored_view is not None:
@@ -4161,7 +4864,7 @@ def view():
 
         # Use cached data if available
         if use_cached_data:
-            cached = us.progress.prepared_view_data
+            cached = prepared_view_data
             period = cached["period"]
             start_iso = cached["start_iso"]
             plane_meta = cached["plane_meta"]
@@ -4278,18 +4981,6 @@ def view():
             num_planes = 1
             sats_per_plane = len(satellites)
 
-            # Initialize live session tracking for CSV logging
-            # Compute clutter for ground station (once - ground doesn't move)
-            live_clutter_db = 0.0
-            if point_clutter_enable:
-                live_clutter_db = clutter_loss_db(
-                    point_lat,
-                    point_lon,
-                    0,
-                    loss_table=rf.get("clutter_values"),
-                    fallback_db=rf.get("clutter_fallback"),
-                )
-
             # Use recording duration (already capped at 2h from form)
             us.point_analysis_session_duration = duration_h * 3600.0
             us.point_analysis_session_active = True
@@ -4303,8 +4994,7 @@ def view():
                 "eirp_dbw": eirp_dbw,
                 "rx_gain_dbi": rx_gain_dbi,
                 "beamwidth_deg": tx_bw_deg,
-                "clutter_enable": point_clutter_enable,
-                "clutter_db": live_clutter_db,
+                **_clutter_fields(point_clutter_mode, point_clutter_percentile),
                 "additional_losses_db": additional_losses_db,
                 "polarization_loss_db": polarization_loss_db,
                 "system_noise_temp_k": system_noise_temp_k,
@@ -4343,6 +5033,7 @@ def view():
                 rf_params=us.point_analysis_rf_params,
                 append=False,  # Start fresh file
             )
+            _record_clutter_job_result(us.progress, initial_point_result)
             us.live_point_analysis_timesteps.append(
                 {
                     "time_iso": start_iso,
@@ -4589,12 +5280,10 @@ def view():
         # clock/animation start time, not the engine's own echoed start_iso.
         # veeresh reported: loading a saved Point Analysis case and running it
         # correctly used the saved epoch for the simulation itself, but the
-        # animation time scale showed today's date instead. Root cause: unlike
-        # Coverage (globe()), which caches the "prepare" step's full payload
-        # and reuses it unconditionally on "ready" (use_cached_data check
-        # above), Point Analysis only caches for const_mode == "live" -- so
-        # Synthetic/GEO's "ready" render re-calls the constellation engine a
-        # second time with the SAME requested epoch, and the engine's own
+        # animation time scale showed today's date instead. Point Analysis
+        # restores matching preparation data by run ID and request fingerprint,
+        # so Synthetic/GEO ready renders do not call the constellation engine
+        # a second time with the same requested epoch, and the engine's own
         # start_iso field isn't guaranteed to be a faithful echo of that
         # request (it can reflect when that particular call ran instead) even
         # though the satellite positions it returns are still correctly
@@ -4618,19 +5307,10 @@ def view():
         out_dir = resolve_output_dir()
         if out_dir is not None:
             rf_log_csv = out_dir / "point_analysis.csv"
-        # Create clutter function for point analysis (ground station doesn't move)
-        point_clutter_func = None
-        if point_clutter_enable:
-            _pcv = rf.get("clutter_values")
-            _pcf = rf.get("clutter_fallback")
-
-            def point_clutter_func(lat: float, lon: float) -> float:
-                return clutter_loss_db(lat, lon, 0, loss_table=_pcv, fallback_db=_pcf)
-
         point_rf = {
             **rf,
             "min_el_deg": min_el_deg,
-            "clutter_enable": point_clutter_enable,
+            **_clutter_fields(point_clutter_mode, point_clutter_percentile),
             "atmospheric_mode": atmospheric_mode,
             "availability_percent": availability_percent,
         }
@@ -4642,6 +5322,7 @@ def view():
             cancel_event=us.engine_cancel_event,
             owned_job_ids=us.radio_engine_jobs,
         )
+        _record_clutter_job_result(us.progress, _http_result)
         point_cn_metrics = {}
         if "error" in _http_result:
             with rf_log_csv.open("w", encoding="utf-8") as _f:
@@ -4656,11 +5337,16 @@ def view():
                 _w = _csv.writer(_f)
                 _w.writerow(_http_result["columns"])
                 _w.writerows(_http_result["rows"])
-
     # Prepare mode: finish only after CSV/logging is done, then return JSON for loading page.
     if prepare_mode:
-        run_id = _store_new_live_run(params, new_live_payload, us, "point")
+        run_id = _store_new_live_run(
+            params, new_live_payload, us, "point", run_id=preparation_run_id
+        ) or preparation_run_id
+        _copy_point_analysis_csv_to_run(run_id, seed=const_mode != "live")
+        point_result = initial_point_result if const_mode == "live" else _http_result
+        prepared_tally = ClutterTally.from_dict((point_result or {}).get("clutter_counts"))
         prepared_view_data = {
+            "fingerprint": view_cache_fingerprint,
             "const_mode": const_mode,
             "period": period,
             "start_iso": start_iso,
@@ -4672,6 +5358,10 @@ def view():
             "inc_deg": inc_deg,
             "num_planes": num_planes,
             "sats_per_plane": sats_per_plane,
+            "clutter_tally": prepared_tally.to_dict(),
+            "clutter": _run_clutter_envelope_from_tally(
+                point_clutter_mode, point_clutter_percentile, freq_hz, prepared_tally
+            ),
         }
         if const_mode != "live":
             # Only the plotted series is kept, not the raw RF rows, which can
@@ -4680,12 +5370,19 @@ def view():
         if const_mode == "fixed":
             prepared_view_data["fixed_sat_lat"] = fixed_sat_lat
             prepared_view_data["fixed_sat_lon"] = fixed_sat_lon
-        us.progress.prepared_view_data = prepared_view_data
+        us.progress.prepared_view_data_by_run[run_id] = prepared_view_data
+        with us.progress.clutter_tally_lock:
+            us.progress.point_clutter_tally_by_run[run_id] = ClutterTally.from_dict(prepared_tally.to_dict())
+        if const_mode == "live":
+            _capture_point_live_session(us, run_id)
+        _trim_prepared_point_view_cache(us)
+        if new_live_payload:
+            _update_new_live_run(run_id, params, new_live_payload, us, "point")
         us.progress.complete = True
         us.progress.add_message("Ready! Loading visualization...")
         response = {"ready": True}
-        if run_id:
-            response["run_id"] = run_id
+        response["clutter"] = prepared_view_data["clutter"]
+        response["run_id"] = run_id
         return jsonify(response)
 
     # Cesium paths - use the /cesium/ route which serves from CESIUM_LOCAL
@@ -4710,13 +5407,30 @@ def view():
     if restored_view is not None:
         rx_power_series = restored_view.get("rx_power_series") or {}
     elif const_mode != "live":
-        rx_power_series = _rx_power_series_from_result(locals().get("_http_result"))
-    elif locals().get("initial_point_result"):
+        rx_power_series = _rx_power_series_from_result(_http_result)
+    elif initial_point_result:
         satellite_rx_map = _extract_satellite_rx_map(
             initial_point_result.get("columns"), initial_point_result.get("rows")
         )
 
     g_over_t_db_per_k = rx_gain_dbi - 10.0 * math.log10(system_noise_temp_k)
+
+    point_result_for_render = (
+        initial_point_result if const_mode == "live" else _http_result
+    )
+    if ready_mode and use_cached_data:
+        point_clutter_envelope = prepared_view_data["clutter"]
+    elif point_result_for_render is not None:
+        point_clutter_envelope = _run_clutter_envelope_from_tally(
+            point_clutter_mode,
+            point_clutter_percentile,
+            freq_hz,
+            ClutterTally.from_dict(point_result_for_render.get("clutter_counts")),
+        )
+    else:
+        point_clutter_envelope = _run_clutter_envelope_from_tally(
+            point_clutter_mode, point_clutter_percentile, freq_hz, ClutterTally()
+        )
 
     # Build config for JavaScript
     js_config = {
@@ -4754,6 +5468,7 @@ def view():
         "gOverTDbPerK": g_over_t_db_per_k,
         "rxPowerSeries": rx_power_series,
         "satelliteRx": satellite_rx_map,
+        "clutter": point_clutter_envelope,
     }
 
     return render_template(
@@ -4772,7 +5487,7 @@ def view():
         config=js_config,
         attribution_context=_build_attribution_context(
             {
-                "clutter_enable": point_clutter_enable,
+                "clutter_mode": point_clutter_mode,
                 "tle_source": locals().get("tle_source")
                 or ("celestrak" if const_mode == "geo" and geo_source == "live" else None),
             },
@@ -4786,7 +5501,14 @@ def view():
 def view_progress() -> str:
     """Return current progress messages for point analysis loading page."""
     us = get_user_state()
-    return jsonify(us.progress.to_dict(retry_status=get_retry_status()))
+    payload = us.progress.to_dict(retry_status=get_retry_status())
+    run_id = str(request.args.get("run_id") or "")
+    status = _get_point_preparation_status(us, run_id) if run_id else None
+    if run_id and status is not None:
+        payload["complete"] = bool(status["complete"])
+        payload["error"] = status["error"]
+        payload["run_id"] = status["run_id"]
+    return jsonify(payload)
 
 
 @APP.route("/cancel_retry", methods=["POST"])
@@ -4799,6 +5521,7 @@ def cancel_retry() -> str:
 
 @APP.route("/view_loading")
 @login_required
+@_serialize_point_live_state
 def view_loading():
     """Show loading page for point analysis (all non-replay modes)."""
     user_id = get_user_id()
@@ -4808,6 +5531,9 @@ def view_loading():
     us.engine_cancel_event.clear()
 
     params = _slim_loading_query_params(request.args)
+    run_id = uuid.uuid4().hex
+    params["run_id"] = run_id
+    _register_point_preparation(us, run_id)
     # URL-encode parameter values to prevent XSS attacks
     query_string = "&".join(f"{k}={url_quote(str(v), safe='')}" for k, v in params.items())
 
@@ -4816,7 +5542,8 @@ def view_loading():
         title="Loading Point Analysis...",
         heading="Preparing Point Analysis",
         target_url=f"/view?{query_string}",
-        progress_endpoint="/view_progress",
+        progress_endpoint=f"/view_progress?run_id={url_quote(run_id, safe='')}",
+        run_id=run_id,
     )
 
 
@@ -4828,9 +5555,16 @@ def _as_boundary_feature_collection(geojson: dict) -> dict:
     else, e.g. a bare Feature). Without this, the heatmap silently renders the
     full bbox rectangle instead of being clipped to the drawn shape.
     """
-    if geojson.get("type") == "FeatureCollection":
+    geojson_type = geojson.get("type")
+    if geojson_type == "FeatureCollection":
         return geojson
-    return {"type": "FeatureCollection", "features": [geojson]}
+    if geojson_type == "Feature":
+        feature = geojson
+    elif geojson_type in {"Polygon", "MultiPolygon"}:
+        feature = {"type": "Feature", "properties": {}, "geometry": geojson}
+    else:
+        raise ValueError(f"Unsupported polygon boundary GeoJSON type: {geojson_type!r}")
+    return {"type": "FeatureCollection", "features": [feature]}
 
 
 def _build_polygon_regions(us, user_id: str | None, emit_progress: bool = True) -> tuple[list[dict], str | None]:
@@ -5503,6 +6237,7 @@ def _compute_polygon_coverage(
 
 @APP.route("/globe")
 @login_required
+@_serialize_point_live_state
 def globe():
     """Coverage viewer (Cesium + heatmap)."""
 
@@ -5512,6 +6247,25 @@ def globe():
     _restore_new_live_run_from_request(us, "coverage")
     prepare_mode = params.get("prepare") == "1"
     ready_mode = params.get("ready") == "1"
+    coverage_run_id = str(params.get("run_id") or "")
+    if prepare_mode:
+        coverage_run_id = coverage_run_id or uuid.uuid4().hex
+        params["run_id"] = coverage_run_id
+        _register_coverage_preparation(us, coverage_run_id)
+
+        @after_this_request
+        def _publish_coverage_preparation_result(response):
+            payload = response.get_json(silent=True)
+            error = payload.get("error") if isinstance(payload, dict) else None
+            if response.status_code >= 400 or error:
+                _finish_coverage_preparation(
+                    us,
+                    coverage_run_id,
+                    error=error or f"Preparation failed with status {response.status_code}",
+                )
+            else:
+                _finish_coverage_preparation(us, coverage_run_id)
+            return response
 
     # Check for replay mode (skip normal preparation, use pre-loaded PRECOMPUTED_TIMESTEPS)
     if params.get("replay_mode") == "1":
@@ -5635,13 +6389,31 @@ def globe():
         query_string = "&".join(f"{k}={url_quote(str(v), safe='')}" for k, v in query_params.items())
         return redirect(f"/globe_loading?{query_string}")
 
-    # Check if we can use cached data (skip computation in ready mode)
-    use_cached_data = ready_mode and us.progress.prepared_payload is not None
+    # Ready renders only the run identified by the URL.  The old single-slot
+    # cache let a second tab replace the payload while the first tab still had
+    # a valid ready URL.
+    prepared_run = None
+    if ready_mode:
+        prepared_run, ready_error = _get_prepared_run(
+            us.progress.prepared_coverage_by_run,
+            coverage_run_id,
+            params,
+            "coverage",
+        )
+        if ready_error is not None:
+            return ready_error
+        _restore_coverage_run_state(us, prepared_run.get("state"))
+    use_cached_data = prepared_run is not None
 
     # Reset progress for new preparation
     if prepare_mode:
         us.progress.reset()
         us.engine_cancel_event.clear()
+        with us.progress.clutter_tally_lock:
+            coverage_tally = ClutterTally()
+            us.progress.coverage_clutter_tally_by_run[coverage_run_id] = coverage_tally
+            us.progress.coverage_clutter_tally_target = coverage_tally
+            _trim_coverage_run_clutter_tallies(us.progress, coverage_run_id)
         _remove_stale_last_run_config_from_current()
         us.progress.add_message("Starting coverage prediction...")
 
@@ -5655,8 +6427,8 @@ def globe():
 
     # Use cached data if available (skip all heavy computation)
     if use_cached_data:
-        payload = us.progress.prepared_payload
-        boundary = us.progress.prepared_boundary
+        payload = prepared_run["payload"]
+        boundary = prepared_run.get("boundary")
         info = _extract_display_info_from_cache(payload)
         constellation_name = info.constellation_name
         center_lat = info.center_lat
@@ -5667,10 +6439,12 @@ def globe():
         alt_km = info.alt_km
         refresh_sec = info.refresh_sec
         const_mode = info.const_mode
-        clutter_enable = _boolish(us.coverage_aoi.get("clutter_enable")) if us.coverage_aoi else False
-        attribution_tle_source = us.coverage_aoi.get("tle_source") if us.coverage_aoi else None
+        cached_aoi = payload.get("aoi") if payload else {}
+        clutter_mode = cached_aoi.get("clutter_mode", CLUTTER_MODE_DISABLED)
+        clutter_percentile = cached_aoi.get("clutter_percentile")
+        attribution_tle_source = cached_aoi.get("tle_source")
         # Get duration_h from COVERAGE_AOI for live session tracking
-        duration_h = us.coverage_aoi.get("duration_h", 1.0) if us.coverage_aoi else 1.0
+        duration_h = cached_aoi.get("duration_h", 1.0)
         # Polygon-Based Coverage Prediction: recover display-only state from the
         # cached payload (the heavy polygon_regions list itself is not cached —
         # only needed during fresh computation — so len() comes from the cached
@@ -5700,8 +6474,20 @@ def globe():
         # Temporal coverage parameters depend on mode
         if const_mode == "live":
             # Live mode: polling interval and recording duration
-            refresh_sec = _get_int(params, "polling_interval_s", 5, min_val=5, max_val=60)
-            duration_h = _get_float(params, "live_recording_duration_h", 0.5, min_val=0.1, max_val=2.0)
+            refresh_sec = _get_int(
+                params,
+                "polling_interval_s",
+                LIVE_POLL_INTERVAL_DEFAULT_S,
+                min_val=LIVE_POLL_INTERVAL_MIN_S,
+                max_val=LIVE_POLL_INTERVAL_MAX_S,
+            )
+            duration_h = _get_float(
+                params,
+                "live_recording_duration_h",
+                LIVE_RECORDING_DURATION_DEFAULT_H,
+                min_val=LIVE_RECORDING_DURATION_MIN_H,
+                max_val=LIVE_RECORDING_DURATION_MAX_H,
+            )
             step_s = 60  # Not used in live mode (no pre-computation)
             time_multiplier = 1.0  # Not used in live mode (real-time)
         elif const_mode == "geo":
@@ -5790,7 +6576,8 @@ def globe():
         element_exponent = rf["element_exponent"]
         atmospheric_mode = rf["atmospheric_mode"]
         availability_percent = rf["availability_percent"]
-        clutter_enable = rf["clutter_enable"]
+        clutter_mode = rf["clutter_mode"]
+        clutter_percentile = rf["clutter_percentile"]
         additional_losses_db = rf["additional_losses_db"]
         polarization_loss_db = rf["polarization_loss_db"]
         system_noise_temp_k = rf["system_noise_temp_k"]
@@ -6088,9 +6875,7 @@ def globe():
             "atmospheric_mode": atmospheric_mode,
             "availability_percent": availability_percent,
             "aperture_radius_wl": aperture_radius_wl,
-            "clutter_enable": clutter_enable,
-            "clutter_values": rf.get("clutter_values"),
-            "clutter_fallback": rf.get("clutter_fallback"),
+            **_clutter_fields(clutter_mode, clutter_percentile),
             # Phased array parameters
             "num_elements_x": num_elements_x,
             "num_elements_y": num_elements_y,
@@ -6121,9 +6906,7 @@ def globe():
             us.live_session_timesteps = []
             us.cached_polling_interval = refresh_sec  # In /globe, polling interval is stored in refresh_sec
             us.cached_rf_params = {
-                "clutter_enable": clutter_enable,
-                "clutter_values": rf.get("clutter_values"),
-                "clutter_fallback": rf.get("clutter_fallback"),
+                **_clutter_fields(clutter_mode, clutter_percentile),
                 "atmospheric_mode": atmospheric_mode,
                 "antenna_model": antenna_model,
                 "custom_antenna": rf.get("custom_antenna"),
@@ -6172,16 +6955,6 @@ def globe():
                 us.progress.error = "Multibeam enabled but no beams defined"
                 return jsonify({"ready": False, "error": us.progress.error})
 
-            # Clutter function
-            if clutter_enable:
-                _mb_cv = rf.get("clutter_values")
-                _mb_cf = rf.get("clutter_fallback")
-
-                def _mb_clutter(lat, lon):
-                    return clutter_loss_and_class(lat, lon, 0, loss_table=_mb_cv, fallback_db=_mb_cf)
-            else:
-                _mb_clutter = None
-
             us.progress.add_message(f"Computing multibeam CINR grid ({len(multibeam_beams)} beams)...")
             _http_cinr = _radio_multibeam_cinr_http(
                 sat_lat=sat["lat"],
@@ -6223,8 +6996,9 @@ def globe():
             )
             if _http_cinr is not None:
                 grid, bounds = _http_cinr
+                _record_coverage_run_clutter_result(us.progress, coverage_run_id, _http_cinr)
             else:
-                grid, bounds = _compute_cinr(
+                _fallback_cinr = _compute_cinr(
                     sat_lat=sat["lat"],
                     sat_lon=sat["lon"],
                     sat_alt_km=sat["alt_km"],
@@ -6247,7 +7021,8 @@ def globe():
                     freq_hz=frequency_hz,
                     antenna_model=antenna_model,
                     min_el_deg=min_el_deg,
-                    clutter_func=_mb_clutter,
+                    clutter_mode=clutter_mode,
+                    clutter_percentile=clutter_percentile,
                     max_gain_dbi=max_gain_dbi,
                     ln_db=ln_db,
                     ellipticity_ratio=ellipticity_ratio,
@@ -6259,6 +7034,8 @@ def globe():
                     additional_losses_db=additional_losses_db,
                     polarization_loss_db=polarization_loss_db,
                 )
+                grid, bounds = _fallback_cinr
+                _record_coverage_run_clutter_result(us.progress, coverage_run_id, _fallback_cinr)
             # Both branches return engine-produced bounds; annotate once (GA-015).
             bounds = _annotate_requested_spacing(bounds, step_km, requested_step_km)
             us.progress.add_message(f"CINR grid complete: {len(grid)} points")
@@ -6288,6 +7065,12 @@ def globe():
                 "boundary": boundary,
                 "altKm": alt_km,
                 "multibeam": True,
+                "clutter": _run_clutter_envelope_from_tally(
+                    clutter_mode,
+                    clutter_percentile,
+                    frequency_hz,
+                    _get_coverage_run_clutter_tally(us.progress, coverage_run_id),
+                ),
                 "multibeam_config": {
                     "satellite_name": sat.get("name") or sat.get("id") or "GEO-1",
                     "satellite_id": sat.get("id") or sat.get("name") or "GEO-1",
@@ -6300,11 +7083,22 @@ def globe():
             }
 
             if prepare_mode:
-                us.progress.prepared_payload = payload
-                us.progress.prepared_boundary = boundary
+                _store_prepared_run(
+                    us,
+                    us.progress.prepared_coverage_by_run,
+                    coverage_run_id,
+                    params,
+                    "coverage",
+                    {
+                        "payload": payload,
+                        "boundary": boundary,
+                        "state": _capture_coverage_run_state(us),
+                    },
+                )
+                us.progress.coverage_clutter_tally_target = None
                 us.progress.complete = True
                 us.progress.add_message("Ready! Loading visualization...")
-                return jsonify({"ready": True})
+                return jsonify({"ready": True, "clutter": payload["clutter"], "run_id": coverage_run_id})
 
             country_name = _city_preset_label(city) if preset_type == "city" else COUNTRY_DISPLAY_NAMES.get(country, "")
             state_name = "" if preset_type == "city" else INDIA_STATES.get(state, {}).get("name", "")
@@ -6330,7 +7124,7 @@ def globe():
                 cinr_floor_db=cinr_floor_db,
                 attribution_context=_build_attribution_context(
                     {
-                        "clutter_enable": clutter_enable,
+                        "clutter_mode": clutter_mode,
                         "tle_source": attribution_tle_source,
                     },
                     const_mode,
@@ -6351,9 +7145,7 @@ def globe():
             "max_gain_dbi": max_gain_dbi,
             "ln_db": ln_db,
             "ellipticity_ratio": ellipticity_ratio,
-            "clutter_enable": clutter_enable,
-            "clutter_values": rf.get("clutter_values"),
-            "clutter_fallback": rf.get("clutter_fallback"),
+            **_clutter_fields(clutter_mode, clutter_percentile),
             "atmospheric_mode": atmospheric_mode,
             "availability_percent": availability_percent,
             "aperture_radius_wl": aperture_radius_wl,
@@ -6531,9 +7323,8 @@ def globe():
                 "atmospheric_mode": atmospheric_mode,
                 "availability_percent": availability_percent,
                 "aperture_radius_wl": aperture_radius_wl,
-                "clutter_enable": clutter_enable,
-                "clutter_values": rf.get("clutter_values"),
-                "clutter_fallback": rf.get("clutter_fallback"),
+                "clutter_mode": clutter_mode,
+                "clutter_percentile": clutter_percentile,
                 "num_elements_x": num_elements_x,
                 "num_elements_y": num_elements_y,
                 "spacing_wl": spacing_wl,
@@ -6628,9 +7419,8 @@ def globe():
                     atmospheric_mode=atmospheric_mode,
                     availability_percent=availability_percent,
                     aperture_radius_wl=aperture_radius_wl,
-                    clutter_enable=clutter_enable,
-                    clutter_values=rf.get("clutter_values"),
-                    clutter_fallback=rf.get("clutter_fallback"),
+                    clutter_mode=clutter_mode,
+                    clutter_percentile=clutter_percentile,
                     num_elements_x=num_elements_x,
                     num_elements_y=num_elements_y,
                     spacing_wl=spacing_wl,
@@ -6685,6 +7475,12 @@ def globe():
             "bounds": bounds,
             "boundary": boundary,
             "altKm": alt_km,  # Satellite altitude for camera positioning
+            "clutter": _run_clutter_envelope_from_tally(
+                clutter_mode,
+                clutter_percentile,
+                frequency_hz,
+                _get_coverage_run_clutter_tally(us.progress, coverage_run_id),
+            ),
         }
 
         if area_mode == "polygon" and polygons_bucket:
@@ -6717,14 +7513,25 @@ def globe():
 
         # If in prepare mode, cache payload and return JSON
         if prepare_mode:
-            run_id = _store_new_live_run(params, new_live_payload, us, "coverage")
-            us.progress.prepared_payload = payload
-            us.progress.prepared_boundary = boundary
+            _store_new_live_run(params, new_live_payload, us, "coverage", run_id=coverage_run_id)
+            _store_prepared_run(
+                us,
+                us.progress.prepared_coverage_by_run,
+                coverage_run_id,
+                params,
+                "coverage",
+                {
+                    "payload": payload,
+                    "boundary": boundary,
+                    "state": _capture_coverage_run_state(us),
+                },
+            )
+            us.progress.coverage_clutter_tally_target = None
             us.progress.complete = True
             us.progress.add_message("Ready! Loading visualization...")
             response = {"ready": True}
-            if run_id:
-                response["run_id"] = run_id
+            response["clutter"] = payload["clutter"]
+            response["run_id"] = coverage_run_id
             return jsonify(response)
 
     # Get display names for overlay
@@ -6763,7 +7570,7 @@ def globe():
         cinr_floor_db=cached_cinr_floor,
         attribution_context=_build_attribution_context(
             {
-                "clutter_enable": clutter_enable,
+                "clutter_mode": clutter_mode,
                 "tle_source": attribution_tle_source,
             },
             const_mode,
@@ -6773,12 +7580,19 @@ def globe():
 
 @APP.route("/poll")
 @login_required
+@_serialize_point_live_state
 def poll():
     """Real-time coverage updates (AJAX) - uses accelerated simulation time for synthetic, real-time for live."""
 
     user_id = get_user_id()
     us = get_user_state(user_id)
     run_id, run = _restore_new_live_run_from_request(us, "coverage")
+    prepared = us.progress.prepared_coverage_by_run.get(run_id) if run_id else None
+    if run_id and prepared is not None:
+        _restore_coverage_run_state(us, prepared.get("state"))
+    elif run_id and run is None:
+        return jsonify({"error": "Unknown or expired coverage run_id"}), 404
+    _begin_coverage_run_clutter_tally(us.progress, run_id)
     if not us.coverage_aoi or not us.sim_start_time:
         return jsonify({"points": [], "grid": [], "bounds": {}})
 
@@ -6827,9 +7641,8 @@ def poll():
         atmospheric_mode = us.coverage_aoi.get("atmospheric_mode", "disable")
         availability_percent = float(us.coverage_aoi.get("availability_percent", 99.0))
         aperture_radius_wl = float(us.coverage_aoi.get("aperture_radius_wl", 10.0))
-        clutter_enable = us.coverage_aoi.get("clutter_enable", True)
-        clutter_values = us.coverage_aoi.get("clutter_values")
-        clutter_fallback = us.coverage_aoi.get("clutter_fallback")
+        clutter_mode = us.coverage_aoi.get("clutter_mode", CLUTTER_MODE_DISABLED)
+        clutter_percentile = us.coverage_aoi.get("clutter_percentile")
         # Phased array parameters
         num_elements_x = int(us.coverage_aoi.get("num_elements_x", 8))
         num_elements_y = int(us.coverage_aoi.get("num_elements_y", 8))
@@ -6922,9 +7735,7 @@ def poll():
             "max_gain_dbi": max_gain_dbi,
             "ln_db": ln_db,
             "ellipticity_ratio": ellipticity_ratio,
-            "clutter_enable": clutter_enable,
-            "clutter_values": clutter_values,
-            "clutter_fallback": clutter_fallback,
+            **_clutter_fields(clutter_mode, clutter_percentile),
             "atmospheric_mode": atmospheric_mode,
             "availability_percent": availability_percent,
             "aperture_radius_wl": aperture_radius_wl,
@@ -6980,9 +7791,8 @@ def poll():
             max_gain_dbi=max_gain_dbi,
             ln_db=ln_db,
             ellipticity_ratio=ellipticity_ratio,
-            clutter_enable=clutter_enable,
-            clutter_values=clutter_values,
-            clutter_fallback=clutter_fallback,
+            clutter_mode=clutter_mode,
+            clutter_percentile=clutter_percentile,
             atmospheric_mode=atmospheric_mode,
             availability_percent=availability_percent,
             aperture_radius_wl=aperture_radius_wl,
@@ -7004,6 +7814,7 @@ def poll():
             pfd_l25_dbw_m2=pfd_l25_dbw_m2,
             custom_antenna=us.coverage_aoi.get("custom_antenna"),
             user_id=user_id,
+            coverage_run_id=run_id,
         )
 
     # Append to CSV if live session is active (now includes doppler since we use TLE propagation)
@@ -7064,6 +7875,12 @@ def poll():
         "points": all_sats,
         "grid": _slim_grid(grid),
         "bounds": bounds,
+        "clutter": _run_clutter_envelope_from_tally(
+            clutter_mode,
+            clutter_percentile,
+            frequency_hz,
+            _get_coverage_run_clutter_tally(us.progress, run_id),
+        ),
         "sim_time_iso": sim_time.isoformat(),
         "session_active": us.live_session_active if const_mode == "live" else None,
         "elapsed_seconds": elapsed_seconds if const_mode == "live" else None,
@@ -7084,11 +7901,15 @@ def poll():
             for p in polygons_bucket
         ]
         response["aggregate"] = aggregate_stats
+    if run_id and prepared is not None:
+        prepared["state"] = _capture_coverage_run_state(us)
+    us.progress.coverage_clutter_tally_target = None
     return jsonify(response)
 
 
 @APP.route("/timestep/<int:index>")
 @login_required
+@_serialize_point_live_state
 def get_timestep(index: int):
     """Return a specific pre-computed timestep by index (for synthetic + coverage playback).
 
@@ -7200,6 +8021,7 @@ def get_trajectories():
 
 @APP.route("/reset_timesteps", methods=["POST"])
 @login_required
+@_serialize_point_live_state
 def reset_timesteps():
     """Reset pre-computed and live session timesteps (for testing purposes)."""
     us = get_user_state()
@@ -7214,6 +8036,7 @@ def reset_timesteps():
 
 @APP.route("/stop_recording", methods=["POST"])
 @login_required
+@_serialize_point_live_state
 def stop_recording():
     """Stop live coverage recording session."""
     us = get_user_state()
@@ -7253,6 +8076,7 @@ def stop_recording():
 
 @APP.route("/view_poll")
 @login_required
+@_serialize_point_live_state
 def view_poll():
     """Real-time satellite position updates for point analysis (live mode).
 
@@ -7267,6 +8091,8 @@ def view_poll():
     user_id = get_user_id()
     us = get_user_state(user_id)
     run_id, run = _restore_new_live_run_from_request(us, "point")
+    if run_id and run is None and not _restore_point_live_session(us, run_id):
+        return jsonify({"error": "Unknown or expired point-analysis run_id"}), 404
 
     if not us.constellation_sats:
         return jsonify({"satellites": [], "time_iso": "", "session_active": False})
@@ -7289,6 +8115,7 @@ def view_poll():
     write_error = None
     cn_metrics = {}
     satellite_rx = {}
+    point_clutter_tally = _get_point_run_clutter_tally(us.progress, run_id)
 
     if us.point_analysis_session_start:
         elapsed_seconds = (wall_clock_now - us.point_analysis_session_start).total_seconds()
@@ -7310,6 +8137,7 @@ def view_poll():
                 out_path=out_path,
                 rf_params=us.point_analysis_rf_params,
             )
+            point_clutter_tally = _record_point_run_clutter_result(us.progress, run_id, point_result)
             us.live_point_analysis_timesteps.append(
                 {
                     "time_iso": time_iso,
@@ -7329,6 +8157,8 @@ def view_poll():
     params_payload = _run_params_payload(run)
     if params_payload[0] is not None:
         _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "point")
+    if run_id:
+        _capture_point_live_session(us, run_id)
 
     return jsonify(
         {
@@ -7340,16 +8170,26 @@ def view_poll():
             "error": write_error,
             "cn_metrics": cn_metrics,
             "satellite_rx": satellite_rx,
+            "clutter": _run_clutter_envelope_from_tally(
+                us.point_analysis_rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED)
+                if us.point_analysis_rf_params else CLUTTER_MODE_DISABLED,
+                us.point_analysis_rf_params.get("clutter_percentile") if us.point_analysis_rf_params else None,
+                us.point_analysis_rf_params.get("freq_hz", 0.0) if us.point_analysis_rf_params else 0.0,
+                point_clutter_tally,
+            ),
         }
     )
 
 
 @APP.route("/stop_point_analysis", methods=["POST"])
 @login_required
+@_serialize_point_live_state
 def stop_point_analysis():
     """Stop live point analysis recording session."""
     us = get_user_state()
     run_id, run = _restore_new_live_run_from_request(us, "point")
+    if run_id and run is None and not _restore_point_live_session(us, run_id):
+        return jsonify({"error": "Unknown or expired point-analysis run_id"}), 404
 
     elapsed_seconds = 0.0
     if us.point_analysis_session_start:
@@ -7363,6 +8203,8 @@ def stop_point_analysis():
         us.precomputed_point_analysis_timesteps = us.live_point_analysis_timesteps.copy()
         us.live_point_analysis_timesteps = []
         print(f"[StopPointAnalysis] Transferred {num_timesteps} timesteps to point-analysis replay")
+    elif us.precomputed_point_analysis_timesteps:
+        num_timesteps = len(us.precomputed_point_analysis_timesteps)
 
     if was_active:
         print(f"[StopPointAnalysis] Session stopped manually after {elapsed_seconds:.1f}s")
@@ -7370,6 +8212,8 @@ def stop_point_analysis():
     params_payload = _run_params_payload(run)
     if params_payload[0] is not None:
         _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "point")
+    if run_id:
+        _capture_point_live_session(us, run_id)
 
     return jsonify(
         {
@@ -7377,7 +8221,7 @@ def stop_point_analysis():
             "was_active": was_active,
             "elapsed_seconds": elapsed_seconds,
             "num_timesteps": num_timesteps,
-            "replay_available": num_timesteps > 0,
+            "replay_available": bool(us.precomputed_point_analysis_timesteps),
         }
     )
 
@@ -7461,19 +8305,21 @@ def get_session_tles():
     TLEs for saving with the project.
     """
     us = get_user_state()
-    _restore_new_live_run_from_request(us)
-    if us.session_tles is None:
+    run_id = str(request.args.get("run_id") or "")
+    run = _retrieve_live_run(run_id) if run_id else None
+    session_tles = (run or {}).get("session_tles") if run_id else us.session_tles
+    if session_tles is None:
         return jsonify({"success": False, "error": "No session TLEs available"}), 404
 
     return jsonify(
         {
             "success": True,
-            "captured_at": us.session_tles.get("captured_at"),
-            "source": us.session_tles.get("source"),
-            "tle_source": us.session_tles.get("source"),
-            "category_id": us.session_tles.get("category_id"),
-            "count": len(us.session_tles.get("satellites", [])),
-            "satellites": us.session_tles.get("satellites", []),
+            "captured_at": session_tles.get("captured_at"),
+            "source": session_tles.get("source"),
+            "tle_source": session_tles.get("source"),
+            "category_id": session_tles.get("category_id"),
+            "count": len(session_tles.get("satellites", [])),
+            "satellites": session_tles.get("satellites", []),
         }
     )
 
@@ -7484,6 +8330,15 @@ def globe_progress() -> str:
     """Return current progress messages for loading page."""
     us = get_user_state()
     data = us.progress.to_dict()
+    run_id = request.args.get("run_id")
+    if run_id:
+        status = _get_coverage_preparation_status(us, str(run_id))
+        if status is not None:
+            data["complete"] = bool(status["complete"])
+            data["error"] = status["error"]
+            data["run_id"] = status["run_id"]
+        else:
+            data["run_id"] = run_id
     data["retry"] = get_retry_status()
     return jsonify(data)
 
@@ -7499,6 +8354,8 @@ def globe_loading():
 
     # Store params in query string for the actual globe request
     params = _slim_loading_query_params(request.args)
+    params["run_id"] = uuid.uuid4().hex
+    _register_coverage_preparation(us, params["run_id"])
     # URL-encode parameter values to prevent XSS attacks
     query_string = "&".join(f"{k}={url_quote(str(v), safe='')}" for k, v in params.items())
 
@@ -7507,7 +8364,8 @@ def globe_loading():
         title="Loading Coverage...",
         heading="Preparing Coverage Prediction",
         target_url=f"/globe?{query_string}",
-        progress_endpoint="/globe_progress",
+        progress_endpoint=f"/globe_progress?run_id={url_quote(params['run_id'], safe='')}",
+        run_id=params["run_id"],
     )
 
 
@@ -7520,7 +8378,7 @@ def rf_log():
     # Determine preferred output directory (active project or user's Current folder)
     out_dir = None
     try:
-        out_dir = resolve_run_output_dir(run_id)
+        out_dir = resolve_run_output_dir(run_id, create=False)
     except Exception:
         out_dir = None
 
@@ -7545,6 +8403,11 @@ def rf_log():
     candidates.append(BASE_DIR)
 
     filename = "point_analysis.csv"
+    if run_id:
+        if out_dir is not None and (Path(out_dir) / filename).exists():
+            return send_from_directory(str(Path(out_dir)), filename, as_attachment=True)
+        return ("Point analysis file not found for this run.", 404)
+
     for folder in candidates:
         path = Path(folder) / filename
         if path.exists():
@@ -7564,22 +8427,27 @@ def access_report():
     run_id = request.args.get("run_id")
     out_dir = None
     try:
-        out_dir = resolve_run_output_dir(run_id)
+        out_dir = resolve_run_output_dir(run_id, create=False)
     except Exception:
         out_dir = None
 
     candidates: list[Path] = []
     if out_dir is not None:
         candidates.append(out_dir)
-    if us.active_project_name:
-        try:
-            active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
+    if run_id:
+        candidates = candidates[:1]
+        if not candidates:
+            return ("Point analysis not found for this run.", 404)
+    else:
+        if us.active_project_name:
+            try:
+                active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
 
-            if out_dir is None or Path(active_dir) != Path(out_dir):
-                candidates.append(active_dir)
-        except RuntimeError:
-            pass
-    candidates.append(BASE_DIR)
+                if out_dir is None or Path(active_dir) != Path(out_dir):
+                    candidates.append(active_dir)
+            except RuntimeError:
+                pass
+        candidates.append(BASE_DIR)
 
     csv_path = find_output_csv("point_analysis.csv", candidates)
     if csv_path is None:
@@ -7615,22 +8483,27 @@ def time_series_plot():
     run_id = request.args.get("run_id")
     out_dir = None
     try:
-        out_dir = resolve_run_output_dir(run_id)
+        out_dir = resolve_run_output_dir(run_id, create=False)
     except Exception:
         out_dir = None
 
     candidates: list[Path] = []
     if out_dir is not None:
         candidates.append(out_dir)
-    if us.active_project_name:
-        try:
-            active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
+    if run_id:
+        candidates = candidates[:1]
+        if not candidates:
+            return ("Point analysis not found for this run.", 404)
+    else:
+        if us.active_project_name:
+            try:
+                active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
 
-            if out_dir is None or Path(active_dir) != Path(out_dir):
-                candidates.append(active_dir)
-        except RuntimeError:
-            pass
-    candidates.append(BASE_DIR)
+                if out_dir is None or Path(active_dir) != Path(out_dir):
+                    candidates.append(active_dir)
+            except RuntimeError:
+                pass
+        candidates.append(BASE_DIR)
 
     csv_path = find_output_csv("point_analysis.csv", candidates)
     if csv_path is None:
@@ -7649,23 +8522,26 @@ def coverage_log():
     # Use same candidate lookup as rf_log
     out_dir = None
     try:
-        out_dir = resolve_run_output_dir(run_id)
+        out_dir = resolve_run_output_dir(run_id, create=False)
     except Exception:
         out_dir = None
 
     candidates = []
     if out_dir is not None:
         candidates.append(out_dir)
-    if us.active_project_name:
-        try:
-            active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
+    if run_id:
+        candidates = candidates[:1]
+    else:
+        if us.active_project_name:
+            try:
+                active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
 
-            if out_dir is None or Path(active_dir) != Path(out_dir):
-                candidates.append(active_dir)
-        except RuntimeError:
-            pass
+                if out_dir is None or Path(active_dir) != Path(out_dir):
+                    candidates.append(active_dir)
+            except RuntimeError:
+                pass
 
-    candidates.append(BASE_DIR)
+        candidates.append(BASE_DIR)
 
     filename = "coverage_grid.csv"
     for folder in candidates:
@@ -8663,6 +9539,11 @@ def store_last_run_config():
         return jsonify({"error": "Invalid configuration payload"}), 400
 
     snapshot = _extract_config_snapshot(data) or {}
+    try:
+        _validate_project_rf_on_write(snapshot)
+    except ClutterConfigError as exc:
+        return jsonify({"error": str(exc)}), 422
+
     payload = {
         "saved_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
         "config": snapshot,
@@ -8713,6 +9594,7 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
             print(f"[Save] Warning: Failed to update config status to {status}: {e}")
 
     try:
+        save_run_id = data.pop("run_id", None)
         project_name = data.get("name", "").strip()
         safe_name = sanitize_project_name(project_name)
         if user_id:
@@ -8773,8 +9655,9 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                 },
                 # Store RF settings used during recording for reference
                 "rf_settings": {
-                    "clutter_enabled": us.cached_rf_params.get("clutter_enable", False),
-                    "clutter_enable": us.cached_rf_params.get("clutter_enable", False),
+                    "rf_schema_version": us.cached_rf_params.get("rf_schema_version", RF_SCHEMA_VERSION),
+                    "clutter_mode": us.cached_rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                    "clutter_percentile": us.cached_rf_params.get("clutter_percentile"),
                     "atmospheric_mode": us.cached_rf_params.get("atmospheric_mode", "disable"),
                     "antenna_model": us.cached_rf_params.get("antenna_model", "gaussian"),
                     "custom_antenna": us.cached_rf_params.get("custom_antenna"),
@@ -8846,12 +9729,27 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                     print(f"Warning: Failed to remove stale footprint replay file: {e}")
             data["has_footprint_replay"] = False
 
-        # Copy CSVs from the user's Current folder into the saved project folder.
-        # If a file isn't present in Current, fall back to BASE_DIR.
+        # Live output is isolated by run id. The caller explicitly supplies the
+        # id it opened, so save never guesses from shared UserState.
+        current_folder = None
+        run_output_dir = None
+        if user_id:
+            try:
+                current_folder = get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id)
+                if isinstance(save_run_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", save_run_id):
+                    candidate = current_folder / "runs" / save_run_id
+                    if candidate.is_dir():
+                        run_output_dir = candidate
+            except Exception:
+                current_folder = None
+
+        # Copy CSVs from the selected run when it has live output. If a file is
+        # not present there, retain the existing Current/ then BASE_DIR fallback.
         # Clear any existing files in the saved project folder so overwrites
         # replace previous outputs instead of leaving stale files behind.
 
         csv_files_copied = []
+        run_scoped_csvs = {"point_analysis.csv", "coverage_grid.csv", "satellite_footprint.csv"}
         for csv_name in [
             "point_analysis.csv",
             "coverage_grid.csv",
@@ -8860,14 +9758,14 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
             "multibeam_footprint.csv",
         ]:
             src_csv = None
-            if user_id:
-                try:
-                    current_folder = get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id)
-                    candidate = current_folder / csv_name
-                    if candidate.exists():
-                        src_csv = candidate
-                except Exception:
-                    src_csv = None
+            if run_output_dir is not None and csv_name in run_scoped_csvs:
+                candidate = run_output_dir / csv_name
+                if candidate.exists():
+                    src_csv = candidate
+            if src_csv is None and current_folder is not None:
+                candidate = current_folder / csv_name
+                if candidate.exists():
+                    src_csv = candidate
 
             # Fallback to BASE_DIR if not present in Current
             if src_csv is None:
@@ -9066,6 +9964,12 @@ def save_run_config():
     if not data:
         return jsonify({"error": "No data provided"}), 400
 
+    _normalize_project_custom_antenna_payload(data)
+    try:
+        _validate_project_rf_on_write(data)
+    except ClutterConfigError as exc:
+        return jsonify({"error": str(exc)}), 422
+
     # Usage logging (best-effort, gated on explicit marker so autosave/manual-save/
     # replay reuse of this endpoint cannot overcount as runs). pop() keeps the
     # marker out of the saved config.json.
@@ -9084,7 +9988,6 @@ def save_run_config():
 
     data["auto_saved"] = True
     data["saved_at"] = _dt.datetime.now(_dt.timezone.utc).isoformat()
-    _normalize_project_custom_antenna_payload(data)
 
     # Write config.json inside Project/UserID/Current folder
     try:
@@ -9118,6 +10021,10 @@ def save_project():
     if not data:
         return jsonify({"error": "No data provided"}), 400
     _normalize_project_custom_antenna_payload(data)
+    try:
+        _validate_project_rf_on_write(data)
+    except ClutterConfigError as exc:
+        return jsonify({"error": str(exc)}), 422
 
     project_name = data.get("name", "").strip()
     if not project_name:
@@ -9337,6 +10244,10 @@ def import_project():
     errors = validate_config(payload)
     if errors:
         return jsonify({"error": "Invalid config", "messages": errors}), 400
+    try:
+        _validate_project_rf_on_write(payload)
+    except ClutterConfigError as exc:
+        return jsonify({"error": str(exc)}), 422
 
     # Project name extraction + sanitization
     raw_name = str(payload.get("name", "")).strip()
@@ -9453,6 +10364,17 @@ def load_project(name):
     try:
         with open(config_path, encoding="utf-8") as f:
             data = json.load(f)
+        try:
+            data["rf"] = _load_saved_rf_settings(data.get("rf", {}), label="rf")
+            build_clutter_config(data["rf"])
+            if "clutter" in data:
+                fields = _load_saved_clutter_fields(data.get("clutter"))
+                data["clutter"] = {
+                    "mode": fields["clutter_mode"],
+                    "percentile": fields["clutter_percentile"],
+                }
+        except ClutterConfigError as exc:
+            return jsonify({"error": str(exc)}), 422
         _normalize_project_custom_antenna_payload(data, hydrate=True, project_dir=project_dir)
 
         # Polygon-Based Coverage Prediction: config.json only ever stores each
@@ -10212,6 +11134,7 @@ def serve_credits():
 
 @APP.route("/load_replay/<name>", methods=["POST"])
 @login_required
+@_serialize_point_live_state
 def load_replay(name):
     """Load replay timesteps from folder/replay.json into PRECOMPUTED_TIMESTEPS."""
     us = get_user_state()
@@ -10268,7 +11191,10 @@ def load_replay(name):
                                 sat["name"] = name_by_key[sat_id]
             except (OSError, json.JSONDecodeError) as e:
                 print(f"[LoadReplay] Warning: Could not enrich satellite names from config.json: {e}")
-        us.cached_rf_params = data.get("rf_settings", {}) or {}
+        us.cached_rf_params = _load_saved_rf_settings(
+            data.get("rf_settings", {}) or {},
+            label="rf_settings",
+        )
         if data.get("step_s") is not None:
             us.cached_polling_interval = data.get("step_s")
 
@@ -10320,6 +11246,8 @@ def load_replay(name):
                 "state": state,
             }
         )
+    except ClutterConfigError as exc:
+        return jsonify({"error": "invalid_clutter_config", "detail": str(exc)}), 422
     except json.JSONDecodeError:
         return jsonify({"error": "Invalid replay file format"}), 400
     except OSError as e:
@@ -10328,6 +11256,7 @@ def load_replay(name):
 
 @APP.route("/load_footprint_replay/<name>", methods=["POST"])
 @login_required
+@_serialize_point_live_state
 def load_footprint_replay(name: str):
     """Load footprint replay timesteps into PRECOMPUTED_FOOTPRINTS."""
     us = get_user_state()
@@ -10357,7 +11286,13 @@ def load_footprint_replay(name: str):
 
     us.precomputed_footprints = data.get("timesteps", [])
     us.footprint_rx_power_threshold = data.get("rx_power_threshold_dbm", -110.0)
-    us.footprint_rf_params = data.get("rf_settings", {})
+    try:
+        us.footprint_rf_params = _load_saved_rf_settings(
+            data.get("rf_settings", {}) or {},
+            label="rf_settings",
+        )
+    except ClutterConfigError as exc:
+        return jsonify({"error": "invalid_clutter_config", "detail": str(exc)}), 422
     us.cached_footprint_polling_interval = data.get("step_s", 5)
 
     epoch_str = data.get("epoch_iso")
@@ -10394,7 +11329,9 @@ def footprint_loading():
 
     # Store params in query string for the actual footprint request
     params = _slim_loading_query_params(request.args)
+    params["run_id"] = uuid.uuid4().hex
     params["prepare"] = "1"  # Add prepare flag
+    _register_footprint_preparation(us, params["run_id"])
     # URL-encode parameter values to prevent XSS attacks
     query_string = "&".join(f"{k}={url_quote(str(v), safe='')}" for k, v in params.items())
 
@@ -10403,7 +11340,8 @@ def footprint_loading():
         title="Footprint",
         heading="Computing Satellite Footprints",
         target_url=f"/footprint?{query_string}",
-        progress_endpoint="/footprint_progress",
+        progress_endpoint=f"/footprint_progress?run_id={url_quote(params['run_id'], safe='')}",
+        run_id=params["run_id"],
     )
 
 
@@ -10412,16 +11350,24 @@ def footprint_loading():
 def footprint_progress():
     """Return progress of footprint computation."""
     us = get_user_state()
-    return jsonify(us.progress.to_dict())
+    data = us.progress.to_dict()
+    run_id = request.args.get("run_id")
+    if run_id:
+        status = _get_footprint_preparation_status(us, str(run_id))
+        if status is not None:
+            data["complete"] = bool(status["complete"])
+            data["error"] = status["error"]
+            data["run_id"] = status["run_id"]
+        else:
+            data["run_id"] = run_id
+    return jsonify(data)
 
 
 @APP.route("/footprint")
 @login_required
+@_serialize_point_live_state
 def footprint():
     """Satellite footprint viewer - shows coverage polygons for each satellite."""
-    if not USE_ENGINE_HTTP:
-        return jsonify({"error": "Radio engine HTTP routing is disabled", "detail": "Set USE_ENGINE_HTTP=1"}), 503
-
     user_id = get_user_id()
     us = get_user_state(user_id)
     params = _hydrate_current_custom_antenna_params(
@@ -10430,6 +11376,25 @@ def footprint():
     )
     _restore_new_live_run_from_request(us, "footprint")
     prepare_mode = params.get("prepare") == "1"
+    footprint_run_id = str(params.get("run_id") or "")
+    if prepare_mode:
+        footprint_run_id = footprint_run_id or uuid.uuid4().hex
+        params["run_id"] = footprint_run_id
+        _register_footprint_preparation(us, footprint_run_id)
+
+        @after_this_request
+        def _publish_footprint_preparation_result(response):
+            payload = response.get_json(silent=True)
+            error = payload.get("error") if isinstance(payload, dict) else None
+            if response.status_code >= 400 or error:
+                _finish_footprint_preparation(
+                    us,
+                    footprint_run_id,
+                    error=error or f"Preparation failed with status {response.status_code}",
+                )
+            else:
+                _finish_footprint_preparation(us, footprint_run_id)
+            return response
 
     # Check for replay mode FIRST (before ready check)
     if params.get("replay_mode") == "1":
@@ -10456,23 +11421,33 @@ def footprint():
 
     # Check for ready mode (data already prepared)
     if params.get("ready") == "1":
-        is_multibeam = us.cached_rf_params.get("multibeam", False)
-        config = {**us.cached_rf_params}
-        if is_multibeam and us.multibeam_footprint_data:
-            config.update(us.multibeam_footprint_data)
+        prepared, ready_error = _get_prepared_run(
+            us.progress.prepared_footprint_by_run,
+            footprint_run_id,
+            params,
+            "footprint",
+        )
+        if ready_error is not None:
+            return ready_error
+        config = dict(prepared["config"])
+        is_multibeam = bool(config.get("multibeam", False))
+        us.precomputed_footprints = copy.deepcopy(prepared.get("footprints", []))
+        us.footprint_rx_power_threshold = prepared.get(
+            "rx_power_threshold_dbm", us.footprint_rx_power_threshold
+        )
         return render_template(
             "footprint_viewer.html",
             config=config,
             cesium_token=_current_cesium_token(),
             cesium_base_url="/cesium/",
-            const_mode=us.cached_rf_params.get("const_mode", "synthetic"),
-            constellation_name=us.cached_rf_params.get("constellation_name", "Constellation"),
-            refresh_sec=us.cached_rf_params.get("refresh_sec", 5),
-            duration_h=us.cached_rf_params.get("duration_h", 0.25),
+            const_mode=config.get("const_mode", "synthetic"),
+            constellation_name=config.get("constellation_name", "Constellation"),
+            refresh_sec=config.get("refresh_sec", 5),
+            duration_h=config.get("duration_h", 0.25),
             num_timesteps=len(us.precomputed_footprints),
             rx_power_threshold_dbm=us.footprint_rx_power_threshold,
             multibeam=is_multibeam,
-            attribution_context=_build_attribution_context(config, us.cached_rf_params.get("const_mode", "synthetic")),
+            attribution_context=_build_attribution_context(config, config.get("const_mode", "synthetic")),
         )
 
     # Check for prepare mode
@@ -10492,6 +11467,8 @@ def footprint():
     if invalid_rf_response is not None:
         return invalid_rf_response
     rf = parse_rf_params(params)
+    if not USE_ENGINE_HTTP:
+        return jsonify({"error": "Radio engine HTTP routing is disabled", "detail": "Set USE_ENGINE_HTTP=1"}), 503
     rf_params = {
         "eirp_dbw": rf["eirp_dbw"],
         "rx_gain_dbi": rf["rx_gain_dbi"],
@@ -10511,7 +11488,9 @@ def footprint():
         "polarization_loss_db": rf["polarization_loss_db"],
         "system_noise_temp_k": rf["system_noise_temp_k"],
         "bandwidth_hz": rf["bandwidth_hz"],
-        "clutter_enable": rf["clutter_enable"],
+        "rf_schema_version": rf["rf_schema_version"],
+        "clutter_mode": rf["clutter_mode"],
+        "clutter_percentile": rf["clutter_percentile"],
         "modulation": rf["modulation"],
         "data_rate_bps": rf["data_rate_bps"],
         "code_rate": rf["code_rate"],
@@ -10545,7 +11524,13 @@ def footprint():
         category_id = int(params.get("live_constellation", 52))
         max_sats = int(params.get("max_sats", 100))
         tle_source = params.get("tle_source", "celestrak")
-        recording_duration_h = float(params.get("live_recording_duration_h", 0.5))
+        recording_duration_h = _get_float(
+            params,
+            "live_recording_duration_h",
+            LIVE_RECORDING_DURATION_DEFAULT_H,
+            min_val=LIVE_RECORDING_DURATION_MIN_H,
+            max_val=LIVE_RECORDING_DURATION_MAX_H,
+        )
         live_source = str(params.get("live_source") or "category")
         if live_source in {"tle_list", "ids_names"}:
             try:
@@ -10624,7 +11609,13 @@ def footprint():
 
         # Initialize footprint replay accumulator
         us.live_footprint_timesteps = []
-        us.cached_footprint_polling_interval = int(params.get("polling_interval_s", 5))
+        us.cached_footprint_polling_interval = _get_int(
+            params,
+            "polling_interval_s",
+            LIVE_POLL_INTERVAL_DEFAULT_S,
+            min_val=LIVE_POLL_INTERVAL_MIN_S,
+            max_val=LIVE_POLL_INTERVAL_MAX_S,
+        )
         us.footprint_replay_epoch = us.constellation_epoch
 
         # Propagate satellites to current time
@@ -10705,7 +11696,7 @@ def footprint():
             **rf_params,
             "const_mode": const_mode,
             "constellation_name": constellation_name,
-            "refresh_sec": int(params.get("polling_interval_s", 5)),
+            "refresh_sec": us.cached_footprint_polling_interval,
             "duration_h": recording_duration_h,
             "tle_source": tle_source,
             "footprint_include_cn_columns": footprint_include_cn_columns,
@@ -10851,6 +11842,8 @@ def footprint():
                 if "error" in _mb_result:
                     return jsonify({"error": _mb_result["error"], "detail": _mb_result.get("detail", "")}), 503
                 beam_footprints = _mb_result["footprints"]
+                multibeam_clutter_tally = ClutterTally.from_dict(_mb_result.get("clutter_counts"))
+                multibeam_clutter = _mb_result.get("clutter")
 
                 # 2. Auto-derive bounding box from all beam footprint boundaries (+1° padding)
                 all_lats = []
@@ -10917,6 +11910,9 @@ def footprint():
                     )
                     if _http_cinr_fp is not None:
                         cinr_grid, cinr_bounds = _http_cinr_fp
+                        multibeam_clutter_tally.merge(
+                            ClutterTally.from_dict(getattr(_http_cinr_fp, "clutter_counts", None))
+                        )
                     else:
                         cinr_grid, cinr_bounds = _compute_cinr_fp(
                             sat_lat_mb,
@@ -10938,6 +11934,8 @@ def footprint():
                             freq_hz=rf_params.get("freq_hz", 12e9),
                             antenna_model=rf_params.get("antenna_model", "gaussian"),
                             min_el_deg=5.0,
+                            clutter_mode=rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                            clutter_percentile=rf_params.get("clutter_percentile"),
                             max_gain_dbi=rf_params.get("max_gain_dbi", 30.0),
                             ln_db=rf_params.get("ln_db", -20.0),
                             ellipticity_ratio=rf_params.get("ellipticity_ratio", 1.0),
@@ -10950,6 +11948,14 @@ def footprint():
                             polarization_loss_db=rf_params.get("polarization_loss_db", 0.0),
                             progress_callback=lambda pct: us.progress.add_message(f"[Footprint] CINR: {pct}%"),
                         )
+
+                if multibeam_clutter_tally.total or multibeam_clutter_tally.data_unavailable:
+                    multibeam_clutter = _run_clutter_envelope_from_tally(
+                        rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                        rf_params.get("clutter_percentile"),
+                        rf_params.get("freq_hz", 0.0),
+                        multibeam_clutter_tally,
+                    )
 
                 # 4. Write multibeam_footprint.csv
                 us.progress.add_message("[Footprint] Writing multibeam_footprint.csv...")
@@ -11005,6 +12011,13 @@ def footprint():
                         "cinr_floor_db": cinr_floor_db,
                     },
                     "satellites": viewer_satellites,
+                    "clutter": multibeam_clutter
+                    or _run_clutter_envelope_from_tally(
+                        rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                        rf_params.get("clutter_percentile"),
+                        rf_params.get("freq_hz", 0.0),
+                        ClutterTally(),
+                    ),
                 }
 
                 # 6. Create single-timestep entry for the viewer
@@ -11015,6 +12028,8 @@ def footprint():
                         "satellites": viewer_satellites,
                         "multibeam": True,
                         "beam_footprints": beam_footprints,
+                        "clutter": multibeam_clutter,
+                        "clutter_counts": multibeam_clutter_tally.to_dict(),
                     }
                 ]
 
@@ -11030,11 +12045,24 @@ def footprint():
                     "step_s": step_s,
                     "multibeam": True,
                     "tle_source": attribution_tle_source,
+                    "clutter": us.multibeam_footprint_data["clutter"],
                 }
 
                 us.progress.add_message(f"[Footprint] Multibeam complete - {len(beam_footprints)} beam footprints")
                 us.progress.complete = True
-                return redirect("/footprint?ready=1")
+                _store_prepared_run(
+                    us,
+                    us.progress.prepared_footprint_by_run,
+                    footprint_run_id,
+                    params,
+                    "footprint",
+                    {
+                        "config": {**us.cached_rf_params, **us.multibeam_footprint_data},
+                        "footprints": copy.deepcopy(us.precomputed_footprints),
+                        "rx_power_threshold_dbm": rx_power_threshold_dbm,
+                    },
+                )
+                return redirect("/footprint?" + urlencode({key: value for key, value in {**params, "ready": "1"}.items() if key != "prepare"}))
 
         else:
             # Synthetic constellation
@@ -11197,6 +12225,8 @@ def footprint():
                 "timestamp": timestamp_iso,
                 "footprints": footprints,
                 "satellites": current_sats,
+                "clutter": _fp_result.get("clutter"),
+                "clutter_counts": _fp_result.get("clutter_counts"),
             }
 
         timestep_results: list[dict | None] = [None] * num_timesteps
@@ -11222,6 +12252,16 @@ def footprint():
 
         us.precomputed_footprints = [ts for ts in timestep_results if ts is not None]
 
+        footprint_tally = ClutterTally()
+        for timestep in us.precomputed_footprints:
+            footprint_tally.merge(ClutterTally.from_dict(timestep.get("clutter_counts")))
+        footprint_clutter = _run_clutter_envelope_from_tally(
+            rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+            rf_params.get("clutter_percentile"),
+            rf_params.get("freq_hz", 0.0),
+            footprint_tally,
+        )
+
         # Write CSV
         us.progress.add_message("[Footprint] Writing satellite_footprint.csv...")
         _write_all_footprints_csv(
@@ -11239,6 +12279,7 @@ def footprint():
             "step_s": step_s,
             "tle_source": attribution_tle_source,
             "footprint_include_cn_columns": footprint_include_cn_columns,
+            "clutter": footprint_clutter,
         }
 
     num_sats = len(us.constellation_sats) if us.constellation_sats else 0
@@ -11246,15 +12287,26 @@ def footprint():
     us.progress.add_message(f"[Footprint] Complete - {num_ts} timesteps, {num_sats} satellites ready")
     us.progress.complete = True
 
-    run_id = _store_new_live_run(params, new_live_payload, us, "footprint")
-    ready_url = "/footprint?ready=1"
-    if run_id:
-        ready_url += f"&run_id={url_quote(run_id, safe='')}"
+    _store_new_live_run(params, new_live_payload, us, "footprint", run_id=footprint_run_id)
+    _store_prepared_run(
+        us,
+        us.progress.prepared_footprint_by_run,
+        footprint_run_id,
+        params,
+        "footprint",
+        {
+            "config": {**us.cached_rf_params},
+            "footprints": copy.deepcopy(us.precomputed_footprints),
+            "rx_power_threshold_dbm": us.footprint_rx_power_threshold,
+        },
+    )
+    ready_url = "/footprint?" + urlencode({key: value for key, value in {**params, "ready": "1"}.items() if key != "prepare"})
     return redirect(ready_url)
 
 
 @APP.route("/footprint_poll")
 @login_required
+@_serialize_point_live_state
 def footprint_poll():
     """Poll endpoint for live footprint updates."""
     us = get_user_state()
@@ -11360,6 +12412,15 @@ def footprint_poll():
     if include_cn_columns:
         _attach_footprint_cn_metrics(footprints, us.footprint_rf_params)
 
+    poll_clutter = _fp_result.get("clutter")
+    if poll_clutter is None:
+        poll_clutter = _run_clutter_envelope_from_tally(
+            us.footprint_rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+            us.footprint_rf_params.get("clutter_percentile"),
+            us.footprint_rf_params.get("freq_hz", 0.0),
+            ClutterTally.from_dict(_fp_result.get("clutter_counts")),
+        )
+
     # Write to CSV
     _write_footprint_csv(
         footprints,
@@ -11375,6 +12436,7 @@ def footprint_poll():
             "timestamp": timestamp_iso,
             "footprints": footprints,
             "satellites": satellites,
+            "clutter": poll_clutter,
         }
     )
 
@@ -11405,23 +12467,37 @@ def footprint_poll():
             "satellites": satellites,
             "footprints": response_footprints,
             "rx_power_threshold_dbm": us.footprint_rx_power_threshold,
+            "clutter": poll_clutter,
         }
     )
 
 
 @APP.route("/footprint_timestep/<int:index>")
 @login_required
+@_serialize_point_live_state
 def footprint_timestep(index: int):
     """Return pre-computed footprint data for a specific timestep."""
     us = get_user_state()
-    _restore_new_live_run_from_request(us, "footprint")
+    requested_run_id = str(request.args.get("run_id") or "")
+    _, live_run = _restore_new_live_run_from_request(us, "footprint")
+    prepared = us.progress.prepared_footprint_by_run.get(requested_run_id) if requested_run_id else None
+    if requested_run_id and prepared is None and live_run is None:
+        return jsonify({"error": "Unknown or expired footprint run_id"}), 410
     want_timing = request.args.get("timing") == "1"
     t0 = time.perf_counter() if want_timing else None
 
-    if not us.precomputed_footprints or index < 0 or index >= len(us.precomputed_footprints):
+    timesteps = prepared.get("footprints", []) if prepared is not None else us.precomputed_footprints
+    if not timesteps or index < 0 or index >= len(timesteps):
         return jsonify({"error": "Invalid timestep index"}), 404
 
-    ts = us.precomputed_footprints[index]
+    ts = timesteps[index]
+    run_config = prepared.get("config", {}) if prepared is not None else (us.cached_rf_params or {})
+    clutter = ts.get("clutter") or run_config.get("clutter")
+    rx_power_threshold = (
+        prepared.get("rx_power_threshold_dbm", us.footprint_rx_power_threshold)
+        if prepared is not None
+        else us.footprint_rx_power_threshold
+    )
 
     # Multibeam timestep: return beam_footprints instead of regular footprints
     if ts.get("multibeam"):
@@ -11431,7 +12507,8 @@ def footprint_timestep(index: int):
             "footprints": [],
             "beam_footprints": ts.get("beam_footprints", []),
             "multibeam": True,
-            "rx_power_threshold_dbm": us.footprint_rx_power_threshold,
+            "rx_power_threshold_dbm": rx_power_threshold,
+            "clutter": clutter,
         }
         if want_timing:
             result["_server_time_ms"] = round((time.perf_counter() - t0) * 1000, 2)
@@ -11457,7 +12534,8 @@ def footprint_timestep(index: int):
         "timestamp": ts.get("timestamp"),
         "satellites": ts.get("satellites", []),
         "footprints": response_footprints,
-        "rx_power_threshold_dbm": us.footprint_rx_power_threshold,
+        "rx_power_threshold_dbm": rx_power_threshold,
+        "clutter": clutter,
     }
     if want_timing:
         result["_server_time_ms"] = round((time.perf_counter() - t0) * 1000, 2)
@@ -11467,6 +12545,7 @@ def footprint_timestep(index: int):
 
 @APP.route("/stop_footprint_recording", methods=["POST"])
 @login_required
+@_serialize_point_live_state
 def stop_footprint_recording():
     """Stop live footprint recording session."""
     us = get_user_state()
@@ -11513,19 +12592,22 @@ def footprint_log():
     # Serve footprint CSV as downloadable attachment from user's Current/project folder or fallback
     out_dir = None
     try:
-        out_dir = resolve_run_output_dir(run_id)
+        out_dir = resolve_run_output_dir(run_id, create=False)
     except Exception:
         out_dir = None
 
     candidates = []
     if out_dir is not None:
         candidates.append(out_dir)
-    if us.active_project_name:
-        try:
-            candidates.insert(0, get_project_dir(us.active_project_name, user_id=get_user_id()))
-        except RuntimeError:
-            pass  # No authenticated user; skip user-scoped path
-    candidates.append(REPO_ROOT)
+    if run_id:
+        candidates = candidates[:1]
+    else:
+        if us.active_project_name:
+            try:
+                candidates.insert(0, get_project_dir(us.active_project_name, user_id=get_user_id()))
+            except RuntimeError:
+                pass  # No authenticated user; skip user-scoped path
+        candidates.append(REPO_ROOT)
 
     filename = "satellite_footprint.csv"
     for folder in candidates:

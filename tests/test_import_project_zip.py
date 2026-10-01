@@ -51,6 +51,9 @@ VALID_SQUARE_COORDS = [
 ]
 
 MINIMAL_RF = {
+    "rf_schema_version": 1,
+    "clutter_mode": "disabled",
+    "clutter_percentile": 50,
     "frequency_ghz": 12.0,
     "eirp_dbw": 40.0,
     "rx_gain_dbi": 30.0,

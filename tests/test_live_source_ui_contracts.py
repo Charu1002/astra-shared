@@ -12,8 +12,13 @@ POINT_ANALYSIS_TEMPLATE = (ROOT / "templates" / "point_analysis.html").read_text
 LOADING_PROGRESS = (ROOT / "static" / "js" / "loading-progress.js").read_text(encoding="utf-8")
 POINT_ANALYSIS = (ROOT / "static" / "js" / "point-analysis.js").read_text(encoding="utf-8")
 COVERAGE_VIEWER = (ROOT / "static" / "js" / "coverage-viewer.js").read_text(encoding="utf-8")
+CLUTTER_NOTICES = (ROOT / "static" / "js" / "clutter-notices.js").read_text(encoding="utf-8")
+CLUTTER_THRESHOLDS = (ROOT / "static" / "js" / "clutter-thresholds.js").read_text(encoding="utf-8")
 FOOTPRINT_VIEWER = (ROOT / "static" / "js" / "footprint-viewer.js").read_text(encoding="utf-8")
 SATELLITE_PLANNER = (ROOT / "satellite_planner.py").read_text(encoding="utf-8")
+FORM_TEMPLATE = (ROOT / "templates" / "form.html").read_text(encoding="utf-8")
+COVERAGE_TEMPLATE = (ROOT / "templates" / "coverage_viewer.html").read_text(encoding="utf-8")
+POINT_TEMPLATE = (ROOT / "templates" / "point_analysis.html").read_text(encoding="utf-8")
 
 
 def test_tle_list_save_includes_input_satellites_epoch_and_validation_state():
@@ -156,6 +161,7 @@ def test_feature_flag_off_runtime_preserves_saved_new_mode_project(monkeypatch):
     project_dir.mkdir(parents=True)
     config = {
         "schema_version": 2,
+        "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": None},
         "name": project_name,
         "constellation": {
             "mode": "live",
@@ -267,10 +273,54 @@ def test_n2yo_operator_geo_categories_are_blocked_in_live_ui():
     assert "alert(N2YO_UNSUPPORTED_OPERATOR_GEO_MESSAGE)" not in FORM_MANAGER
 
 
-def test_project_save_preserves_zero_clutter_fallback():
-    assert "clutter_fallback: (() => {" in PROJECT_MANAGER
-    assert "return Number.isFinite(value) ? value : 0.0;" in PROJECT_MANAGER
-    assert "parseFloat(document.getElementById('clutter_fallback')?.value) || 3.0" not in PROJECT_MANAGER
+def test_project_save_uses_versioned_clutter_fields():
+    assert "rf_schema_version: 1" in PROJECT_MANAGER
+    assert "clutter_mode: clutterSettings.mode" in PROJECT_MANAGER
+    assert "clutter: { ...clutterSettings }" in PROJECT_MANAGER
+    assert "data.clutter?.percentile" in PROJECT_MANAGER
+    assert "clutter_fallback" not in PROJECT_MANAGER
+
+
+def test_loading_page_shows_prepare_errors_without_spinning_forever():
+    assert "({ ok: r.ok, status: r.status, data })" in LOADING_PROGRESS
+    assert "if (!ok || data.error)" in LOADING_PROGRESS
+    assert "errorEl.textContent = detail" in LOADING_PROGRESS
+    assert "spinner.style.display = 'none'" in LOADING_PROGRESS
+
+
+def test_live_viewers_update_clutter_notices_from_poll_responses():
+    assert "function updateClutterNotices(envelope)" in COVERAGE_VIEWER
+    assert "window.ClutterNotices?.updateContainer(container, envelope, 'coords')" in COVERAGE_VIEWER
+    assert "updateClutterNotices(data.clutter)" in COVERAGE_VIEWER
+    assert "updateClutterNotices(pollData.clutter)" in COVERAGE_VIEWER
+    assert "updateClutterNotices(envelope)" in POINT_ANALYSIS
+    assert "window.ClutterNotices?.updateContainer(container, envelope, 'info')" in POINT_ANALYSIS
+    assert "this.updateClutterNotices(this.config.clutter)" in POINT_ANALYSIS
+    assert "this.updateClutterNotices(data.clutter)" in POINT_ANALYSIS
+    assert "data-clutter-notice-code" in CLUTTER_NOTICES
+    assert "js/clutter-notices.js" in COVERAGE_TEMPLATE
+    assert "js/clutter-notices.js" in POINT_TEMPLATE
+    assert "js/clutter-thresholds.js" in FORM_TEMPLATE
+    assert "config.get('clutter', {}).get('notices', [])" not in COVERAGE_TEMPLATE
+    assert "config.get('clutter', {}).get('notices', [])" not in POINT_TEMPLATE
+
+
+def test_clutter_notice_band_uses_server_thresholds_and_no_run_notices():
+    assert "const CLUTTER_NOTICE_THRESHOLDS_GHZ" in FORM_TEMPLATE
+    assert "function updateClutterNoticeBand()" in FORM_MANAGER
+    assert "CLUTTER_NOTICE_THRESHOLDS_GHZ" in FORM_MANAGER
+    assert "noticeCodeForFrequency" in CLUTTER_THRESHOLDS
+    assert "window.ClutterThresholds.noticeCodeForFrequency(frequency, thresholds)" in FORM_MANAGER
+    assert "runNotices" not in FORM_MANAGER
+
+
+def test_project_save_does_not_resync_clutter_from_disabled_dom_select():
+    collect_body = PROJECT_MANAGER.split("function collectFormData()", 1)[1].split(
+        "function populateForm", 1
+    )[0]
+    assert "syncClutterSettingsFromForm();" not in collect_body
+    assert "clutter: { ...clutterSettings }" in collect_body
+    assert "clutter_mode: clutterSettings.mode" in collect_body
 
 
 def test_delete_project_confirmation_uses_generic_associated_files_warning():
@@ -278,9 +328,28 @@ def test_delete_project_confirmation_uses_generic_associated_files_warning():
     assert "This will also delete any associated replay recording." not in PROJECT_MANAGER
 
 
+def test_bulk_delete_resets_active_project_only_after_successful_delete():
+    assert "function shouldResetActiveProjectAfterBulkDelete" in PROJECT_MANAGER
+    assert "deletedFilenames.has(project.filename)" in PROJECT_MANAGER
+    assert "shouldResetActiveProjectAfterBulkDelete(currentProjectName, projects, deleted)" in PROJECT_MANAGER
+    assert "const deletedNames = new Set(projects.map((project) => project.name));" not in PROJECT_MANAGER
+    assert "deletedFilenames.has(currentProjectName)" not in PROJECT_MANAGER
+
+
 def test_loading_progress_preserves_run_id_from_prepare_response():
-    assert "if (data.run_id) this.completedRunId = data.run_id;" in LOADING_PROGRESS
+    assert "this.completedRunId = config.runId || '';" in LOADING_PROGRESS
+    assert "this.completedRunId && data.run_id !== this.completedRunId" in LOADING_PROGRESS
     assert "url += '&run_id=' + encodeURIComponent(this.completedRunId);" in LOADING_PROGRESS
+    assert "runId: '{{ run_id }}'" in (ROOT / "templates" / "loading.html").read_text(encoding="utf-8")
+
+
+def test_project_save_carries_the_explicit_viewer_run_id():
+    assert "if (window.currentProjectRunId) formData.run_id = window.currentProjectRunId;" in PROJECT_MANAGER
+    assert "window.storeCurrentRunId = function(runId)" in PROJECT_MANAGER
+    assert "window.opener.storeCurrentRunId(runId)" in POINT_ANALYSIS
+    assert "window.opener.storeCurrentRunId(openedRunId)" in COVERAGE_VIEWER
+    assert "window.opener.storeCurrentRunId(openedRunId)" in FOOTPRINT_VIEWER
+    assert "window.currentProjectRunId = null;" in FORM_MANAGER
 
 
 def test_live_viewers_send_run_id_to_followup_routes():

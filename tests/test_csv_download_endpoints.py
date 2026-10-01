@@ -144,6 +144,18 @@ class TestCSVEndpoints:
         assert resp.status_code == 200
         assert resp.data.decode("utf-8").replace("\r\n", "\n") == "scope,value\nrun,2\n"
 
+    def test_rf_log_with_unknown_run_id_does_not_fall_back_to_current_csv(self, production_client):
+        import satellite_planner as sp
+
+        client, tmp_path = production_client
+        (tmp_path / "point_analysis.csv").write_text("scope,value\ncurrent,1\n", encoding="utf-8")
+
+        with patch.object(sp, "resolve_output_dir", return_value=tmp_path):
+            resp = client.get("/rf_log?run_id=missing-run")
+
+        assert resp.status_code == 404
+        assert not (tmp_path / "runs" / "missing-run").exists()
+
     def test_multibeam_cinr_download_includes_cn_headers(self, production_client):
         client, tmp_path = production_client
         csv_path = tmp_path / "multibeam_cinr.csv"

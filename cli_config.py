@@ -10,13 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from astra_shared.custom_antenna_schema import default_custom_antenna, normalize_custom_antenna
-from astra_shared.defaults import (
-    CLUTTER_LOSS_DB_MAX,
-    CLUTTER_LOSS_DB_MIN,
-    VALID_CLUTTER_CLASS_IDS,
-)
 from astra_shared.param_parsing import parse_rf_params
-from astra_shared.worldcover import get_geojson_bounding_box, load_country_boundary
+from astra_shared.worldcover import get_geojson_bounding_box, load_city_boundary, load_country_boundary
 from config_ui import MAX_GRID_POINTS
 
 from polygon_geometry import (
@@ -40,7 +35,6 @@ from polygon_geometry import (
 from polygon_import import MAX_UPLOAD_BYTES, PolygonImportError, parse_geojson_upload, polygon_parts_lonlat
 
 BOUNDARIES_DIR = Path(__file__).parent / "data" / "boundaries"
-from astra_shared.worldcover import get_geojson_bounding_box, load_city_boundary, load_country_boundary
 
 REPO_ROOT = Path(__file__).resolve().parent
 BOUNDARIES_DIR = next(
@@ -659,7 +653,6 @@ def validate_config(config: dict) -> list[str]:
             if not isinstance(cinr_floor, (int, float)) or cinr_floor > 0 or cinr_floor < -60:
                 errors.append(f"cinr_floor_db must be between -60 and 0 (got {cinr_floor!r})")
 
-    # Custom clutter loss values validation
     rf = config.get("rf", {})
     system_noise_temp_k = rf.get("system_noise_temp_k")
     if system_noise_temp_k is not None:
@@ -777,41 +770,6 @@ def validate_config(config: dict) -> list[str]:
             errors.append(f"rf.{key} must be finite (got {value})")
         elif value < custom_pfd_min or value > custom_pfd_max:
             errors.append(f"rf.{key} must be between {custom_pfd_min:g} and {custom_pfd_max:g} dBW/m^2 (got {value!r})")
-
-    clutter_vals = rf.get("clutter_values")
-    if clutter_vals is not None:
-        if not isinstance(clutter_vals, dict):
-            errors.append(f"rf.clutter_values must be a dict (got {type(clutter_vals).__name__})")
-        elif len(clutter_vals) > 15:
-            errors.append(f"rf.clutter_values has too many entries ({len(clutter_vals)}), max 15")
-        else:
-            for k, v in clutter_vals.items():
-                try:
-                    class_id = int(k)
-                except (TypeError, ValueError):
-                    errors.append(f"rf.clutter_values key '{k}' is not a valid integer")
-                    continue
-                if class_id not in VALID_CLUTTER_CLASS_IDS:
-                    errors.append(f"rf.clutter_values key {class_id} is not a valid WorldCover class ID")
-                if not isinstance(v, (int, float)):
-                    errors.append(f"rf.clutter_values[{k}] must be a number (got {type(v).__name__})")
-                elif not math.isfinite(v):
-                    errors.append(f"rf.clutter_values[{k}] must be finite (got {v})")
-                elif v < CLUTTER_LOSS_DB_MIN or v > CLUTTER_LOSS_DB_MAX:
-                    errors.append(
-                        f"rf.clutter_values[{k}] must be {CLUTTER_LOSS_DB_MIN:g}-{CLUTTER_LOSS_DB_MAX:g} dB (got {v})"
-                    )
-
-    clutter_fb = rf.get("clutter_fallback")
-    if clutter_fb is not None:
-        if not isinstance(clutter_fb, (int, float)):
-            errors.append(f"rf.clutter_fallback must be a number (got {type(clutter_fb).__name__})")
-        elif not math.isfinite(clutter_fb):
-            errors.append(f"rf.clutter_fallback must be finite (got {clutter_fb})")
-        elif clutter_fb < CLUTTER_LOSS_DB_MIN or clutter_fb > CLUTTER_LOSS_DB_MAX:
-            errors.append(
-                f"rf.clutter_fallback must be {CLUTTER_LOSS_DB_MIN:g}-{CLUTTER_LOSS_DB_MAX:g} dB (got {clutter_fb})"
-            )
 
     return errors
 

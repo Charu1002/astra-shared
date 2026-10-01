@@ -132,7 +132,6 @@ class ProgressState:
     error: str | None
     prepared_payload: dict | None
     prepared_boundary: dict | None
-    prepared_view_data: dict | None  # Cache for point analysis view
     message: str = ""  # Current status message (for footprint mode)
     percent: int = 0  # Completion percentage (for footprint mode)
 
@@ -149,7 +148,6 @@ class ProgressState:
         self.error = None
         self.prepared_payload = None
         self.prepared_boundary = None
-        self.prepared_view_data = None
         self.message = ""
         self.percent = 0
 

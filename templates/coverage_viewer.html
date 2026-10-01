@@ -15,6 +15,7 @@
 
 <div id="info">
     <div class="metrics">{{ constellation_name }} Coverage{% if multibeam %} - CINR{% endif %}</div>
+    <div id="clutter-notices"></div>
     {% if country_name %}
     <div class="coords">{{ country_name }}{% if state_name %} - {{ state_name }}{% endif %}</div>
     {% else %}
@@ -108,7 +109,7 @@
      data-refresh-sec="{{ refresh_sec }}"
      data-duration-h="{{ duration_h }}"
      data-multibeam="{{ 'true' if multibeam else 'false' }}"
-     data-clutter-enabled="{{ 'true' if attr.get('clutter_enabled') else 'false' }}"
+     data-clutter-model="{{ attr.get('clutter_model') or 'disabled' }}"
      data-live-data-enabled="{{ 'true' if attr.get('live_data_enabled') else 'false' }}"
      data-orbital-provider="{{ attr.get('orbital_provider') or '' }}"
      style="display:none;"></div>
@@ -120,6 +121,7 @@
 <script src="{{ url_for('static', filename='js/grid-chunked-renderer.js') }}"></script>
 <script src="{{ url_for('static', filename='js/heatmap-generator.js') }}"></script>
 <script src="{{ url_for('static', filename='js/attribution-modal.js') }}"></script>
+<script src="{{ url_for('static', filename='js/clutter-notices.js') }}"></script>
 <script src="{{ url_for('static', filename='js/coverage-viewer.js') }}"></script>
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 {% endblock %}
