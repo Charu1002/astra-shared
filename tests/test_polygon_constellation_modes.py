@@ -32,6 +32,7 @@ import datetime as _dt
 import json
 import os
 import re
+import uuid
 from io import BytesIO
 
 os.environ["TESTING"] = "1"
@@ -84,6 +85,7 @@ def _run_globe(client, **params):
     template from the cached payload — same two-step contract globe_loading.html's
     JS uses in the browser (see globe()'s prepare_mode/ready_mode branches)."""
     params = {
+        "run_id": uuid.uuid4().hex,
         "rf_schema_version": "1",
         "clutter_mode": "disabled",
         "clutter_percentile": "",
