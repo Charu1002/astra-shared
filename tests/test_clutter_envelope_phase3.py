@@ -1,14 +1,18 @@
 """Phase 3 clutter counts across the engine-to-UI boundary."""
 
 import json
+from pathlib import Path
 
 import csv_writers
 import multibeam_cinr_client
+import pytest
 from engine_client import GridResult
 from progress_state import ProgressState
 from satellite_planner import APP
 import satellite_planner as sp
 from satellite_planner import _record_clutter_grid_result, _run_clutter_envelope
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_grid_result_keeps_counts_without_changing_tuple_unpacking():
@@ -97,27 +101,8 @@ def test_form_receives_notice_texts_and_read_only_class_routing():
     assert 'name="clutter_percentile"' in html
 
 
-def test_multibeam_fallback_records_clutter_counts(monkeypatch):
-    def fake_multibeam_grid(**kwargs):
-        return GridResult(
-            [
-                {
-                    "lat": 12.0,
-                    "lon": 77.0,
-                    "sat_id": "GEO-1",
-                    "beam_id": "B1",
-                    "cinr_db": 12.0,
-                }
-            ],
-            {"min_lat": 12.0, "max_lat": 12.0, "min_lon": 77.0, "max_lon": 77.0},
-            clutter_counts={"total": 4, "data_unavailable": 2},
-        )
-
-    monkeypatch.setattr(sp, "_radio_multibeam_cinr_http", lambda **kwargs: None)
-    monkeypatch.setattr(multibeam_cinr_client, "compute_multibeam_cinr_grid", fake_multibeam_grid)
-    monkeypatch.setattr(csv_writers, "write_multibeam_cinr_csv", lambda *args, **kwargs: None)
-
-    params = {
+def _multibeam_prepare_params() -> dict:
+    return {
         "const_mode": "geo",
         "analysis_mode": "coverage",
         "geo_source": "manual",
@@ -143,14 +128,75 @@ def test_multibeam_fallback_records_clutter_counts(monkeypatch):
         "prepare": "1",
     }
 
-    with APP.test_client() as client:
-        with client.session_transaction() as session:
-            session["user"] = {"sub": "phase3-multibeam-fallback"}
-        response = client.get("/globe", query_string=params)
 
+def _multibeam_grid_result() -> GridResult:
+    return GridResult(
+        [
+            {
+                "lat": 12.0,
+                "lon": 77.0,
+                "sat_id": "GEO-1",
+                "beam_id": "B1",
+                "cinr_db": 12.0,
+            }
+        ],
+        {"min_lat": 12.0, "max_lat": 12.0, "min_lon": 77.0, "max_lon": 77.0},
+        clutter_counts={"total": 4, "data_unavailable": 2},
+    )
+
+
+def _assert_multibeam_prepare_notice(response) -> None:
     assert response.status_code == 200
     body = response.get_json()
     assert body["ready"] is True
     assert [(notice["code"], notice["count"], notice["total"]) for notice in body["clutter"]["notices"]] == [
         ("clutter.data_unavailable", 2, 4)
     ]
+
+
+def test_multibeam_http_records_clutter_counts(monkeypatch):
+    def fake_http_grid(**kwargs):
+        sp.get_user_state("phase3-multibeam-http").progress.reset()
+        return _multibeam_grid_result()
+
+    monkeypatch.setattr(sp, "_radio_multibeam_cinr_http", fake_http_grid)
+    monkeypatch.setattr(
+        multibeam_cinr_client,
+        "compute_multibeam_cinr_grid",
+        lambda **kwargs: pytest.fail("fallback should not run when HTTP returns a grid"),
+    )
+    monkeypatch.setattr(csv_writers, "write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+
+    with APP.test_client() as client:
+        with client.session_transaction() as session:
+            session["user"] = {"sub": "phase3-multibeam-http"}
+        response = client.get("/globe", query_string=_multibeam_prepare_params())
+
+    _assert_multibeam_prepare_notice(response)
+
+
+def test_multibeam_fallback_records_clutter_counts(monkeypatch):
+    def fake_multibeam_grid(**kwargs):
+        sp.get_user_state("phase3-multibeam-fallback").progress.reset()
+        return _multibeam_grid_result()
+
+    monkeypatch.setattr(sp, "_radio_multibeam_cinr_http", lambda **kwargs: None)
+    monkeypatch.setattr(multibeam_cinr_client, "compute_multibeam_cinr_grid", fake_multibeam_grid)
+    monkeypatch.setattr(csv_writers, "write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+
+    with APP.test_client() as client:
+        with client.session_transaction() as session:
+            session["user"] = {"sub": "phase3-multibeam-fallback"}
+        response = client.get("/globe", query_string=_multibeam_prepare_params())
+
+    _assert_multibeam_prepare_notice(response)
+
+
+def test_multibeam_prepare_uses_run_scoped_clutter_recorder():
+    source = (REPO_ROOT / "satellite_planner.py").read_text(encoding="utf-8")
+    start = source.index("# Multibeam CINR branch")
+    end = source.index("# Write CSV", start)
+    multibeam_prepare = source[start:end]
+
+    assert multibeam_prepare.count("_record_coverage_run_clutter_result(") == 2
+    assert "_record_clutter_grid_result(" not in multibeam_prepare

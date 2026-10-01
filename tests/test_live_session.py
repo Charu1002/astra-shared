@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -67,6 +68,44 @@ class TestLiveSessionGlobals:
         assert us.live_session_active is True
         assert us.live_session_start is not None
         assert us.live_session_duration == 3600.0
+
+    def test_coverage_run_tallies_are_isolated(self):
+        """Coverage grid accounting must stay attached to its run id."""
+        us = UserState()
+
+        sp._begin_coverage_run_clutter_tally(us.progress, "run-a")
+        sp._record_clutter_grid_result(
+            us.progress,
+            SimpleNamespace(clutter_counts={"total": 3, "data_unavailable": 0}),
+        )
+
+        sp._begin_coverage_run_clutter_tally(us.progress, "run-b")
+        sp._record_clutter_grid_result(
+            us.progress,
+            SimpleNamespace(clutter_counts={"total": 11, "data_unavailable": 0}),
+        )
+
+        assert sp._get_coverage_run_clutter_tally(us.progress, "run-a").total == 3
+        assert sp._get_coverage_run_clutter_tally(us.progress, "run-b").total == 11
+
+    def test_coverage_prepared_runs_keep_separate_payloads(self):
+        """A/B coverage tabs must retrieve their own prepared payload."""
+        us = UserState()
+        cache = us.progress.prepared_coverage_by_run
+
+        sp._store_prepared_run(us, cache, "run-a", {"clutter_percentile": "50"}, "coverage", {"payload": {"id": "a"}})
+        sp._store_prepared_run(us, cache, "run-b", {"clutter_percentile": "80"}, "coverage", {"payload": {"id": "b"}})
+
+        prepared_a, error_a = sp._get_prepared_run(
+            cache, "run-a", {"clutter_percentile": "50"}, "coverage"
+        )
+        prepared_b, error_b = sp._get_prepared_run(
+            cache, "run-b", {"clutter_percentile": "80"}, "coverage"
+        )
+
+        assert error_a is None and error_b is None
+        assert prepared_a["payload"]["id"] == "a"
+        assert prepared_b["payload"]["id"] == "b"
 
     def test_session_deactivation(self):
         """Test session can be deactivated."""
@@ -222,6 +261,82 @@ class TestPollSessionTracking:
         assert "session_active" in data
         assert "elapsed_seconds" in data
         assert "duration_seconds" in data
+
+    def test_poll_clutter_tally_survives_progress_reset(self, client):
+        """A reset during poll compute must not move counts to the shared tally."""
+        us = sp.get_user_state(USER_ID)
+        run_id = "coverage-reset-run"
+        us.coverage_aoi = {
+            "lat": 35.0,
+            "lon": 139.0,
+            "side_length_km": 1000,
+            "bbox": None,
+            "step_km": 50,
+            "min_el_deg": 10,
+            "time_multiplier": 1.0,
+            "refresh_sec": 5,
+            "beamwidth_deg": 4.5,
+            "frequency_hz": 12e9,
+            "const_mode": "live",
+            "area_of_interest_mode": "manual",
+            "category_id": 52,
+            "duration_h": 1.0,
+            "clutter_mode": "worldcover_p2108_p833",
+            "clutter_percentile": 50,
+        }
+        us.sim_start_time = dt.datetime.now(dt.timezone.utc)
+        us.constellation_epoch = dt.datetime.now(dt.timezone.utc)
+        us.live_session_active = True
+        us.live_session_start = dt.datetime.now(dt.timezone.utc)
+        us.live_session_duration = 3600.0
+        us.progress.clutter_tally.total = 900
+        us.progress.clutter_tally.data_unavailable = 800
+        us.progress.coverage_clutter_tally_by_run[run_id] = sp.ClutterTally.from_dict(
+            {"total": 2, "data_unavailable": 2}
+        )
+        sp._store_prepared_run(
+            us,
+            us.progress.prepared_coverage_by_run,
+            run_id,
+            {"run_id": run_id},
+            "coverage",
+            {"payload": {}, "state": sp._capture_coverage_run_state(us)},
+        )
+
+        mock_sat = [
+            {
+                "id": "TEST-SAT",
+                "name": "TEST-SAT",
+                "lat": 35.5,
+                "lon": 139.5,
+                "alt_km": 550,
+            }
+        ]
+
+        def _coverage_after_reset(**_kwargs):
+            us.progress.reset()
+            return sp.GridResult(
+                [{"lat": 35.0, "lon": 139.0, "rx": -90.0, "sat_id": "TEST-SAT"}],
+                {},
+                clutter=None,
+                clutter_counts={"total": 1, "data_unavailable": 1},
+            )
+
+        with (
+            patch.object(sp, "propagate_satellite_positions", return_value=mock_sat),
+            patch.object(sp, "_radio_coverage_http", side_effect=_coverage_after_reset),
+            patch.object(sp, "write_coverage_grid_csv", lambda *args, **kwargs: None),
+        ):
+            response = client.get(f"/poll?run_id={run_id}")
+
+        assert response.status_code == 200
+        notices = response.get_json()["clutter"]["notices"]
+        data_unavailable = [
+            notice for notice in notices if notice["code"] == "clutter.data_unavailable"
+        ][0]
+        assert data_unavailable["count"] == 3
+        assert data_unavailable["total"] == 3
+        assert us.progress.clutter_tally.total == 0
 
     def test_poll_auto_stops_when_duration_exceeded(self, client):
         """Test that /poll auto-stops session when duration is exceeded."""

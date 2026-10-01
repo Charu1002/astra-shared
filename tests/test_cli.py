@@ -204,13 +204,13 @@ def test_cli_point_analysis_logs_clutter_notices(monkeypatch, tmp_path: Path):
     assert any("Clutter notice:" in msg for msg in messages)
 
 
-def test_cli_footprint_does_not_log_clutter_notices(monkeypatch, tmp_path: Path):
+def test_cli_footprint_logs_clutter_notices(monkeypatch, tmp_path: Path):
     messages = []
     envelope = {
         "model": "worldcover_p2108_p833",
         "rf_schema_version": 1,
         "percentile": 50.0,
-        "notices": [{"code": "clutter.interim_sub10ghz", "message": "Interim clutter notice"}],
+        "notices": [{"code": "clutter.test.interim", "message": "Interim clutter notice"}],
     }
 
     def fake_footprint(*args, **kwargs):
@@ -238,7 +238,7 @@ def test_cli_footprint_does_not_log_clutter_notices(monkeypatch, tmp_path: Path)
 
     cli_engine.run_footprint(state, {}, rf_params, analysis_params, tmp_path, progress_cb=messages.append)
 
-    assert not any("Clutter notice:" in msg for msg in messages)
+    assert any("Clutter notice: Interim clutter notice" in msg for msg in messages)
 
 
 def test_cli_multibeam_logs_clutter_notices(monkeypatch, tmp_path: Path):

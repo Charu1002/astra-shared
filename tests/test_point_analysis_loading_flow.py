@@ -41,6 +41,24 @@ def _extract_config(html: str) -> dict:
     return json.loads(raw)
 
 
+def _assert_loading_page_binds_run_id(html: str, target_path: str, progress_path: str) -> str:
+    target = re.search(r"targetUrl: '([^']+)'", html).group(1)
+    progress = re.search(r"progressEndpoint: '([^']+)'", html).group(1)
+    template_run_id = re.search(r"runId: '([^']+)'", html).group(1)
+    target_url = urlparse(target)
+    progress_url = urlparse(progress)
+    target_query = parse_qs(target_url.query)
+    progress_query = parse_qs(progress_url.query)
+    run_id = target_query["run_id"][0]
+
+    assert target_url.path == target_path
+    assert progress_url.path == progress_path
+    assert run_id
+    assert template_run_id == run_id
+    assert progress_query["run_id"][0] == run_id
+    return run_id
+
+
 @pytest.fixture
 def engine_calls(monkeypatch):
     calls = {"build": 0, "geo": 0, "rf": 0}
@@ -238,10 +256,9 @@ class TestCacheIsModeSpecific:
             html = loading.data.decode("utf-8")
             target = re.search(r"targetUrl: '([^']+)'", html).group(1)
             progress = re.search(r"progressEndpoint: '([^']+)'", html).group(1)
-            template_run_id = re.search(r"runId: '([^']+)'", html).group(1)
             target_query = parse_qs(urlparse(target).query)
             run_id = target_query["run_id"][0]
-            progress_query = parse_qs(urlparse(progress).query)
+            template_run_id = _assert_loading_page_binds_run_id(html, "/view", "/view_progress")
 
             waiting = client.get(progress).get_json()
             prepared = client.get(
@@ -255,13 +272,185 @@ class TestCacheIsModeSpecific:
 
         assert waiting["complete"] is False
         assert template_run_id == run_id
-        assert progress_query["run_id"][0] == run_id
         assert prepared["run_id"] == run_id
         assert finished["complete"] is True
         assert finished["run_id"] == run_id
         assert ready.status_code == 200
         assert engine_calls["build"] == 1
         assert engine_calls["rf"] == 1
+
+    def test_loading_pages_bind_progress_and_prepare_to_one_run_id(self, engine_calls):
+        with APP.test_client() as client:
+            point_html = client.get("/view_loading", query_string=_params()).data.decode("utf-8")
+            coverage_html = client.get(
+                "/globe_loading", query_string={"const_mode": "synthetic", "analysis_mode": "coverage"}
+            ).data.decode("utf-8")
+            footprint_html = client.get(
+                "/footprint_loading", query_string={"const_mode": "fixed", "analysis_mode": "footprint"}
+            ).data.decode("utf-8")
+
+        point_run_id = _assert_loading_page_binds_run_id(point_html, "/view", "/view_progress")
+        coverage_run_id = _assert_loading_page_binds_run_id(coverage_html, "/globe", "/globe_progress")
+        footprint_run_id = _assert_loading_page_binds_run_id(footprint_html, "/footprint", "/footprint_progress")
+
+        assert len({point_run_id, coverage_run_id, footprint_run_id}) == 3
+
+    def test_coverage_and_footprint_progress_are_run_specific(self, engine_calls):
+        with APP.test_client() as client:
+            coverage_a_html = client.get(
+                "/globe_loading", query_string={"const_mode": "synthetic", "analysis_mode": "coverage"}
+            ).data.decode("utf-8")
+            coverage_b_html = client.get(
+                "/globe_loading", query_string={"const_mode": "synthetic", "analysis_mode": "coverage"}
+            ).data.decode("utf-8")
+            footprint_a_html = client.get(
+                "/footprint_loading", query_string={"const_mode": "fixed", "analysis_mode": "footprint"}
+            ).data.decode("utf-8")
+            footprint_b_html = client.get(
+                "/footprint_loading", query_string={"const_mode": "fixed", "analysis_mode": "footprint"}
+            ).data.decode("utf-8")
+
+            coverage_a = _assert_loading_page_binds_run_id(coverage_a_html, "/globe", "/globe_progress")
+            coverage_b = _assert_loading_page_binds_run_id(coverage_b_html, "/globe", "/globe_progress")
+            footprint_a = _assert_loading_page_binds_run_id(footprint_a_html, "/footprint", "/footprint_progress")
+            footprint_b = _assert_loading_page_binds_run_id(footprint_b_html, "/footprint", "/footprint_progress")
+
+            us = sp.get_user_state(str(sp.DEV_BYPASS_USER["sub"]))
+            us.progress.complete = True
+            sp._finish_coverage_preparation(us, coverage_b)
+            sp._finish_footprint_preparation(us, footprint_b)
+
+            coverage_a_progress = client.get(f"/globe_progress?run_id={coverage_a}").get_json()
+            coverage_b_progress = client.get(f"/globe_progress?run_id={coverage_b}").get_json()
+            footprint_a_progress = client.get(f"/footprint_progress?run_id={footprint_a}").get_json()
+            footprint_b_progress = client.get(f"/footprint_progress?run_id={footprint_b}").get_json()
+
+        assert coverage_a_progress["complete"] is False
+        assert coverage_a_progress["run_id"] == coverage_a
+        assert coverage_b_progress["complete"] is True
+        assert coverage_b_progress["run_id"] == coverage_b
+        assert footprint_a_progress["complete"] is False
+        assert footprint_a_progress["run_id"] == footprint_a
+        assert footprint_b_progress["complete"] is True
+        assert footprint_b_progress["run_id"] == footprint_b
+
+    def test_coverage_and_footprint_prepare_routes_finish_run_progress(self, engine_calls, monkeypatch, tmp_path):
+        def _build_coverage_grid(*_args, **_kwargs):
+            return (
+                [
+                    {
+                        "lat": 12.9,
+                        "lon": 77.5,
+                        "rx": -90.0,
+                        "sat_id": "FIXED-1",
+                    }
+                ],
+                {"south": 12.8, "north": 13.0, "west": 77.4, "east": 77.6},
+            )
+
+        def _footprint(*_args, **_kwargs):
+            return {
+                "footprints": [
+                    {
+                        "sat_id": "FIXED-1",
+                        "boundary": [[12.8, 77.4], [12.8, 77.6], [13.0, 77.6], [13.0, 77.4]],
+                    }
+                ],
+                "clutter_counts": {"total": 1, "data_unavailable": 0},
+            }
+
+        monkeypatch.setattr(sp, "build_coverage_grid", _build_coverage_grid)
+        monkeypatch.setattr(sp, "write_coverage_grid_csv", lambda *args, **kwargs: None)
+        monkeypatch.setattr(sp, "resolve_output_dir", lambda: tmp_path)
+        monkeypatch.setattr(sp, "USE_ENGINE_HTTP", True)
+        monkeypatch.setattr(sp, "_radio_footprint_http", _footprint)
+        monkeypatch.setattr(sp, "_write_all_footprints_csv", lambda *args, **kwargs: None)
+
+        coverage_run_id = "coverage-route-status"
+        footprint_run_id = "footprint-route-status"
+        coverage_params = {
+            **_params(
+                const_mode="fixed",
+                analysis_mode="coverage",
+                fixed_sat_lat="13",
+                fixed_sat_lon="77",
+                fixed_sat_alt_km="550",
+                side_length_km="10",
+                grid_step_km="50",
+            ),
+            "prepare": "1",
+            "run_id": coverage_run_id,
+        }
+        footprint_params = {
+            **_params(
+                const_mode="fixed",
+                analysis_mode="footprint",
+                fixed_sat_lat="13",
+                fixed_sat_lon="77",
+                fixed_sat_alt_km="550",
+                footprint_duration_h="0.01",
+                footprint_step_s="60",
+            ),
+            "prepare": "1",
+            "run_id": footprint_run_id,
+        }
+
+        with APP.test_client() as client:
+            coverage_response = client.get("/globe", query_string=coverage_params)
+            footprint_response = client.get("/footprint", query_string=footprint_params)
+            coverage_progress = client.get(f"/globe_progress?run_id={coverage_run_id}").get_json()
+            footprint_progress = client.get(f"/footprint_progress?run_id={footprint_run_id}").get_json()
+
+        assert coverage_response.status_code == 200
+        assert coverage_response.get_json()["ready"] is True
+        assert coverage_progress["complete"] is True
+        assert coverage_progress["error"] is None
+        assert coverage_progress["run_id"] == coverage_run_id
+        assert footprint_response.status_code == 302
+        assert footprint_response.headers["Location"].endswith(f"run_id={footprint_run_id}")
+        assert footprint_progress["complete"] is True
+        assert footprint_progress["error"] is None
+        assert footprint_progress["run_id"] == footprint_run_id
+
+    def test_coverage_and_footprint_prepare_errors_finish_run_progress(self, engine_calls):
+        coverage_run_id = "coverage-route-error"
+        footprint_run_id = "footprint-route-error"
+
+        with APP.test_client() as client:
+            coverage_response = client.get(
+                "/globe",
+                query_string={
+                    **_params(
+                        const_mode="synthetic",
+                        analysis_mode="coverage",
+                        num_planes="5000",
+                        sats_per_plane="360",
+                    ),
+                    "prepare": "1",
+                    "run_id": coverage_run_id,
+                },
+            )
+            footprint_response = client.get(
+                "/footprint",
+                query_string={
+                    **_params(const_mode="fixed", analysis_mode="footprint"),
+                    "prepare": "1",
+                    "run_id": footprint_run_id,
+                },
+            )
+            coverage_progress = client.get(f"/globe_progress?run_id={coverage_run_id}").get_json()
+            footprint_progress = client.get(f"/footprint_progress?run_id={footprint_run_id}").get_json()
+
+        assert coverage_response.status_code == 200
+        assert coverage_response.get_json()["ready"] is False
+        assert coverage_response.get_json()["error"]
+        assert coverage_progress["complete"] is True
+        assert coverage_progress["error"]
+        assert coverage_progress["run_id"] == coverage_run_id
+        assert footprint_response.status_code == 503
+        assert footprint_progress["complete"] is True
+        assert footprint_progress["error"] == "Radio engine HTTP routing is disabled"
+        assert footprint_progress["run_id"] == footprint_run_id
 
     def test_other_mode_cache_is_not_reused(self, engine_calls):
         geo_params = _params(

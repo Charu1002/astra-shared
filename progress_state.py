@@ -32,7 +32,13 @@ class ProgressState:
     error: str | None = None
     prepared_payload: dict | None = None
     prepared_boundary: dict | None = None
+    prepared_coverage_by_run: dict[str, dict] = field(default_factory=dict)
+    prepared_footprint_by_run: dict[str, dict] = field(default_factory=dict)
     prepared_view_data_by_run: dict[str, dict] = field(default_factory=dict)
+    coverage_preparations_by_run: dict[str, dict] = field(default_factory=dict)
+    footprint_preparations_by_run: dict[str, dict] = field(default_factory=dict)
+    coverage_clutter_tally_by_run: dict[str, ClutterTally] = field(default_factory=dict)
+    coverage_clutter_tally_target: ClutterTally | None = None
     point_clutter_tally_by_run: dict[str, ClutterTally] = field(default_factory=dict)
     point_clutter_tally_without_run_id: ClutterTally = field(default_factory=ClutterTally)
     point_preparations_by_run: dict[str, dict] = field(default_factory=dict)
@@ -55,6 +61,7 @@ class ProgressState:
         with self.clutter_tally_lock:
             self.point_clutter_tally_without_run_id = ClutterTally()
             self.clutter_tally = ClutterTally()
+            self.coverage_clutter_tally_target = None
 
     def to_dict(self, retry_status: dict | None = None) -> dict:
         """Convert to dictionary for JSON response."""

@@ -1,5 +1,6 @@
 import json
 import os
+from io import BytesIO
 
 os.environ["TESTING"] = "1"
 
@@ -66,6 +67,28 @@ def _cli_config():
             "point": {"lat": 12.9716, "lon": 77.5946, "min_el": 10},
         },
     }
+
+
+def _project_config_with_old_aoi_clutter():
+    config = _cli_config()
+    config["rf"]["clutter_percentile"] = 50
+    config["name"] = "Phase3WriteValidationProject"
+    config["analysis"] = {
+        "mode": "coverage",
+        "coverage": {"clutter": {"clutter_enable": True}},
+    }
+    return config
+
+
+def _valid_project_config():
+    config = _cli_config()
+    config["name"] = "Phase3ValidWriteProject"
+    config["rf"]["clutter_percentile"] = 50
+    config["analysis"] = {
+        "mode": "coverage",
+        "coverage": {"clutter": {"clutter_mode": "disabled", "clutter_percentile": None}},
+    }
+    return config
 
 
 def test_gui_routes_reject_bad_clutter_percentile_by_name():
@@ -197,6 +220,81 @@ def test_load_replay_rejects_unversioned_rf_settings():
 def test_saved_aoi_rejects_old_clutter_fields():
     with pytest.raises(sp.ClutterConfigError, match="old clutter fields"):
         sp._validate_saved_aoi_clutter({"clutter_enable": True})
+
+
+def test_save_run_config_rejects_old_clutter_fields():
+    with APP.test_client() as client:
+        response = client.post("/save_run_config", json=_project_config_with_old_aoi_clutter())
+
+    assert response.status_code == 422
+    assert "old clutter fields" in response.get_json()["error"]
+
+
+def test_store_last_run_config_rejects_old_clutter_fields():
+    with APP.test_client() as client:
+        response = client.post("/store_last_run_config", json=_project_config_with_old_aoi_clutter())
+
+    assert response.status_code == 422
+    assert "old clutter fields" in response.get_json()["error"]
+
+
+def test_autosave_routes_accept_valid_versioned_clutter(monkeypatch, tmp_path):
+    monkeypatch.setattr(sp, "get_project_dir", lambda name, user_id=None: tmp_path / name)
+    config = _valid_project_config()
+
+    with APP.test_client() as client:
+        save_response = client.post("/save_run_config", json=config)
+        last_response = client.post("/store_last_run_config", json=config)
+
+    assert save_response.status_code == 200
+    assert save_response.get_json()["success"] is True
+    assert (tmp_path / sp.CURRENT_PROJECT_FOLDER / "config.json").exists()
+    assert last_response.status_code == 200
+    assert last_response.get_json()["success"] is True
+    last_run = json.loads((tmp_path / sp.CURRENT_PROJECT_FOLDER / "LastRunConfig.json").read_text())
+    assert last_run["config"]["rf"]["clutter_mode"] == "worldcover_p2108_p833"
+
+
+def test_autosave_routes_reject_unversioned_rf_blocks():
+    config = _valid_project_config()
+    config["rf"] = {"frequency_ghz": 12}
+
+    with APP.test_client() as client:
+        save_response = client.post("/save_run_config", json=config)
+        last_response = client.post("/store_last_run_config", json=config)
+
+    assert save_response.status_code == 422
+    assert "rf_schema_version is required" in save_response.get_json()["error"]
+    assert last_response.status_code == 422
+    assert "rf_schema_version is required" in last_response.get_json()["error"]
+
+
+def test_rejected_save_run_config_is_not_logged(monkeypatch):
+    logged = []
+    monkeypatch.setattr(sp.usage_log, "log_run", lambda *args, **kwargs: logged.append((args, kwargs)))
+    config = _project_config_with_old_aoi_clutter()
+    config["usage_event"] = "run_simulation"
+
+    with APP.test_client() as client:
+        response = client.post("/save_run_config", json=config)
+
+    assert response.status_code == 422
+    assert logged == []
+
+
+def test_import_project_rejects_old_clutter_fields():
+    payload = _project_config_with_old_aoi_clutter()
+    body = BytesIO(json.dumps(payload).encode("utf-8"))
+
+    with APP.test_client() as client:
+        response = client.post(
+            "/import_project",
+            data={"config_file": (body, "project.json")},
+            content_type="multipart/form-data",
+        )
+
+    assert response.status_code == 422
+    assert "old clutter fields" in response.get_json()["error"]
 
 
 def test_antenna_pattern_payload_carries_disabled_versioned_clutter(monkeypatch):

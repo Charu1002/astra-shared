@@ -637,9 +637,20 @@ def compute_polygon_coverage_timestep(
 
 def aggregate_clutter_timesteps(rf_params: dict, timesteps: list[dict]) -> dict:
     tally = ClutterTally()
+    notices = []
+    seen_notice_codes = set()
     for timestep in timesteps:
         tally.merge(ClutterTally.from_dict(timestep.get("clutter_counts")))
-    return build_clutter_envelope(rf_params, tally)
+        for notice in (timestep.get("clutter") or {}).get("notices", []):
+            code = notice.get("code")
+            if code not in seen_notice_codes:
+                seen_notice_codes.add(code)
+                notices.append(notice)
+    envelope = build_clutter_envelope(rf_params, tally)
+    for notice in notices:
+        if notice.get("code") not in {item.get("code") for item in envelope.get("notices", [])}:
+            envelope.setdefault("notices", []).append(notice)
+    return envelope
 
 
 def _log_clutter_notices(envelope: dict | None, log: ProgressCb = None) -> None:
@@ -1038,6 +1049,7 @@ def run_footprint(
         log(f"  Timestep {i + 1}/{n_steps} ({pct}%): {fp_count} footprints")
 
     write_all_footprints_csv(timesteps, out_path)
+    _log_clutter_notices(aggregate_clutter_timesteps(rf_params, timesteps), log)
     log(f"Footprint written to {out_path}")
     return out_path
 
