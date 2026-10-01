@@ -2,6 +2,7 @@ from pathlib import Path
 import datetime as dt
 import html
 import json
+from urllib.parse import parse_qs, urlparse
 
 import satellite_planner
 from engine_client import GridResult
@@ -184,7 +185,9 @@ def test_multibeam_footprint_prepare_merges_cinr_clutter_counts(monkeypatch, tmp
     response = client.get("/footprint", query_string=params)
 
     assert response.status_code == 302
-    run_id = response.headers["Location"].split("run_id=", 1)[1]
+    location = response.headers["Location"]
+    run_id = parse_qs(urlparse(location).query)["run_id"][0]
+    assert client.get(location).status_code == 200
     prepared = satellite_planner.get_user_state(USER_ID).progress.prepared_footprint_by_run[run_id]
     notice = next(item for item in prepared["config"]["clutter"]["notices"] if item["code"] == "clutter.data_unavailable")
     assert (notice["count"], notice["total"]) == (3, 10)

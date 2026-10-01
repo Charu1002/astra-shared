@@ -48,7 +48,7 @@ from functools import wraps
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote as url_quote
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 logging.basicConfig(
     level=logging.INFO,
@@ -2658,7 +2658,11 @@ _COVERAGE_RUN_STATE_FIELDS = (
 
 
 def _capture_coverage_run_state(us: UserState) -> dict:
-    return {name: copy.deepcopy(getattr(us, name)) for name in _COVERAGE_RUN_STATE_FIELDS}
+    return {
+        name: [dict(sat) for sat in us.constellation_sats]
+        if name == "constellation_sats" else copy.deepcopy(getattr(us, name))
+        for name in _COVERAGE_RUN_STATE_FIELDS
+    }
 
 
 def _restore_coverage_run_state(us: UserState, state: dict | None) -> None:
@@ -2666,7 +2670,8 @@ def _restore_coverage_run_state(us: UserState, state: dict | None) -> None:
         return
     for name in _COVERAGE_RUN_STATE_FIELDS:
         if name in state:
-            setattr(us, name, copy.deepcopy(state[name]))
+            value = [dict(sat) for sat in state[name]] if name == "constellation_sats" else copy.deepcopy(state[name])
+            setattr(us, name, value)
 
 
 def _record_point_run_clutter_result(progress, run_id: str | None, result: dict | None) -> ClutterTally:
@@ -7508,7 +7513,7 @@ def globe():
 
         # If in prepare mode, cache payload and return JSON
         if prepare_mode:
-            _store_new_live_run(params, new_live_payload, us, "coverage")
+            _store_new_live_run(params, new_live_payload, us, "coverage", run_id=coverage_run_id)
             _store_prepared_run(
                 us,
                 us.progress.prepared_coverage_by_run,
@@ -12057,7 +12062,7 @@ def footprint():
                         "rx_power_threshold_dbm": rx_power_threshold_dbm,
                     },
                 )
-                return redirect(f"/footprint?ready=1&run_id={url_quote(footprint_run_id, safe='')}")
+                return redirect("/footprint?" + urlencode({key: value for key, value in {**params, "ready": "1"}.items() if key != "prepare"}))
 
         else:
             # Synthetic constellation
@@ -12282,7 +12287,7 @@ def footprint():
     us.progress.add_message(f"[Footprint] Complete - {num_ts} timesteps, {num_sats} satellites ready")
     us.progress.complete = True
 
-    _store_new_live_run(params, new_live_payload, us, "footprint")
+    _store_new_live_run(params, new_live_payload, us, "footprint", run_id=footprint_run_id)
     _store_prepared_run(
         us,
         us.progress.prepared_footprint_by_run,
@@ -12295,8 +12300,7 @@ def footprint():
             "rx_power_threshold_dbm": us.footprint_rx_power_threshold,
         },
     )
-    ready_url = "/footprint?ready=1"
-    ready_url += f"&run_id={url_quote(footprint_run_id, safe='')}"
+    ready_url = "/footprint?" + urlencode({key: value for key, value in {**params, "ready": "1"}.items() if key != "prepare"})
     return redirect(ready_url)
 
 

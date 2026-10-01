@@ -50,6 +50,23 @@ def _make_client():
 class TestLiveSessionGlobals:
     """Tests for live session state on the per-user UserState."""
 
+    def test_coverage_snapshot_preserves_sgp4_satellites(self):
+        from sgp4.api import Satrec
+
+        us = UserState()
+        satrec = Satrec.twoline2rv(ISS_L1, ISS_L2)
+        us.constellation_sats = [{"id": "ISS", "satrec": satrec}]
+        us.coverage_aoi = {"clutter_percentile": 50}
+        snapshot = sp._capture_coverage_run_state(us)
+        us.constellation_sats[0]["id"] = "OTHER"
+        us.coverage_aoi["clutter_percentile"] = 80
+        sp._restore_coverage_run_state(us, snapshot)
+        assert us.constellation_sats[0]["id"] == "ISS"
+        assert us.constellation_sats[0]["satrec"] is satrec
+        assert us.coverage_aoi["clutter_percentile"] == 50
+        us.constellation_sats[0]["id"] = "CHANGED"
+        assert snapshot["constellation_sats"][0]["id"] == "ISS"
+
     def test_initial_state_inactive(self):
         """Verify a fresh UserState is inactive."""
         us = UserState()

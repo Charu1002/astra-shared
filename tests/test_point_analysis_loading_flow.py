@@ -433,6 +433,7 @@ class TestCacheIsModeSpecific:
         with APP.test_client() as client:
             coverage_response = client.get("/globe", query_string=coverage_params)
             footprint_response = client.get("/footprint", query_string=footprint_params)
+            footprint_ready_response = client.get(footprint_response.headers["Location"])
             coverage_progress = client.get(f"/globe_progress?run_id={coverage_run_id}").get_json()
             footprint_progress = client.get(f"/footprint_progress?run_id={footprint_run_id}").get_json()
 
@@ -442,7 +443,8 @@ class TestCacheIsModeSpecific:
         assert coverage_progress["error"] is None
         assert coverage_progress["run_id"] == coverage_run_id
         assert footprint_response.status_code == 302
-        assert footprint_response.headers["Location"].endswith(f"run_id={footprint_run_id}")
+        assert parse_qs(urlparse(footprint_response.headers["Location"]).query)["run_id"] == [footprint_run_id]
+        assert footprint_ready_response.status_code == 200
         assert footprint_progress["complete"] is True
         assert footprint_progress["error"] is None
         assert footprint_progress["run_id"] == footprint_run_id
