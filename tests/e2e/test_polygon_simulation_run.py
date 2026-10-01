@@ -85,7 +85,7 @@ class TestPolygonSimulationRun:
         # Switch to Coverage Prediction + Polygon AOI.
         page.click("button[data-tab='analysis']")
         page.click("label.mode-option:has-text('Coverage Prediction')")
-        page.click("label.aoi-mode-option:has-text('Polygon')")
+        page.click("button.aoi-mode-option[data-aoi-mode='polygon']")
         expect(page.locator("#polygon-aoi-section")).to_have_class("aoi-sub-fields active")
 
         # Short duration/step for a fast run.
@@ -146,15 +146,14 @@ class TestPolygonSimulationRun:
         assert "500 Internal Server Error" not in page_content
 
         # Every region renders simultaneously (no per-region selector, per
-        # veeresh's 2026-07-14 direction) — the panel shows aggregate stats.
-        # (It used to also list each region's name; dropped 2026-08-26 since a
-        # multi-part import could flood that list with duplicate fallback names.)
-        expect(result_page.locator("#polygon-panel")).to_be_visible(timeout=15000)
+        # veeresh's 2026-07-14 direction). The aggregate-stats readout
+        # ("N polygon(s), N points | Mean Rx: ... | Coverage: ...") was
+        # removed 2026-09-28 at veeresh's request -- coverage_percent was
+        # always reporting 0%, and the line wasn't self-explanatory. What
+        # actually matters (both regions rendered) is checked below via the
+        # imagery layer count instead.
+        expect(result_page.locator("#polygon-panel")).to_have_count(0)
         expect(result_page.locator("#polygonSelector")).to_have_count(0)
-
-        # Aggregate stats line should be populated (non-empty, mentions "2 polygon").
-        stats_text = result_page.locator("#polygon-aggregate-stats").text_content()
-        assert "2 polygon" in stats_text, stats_text
 
         # Both regions must actually be drawn on the globe at once — one imagery
         # layer per region (renderAllPolygonHeatmaps in coverage-viewer.js), not
@@ -243,7 +242,7 @@ class TestPolygonSimulationRun:
 
         page.click("button[data-tab='analysis']")
         page.click("label.mode-option:has-text('Coverage Prediction')")
-        page.click("label.aoi-mode-option:has-text('Polygon')")
+        page.click("button.aoi-mode-option[data-aoi-mode='polygon']")
         expect(page.locator("#polygon-aoi-section")).to_have_class("aoi-sub-fields active")
 
         # Duration far shorter than the step size -> exactly one timestep.
@@ -318,7 +317,7 @@ class TestPolygonSimulationRun:
         )
 
         # Confirms the wait-past-refresh-interval didn't stomp the multi-polygon
-        # display (the actual regression this test guards): both regions'
-        # aggregate stats are still reflected, same as right after load.
-        stats_text_after_wait = result_page.locator("#polygon-aggregate-stats").text_content()
-        assert "2 polygon" in stats_text_after_wait, stats_text_after_wait
+        # display (the actual regression this test guards) -- the imagery
+        # layer count check above (unchanged before/after the wait) is the
+        # signal; the aggregate-stats readout this used to also check was
+        # removed 2026-09-28 (always-0% coverage_percent).

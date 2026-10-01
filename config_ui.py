@@ -52,6 +52,18 @@ DEFAULT_AVAILABILITY_PERCENT = 99.0
 # =============================================================================
 
 IMPORT_CONFIG_MAX_BYTES = 200 * 1024  # 200 KB max project config upload
+# veeresh (2026-09-30): /import_project also accepts a .zip bundle (config.json
+# + polygon .geojson files, matching what the Project Manager's Download ZIP
+# produces). Download lets a user pick ANY top-level project file though (a
+# CSV, replay.json, ...), and a real coverage run's CSV alone can be hundreds
+# of MB -- so the zip as a whole is NOT size-capped (Flask's own app-wide
+# MAX_CONTENT_LENGTH already bounds the absolute request size regardless).
+# What IS capped is the content /import_project actually reads: config.json
+# plus every *.geojson member, summed by their uncompressed size, checked
+# after listing the zip's entries and before decompressing anything -- a
+# bundled CSV/etc. the import ignores never counts against it.
+IMPORT_PROJECT_ZIP_MAX_ENTRIES = 200  # guards against a zip-bomb-style entry flood
+IMPORT_PROJECT_ZIP_CONTENT_MAX_BYTES = 20 * 1024 * 1024  # 20 MB max config.json + geojson content
 PROJECT_DOWNLOAD_BLACKLIST: list[str] = [
     "LastRunConfig.json",  # Last run snapshot (diagnostic only)
 ]

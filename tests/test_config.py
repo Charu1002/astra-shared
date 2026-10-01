@@ -196,6 +196,33 @@ class TestCityPresets(unittest.TestCase):
         errors = validate_config(config)
         self.assertIn("analysis.coverage.city_preset is required when preset_type is 'city'", errors)
 
+    def test_cli_config_validation_accepts_polygon_preset_type(self):
+        # veeresh (2026-09-30): preset_type: "polygon" is a real value the GUI
+        # has saved for Polygon-Based Coverage Prediction projects since that
+        # feature shipped (project-manager.js's getCoveragePresetType()) --
+        # this check never learned about it, so re-validating a polygon
+        # project's own saved config.json (e.g. on /import_project) always
+        # failed with "preset_type must be one of: country, city".
+        config = {
+            "constellation": {"mode": "synthetic", "synthetic": {}},
+            "rf": {},
+            "analysis": {
+                "mode": "coverage",
+                "coverage": {"preset_type": "polygon", "area_of_interest_mode": "polygon", "polygons": []},
+            },
+        }
+        errors = validate_config(config)
+        assert not any("preset_type" in e for e in errors), errors
+
+    def test_cli_config_validation_still_rejects_unknown_preset_type(self):
+        config = {
+            "constellation": {"mode": "synthetic", "synthetic": {}},
+            "rf": {},
+            "analysis": {"mode": "coverage", "coverage": {"preset_type": "made_up"}},
+        }
+        errors = validate_config(config)
+        assert any("preset_type must be one of: country, city, polygon" in e for e in errors), errors
+
     def test_city_form_manager_contract(self):
         js_path = Path(__file__).parent.parent / "static" / "js" / "form-manager.js"
         text = js_path.read_text(encoding="utf-8")

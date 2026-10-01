@@ -1864,7 +1864,7 @@ refreshProjectList();
         btn.addEventListener("click", () => {
             const input = document.createElement("input");
             input.type = "file";
-            input.accept = ".json,application/json";
+            input.accept = ".json,application/json,.zip,application/zip";
             input.style.display = "none";
 
             input.addEventListener("change", () => {
@@ -1936,7 +1936,7 @@ refreshProjectList();
         )
         .then(async ({ status, data }) => {
             if (status === 413) {
-                showImportError("Config file too large (max 200 KB).");
+                showImportError((data && data.error) || "File too large.");
                 return;
             }
 
@@ -2123,7 +2123,10 @@ refreshProjectList();
                         const fname = item && typeof item.filename === "string" ? item.filename : "";
                         if (!fname) return "";
                         const encodedName = encodeURIComponent(fname);
-                        const safeLabel = escapeHtml(fname);
+                        // display_name shows a polygon .geojson under its human-readable
+                        // name; the actual request still uses fname/encodedName unchanged.
+                        const displayName = item && typeof item.display_name === "string" ? item.display_name : fname;
+                        const safeLabel = escapeHtml(displayName);
                         const checkboxId = `pm-file-${index}-${fileIndex}`;
                         return `
                             <div class="pm-download-row" data-download-filename="${encodedName}">

@@ -14,6 +14,8 @@ from polygon_geometry import (
     buffered_multipart_shape,
     clip_against_existing,
     coarsen_polygons_to_budget,
+    dedupe_polygon_filename_stem,
+    dedupe_polygon_name,
     estimate_point_count,
     filter_points_to_shape,
     find_all_overlapping_polygon_ids,
@@ -26,9 +28,11 @@ from polygon_geometry import (
     refine_for_min_points,
     repair_self_intersecting_ring,
     repair_self_intersections_multipart,
+    sanitize_polygon_filename_stem,
     suggest_grid_granularity_km,
     validate_multipart_polygon,
     validate_polygon_geometry,
+    validate_polygon_name,
 )
 
 # A small valid square near Bengaluru, ~1.2 km x 1.2 km, ring pre-closed.
@@ -856,3 +860,79 @@ class TestSafeFilenameComponent:
         assert is_safe_polygon_filename_component(None) is False
         assert is_safe_polygon_filename_component(12345) is False
         assert is_safe_polygon_filename_component(["a"]) is False
+
+
+class TestValidatePolygonNameFilenameSafety:
+    """veeresh (2026-09-30): the saved .geojson file in Current/ is now named
+    after the polygon's own (user-typed, for Draw) name -- validate_polygon_
+    name() hard-rejects anything sanitize_polygon_filename_stem() wouldn't
+    pass through unchanged, so the file always matches what the user typed."""
+
+    def test_accepts_a_plain_name(self):
+        assert validate_polygon_name("Bengaluru Region") == []
+
+    def test_accepts_underscores_hyphens_and_parentheses(self):
+        assert validate_polygon_name("Region_A-1 (draft)") == []
+
+    @pytest.mark.parametrize("value", ["North/South", "A:B", "Q*Region", "a<b>c", 'Region"1', "a|b", "a?b"])
+    def test_rejects_filesystem_unsafe_characters(self, value):
+        errors = validate_polygon_name(value)
+        assert errors
+        assert "letters, digits, spaces, underscores" in errors[0]
+
+    @pytest.mark.parametrize("value", ["CON", "NUL", "COM1", "con", "  CON  ".strip()])
+    def test_rejects_reserved_windows_device_names(self, value):
+        errors = validate_polygon_name(value)
+        assert errors
+        assert "reserved system name" in errors[0]
+
+
+class TestSanitizePolygonFilenameStem:
+    """A TOTAL function — every input, including untrusted ones from an
+    imported file or a loaded project's config.json, must produce a safe,
+    non-empty, allowlisted output rather than ever raising or rejecting."""
+
+    def test_leaves_an_already_safe_name_unchanged(self):
+        assert sanitize_polygon_filename_stem("Bengaluru Region") == "Bengaluru Region"
+
+    def test_replaces_unsafe_characters_with_underscore(self):
+        assert sanitize_polygon_filename_stem("North/South") == "North_South"
+
+    def test_collapses_runs_of_replaced_characters(self):
+        assert sanitize_polygon_filename_stem("A///B") == "A_B"
+
+    def test_strips_trailing_dot_and_space(self):
+        # Windows silently strips a trailing dot/space -- "id." collides with "id".
+        assert sanitize_polygon_filename_stem("Region.") == "Region"
+        assert sanitize_polygon_filename_stem("Region ") == "Region"
+
+    def test_guards_reserved_windows_device_names(self):
+        assert sanitize_polygon_filename_stem("CON") == "CON_polygon"
+        assert sanitize_polygon_filename_stem("con") == "con_polygon"
+
+    def test_falls_back_when_nothing_usable_remains(self):
+        assert sanitize_polygon_filename_stem("???") == "Polygon"
+        assert sanitize_polygon_filename_stem("") == "Polygon"
+        assert sanitize_polygon_filename_stem(None) == "Polygon"
+
+    def test_truncates_to_the_max_length(self):
+        stem = sanitize_polygon_filename_stem("A" * 500)
+        assert len(stem) <= 100
+
+
+class TestDedupePolygonFilenameStem:
+    def test_returns_unchanged_when_no_collision(self):
+        assert dedupe_polygon_filename_stem("Region A", ["Region B"]) == "Region A"
+
+    def test_appends_numeric_suffix_on_exact_collision(self):
+        assert dedupe_polygon_filename_stem("Region A", ["Region A"]) == "Region A (2)"
+
+    def test_is_case_insensitive_unlike_dedupe_polygon_name(self):
+        # dedupe_polygon_name() treats these as distinct DISPLAY names (case
+        # sensitive), but Windows filesystems are case-insensitive -- the two
+        # files would otherwise collide.
+        assert dedupe_polygon_name("region a", ["Region A"]) == "region a"
+        assert dedupe_polygon_filename_stem("region a", ["Region A"]) == "region a (2)"
+
+    def test_finds_the_next_free_suffix(self):
+        assert dedupe_polygon_filename_stem("Region A", ["Region A", "Region A (2)"]) == "Region A (3)"
