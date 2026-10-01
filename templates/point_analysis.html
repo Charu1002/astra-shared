@@ -25,8 +25,10 @@
         {% if const_mode in ('synthetic', 'live') %}
         <span id="accessReportLink"{% if const_mode == 'live' %} style="display:none;"{% endif %}>
             &nbsp;|&nbsp;<a id="accessReportHref" href="/access_report" target="_blank" style="color: #26c6da;">Access Report &#8599;</a>
-            &nbsp;|&nbsp;<a id="timeSeriesHref" href="/time_series_plot" target="_blank" style="color: #26c6da;">Time Series Plot &#8599;</a>
         </span>
+        {% endif %}
+        {% if const_mode in ('synthetic', 'live', 'geo', 'fixed') %}
+            {% if const_mode in ('synthetic', 'live') %}&nbsp;|&nbsp;{% endif %}<a id="timeSeriesHref" href="/time_series_plot" target="_blank" style="color: #26c6da;">Time Series Plot &#8599;</a>
         {% endif %}
     </div>
     <div id="recordingPanel">

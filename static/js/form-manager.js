@@ -2533,8 +2533,12 @@ async function openPatternViewer() {
     const elementExponent = document.querySelector('[name="element_exponent"]')?.value || '1.3';
 
     let url = `/antenna_pattern?model=${encodeURIComponent(model)}&beamwidth=${beamwidth}&aperture_wl=${apertureWl}&freq=${freq}`;
+    if (model !== 'custom') {
+        // Keep the viewer floor aligned with the TX antenna gain used by the run.
+        url += `&max_gain_dbi=${maxGain}`;
+    }
     if (model === 'itu_s672') {
-        url += `&max_gain_dbi=${maxGain}&ln_db=${lnDb}&ellipticity_ratio=${ellipticity}`;
+        url += `&ln_db=${lnDb}&ellipticity_ratio=${ellipticity}`;
     } else if (model === 'phased_array') {
         url += `&num_elements_x=${numElementsX}&num_elements_y=${numElementsY}&spacing_wl=${spacingWl}&element_exponent=${elementExponent}`;
     } else if (model === 'custom') {
@@ -3008,7 +3012,12 @@ if (runBtn) {
         params.set('atmospheric_mode', analysisMode === 'footprint' ? 'disable' : document.querySelector('[name="atmospheric_mode"]').value);
         params.set('availability_percent', document.querySelector('[name="availability_percent"]').value);
         // Additional losses
-        params.set('additional_losses_db', document.querySelector('[name="additional_losses_db"]')?.value || '2.0');
+        const additionalLossesInput = document.querySelector('[name="additional_losses_db"]');
+        const additionalLossesValue = parseFloat(additionalLossesInput?.value);
+        params.set(
+            'additional_losses_db',
+            Number.isFinite(additionalLossesValue) ? String(additionalLossesValue) : '2.0'
+        );
         params.set('polarization_loss_db', document.querySelector('[name="polarization_loss_db"]')?.value || '0.0');
 
         // Analysis parameters

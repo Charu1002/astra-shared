@@ -1,6 +1,6 @@
 import pandas as pd
 
-from time_series_plot import build_cn_time_series_data, build_metric_time_series_data
+from time_series_plot import build_cn_time_series_data, build_metric_time_series_data, build_pfd_analysis_data
 
 
 def test_build_received_power_time_series_data():
@@ -90,3 +90,28 @@ def test_build_cn_time_series_data_falls_back_to_cn0():
     assert series["y_label"] == "dB-Hz"
     assert series["points"][0]["value"] == 62.5
     assert "C/N was not available" in series["message"]
+
+
+def test_pfd_mask_overlay_uses_piecewise_q_band_gso_mask():
+    df = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(["2026-01-01T00:00:00Z"], utc=True),
+            "sat_id": ["GEO-1"],
+            "rank": [1],
+            "elevation_deg": [15.0],
+            "pfd_dbw_m2": [-102.0],
+            "pfd_ref_dbw_m2": [-112.0],
+            "pfd_limit_dbw_m2": [-113.6666666667],
+            "pfd_margin_db": [-1.6666666667],
+            "pfd_limit_band": ["Q-37500-40000-GSO"],
+        }
+    )
+
+    result = build_pfd_analysis_data(df)
+    line = {point["elevation"]: point["limit"] for point in result["limit_line"]}
+
+    assert line[5] == -127.0
+    assert line[15] == -113.66666666666667
+    assert line[20] == -107.0
+    assert line[25] == -105.0
+    assert line[30] == -105.0

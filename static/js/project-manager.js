@@ -232,7 +232,10 @@ function collectFormData() {
             atmospheric_mode: document.querySelector('[name="atmospheric_mode"]')?.value || 'disable',
             availability_percent: parseFloat(document.querySelector('[name="availability_percent"]')?.value || 99.0),
             // Additional losses
-            additional_losses_db: parseFloat(document.querySelector('[name="additional_losses_db"]')?.value) || 2.0,
+            additional_losses_db: (() => {
+                const value = parseFloat(document.querySelector('[name="additional_losses_db"]')?.value);
+                return Number.isFinite(value) ? value : 2.0;
+            })(),
             polarization_loss_db: parseFloat(document.querySelector('[name="polarization_loss_db"]')?.value) || 0.0,
             modulation: document.querySelector('[name="modulation"]')?.value || 'QPSK',
             data_rate_bps: (() => {
