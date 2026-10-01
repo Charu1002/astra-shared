@@ -603,8 +603,17 @@ def validate_config(config: dict) -> list[str]:
         if amode == "coverage" and isinstance(a.get("coverage"), dict):
             cov = a["coverage"]
             preset_type = cov.get("preset_type", "country")
-            if preset_type not in ("country", "city"):
-                errors.append(f"analysis.coverage.preset_type must be one of: country, city (got '{preset_type}')")
+            # veeresh (2026-09-30): "polygon" has been a real, GUI-saved value
+            # here since Polygon-Based Coverage Prediction shipped
+            # (project-manager.js sets preset_type from getCoveragePresetType(),
+            # which returns "polygon" for that AOI mode) -- this check was
+            # never updated to know about it. Went unnoticed until
+            # /import_project started round-tripping a polygon project's own
+            # config.json back through validate_config().
+            if preset_type not in ("country", "city", "polygon"):
+                errors.append(
+                    f"analysis.coverage.preset_type must be one of: country, city, polygon (got '{preset_type}')"
+                )
             if preset_type == "city" and not cov.get("city_preset"):
                 errors.append("analysis.coverage.city_preset is required when preset_type is 'city'")
 

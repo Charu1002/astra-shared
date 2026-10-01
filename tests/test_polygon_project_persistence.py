@@ -33,7 +33,7 @@ def _cleanup():
     yield
     us = sp.get_user_state(DEV_USER_ID)
     for entry in us.coverage_polygons:
-        sp.delete_polygon_geojson(entry["id"], user_id=DEV_USER_ID)
+        sp.delete_polygon_geojson(entry["geojson_file"][: -len(".geojson")], user_id=DEV_USER_ID)
     us.coverage_polygons = []
     project_dir = sp.get_project_dir(TEST_PROJECT_NAME, user_id=DEV_USER_ID)
     if project_dir.exists():
@@ -71,8 +71,11 @@ def test_polygon_geojson_survives_save_and_load():
         polygon_entry = save_resp.get_json()["polygon"]
         poly_id = save_resp.get_json()["id"]
 
-        # Sanity: file exists in Current/ before save_project runs.
-        current_path = sp.get_polygon_geojson_path(poly_id, user_id=DEV_USER_ID)
+        # Sanity: file exists in Current/ before save_project runs. Named
+        # after the polygon itself now (2026-09-30), not its id.
+        current_path = sp.get_polygon_geojson_path(
+            polygon_entry["geojson_file"][: -len(".geojson")], user_id=DEV_USER_ID
+        )
         assert current_path.exists()
 
         config = _minimal_coverage_config(polygon_entry)

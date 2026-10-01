@@ -201,6 +201,38 @@ class TestFootprintCsvCnColumns:
 
 
 class TestCoverageGridCsv:
+    def test_phased_array_angles_are_written_when_present(self, tmp_path):
+        out_path = tmp_path / "coverage_grid.csv"
+        write_coverage_grid_csv(
+            [
+                {
+                    "time_iso": "2025-01-01T00:00:00Z",
+                    "grid": [
+                        {
+                            **SAMPLE_GRID_POINT,
+                            "sat_id": "SAT-1",
+                            "sat_lat": 1.0,
+                            "sat_lon": 2.0,
+                            "sat_alt": 550.0,
+                            "antenna_psi_deg": 12.345,
+                            "antenna_phi_deg": -67.89,
+                        }
+                    ],
+                }
+            ],
+            out_path,
+            include_doppler=False,
+        )
+
+        with out_path.open(newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            assert "antenna_psi_deg" in reader.fieldnames
+            assert "antenna_phi_deg" in reader.fieldnames
+            row = next(reader)
+
+        assert row["antenna_psi_deg"] == "12.35"
+        assert row["antenna_phi_deg"] == "-67.89"
+
     def test_uses_rx_dbm_fallback_and_writes_cn_columns(self, tmp_path):
         out_path = tmp_path / "coverage_grid.csv"
         write_coverage_grid_csv(
