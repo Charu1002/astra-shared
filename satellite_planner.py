@@ -11544,14 +11544,8 @@ def footprint():
                 if "error" in _mb_result:
                     return jsonify({"error": _mb_result["error"], "detail": _mb_result.get("detail", "")}), 503
                 beam_footprints = _mb_result["footprints"]
+                multibeam_clutter_tally = ClutterTally.from_dict(_mb_result.get("clutter_counts"))
                 multibeam_clutter = _mb_result.get("clutter")
-                if multibeam_clutter is None:
-                    multibeam_clutter = _run_clutter_envelope_from_tally(
-                        rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
-                        rf_params.get("clutter_percentile"),
-                        rf_params.get("freq_hz", 0.0),
-                        ClutterTally.from_dict(_mb_result.get("clutter_counts")),
-                    )
 
                 # 2. Auto-derive bounding box from all beam footprint boundaries (+1° padding)
                 all_lats = []
@@ -11618,6 +11612,9 @@ def footprint():
                     )
                     if _http_cinr_fp is not None:
                         cinr_grid, cinr_bounds = _http_cinr_fp
+                        multibeam_clutter_tally.merge(
+                            ClutterTally.from_dict(getattr(_http_cinr_fp, "clutter_counts", None))
+                        )
                     else:
                         cinr_grid, cinr_bounds = _compute_cinr_fp(
                             sat_lat_mb,
@@ -11653,6 +11650,14 @@ def footprint():
                             polarization_loss_db=rf_params.get("polarization_loss_db", 0.0),
                             progress_callback=lambda pct: us.progress.add_message(f"[Footprint] CINR: {pct}%"),
                         )
+
+                if multibeam_clutter_tally.total or multibeam_clutter_tally.data_unavailable:
+                    multibeam_clutter = _run_clutter_envelope_from_tally(
+                        rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                        rf_params.get("clutter_percentile"),
+                        rf_params.get("freq_hz", 0.0),
+                        multibeam_clutter_tally,
+                    )
 
                 # 4. Write multibeam_footprint.csv
                 us.progress.add_message("[Footprint] Writing multibeam_footprint.csv...")
@@ -11725,6 +11730,8 @@ def footprint():
                         "satellites": viewer_satellites,
                         "multibeam": True,
                         "beam_footprints": beam_footprints,
+                        "clutter": multibeam_clutter,
+                        "clutter_counts": multibeam_clutter_tally.to_dict(),
                     }
                 ]
 
@@ -11754,7 +11761,7 @@ def footprint():
                     {
                         "config": {**us.cached_rf_params, **us.multibeam_footprint_data},
                         "footprints": copy.deepcopy(us.precomputed_footprints),
-                        "rx_power_threshold_dbm": us.footprint_rx_power_threshold,
+                        "rx_power_threshold_dbm": rx_power_threshold_dbm,
                     },
                 )
                 return redirect(f"/footprint?ready=1&run_id={url_quote(footprint_run_id, safe='')}")
@@ -12108,6 +12115,15 @@ def footprint_poll():
     if include_cn_columns:
         _attach_footprint_cn_metrics(footprints, us.footprint_rf_params)
 
+    poll_clutter = _fp_result.get("clutter")
+    if poll_clutter is None:
+        poll_clutter = _run_clutter_envelope_from_tally(
+            us.footprint_rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+            us.footprint_rf_params.get("clutter_percentile"),
+            us.footprint_rf_params.get("freq_hz", 0.0),
+            ClutterTally.from_dict(_fp_result.get("clutter_counts")),
+        )
+
     # Write to CSV
     _write_footprint_csv(
         footprints,
@@ -12123,6 +12139,7 @@ def footprint_poll():
             "timestamp": timestamp_iso,
             "footprints": footprints,
             "satellites": satellites,
+            "clutter": poll_clutter,
         }
     )
 
@@ -12153,6 +12170,7 @@ def footprint_poll():
             "satellites": satellites,
             "footprints": response_footprints,
             "rx_power_threshold_dbm": us.footprint_rx_power_threshold,
+            "clutter": poll_clutter,
         }
     )
 
@@ -12163,14 +12181,26 @@ def footprint_poll():
 def footprint_timestep(index: int):
     """Return pre-computed footprint data for a specific timestep."""
     us = get_user_state()
-    _restore_new_live_run_from_request(us, "footprint")
+    requested_run_id = str(request.args.get("run_id") or "")
+    _, live_run = _restore_new_live_run_from_request(us, "footprint")
+    prepared = us.progress.prepared_footprint_by_run.get(requested_run_id) if requested_run_id else None
+    if requested_run_id and prepared is None and live_run is None:
+        return jsonify({"error": "Unknown or expired footprint run_id"}), 410
     want_timing = request.args.get("timing") == "1"
     t0 = time.perf_counter() if want_timing else None
 
-    if not us.precomputed_footprints or index < 0 or index >= len(us.precomputed_footprints):
+    timesteps = prepared.get("footprints", []) if prepared is not None else us.precomputed_footprints
+    if not timesteps or index < 0 or index >= len(timesteps):
         return jsonify({"error": "Invalid timestep index"}), 404
 
-    ts = us.precomputed_footprints[index]
+    ts = timesteps[index]
+    run_config = prepared.get("config", {}) if prepared is not None else (us.cached_rf_params or {})
+    clutter = ts.get("clutter") or run_config.get("clutter")
+    rx_power_threshold = (
+        prepared.get("rx_power_threshold_dbm", us.footprint_rx_power_threshold)
+        if prepared is not None
+        else us.footprint_rx_power_threshold
+    )
 
     # Multibeam timestep: return beam_footprints instead of regular footprints
     if ts.get("multibeam"):
@@ -12180,7 +12210,8 @@ def footprint_timestep(index: int):
             "footprints": [],
             "beam_footprints": ts.get("beam_footprints", []),
             "multibeam": True,
-            "rx_power_threshold_dbm": us.footprint_rx_power_threshold,
+            "rx_power_threshold_dbm": rx_power_threshold,
+            "clutter": clutter,
         }
         if want_timing:
             result["_server_time_ms"] = round((time.perf_counter() - t0) * 1000, 2)
@@ -12206,7 +12237,8 @@ def footprint_timestep(index: int):
         "timestamp": ts.get("timestamp"),
         "satellites": ts.get("satellites", []),
         "footprints": response_footprints,
-        "rx_power_threshold_dbm": us.footprint_rx_power_threshold,
+        "rx_power_threshold_dbm": rx_power_threshold,
+        "clutter": clutter,
     }
     if want_timing:
         result["_server_time_ms"] = round((time.perf_counter() - t0) * 1000, 2)
