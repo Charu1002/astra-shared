@@ -103,6 +103,9 @@ class TestViewRouteRejectsOversizedWalkerConstellation:
             "rx_gain_dbi": "30",
             "frequency_ghz": "12",
             "antenna_model": "isotropic",
+            "rf_schema_version": "1",
+            "clutter_mode": "disabled",
+            "clutter_percentile": "",
             "duration_h": "0.1",
             "step_s": "60",
         }
@@ -163,6 +166,9 @@ class TestGlobeRouteRejectsOversizedWalkerConstellation:
             params = {
                 "const_mode": "synthetic",
                 "area_of_interest_mode": "polygon",
+                "rf_schema_version": "1",
+                "clutter_mode": "disabled",
+                "clutter_percentile": "",
                 "num_planes": "100",
                 "sats_per_plane": "200",  # 20,000 total
                 "altitude_km": "550",
@@ -180,6 +186,9 @@ class TestGlobeRouteRejectsOversizedWalkerConstellation:
             params = {
                 "const_mode": "synthetic",
                 "area_of_interest_mode": "polygon",
+                "rf_schema_version": "1",
+                "clutter_mode": "disabled",
+                "clutter_percentile": "",
                 "num_planes": "1",
                 "sats_per_plane": "1",
                 "altitude_km": "550",
@@ -210,6 +219,9 @@ class TestFootprintRouteRejectsOversizedWalkerConstellation:
                 "rx_gain_dbi": "30",
                 "frequency_ghz": "12",
                 "antenna_model": "isotropic",
+                "rf_schema_version": "1",
+                "clutter_mode": "disabled",
+                "clutter_percentile": "",
             }
             resp = client.get("/footprint", query_string={**params, "prepare": "1"})
         assert resp.status_code == 400, resp.get_data(as_text=True)

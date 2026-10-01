@@ -30,8 +30,17 @@ from typing import Callable
 
 import requests
 import requests.adapters
+from astra_shared.clutter_config import ClutterConfigError, normalize_clutter_rf
 
 logger = logging.getLogger(__name__)
+
+
+class GridResult(tuple):
+    def __new__(cls, points, bounds, clutter=None, clutter_counts=None):
+        result = super().__new__(cls, (points, bounds))
+        result.clutter = clutter
+        result.clutter_counts = clutter_counts
+        return result
 
 # ---------------------------------------------------------------------------
 # Config
@@ -654,9 +663,7 @@ def _rf_to_payload(rf_params: dict) -> dict:
         "polarization_loss_db": rf_params.get("polarization_loss_db", 0.0),
         "system_noise_temp_k": rf_params.get("system_noise_temp_k", 290.0),
         "bandwidth_hz": rf_params.get("bandwidth_hz"),
-        "clutter_enable": rf_params.get("clutter_enable", False),
-        "clutter_values": rf_params.get("clutter_values"),
-        "clutter_fallback": rf_params.get("clutter_fallback"),
+        **normalize_clutter_rf(rf_params),
         "modulation": rf_params.get("modulation", "QPSK"),
         "data_rate_bps": rf_params.get("data_rate_bps"),
         "code_rate": rf_params.get("code_rate", 1.0),
@@ -739,6 +746,8 @@ def radio_footprint(
             cancel_event=cancel_event,
             owned_job_ids=owned_job_ids,
         )
+    except ClutterConfigError:
+        raise
     except Exception as exc:
         record_engine_failure("radio", "footprint", exc)
         return {
@@ -782,8 +791,7 @@ def radio_multibeam_cinr(
     Returns (grid_points, bounds) same as compute_multibeam_cinr_grid,
     or None on any error.
 
-    NOTE: clutter_func is not transmitted over HTTP — clutter is omitted
-    when using HTTP mode.
+    Clutter travels as versioned rf_params fields, which the engine evaluates itself.
     """
     if not USE_ENGINE_HTTP:
         return None
@@ -831,7 +839,9 @@ def radio_multibeam_cinr(
         )
         points = result.get("points", [])
         bounds = result.get("bounds", {})
-        return points, bounds
+        return GridResult(points, bounds, result.get("clutter"), result.get("clutter_counts"))
+    except ClutterConfigError:
+        raise
     except Exception as exc:
         record_engine_failure("radio", "multibeam-cinr", exc)
         return None
@@ -910,7 +920,9 @@ def radio_coverage(
         )
         points = result.get("points", [])
         bounds = result.get("bounds", {})
-        return points, bounds
+        return GridResult(points, bounds, result.get("clutter"), result.get("clutter_counts"))
+    except ClutterConfigError:
+        raise
     except Exception as exc:
         record_engine_failure("radio", "coverage", exc)
         return None
@@ -1315,6 +1327,8 @@ def radio_point_analysis_bulk(
             "rf_params": _rf_to_payload(rf_params),
         }
         return _post_sync(RADIO_ENGINE_URL, "/utils/point-analysis-bulk", payload)
+    except ClutterConfigError:
+        raise
     except Exception as exc:
         record_engine_failure("radio", "point-analysis-bulk", exc)
         return {"error": "Radio engine request failed", "detail": str(exc)}
@@ -1439,6 +1453,8 @@ def radio_rf_log(
             cancel_event=cancel_event,
             owned_job_ids=owned_job_ids,
         )
+    except ClutterConfigError:
+        raise
     except Exception as exc:
         record_engine_failure("radio", "rf-log", exc)
         return {

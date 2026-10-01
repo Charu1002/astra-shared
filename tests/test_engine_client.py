@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
+from astra_shared.clutter_config import ClutterConfigError
 
 import engine_client
 from engine_client import (
@@ -45,6 +46,14 @@ def _mock_response(json_data: dict, status_code: int = 200, ok: bool = True):
     else:
         resp.raise_for_status.return_value = None
     return resp
+
+
+def _versioned_rf(**fields):
+    return {"rf_schema_version": 1, "clutter_mode": "disabled", **fields}
+
+
+def _unversioned_rf(**fields):
+    return {"rf_schema_version": 1, **fields}
 
 
 def _async_sequence(job_id: str, result_data: dict):
@@ -85,10 +94,22 @@ class TestUseEngineHttpFalse:
     def test_radio_footprint_disabled_returns_error_dict(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", False)
         with patch.object(requests.Session, "post") as mock_post:
-            result = radio_footprint([], {}, -100.0, "2024-01-01T00:00:00")
+            result = radio_footprint([], _versioned_rf(), -100.0, "2024-01-01T00:00:00")
             assert isinstance(result, dict)
             assert result.get("error") == "Radio engine HTTP routing is disabled"
             mock_post.assert_not_called()
+
+
+def test_radio_coverage_reraises_clutter_config_error_without_engine_failure(monkeypatch):
+    failures = []
+    monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+    monkeypatch.setattr(engine_client, "is_radio_available", lambda: True)
+    monkeypatch.setattr(engine_client, "record_engine_failure", lambda *args: failures.append(args))
+
+    with pytest.raises(ClutterConfigError, match="clutter_mode"):
+        radio_coverage([], _unversioned_rf())
+
+    assert failures == []
 
     def test_radio_multibeam_cinr_returns_none(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", False)
@@ -149,7 +170,7 @@ class TestRadioFootprint:
         ):
             result = radio_footprint(
                 satellites=[{"id": "1", "lat": 10.0, "lon": 20.0, "alt_km": 550.0}],
-                rf_params={"freq_hz": 12e9, "eirp_dbw": 70.0},
+                rf_params=_versioned_rf(freq_hz=12e9, eirp_dbw=70.0),
                 rx_power_threshold_dbm=-100.0,
                 timestamp_iso="2024-01-01T00:00:00",
             )
@@ -165,7 +186,7 @@ class TestRadioFootprint:
             patch.object(requests.Session, "get", return_value=health_resp),
             patch.object(requests.Session, "post", side_effect=requests.ConnectionError("refused")),
         ):
-            result = radio_footprint([], {}, -100.0, "2024-01-01T00:00:00")
+            result = radio_footprint([], _versioned_rf(), -100.0, "2024-01-01T00:00:00")
 
         assert isinstance(result, dict)
         assert "error" in result
@@ -179,7 +200,7 @@ class TestRadioFootprint:
             patch.object(requests.Session, "get", return_value=health_resp),
             patch.object(requests.Session, "post", return_value=err_resp),
         ):
-            result = radio_footprint([], {}, -100.0, "2024-01-01T00:00:00")
+            result = radio_footprint([], _versioned_rf(), -100.0, "2024-01-01T00:00:00")
 
         assert isinstance(result, dict)
         assert "error" in result
@@ -212,7 +233,7 @@ class TestRadioMultibeamCinr:
                 sat_lon=0.0,
                 sat_alt_km=35786.0,
                 beams=[{"lat": 10.0, "lon": 20.0}],
-                rf_params={},
+                rf_params=_versioned_rf(),
                 eirp_dbw=70.0,
                 freq_hz=12e9,
                 antenna_model="gaussian",
@@ -229,7 +250,7 @@ class TestRadioMultibeamCinr:
 
         err_resp = _mock_response({}, status_code=500, ok=False)
         with patch.object(requests.Session, "post", return_value=err_resp):
-            result = radio_multibeam_cinr(0.0, 0.0, 550.0, [], {})
+            result = radio_multibeam_cinr(0.0, 0.0, 550.0, [], _versioned_rf())
 
         assert result is None
 
@@ -282,7 +303,7 @@ class TestRadioCoverage:
         ):
             result = radio_coverage(
                 satellites=[{"lat": 0.0, "lon": 0.0, "alt_km": 550.0}],
-                rf_params={"freq_hz": 12e9},
+                rf_params=_versioned_rf(freq_hz=12e9),
                 center_lat=10.0,
                 center_lon=20.0,
                 span_km=500.0,
@@ -392,7 +413,7 @@ class TestRfToPayload:
             "system_noise_temp_k": 333.0,
             "bandwidth_hz": 123_000_000.0,
         }
-        payload = _rf_to_payload(rf_params)
+        payload = _rf_to_payload(_versioned_rf(**rf_params))
 
         assert payload["eirp_dbw"] == 75.0
         assert payload["rx_gain_dbi"] == 5.0
@@ -414,8 +435,8 @@ class TestRfToPayload:
         assert payload["min_el_deg"] == 5.0
 
     def test_rf_to_payload_defaults(self):
-        """Empty rf_params should produce sensible defaults."""
-        payload = _rf_to_payload({})
+        """Versioned rf_params should produce sensible defaults."""
+        payload = _rf_to_payload(_versioned_rf())
         assert payload["eirp_dbw"] == 70.0
         assert abs(payload["frequency_ghz"] - 12.0) < 1e-6
         assert payload["antenna_model"] == "gaussian"
@@ -424,7 +445,7 @@ class TestRfToPayload:
 
     def test_invalid_custom_antenna_falls_back_to_gaussian(self):
         payload = _rf_to_payload(
-            {
+            _versioned_rf(**{
                 "antenna_model": "custom",
                 "custom_antenna": {
                     "validation": {
@@ -433,7 +454,7 @@ class TestRfToPayload:
                         "warnings": [],
                     }
                 },
-            }
+            })
         )
 
         assert payload["antenna_model"] == "gaussian"
@@ -449,10 +470,10 @@ class TestRfToPayload:
         }
 
         payload = _rf_to_payload(
-            {
+            _versioned_rf(**{
                 "antenna_model": "custom",
                 "custom_antenna": custom_antenna,
-            }
+            })
         )
 
         assert payload["antenna_model"] == "custom"
@@ -460,12 +481,12 @@ class TestRfToPayload:
 
     def test_rf_to_payload_preserves_point_analysis_boundary_values(self):
         payload = _rf_to_payload(
-            {
+            _versioned_rf(**{
                 "freq_hz": 42e9,
                 "min_el_deg": 30.0,
                 "atmospheric_mode": "itu_p618",
                 "availability_percent": 99.9,
-            }
+            })
         )
 
         assert payload["frequency_ghz"] == 42.0
@@ -498,7 +519,7 @@ class TestPointAnalysisRfPayloadConversion:
                 satellites=[],
                 ground_lat_deg=12.0,
                 ground_lon_deg=77.0,
-                rf_params={"freq_hz": 42e9, "min_el_deg": 25.0},
+                rf_params=_versioned_rf(freq_hz=42e9, min_el_deg=25.0),
             )
 
         rf_payload = captured_payload["rf_params"]
@@ -527,12 +548,12 @@ class TestPointAnalysisRfPayloadConversion:
                 sat_data=[],
                 ground_lat_deg=12.0,
                 ground_lon_deg=77.0,
-                rf_params={
+                rf_params=_versioned_rf(**{
                     "freq_hz": 42e9,
                     "min_el_deg": 25.0,
                     "atmospheric_mode": "itu_p618",
                     "availability_percent": 99.9,
-                },
+                }),
             )
 
         rf_payload = captured_payload["rf_params"]
@@ -622,7 +643,7 @@ class TestRfToPayloadCnParams:
             "system_noise_temp_k": 350.0,
             "bandwidth_hz": 50e6,
         }
-        payload = _rf_to_payload(rf_params)
+        payload = _rf_to_payload(_versioned_rf(**rf_params))
 
         assert "system_noise_temp_k" in payload, "system_noise_temp_k must be in payload"
         assert "bandwidth_hz" in payload, "bandwidth_hz must be in payload"
@@ -631,20 +652,20 @@ class TestRfToPayloadCnParams:
 
     def test_cn_params_default_noise_temp_is_290(self):
         """When system_noise_temp_k is absent, default must be 290.0 K."""
-        payload = _rf_to_payload({})
+        payload = _rf_to_payload(_versioned_rf())
         assert "system_noise_temp_k" in payload
         assert payload["system_noise_temp_k"] == 290.0
 
     def test_cn_params_bandwidth_hz_none_when_absent(self):
         """When bandwidth_hz is absent, payload must contain the key with value None."""
-        payload = _rf_to_payload({})
+        payload = _rf_to_payload(_versioned_rf())
         assert "bandwidth_hz" in payload
         assert payload["bandwidth_hz"] is None
 
     def test_cn_params_non_default_noise_temp_value_matches(self):
         """The numeric value must match what was passed in, not always be 290."""
         rf_params = {"system_noise_temp_k": 420.0}
-        payload = _rf_to_payload(rf_params)
+        payload = _rf_to_payload(_versioned_rf(**rf_params))
         assert payload["system_noise_temp_k"] == 420.0, (
             "Expected 420.0 but got default 290.0 — value not forwarded correctly"
         )
@@ -681,7 +702,7 @@ class TestRadioMultibeamCinrCnPayload:
                 sat_lon=0.0,
                 sat_alt_km=35786.0,
                 beams=[],
-                rf_params={},
+                rf_params=_versioned_rf(),
                 system_noise_temp_k=375.0,
                 bandwidth_hz=25e6,
             )
@@ -717,7 +738,7 @@ class TestRadioMultibeamCinrCnPayload:
                 sat_lon=0.0,
                 sat_alt_km=35786.0,
                 beams=[],
-                rf_params={},
+                rf_params=_versioned_rf(),
             )
 
         assert captured_payload.get("bandwidth_hz") is None
@@ -745,7 +766,7 @@ class TestRadioMultibeamCinrCnPayload:
                 sat_lon=0.0,
                 sat_alt_km=35786.0,
                 beams=[],
-                rf_params={},
+                rf_params=_versioned_rf(),
                 noise_temp_k=365.0,
             )
 
@@ -782,7 +803,7 @@ class TestRadioCoverageCnPayload:
         ):
             radio_coverage(
                 satellites=[{"lat": 0.0, "lon": 0.0, "alt_km": 550.0}],
-                rf_params={"system_noise_temp_k": 310.0, "bandwidth_hz": 10e6},
+                rf_params=_versioned_rf(system_noise_temp_k=310.0, bandwidth_hz=10e6),
             )
 
         rf_payload = captured_payload.get("rf", {})

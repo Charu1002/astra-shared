@@ -39,7 +39,7 @@ def _clean_polygon_state():
     yield
     us = sp.get_user_state(DEV_USER_ID)
     for entry in us.coverage_polygons:
-        sp.delete_polygon_geojson(entry["id"], user_id=DEV_USER_ID)
+        sp.delete_polygon_geojson(entry["geojson_file"][: -len(".geojson")], user_id=DEV_USER_ID)
     us.coverage_polygons = []
 
 
@@ -83,15 +83,17 @@ class TestPolygonSave:
         assert body["polygon"]["area_km2"] > 0
         poly_id = body["id"]
 
-        # File actually landed on disk under projects/{user}/Current/{id}.geojson
-        path = sp.get_polygon_geojson_path(poly_id, user_id=DEV_USER_ID)
+        # veeresh (2026-09-30): the file on disk is named after the polygon's
+        # own (sanitized) name now, not its id -- geojson_file is the source
+        # of truth for that filename.
+        us = sp.get_user_state(DEV_USER_ID)
+        geojson_file = us.coverage_polygons[0]["geojson_file"]
+        assert geojson_file == "Bengaluru_Region.geojson"
+
+        path = sp.get_polygon_geojson_path(geojson_file[: -len(".geojson")], user_id=DEV_USER_ID)
         assert path.exists()
         on_disk = json.loads(path.read_text(encoding="utf-8"))
         assert on_disk["geometry"]["type"] == "Polygon"
-
-        # config.json would only ever see the filename, never the geometry blob
-        us = sp.get_user_state(DEV_USER_ID)
-        assert us.coverage_polygons[0]["geojson_file"] == f"{poly_id}.geojson"
         assert "geojson" not in us.coverage_polygons[0]
 
     def test_save_rejects_invalid_geometry(self):
@@ -105,6 +107,34 @@ class TestPolygonSave:
         with APP.test_client() as client:
             resp = client.post("/polygon/save", json={"name": "", "coords": VALID_SQUARE_COORDS})
         assert resp.status_code == 400
+
+    def test_save_rejects_filesystem_unsafe_name(self):
+        with APP.test_client() as client:
+            resp = client.post("/polygon/save", json={"name": "North/South", "coords": VALID_SQUARE_COORDS})
+        assert resp.status_code == 400
+        assert "letters, digits, spaces, underscores" in resp.get_json()["errors"][0]
+
+    def test_two_names_differing_only_by_case_get_distinct_files(self):
+        # veeresh (2026-09-30): dedupe_polygon_name() (display name) is case-
+        # sensitive, so both saves succeed as distinct list entries -- but
+        # Windows filesystems are case-insensitive, so their FILES must not
+        # collide (dedupe_polygon_filename_stem() handles this separately).
+        far_away = [[10.0, 10.0], [10.1, 10.0], [10.1, 10.1], [10.0, 10.1], [10.0, 10.0]]
+        with APP.test_client() as client:
+            first = client.post("/polygon/save", json={"name": "Region A", "coords": VALID_SQUARE_COORDS})
+            second = client.post("/polygon/save", json={"name": "region a", "coords": far_away})
+        assert first.status_code == 200 and second.status_code == 200
+        first_file = first.get_json()["polygon"]["geojson_file"]
+        second_file = second.get_json()["polygon"]["geojson_file"]
+        assert first_file == "Region A.geojson"
+        assert second_file == "region a (2).geojson"
+
+        first_path = sp.get_polygon_geojson_path(first_file[: -len(".geojson")], user_id=DEV_USER_ID)
+        second_path = sp.get_polygon_geojson_path(second_file[: -len(".geojson")], user_id=DEV_USER_ID)
+        assert first_path.exists()
+        assert second_path.exists()
+        assert json.loads(first_path.read_text(encoding="utf-8"))["properties"]["name"] == "Region A"
+        assert json.loads(second_path.read_text(encoding="utf-8"))["properties"]["name"] == "region a"
 
     def test_save_clips_overlap_with_existing_polygon(self):
         # Shares the [77.55,12.95]-[77.60,13.00] corner with VALID_SQUARE_COORDS.
@@ -165,6 +195,10 @@ class TestPolygonListDetailDelete:
 
             put_resp = client.put(f"/polygon/{poly_id}", json={"name": "Renamed_Poly"})
             assert put_resp.get_json()["polygon"]["name"] == "Renamed_Poly"
+            # veeresh (2026-09-30): the rename above also renamed the file on
+            # disk -- capture its current name (post-rename) before deleting.
+            renamed_geojson_file = put_resp.get_json()["polygon"]["geojson_file"]
+            assert renamed_geojson_file == "Renamed_Poly.geojson"
 
             del_resp = client.delete(f"/polygon/{poly_id}")
             assert del_resp.get_json()["deleted"] is True
@@ -172,7 +206,7 @@ class TestPolygonListDetailDelete:
             missing_resp = client.get(f"/polygon/{poly_id}")
             assert missing_resp.status_code == 404
 
-            path = sp.get_polygon_geojson_path(poly_id, user_id=DEV_USER_ID)
+            path = sp.get_polygon_geojson_path(renamed_geojson_file[: -len(".geojson")], user_id=DEV_USER_ID)
             assert not path.exists()
 
 
@@ -199,8 +233,12 @@ class TestPolygonEditGeometry:
             assert body["polygon"]["area_km2"] == new_area
             assert new_area > 1000  # ~1deg x 1deg square, much bigger than the original test square
 
-        # Same id preserved on disk — this was an in-place edit, not a new polygon.
-        path = sp.get_polygon_geojson_path(poly_id, user_id=DEV_USER_ID)
+        # Same filename preserved on disk — a coords-only edit doesn't rename
+        # the file (only a name change does).
+        us = sp.get_user_state(DEV_USER_ID)
+        geojson_file = next(p for p in us.coverage_polygons if p["id"] == poly_id)["geojson_file"]
+        assert geojson_file == "Editable.geojson"
+        path = sp.get_polygon_geojson_path(geojson_file[: -len(".geojson")], user_id=DEV_USER_ID)
         assert path.exists()
 
     def test_put_with_coords_rejected_for_imported_polygon(self):
@@ -495,14 +533,21 @@ class TestRenameGeojsonSync:
             put_resp = client.put(f"/polygon/{poly_id}", json={"name": "After"})
         assert put_resp.status_code == 200
         assert put_resp.get_json().get("warnings", []) == []
-        saved = sp.load_polygon_geojson(poly_id, user_id=DEV_USER_ID)
+        # veeresh (2026-09-30): the rename also renamed the file -- load by
+        # its current (post-rename) filename, not the id.
+        new_geojson_file = put_resp.get_json()["polygon"]["geojson_file"]
+        assert new_geojson_file == "After.geojson"
+        saved = sp.load_polygon_geojson(new_geojson_file[: -len(".geojson")], user_id=DEV_USER_ID)
         assert saved["properties"]["name"] == "After"
 
     def test_rename_succeeds_with_warning_when_geojson_file_is_missing(self):
         with APP.test_client() as client:
             save_resp = client.post("/polygon/save", json={"name": "Before", "coords": VALID_SQUARE_COORDS})
             poly_id = save_resp.get_json()["id"]
-            sp.delete_polygon_geojson(poly_id, user_id=DEV_USER_ID)  # simulate a missing file
+            old_geojson_file = save_resp.get_json()["polygon"]["geojson_file"]
+            # Simulate a missing file: delete it directly by its actual (name-
+            # based) filename, not the id.
+            sp.delete_polygon_geojson(old_geojson_file[: -len(".geojson")], user_id=DEV_USER_ID)
             put_resp = client.put(f"/polygon/{poly_id}", json={"name": "After"})
         assert put_resp.status_code == 200
         # The entry (canonical for UI/CSV) still renamed successfully.
@@ -681,10 +726,10 @@ class TestClearCurrentOrphanCleanup:
         assert not orphan_path.exists()
 
         # The polygon still in the session's own list must survive untouched.
-        kept_path = sp.get_polygon_geojson_path(kept_id, user_id=DEV_USER_ID)
-        assert kept_path.exists()
         us = sp.get_user_state(DEV_USER_ID)
-        assert any(p["id"] == kept_id for p in us.coverage_polygons)
+        kept_entry = next(p for p in us.coverage_polygons if p["id"] == kept_id)
+        kept_path = sp.get_polygon_geojson_path(kept_entry["geojson_file"][: -len(".geojson")], user_id=DEV_USER_ID)
+        assert kept_path.exists()
 
     def test_still_removes_csv_and_json_output_files(self):
         current_dir = sp.get_project_dir(sp.CURRENT_PROJECT_FOLDER, user_id=DEV_USER_ID)
@@ -715,8 +760,8 @@ class TestPolygonListClearedOnFreshPageLoad:
     def test_polygon_list_and_geojson_files_cleared_on_index_load(self):
         with APP.test_client() as client:
             save_resp = client.post("/polygon/save", json={"name": "WillBeCleared", "coords": VALID_SQUARE_COORDS})
-            poly_id = save_resp.get_json()["polygon"]["id"]
-            geojson_path = sp.get_polygon_geojson_path(poly_id, user_id=DEV_USER_ID)
+            geojson_file = save_resp.get_json()["polygon"]["geojson_file"]
+            geojson_path = sp.get_polygon_geojson_path(geojson_file[: -len(".geojson")], user_id=DEV_USER_ID)
             assert geojson_path.exists()
 
             us = sp.get_user_state(DEV_USER_ID)
@@ -970,6 +1015,9 @@ class TestPolygonImport:
         assert resp.status_code == 200
         assert len(body["polygons"]) == 1
         assert body["polygons"][0]["polygon"]["name"] == "japan"
+        # veeresh (2026-09-30): the saved file is named after the polygon
+        # itself now (sanitized from its name), not a UUID.
+        assert body["polygons"][0]["polygon"]["geojson_file"] == "japan.geojson"
 
     def test_import_single_multipolygon_makes_one_entry(self):
         mp = {
@@ -1748,6 +1796,7 @@ class TestPolygonProjectLoadRestore:
 
             project_data = {
                 "name": self.PROJECT_NAME,
+                "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": None},
                 "overwrite": True,
                 "constellation": {"mode": "synthetic"},
                 "analysis": {
@@ -1814,6 +1863,7 @@ class TestPolygonProjectLoadRestore:
 
             project_data = {
                 "name": self.PROJECT_NAME,
+                "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": None},
                 "overwrite": True,
                 "constellation": {"mode": "synthetic"},
                 "analysis": {
@@ -1855,6 +1905,7 @@ class TestPolygonProjectLoadRestore:
 
             project_data = {
                 "name": self.PROJECT_NAME,
+                "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": None},
                 "overwrite": True,
                 "constellation": {"mode": "synthetic"},
                 "analysis": {

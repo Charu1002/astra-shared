@@ -17,6 +17,7 @@
 <button type="button" class="attribution-button cesium-style-credit-link" data-attribution-button>Credits</button>
 <div id="overlay">
     <h3>NetSim Astra - Point Analysis</h3>
+    <div id="clutter-notices"></div>
     <div>{{ const_info_html|safe }}</div>
     <div class="info">Ground: {{ "%.4f"|format(point_lat) }}&deg;, {{ "%.4f"|format(point_lon) }}&deg; | Min Elev: {{ "%.0f"|format(min_el_deg) }}&deg;</div>
     <div class="info">EIRP: {{ "%.0f"|format(eirp_dbw) }} dBW | Rx Gain: {{ "%.0f"|format(rx_gain_dbi) }} dBi | Freq: {{ "%.1f"|format(freq_ghz) }} GHz | G/T: {{ "%.2f"|format(g_over_t_db_per_k) }} dB/K</div>
@@ -25,8 +26,10 @@
         {% if const_mode in ('synthetic', 'live') %}
         <span id="accessReportLink"{% if const_mode == 'live' %} style="display:none;"{% endif %}>
             &nbsp;|&nbsp;<a id="accessReportHref" href="/access_report" target="_blank" style="color: #26c6da;">Access Report &#8599;</a>
-            &nbsp;|&nbsp;<a id="timeSeriesHref" href="/time_series_plot" target="_blank" style="color: #26c6da;">Time Series Plot &#8599;</a>
         </span>
+        {% endif %}
+        {% if const_mode in ('synthetic', 'live', 'geo', 'fixed') %}
+            {% if const_mode in ('synthetic', 'live') %}&nbsp;|&nbsp;{% endif %}<a id="timeSeriesHref" href="/time_series_plot" target="_blank" style="color: #26c6da;">Time Series Plot &#8599;</a>
         {% endif %}
     </div>
     <div id="recordingPanel">
@@ -41,7 +44,7 @@
 {% set attr = attribution_context|default({}) %}
 <div id="point-config"
      data-config='{{ config|tojson }}'
-     data-clutter-enabled="{{ 'true' if attr.get('clutter_enabled') else 'false' }}"
+     data-clutter-model="{{ attr.get('clutter_model') or 'disabled' }}"
      data-live-data-enabled="{{ 'true' if attr.get('live_data_enabled') else 'false' }}"
      data-orbital-provider="{{ attr.get('orbital_provider') or '' }}"
      style="display:none;"></div>
@@ -51,6 +54,7 @@
 <script src="{{ cesium_base_url }}Cesium.js"></script>
 <script src="{{ url_for('static', filename='js/cesium-helpers.js') }}"></script>
 <script src="{{ url_for('static', filename='js/attribution-modal.js') }}"></script>
+<script src="{{ url_for('static', filename='js/clutter-notices.js') }}"></script>
 <script src="{{ url_for('static', filename='js/point-analysis.js') }}"></script>
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 {% endblock %}

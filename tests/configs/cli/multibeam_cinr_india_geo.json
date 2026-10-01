@@ -1,43 +1,64 @@
 {
-  "constellation": {
-    "mode": "geo",
-    "geo": {
-      "source": "manual",
-      "satellites": [
-        {"lon": 83.0, "inc": 0.0, "name": "INSAT-4A"}
-      ],
-      "epoch": "2025-01-15T12:00"
+    "constellation": {
+        "mode": "geo",
+        "geo": {
+            "source": "manual",
+            "satellites": [
+                {
+                    "lon": 83.0,
+                    "inc": 0.0,
+                    "name": "INSAT-4A"
+                }
+            ],
+            "epoch": "2025-01-15T12:00"
+        }
+    },
+    "rf": {
+        "frequency_ghz": 12,
+        "tx_power_dbw": 20,
+        "tx_gain_dbi": 30,
+        "eirp_dbw": 50,
+        "rx_gain_dbi": 35,
+        "beamwidth_deg": 1.5,
+        "antenna_model": "gaussian",
+        "clutter_mode": "disabled",
+        "additional_losses_db": 0,
+        "polarization_loss_db": 0,
+        "rf_schema_version": 1,
+        "clutter_percentile": null
+    },
+    "analysis": {
+        "mode": "coverage",
+        "coverage": {
+            "multibeam_enabled": true,
+            "multibeam_bandwidth_mhz": 500,
+            "freq_reuse_factor": 2,
+            "beams": [
+                {
+                    "target_lat": 19.08,
+                    "target_lon": 72.88,
+                    "label": "Mumbai",
+                    "freq_group": 1
+                },
+                {
+                    "target_lat": 28.61,
+                    "target_lon": 77.21,
+                    "label": "Delhi",
+                    "freq_group": 1
+                },
+                {
+                    "target_lat": 12.97,
+                    "target_lon": 77.59,
+                    "label": "Bangalore",
+                    "freq_group": 2
+                }
+            ],
+            "center_lat": 20.0,
+            "center_lon": 78.0,
+            "side_length_km": 2000,
+            "granularity_km": 25,
+            "min_el": 5,
+            "cinr_floor_db": -5
+        }
     }
-  },
-  "rf": {
-    "frequency_ghz": 12,
-    "tx_power_dbw": 20,
-    "tx_gain_dbi": 30,
-    "eirp_dbw": 50,
-    "rx_gain_dbi": 35,
-    "beamwidth_deg": 1.5,
-    "antenna_model": "gaussian",
-    "clutter_mode": "disable",
-    "additional_losses_db": 0,
-    "polarization_loss_db": 0
-  },
-  "analysis": {
-    "mode": "coverage",
-    "coverage": {
-      "multibeam_enabled": true,
-      "multibeam_bandwidth_mhz": 500,
-      "freq_reuse_factor": 2,
-      "beams": [
-        {"target_lat": 19.08, "target_lon": 72.88, "label": "Mumbai", "freq_group": 1},
-        {"target_lat": 28.61, "target_lon": 77.21, "label": "Delhi", "freq_group": 1},
-        {"target_lat": 12.97, "target_lon": 77.59, "label": "Bangalore", "freq_group": 2}
-      ],
-      "center_lat": 20.0,
-      "center_lon": 78.0,
-      "side_length_km": 2000,
-      "granularity_km": 25,
-      "min_el": 5,
-      "cinr_floor_db": -5
-    }
-  }
 }

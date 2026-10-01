@@ -40,4 +40,5 @@ requests>=2.34.2,<3
 # deployment change, not a pinning one, so it is tracked separately rather than
 # folded in here.
 pytest>=9.1.1,<10
+pytest-timeout>=2.4.0,<3
 playwright>=1.62.0,<2

@@ -119,7 +119,7 @@ def _fill_rf_tab(page: Page) -> None:
     page.fill("input[name='max_gain_dbi']", MAX_GAIN)
     page.fill("input[name='frequency_ghz']", FREQUENCY_GHZ)
     page.fill("input[name='beamwidth_deg']", BEAMWIDTH)
-    page.select_option("select[name='clutter_mode']", "disable")
+    page.select_option("select[name='clutter_mode']", "disabled")
     page.select_option("select[name='atmospheric_mode']", "disable")
     page.fill("input[name='additional_losses_db']", ADDITIONAL_LOSSES)
     page.fill("input[name='polarization_loss_db']", POLARIZATION_LOSS)

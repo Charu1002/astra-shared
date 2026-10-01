@@ -173,8 +173,13 @@ def _save_project(client, name, wait=True):
     """
     response = client.post(
         "/save_project",
-        json={"name": name, "config": {"constellation": {"mode": "synthetic"}}},
+        json={
+            "name": name,
+            "constellation": {"mode": "synthetic"},
+            "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": 50},
+        },
     )
+    assert response.status_code == 200, response.get_json()
     if not wait:
         return response
 

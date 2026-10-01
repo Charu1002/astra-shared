@@ -21,7 +21,7 @@ const LoadingProgress = {
         this.progressEndpoint = config.progressEndpoint;
         this.lastMsgCount = 0;
         this._retryCancelling = false;
-        this.completedRunId = '';
+        this.completedRunId = config.runId || '';
 
         // Wire up the cancel button
         const btn = document.getElementById('btn-cancel-retry');
@@ -95,10 +95,25 @@ const LoadingProgress = {
      */
     startPreparation() {
         fetch(this.targetUrl + '&prepare=1')
-            .then(r => r.json())
-            .then(data => {
+            .then(r => r.json().then(data => ({ ok: r.ok, status: r.status, data })))
+            .then(({ ok, status, data }) => {
+                if (!ok || data.error) {
+                    const detail = data.detail || data.error || `Request failed with status ${status}`;
+                    const errorEl = document.getElementById('error');
+                    if (errorEl) {
+                        errorEl.textContent = detail;
+                        errorEl.style.display = 'block';
+                    }
+                    const spinner = document.getElementById('spinner');
+                    if (spinner) spinner.style.display = 'none';
+                    return;
+                }
                 if (data.ready) {
-                    if (data.run_id) this.completedRunId = data.run_id;
+                    if (this.completedRunId && data.run_id && data.run_id !== this.completedRunId) {
+                        this.showError('Preparation returned a different run ID. Please reload the form.');
+                        return;
+                    }
+                    if (!this.completedRunId && data.run_id) this.completedRunId = data.run_id;
                     window.location.href = this.readyUrl();
                 }
             })
@@ -111,6 +126,16 @@ const LoadingProgress = {
             url += '&run_id=' + encodeURIComponent(this.completedRunId);
         }
         return url;
+    },
+
+    showError(message) {
+        const error = document.getElementById('error');
+        if (error) {
+            error.textContent = message;
+            error.style.display = 'block';
+        }
+        const spinner = document.getElementById('spinner');
+        if (spinner) spinner.style.display = 'none';
     },
 
     /**
@@ -132,7 +157,11 @@ const LoadingProgress = {
                     document.getElementById('error').style.display = 'block';
                     document.getElementById('spinner').style.display = 'none';
                 } else if (data.complete) {
-                    window.location.href = this.readyUrl();
+                    if (this.completedRunId && data.run_id !== this.completedRunId) {
+                        this.showError('Preparation completed without a matching run ID. Please reload the form.');
+                    } else {
+                        window.location.href = this.readyUrl();
+                    }
                 } else {
                     setTimeout(() => this.updateProgress(), 300);
                 }

@@ -15,6 +15,7 @@
 
 <div id="info">
     <div class="metrics">{{ constellation_name }} Coverage{% if multibeam %} - CINR{% endif %}</div>
+    <div id="clutter-notices"></div>
     {% if country_name %}
     <div class="coords">{{ country_name }}{% if state_name %} - {{ state_name }}{% endif %}</div>
     {% else %}
@@ -41,17 +42,6 @@
     <div id="timestep-display" class="timestep-display"></div>
 </div>
 
-<!-- Polygon-Based Coverage Prediction: aggregate stats, shown only when the
-     run covered one or more user-drawn/imported polygons (populated by
-     showPolygonPanel() in coverage-viewer.js). Every region's heatmap
-     renders on the globe simultaneously — there is no per-region selector,
-     this panel is informational only. The region-name list this used to
-     also show was dropped 2026-08-26 (Veeresh) -- a multi-part import (one
-     polygon entry per part, all falling back to the same generated name)
-     could flood it with dozens of "Imported_Polygon (N)" duplicates. -->
-<div id="polygon-panel" style="display:none;">
-    <div id="polygon-aggregate-stats" class="coords"></div>
-</div>
 
 <div id="click-info"></div>
 
@@ -119,7 +109,7 @@
      data-refresh-sec="{{ refresh_sec }}"
      data-duration-h="{{ duration_h }}"
      data-multibeam="{{ 'true' if multibeam else 'false' }}"
-     data-clutter-enabled="{{ 'true' if attr.get('clutter_enabled') else 'false' }}"
+     data-clutter-model="{{ attr.get('clutter_model') or 'disabled' }}"
      data-live-data-enabled="{{ 'true' if attr.get('live_data_enabled') else 'false' }}"
      data-orbital-provider="{{ attr.get('orbital_provider') or '' }}"
      style="display:none;"></div>
@@ -131,6 +121,7 @@
 <script src="{{ url_for('static', filename='js/grid-chunked-renderer.js') }}"></script>
 <script src="{{ url_for('static', filename='js/heatmap-generator.js') }}"></script>
 <script src="{{ url_for('static', filename='js/attribution-modal.js') }}"></script>
+<script src="{{ url_for('static', filename='js/clutter-notices.js') }}"></script>
 <script src="{{ url_for('static', filename='js/coverage-viewer.js') }}"></script>
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 {% endblock %}

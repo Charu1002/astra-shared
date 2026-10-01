@@ -995,6 +995,15 @@ def is_safe_polygon_filename_component(value) -> bool:
     return isinstance(value, str) and bool(_UUID_LIKE_RE.match(value))
 
 
+_FILENAME_UNSAFE_RE = re.compile(r"[^A-Za-z0-9 _()-]")
+_RESERVED_WINDOWS_DEVICE_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{n}" for n in range(1, 10)),
+    *(f"LPT{n}" for n in range(1, 10)),
+}
+MAX_POLYGON_FILENAME_STEM_LENGTH = 100
+
+
 def validate_polygon_name(name: str) -> list[str]:
     """Validate a user-typed polygon name (Draw/Edit-on-Globe save, rename).
     Caller is expected to have already .strip()'d the raw input. Returns a
@@ -1004,6 +1013,15 @@ def validate_polygon_name(name: str) -> list[str]:
     user typed this name directly and can just fix it and resubmit — unlike
     sanitize_imported_polygon_name() below, where the name comes from a file
     the user didn't author by hand.
+
+    veeresh (2026-09-30): also rejects anything sanitize_polygon_filename_
+    stem() wouldn't pass through unchanged (characters outside its allowlist,
+    or a bare reserved Windows device name like "CON") — the saved .geojson
+    file is now named after this value, and rejecting here means the file
+    always matches what the user actually typed, rather than silently
+    mangling it into something else the user never sees. Import's own name
+    (untrusted file metadata, not user-typed) keeps the opposite, sanitize-
+    don't-reject treatment in sanitize_imported_polygon_name() below.
     """
     errors: list[str] = []
     if not name:
@@ -1013,6 +1031,13 @@ def validate_polygon_name(name: str) -> list[str]:
         errors.append(f"Polygon name must be {MAX_POLYGON_NAME_LENGTH} characters or fewer.")
     if _CONTROL_CHAR_RE.search(name):
         errors.append("Polygon name contains unsupported control characters.")
+    if _FILENAME_UNSAFE_RE.search(name):
+        errors.append(
+            "Polygon name can only contain letters, digits, spaces, underscores, "
+            "hyphens, and parentheses — it's used as the saved file's name."
+        )
+    elif name.strip(" .").upper() in _RESERVED_WINDOWS_DEVICE_NAMES:
+        errors.append(f"'{name}' is a reserved system name and can't be used as a polygon name.")
     return errors
 
 
@@ -1027,6 +1052,58 @@ def sanitize_imported_polygon_name(name: str, fallback: str = "Imported_Polygon"
     if not cleaned:
         cleaned = fallback
     return cleaned[:MAX_POLYGON_NAME_LENGTH]
+
+
+def sanitize_polygon_filename_stem(name: str, fallback: str = "Polygon") -> str:
+    """Derive a filesystem-safe filename stem from a polygon's display name,
+    for naming its .geojson file in the Current/ working folder after the
+    polygon itself instead of a UUID.
+
+    Deliberately a TOTAL function — every input produces a safe, non-empty
+    output, never a rejection. This matters for where it's called from: the
+    project-load restore path never adopts a submitted geojson_file string
+    for a security reason (GAP-V4-06 — a loaded project's config.json is
+    attacker-controlled input via /import_project, and trusting an arbitrary
+    string as a filesystem path component is an arbitrary-file-read/write
+    primitive). Instead, the filename is always *recomputed* by running the
+    polygon's own (already validated/sanitized) name back through this
+    function, which can only ever produce something drawn from a strict
+    allowlist — so there is nothing here to validate-and-reject, only to
+    derive. is_safe_polygon_filename_component()'s UUID-only allowlist is
+    untouched and still governs the separate, unchanged archive-format
+    filenames (see save/load_project's polygon copy steps).
+
+    Replaces anything outside letters/digits/space/underscore/hyphen/
+    parentheses with "_", collapses runs of "_", strips the Windows-hostile
+    leading/trailing dot or space, guards against reserved device names
+    (CON, NUL, COM1, ...), and falls back to `fallback` if nothing usable
+    remains.
+    """
+    cleaned = _FILENAME_UNSAFE_RE.sub("_", str(name or "")).strip(" .")
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+    if not cleaned:
+        cleaned = fallback
+    cleaned = cleaned[:MAX_POLYGON_FILENAME_STEM_LENGTH]
+    if cleaned.upper() in _RESERVED_WINDOWS_DEVICE_NAMES:
+        cleaned = f"{cleaned}_polygon"
+    return cleaned
+
+
+def dedupe_polygon_filename_stem(stem: str, existing_stems: list[str]) -> str:
+    """Like dedupe_polygon_name(), but for filename stems specifically:
+    Windows filesystems are case-insensitive, so two display names that
+    differ only by case (already treated as distinct by dedupe_polygon_
+    name's case-sensitive check) would otherwise collide as the same file.
+    Compares case-insensitively and appends the same ' (2)', ' (3)', ...
+    suffix convention on collision.
+    """
+    existing_lower = {s.lower() for s in existing_stems}
+    if stem.lower() not in existing_lower:
+        return stem
+    n = 2
+    while f"{stem} ({n})".lower() in existing_lower:
+        n += 1
+    return f"{stem} ({n})"
 
 
 def dedupe_polygon_name(name: str, existing_names: list[str]) -> str:

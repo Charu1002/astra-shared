@@ -214,6 +214,27 @@ class TestComputeAccessIntervals:
         assert accesses[0].satellite == "GEO-1"
         assert accesses[0].duration_s == 120.0  # 2 minutes
 
+    def test_single_satellite_passes_split_by_missing_visibility_rows(self, tmp_path: Path) -> None:
+        """A missing system interval must split one satellite's two passes."""
+        csv_path = tmp_path / "point_analysis.csv"
+        rows = [
+            "timestamp,sat_id",
+            "2026-01-01T00:00:00Z,SAT-1",
+            "2026-01-01T00:00:10Z,SAT-1",
+            "2026-01-01T00:00:20Z,SAT-1",
+            # No visible rows from 00:00:30 through 00:09:50.
+            "2026-01-01T00:10:00Z,SAT-1",
+            "2026-01-01T00:10:10Z,SAT-1",
+        ]
+        csv_path.write_text("\n".join(rows), encoding="utf-8")
+
+        accesses = compute_access_intervals(parse_point_analysis_csv(csv_path), sampling_step_s=10)
+
+        assert [(a.start, a.end, a.duration_s) for a in accesses] == [
+            ("2026-01-01 00:00:00+00:00", "2026-01-01 00:00:20+00:00", 20.0),
+            ("2026-01-01 00:10:00+00:00", "2026-01-01 00:10:10+00:00", 10.0),
+        ]
+
     def test_empty_df(self) -> None:
         df = pd.DataFrame(columns=["timestamp", "sat_id"])
         assert compute_access_intervals(df) == []

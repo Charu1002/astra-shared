@@ -6,6 +6,9 @@
 (function() {
     'use strict';
 
+    const openedRunId = new URLSearchParams(window.location.search).get('run_id');
+    if (openedRunId && window.opener?.storeCurrentRunId) window.opener.storeCurrentRunId(openedRunId);
+
     // === Animation Debug Instrumentation ===
     // Activated via ?debug=animation URL parameter. Zero overhead when disabled.
     const ANIM_DEBUG = new URLSearchParams(window.location.search).get('debug') === 'animation';
@@ -111,6 +114,11 @@
         }
     }
 
+    function updateClutterNotices(envelope) {
+        const container = document.getElementById('clutter-notices');
+        window.ClutterNotices?.updateContainer(container, envelope, 'coords');
+    }
+
     function addNumberMetric(lines, label, value, digits, suffix) {
         if (value !== null && value !== undefined) {
             lines.push(`<div class="coords">${label}: ${formatFixed(value, digits, suffix)}</div>`);
@@ -199,6 +207,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     }
 
     const data = JSON.parse(configEl.dataset.config);
+    updateClutterNotices(data.clutter);
     const constMode = configEl.dataset.constMode;
     const cesiumToken = configEl.dataset.cesiumToken;
     const refreshSec = parseInt(configEl.dataset.refreshSec, 10) || 5;
@@ -368,30 +377,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         showRenderNotice(failures);
         updateSpacingNotice(renderedBounds);
         viewer.scene.requestRender();
-    }
-
-    // Show the aggregate-stats readout inside #polygon-panel (see
-    // coverage_viewer.html). Informational only — every region already
-    // renders on the globe via renderAllPolygonHeatmaps(), there is nothing to
-    // switch between. Used to also list every region's name, but a multi-part
-    // import (one polygon entry per part, all sharing the same generated
-    // fallback name) could flood that list with dozens of duplicate entries —
-    // removed 2026-08-26 at Veeresh's request.
-    function showPolygonPanel(aggregate) {
-        const panel = document.getElementById('polygon-panel');
-        const statsEl = document.getElementById('polygon-aggregate-stats');
-        if (!panel) return;
-        panel.style.display = '';
-
-        if (statsEl && aggregate) {
-            const meanRx = aggregate.mean_rx_dbm !== null && aggregate.mean_rx_dbm !== undefined
-                ? `${aggregate.mean_rx_dbm.toFixed(1)} dBm` : 'n/a';
-            const covPct = aggregate.coverage_percent !== undefined
-                ? `${aggregate.coverage_percent.toFixed(0)}%` : 'n/a';
-            statsEl.textContent =
-                `${aggregate.polygon_count} polygon(s), ${aggregate.total_points.toLocaleString()} points | `
-                + `Mean Rx: ${meanRx} | Coverage: ${covPct}`;
-        }
     }
 
     const epochIso = data.epoch_iso || null;
@@ -759,6 +744,9 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     function createRenderModeToggle() {
         const toggleDiv = document.createElement('div');
         toggleDiv.id = 'coverage-render-toggle';
+        toggleDiv.className = constMode === 'live'
+            ? 'coverage-render-toggle--live'
+            : '';
         toggleDiv.innerHTML = `
             <span class="coverage-render-label">View</span>
             <label><input type="radio" name="render_mode" value="interpolated" checked> <span>Interpolated</span></label>
@@ -1194,13 +1182,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         touchCacheEntry(0);
     }
 
-    // Polygon-Based Coverage Prediction: aggregate-stats + region-name readout
-    // when the run covered one or more polygons. Every region's heatmap already
-    // rendered above via renderAllPolygonHeatmaps() — this panel is informational.
-    if (polygonsMeta && polygonsMeta.length > 0) {
-        showPolygonPanel(data.aggregate || null);
-    }
-
     // === MODE-SPECIFIC LOGIC ===
 
     if (isMultibeam) {
@@ -1569,6 +1550,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 const pollData = await resp.json();
                 if (pollSequence !== latestPollSequence) return;
 
+                updateClutterNotices(pollData.clutter);
+
                 if (pollData.polygons && pollData.polygons.length > 0) {
                     // Polygon-Based Coverage Prediction: Live mode polling for a
                     // polygon AOI — render every region simultaneously, same as
@@ -1581,9 +1564,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                             debugMetrics.pollLastRenderMs = performance.now() - renderT0;
                         }
                     });
-                    if (pollData.aggregate) {
-                        showPolygonPanel(pollData.aggregate);
-                    }
                 } else if (pollData.grid && pollData.grid.length > 0) {
                     // Detect stale response (grid unchanged)
                     if (ANIM_DEBUG) {

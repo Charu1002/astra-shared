@@ -12,10 +12,10 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "astra-constellation-engine"))
 
 from astra_shared.defaults import (
-    CLUTTER_FALLBACK_DB,
-    CLUTTER_LOSS_DB,
+    CLUTTER_CLASS_LABELS,
     WORLDCOVER_S3_BASE,
 )
+from astra_shared.clutter import CLASS_TO_BRANCH, ClutterBranch
 from astra_shared.worldcover import load_city_boundary
 
 from config_ui import (
@@ -63,24 +63,10 @@ class TestWorldCoverConfig(unittest.TestCase):
         self.assertIsInstance(WORLDCOVER_S3_BASE, str)
         self.assertTrue(WORLDCOVER_S3_BASE.startswith("https://"))
 
-    def test_clutter_loss_db_has_entries(self):
-        """CLUTTER_LOSS_DB should have land cover class mappings."""
-        self.assertIsInstance(CLUTTER_LOSS_DB, dict)
-        self.assertGreater(len(CLUTTER_LOSS_DB), 0)
-
-    def test_clutter_loss_values_are_non_negative(self):
-        """Clutter loss values should be non-negative."""
-        for class_id, loss in CLUTTER_LOSS_DB.items():
-            self.assertIsInstance(class_id, int)
-            self.assertIsInstance(loss, (int, float))
-            self.assertGreaterEqual(loss, 0.0)
-
-    def test_clutter_fallback_is_non_negative(self):
-        """CLUTTER_FALLBACK_DB should be non-negative."""
-        self.assertIsInstance(CLUTTER_FALLBACK_DB, (int, float))
-        self.assertGreaterEqual(CLUTTER_FALLBACK_DB, 0.0)
-        self.assertEqual(CLUTTER_FALLBACK_DB, 0.0)
-
+    def test_worldcover_classes_have_model_routes(self):
+        self.assertEqual(set(CLUTTER_CLASS_LABELS), set(CLASS_TO_BRANCH))
+        self.assertEqual(CLASS_TO_BRANCH[50], ClutterBranch.P2108)
+        self.assertEqual(CLASS_TO_BRANCH[10], ClutterBranch.P833)
 
 class TestConstellationConfig(unittest.TestCase):
     """Tests for constellation configuration."""
@@ -195,6 +181,33 @@ class TestCityPresets(unittest.TestCase):
         }
         errors = validate_config(config)
         self.assertIn("analysis.coverage.city_preset is required when preset_type is 'city'", errors)
+
+    def test_cli_config_validation_accepts_polygon_preset_type(self):
+        # veeresh (2026-09-30): preset_type: "polygon" is a real value the GUI
+        # has saved for Polygon-Based Coverage Prediction projects since that
+        # feature shipped (project-manager.js's getCoveragePresetType()) --
+        # this check never learned about it, so re-validating a polygon
+        # project's own saved config.json (e.g. on /import_project) always
+        # failed with "preset_type must be one of: country, city".
+        config = {
+            "constellation": {"mode": "synthetic", "synthetic": {}},
+            "rf": {},
+            "analysis": {
+                "mode": "coverage",
+                "coverage": {"preset_type": "polygon", "area_of_interest_mode": "polygon", "polygons": []},
+            },
+        }
+        errors = validate_config(config)
+        assert not any("preset_type" in e for e in errors), errors
+
+    def test_cli_config_validation_still_rejects_unknown_preset_type(self):
+        config = {
+            "constellation": {"mode": "synthetic", "synthetic": {}},
+            "rf": {},
+            "analysis": {"mode": "coverage", "coverage": {"preset_type": "made_up"}},
+        }
+        errors = validate_config(config)
+        assert any("preset_type must be one of: country, city, polygon" in e for e in errors), errors
 
     def test_city_form_manager_contract(self):
         js_path = Path(__file__).parent.parent / "static" / "js" / "form-manager.js"

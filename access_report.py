@@ -112,7 +112,25 @@ def parse_point_analysis_csv(csv_path: Path) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 
-def compute_access_intervals(df: pd.DataFrame) -> list[AccessInterval]:
+def _infer_sampling_step_seconds(df: pd.DataFrame) -> float | None:
+    """Infer the nominal sampling step from timestamps present in the CSV.
+
+    Visibility CSVs omit timestamps at which no satellite is visible, so the
+    largest timestamp differences cannot be used as the sampling step. The
+    smallest positive difference is the nominal step for the visible data.
+    """
+    timestamps = sorted(df["timestamp"].dropna().unique())
+    if len(timestamps) < 2:
+        return None
+    deltas = [
+        (current - previous).total_seconds()
+        for previous, current in zip(timestamps, timestamps[1:])
+        if (current - previous).total_seconds() > 0
+    ]
+    return min(deltas) if deltas else None
+
+
+def compute_access_intervals(df: pd.DataFrame, sampling_step_s: float | None = None) -> list[AccessInterval]:
     """Detect per-satellite access (visibility) intervals.
 
     An access interval is a contiguous run of timestamps where a satellite
@@ -121,6 +139,8 @@ def compute_access_intervals(df: pd.DataFrame) -> list[AccessInterval]:
 
     Args:
         df: DataFrame from :func:`parse_point_analysis_csv`.
+        sampling_step_s: Nominal CSV sampling step. If omitted, infer it from
+            the smallest positive timestamp difference.
 
     Returns:
         List of :class:`AccessInterval`, sorted by start time then satellite.
@@ -128,8 +148,13 @@ def compute_access_intervals(df: pd.DataFrame) -> list[AccessInterval]:
     if df.empty:
         return []
 
-    sorted_ts = sorted(df["timestamp"].unique())
-    ts_index = {t: i for i, t in enumerate(sorted_ts)}
+    if sampling_step_s is None:
+        sampling_step_s = _infer_sampling_step_seconds(df)
+    if sampling_step_s is None or sampling_step_s <= 0:
+        sampling_step_s = 1.0
+    # Allow small timestamp variation, but split when the next visible row is
+    # more than one nominal sample interval after the previous visible row.
+    gap_threshold_s = sampling_step_s * 1.5
 
     intervals: list[AccessInterval] = []
 
@@ -142,9 +167,8 @@ def compute_access_intervals(df: pd.DataFrame) -> list[AccessInterval]:
         prev = sat_times[0]
 
         for t in sat_times[1:]:
-            idx_prev = ts_index[prev]
-            idx_t = ts_index[t]
-            if idx_t - idx_prev > 1:
+            elapsed_s = (t - prev).total_seconds()
+            if elapsed_s > gap_threshold_s:
                 # Gap detected — close current interval
                 dur = (prev - start).total_seconds()
                 intervals.append(
@@ -753,7 +777,7 @@ def build_report_context(csv_path: Path, base_dir: Path) -> dict:
     metadata = _extract_metadata_from_config(config, df)
 
     # Compute intervals
-    accesses = compute_access_intervals(df)
+    accesses = compute_access_intervals(df, sampling_step_s=metadata.get("step_s"))
     gaps, _ = _compute_system_gaps_from_timestamps(df)
 
     # Summary statistics
