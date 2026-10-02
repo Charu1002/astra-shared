@@ -10,6 +10,14 @@
             heading: 'Land cover:',
             text: '(c) ESA WorldCover project 2021 / Contains modified Copernicus Sentinel data (2021), processed by ESA WorldCover consortium.'
         },
+        p2108: {
+            heading: 'Built-up clutter model:',
+            text: 'Recommendation ITU-R P.2108-1, Section 3.3.'
+        },
+        p833: {
+            heading: 'Vegetation clutter model:',
+            text: 'Recommendation ITU-R P.833-10, Section 2.2.2.'
+        },
         celestrak: {
             heading: 'Orbital data:',
             text: 'CelesTrak.'
@@ -32,6 +40,7 @@
         }
         if (options.clutterModel === 'worldcover_p2108_p833') {
             credits.push(CREDIT_TEXT.landCover);
+            credits.push(CREDIT_TEXT.p2108, CREDIT_TEXT.p833);
         }
         const provider = options.liveDataEnabled === true ? normalizeProvider(options.orbitalProvider) : null;
         if (provider) {

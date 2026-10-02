@@ -26,7 +26,7 @@ from cli_config import (
     resolve_epoch,
 )
 from config_ui import GEO_PRESETS
-from csv_writers import write_all_footprints_csv, write_coverage_grid_csv
+from csv_writers import write_all_footprints_csv, write_coverage_grid_csv, write_export_manifest
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import constellation_geo_build as _constellation_geo_build_http
@@ -761,6 +761,9 @@ def run_point_analysis(
             _f.write(_http_result["error"] + "\n")
             if _http_result.get("detail"):
                 _f.write(_http_result["detail"] + "\n")
+        # An error file describes no run, so any sidecar from a previous run must go:
+        # a manifest beside a file it does not describe is believed (PH4-04).
+        write_export_manifest(out_path, None)
         log(f"RF log error: {_http_result['error']}")
     else:
         import csv as _csv
@@ -770,6 +773,22 @@ def run_point_analysis(
             _w = _csv.writer(_f)
             _w.writerow(_http_result["columns"])
             _w.writerows(_http_result["rows"])
+        # The CSV is written directly here rather than through csv_writers, so the
+        # sidecar has to be published explicitly. Without it a CLI export is
+        # unidentified, and an enabled-mode run over a disabled-mode one would leave the
+        # older sidecar claiming model: disabled beside the new file (PH4-04).
+        write_export_manifest(
+            out_path,
+            aggregate_clutter_timesteps(
+                point_rf,
+                [
+                    {
+                        "clutter_counts": _http_result.get("clutter_counts"),
+                        "clutter": _http_result.get("clutter"),
+                    }
+                ],
+            ),
+        )
 
     log(f"Point analysis written to {out_path}")
     return out_path
@@ -864,8 +883,9 @@ def run_coverage(
         pct = int((i + 1) / n_steps * 100)
         log(f"  Timestep {i + 1}/{n_steps} ({pct}%): {len(ts.get('grid', []))} grid points")
 
-    write_coverage_grid_csv(timesteps, out_path)
-    _log_clutter_notices(aggregate_clutter_timesteps(rf_params, timesteps), log)
+    clutter_envelope = aggregate_clutter_timesteps(rf_params, timesteps)
+    write_coverage_grid_csv(timesteps, out_path, clutter=clutter_envelope)
+    _log_clutter_notices(clutter_envelope, log)
     log(f"Coverage written to {out_path}")
     return out_path
 
@@ -963,8 +983,9 @@ def run_polygon_coverage(
         pct = int((i + 1) / n_steps * 100)
         log(f"  Timestep {i + 1}/{n_steps} ({pct}%): {len(ts.get('grid', []))} grid points")
 
-    write_coverage_grid_csv(timesteps, out_path)
-    _log_clutter_notices(aggregate_clutter_timesteps(rf_params, timesteps), log)
+    clutter_envelope = aggregate_clutter_timesteps(rf_params, timesteps)
+    write_coverage_grid_csv(timesteps, out_path, clutter=clutter_envelope)
+    _log_clutter_notices(clutter_envelope, log)
     log(f"Coverage written to {out_path}")
     return out_path
 
@@ -1157,7 +1178,24 @@ def run_multibeam_cinr(
     # Write CSV
     sat_info = {"lat": sat["lat"], "lon": sat["lon"], "alt_km": sat["alt_km"], "name": sat["name"]}
     timestamp_iso = state.epoch.isoformat()
-    write_multibeam_cinr_csv(grid, timestamp_iso, sat_info, beams, freq_reuse_factor, bandwidth_mhz, out_path)
+    write_multibeam_cinr_csv(
+        grid,
+        timestamp_iso,
+        sat_info,
+        beams,
+        freq_reuse_factor,
+        bandwidth_mhz,
+        out_path,
+        clutter=aggregate_clutter_timesteps(
+            rf_params,
+            [
+                {
+                    "clutter_counts": getattr(result, "clutter_counts", None),
+                    "clutter": getattr(result, "clutter", None),
+                }
+            ],
+        ),
+    )
 
     log(f"Multibeam CINR written to {out_path}")
     return out_path

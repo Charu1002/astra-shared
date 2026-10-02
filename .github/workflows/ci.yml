@@ -69,6 +69,7 @@ jobs:
           node tests/js/test_point_value.js
           node tests/js/test_cache_lru.js
           node tests/js/test_clutter_notices.js
+          node tests/js/test_attribution_clutter.js
           node tests/js/test_project_bulk_delete_reset.js
           node tests/js/test_manage_confirm_modal.js
           node tests/js/test_loading_progress_run_id.js
