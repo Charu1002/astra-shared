@@ -1531,6 +1531,21 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             window.location.href = '/coverage_log' + (runId ? '?run_id=' + encodeURIComponent(runId) : '');
         };
 
+        window.openCoverageManifest = function() {
+            const runId = new URLSearchParams(window.location.search).get('run_id');
+            window.location.href = '/coverage_log?download=manifest'
+                + (runId ? '&run_id=' + encodeURIComponent(runId) : '');
+        };
+
+        window.openMultibeamLog = function(manifest) {
+            const runId = new URLSearchParams(window.location.search).get('run_id');
+            const params = new URLSearchParams();
+            if (manifest) params.set('download', 'manifest');
+            if (runId) params.set('run_id', runId);
+            const query = params.toString();
+            window.location.href = '/multibeam_log' + (query ? '?' + query : '');
+        };
+
         function showStopped(finalTime) {
             if (recordingPanel) recordingPanel.style.display = 'none';
             if (stoppedPanel) {

@@ -33,7 +33,8 @@
         {% if multibeam %}
         <a href="#" onclick="window.location.href='/multibeam_footprint_log'; return false;">Open Multibeam Footprint CSV</a>
         <br>
-        <a href="#" onclick="window.location.href='/multibeam_log'; return false;">Open CINR Grid CSV</a>
+        <a href="#" onclick="openMultibeamLog(false); return false;">Open CINR Grid CSV</a>
+        &nbsp;|&nbsp;<a href="#" onclick="openMultibeamLog(true); return false;">Clutter Manifest</a>
         {% else %}
         <a href="#" onclick="window.location.href='/footprint_log'; return false;">Open Footprint CSV in Excel</a>
         {% endif %}

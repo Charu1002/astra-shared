@@ -136,10 +136,10 @@ from astra_shared.clutter_config import (
     CLUTTER_NOTICE_THRESHOLDS_GHZ,
     OLD_CLUTTER_FIELDS,
     RF_SCHEMA_VERSION,
-    ClutterTally,
     ClutterConfigError,
-    build_clutter_envelope,
+    ClutterTally,
     build_clutter_config,
+    build_clutter_envelope,
     normalize_clutter_rf,
 )
 from astra_shared.custom_antenna_csv_parser import CustomAntennaCsvError, parse_custom_antenna_csv_text
@@ -190,7 +190,7 @@ from config_ui import (
     USA_STATES,
     WORLDCOVER_DIR,
 )
-from csv_writers import write_coverage_grid_csv
+from csv_writers import export_manifest_path, write_coverage_grid_csv, write_export_manifest
 from engine_client import bind_engine_cancel_event, engine_failures, get_retry_status
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
@@ -278,8 +278,8 @@ from astra_shared.worldcover import (
 
 from engine_client import (
     CONSTELLATION_ENGINE_URL,
-    GridResult,
     USE_ENGINE_HTTP,
+    GridResult,
     is_constellation_available,
 )
 from engine_client import (
@@ -1744,6 +1744,9 @@ def _copy_point_analysis_csv_to_run(run_id: str | None, *, seed: bool) -> None:
     point_csv = output_dir / "point_analysis.csv"
     if point_csv.is_file():
         shutil.copy2(point_csv, run_output_dir / point_csv.name)
+        manifest = export_manifest_path(point_csv)
+        if manifest.is_file():
+            shutil.copy2(manifest, run_output_dir / manifest.name)
 
 
 def _run_output_keep_set(us: UserState) -> set[str]:
@@ -3385,6 +3388,7 @@ def write_point_analysis_live_csv(
     out_path: Path,
     rf_params: dict,
     append: bool = True,
+    clutter_tally: ClutterTally | None = None,
 ) -> dict | None:
     """
     Write point analysis data to CSV for live mode polling.
@@ -3415,6 +3419,17 @@ def write_point_analysis_live_csv(
             writer.writerow(["timestamp"] + _result["columns"])
         for row in _result["rows"]:
             writer.writerow([time_iso] + row)
+    manifest_tally = ClutterTally.from_dict(clutter_tally.to_dict() if clutter_tally else None)
+    manifest_tally.merge(ClutterTally.from_dict(_result.get("clutter_counts")))
+    write_export_manifest(
+        out_path,
+        _run_clutter_envelope_from_tally(
+            rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+            rf_params.get("clutter_percentile"),
+            rf_params.get("freq_hz", 0.0),
+            manifest_tally,
+        ),
+    )
     return _result
 
 
@@ -5024,6 +5039,7 @@ def view():
             # Write initial CSV with header (new file)
             out_dir = resolve_output_dir()
             out_path = (out_dir / "point_analysis.csv") if out_dir is not None else (BASE_DIR / "point_analysis.csv")
+            initial_point_tally = _get_point_run_clutter_tally(us.progress, preparation_run_id)
             initial_point_result = write_point_analysis_live_csv(
                 satellites=initial_positions,
                 ground_lat=point_lat,
@@ -5032,8 +5048,9 @@ def view():
                 out_path=out_path,
                 rf_params=us.point_analysis_rf_params,
                 append=False,  # Start fresh file
+                clutter_tally=initial_point_tally,
             )
-            _record_clutter_job_result(us.progress, initial_point_result)
+            _record_point_run_clutter_result(us.progress, preparation_run_id, initial_point_result)
             us.live_point_analysis_timesteps.append(
                 {
                     "time_iso": start_iso,
@@ -5329,6 +5346,7 @@ def view():
                 _f.write(_http_result["error"] + "\n")
                 if _http_result.get("detail"):
                     _f.write(_http_result["detail"] + "\n")
+            write_export_manifest(rf_log_csv, None)
         else:
             point_cn_metrics = summarize_point_cn_metrics(_http_result.get("columns"), _http_result.get("rows"))
             import csv as _csv
@@ -5337,6 +5355,15 @@ def view():
                 _w = _csv.writer(_f)
                 _w.writerow(_http_result["columns"])
                 _w.writerows(_http_result["rows"])
+            write_export_manifest(
+                rf_log_csv,
+                _run_clutter_envelope_from_tally(
+                    point_clutter_mode,
+                    point_clutter_percentile,
+                    point_rf["freq_hz"],
+                    ClutterTally.from_dict(_http_result.get("clutter_counts")),
+                ),
+            )
     # Prepare mode: finish only after CSV/logging is done, then return JSON for loading page.
     if prepare_mode:
         run_id = _store_new_live_run(
@@ -7052,6 +7079,12 @@ def globe():
                 multibeam_bandwidth_mhz,
                 BASE_DIR / "multibeam_cinr.csv",
                 output_dir=out_dir,
+                clutter=_run_clutter_envelope_from_tally(
+                    clutter_mode,
+                    clutter_percentile,
+                    frequency_hz,
+                    _get_coverage_run_clutter_tally(us.progress, coverage_run_id),
+                ),
             )
             us.progress.add_message("Wrote multibeam_cinr.csv")
 
@@ -7222,7 +7255,18 @@ def globe():
             now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             timesteps = [{"time_iso": now_iso, "grid": grid}]
             out_dir = resolve_output_dir()
-            write_coverage_grid_csv(timesteps, BASE_DIR / "coverage_grid.csv", include_doppler=True, output_dir=out_dir)
+            write_coverage_grid_csv(
+                timesteps,
+                BASE_DIR / "coverage_grid.csv",
+                include_doppler=True,
+                output_dir=out_dir,
+                clutter=_run_clutter_envelope_from_tally(
+                    clutter_mode,
+                    clutter_percentile,
+                    frequency_hz,
+                    _get_coverage_run_clutter_tally(us.progress, coverage_run_id),
+                ),
+            )
             us.progress.add_message("Wrote coverage_grid.csv (single snapshot for fixed satellite)")
             if area_mode == "polygon":
                 _mark_polygons_clean(us, polygon_regions)
@@ -7300,7 +7344,18 @@ def globe():
             sim_time_iso = sim_time.strftime("%Y-%m-%dT%H:%M:%SZ")
             timesteps = [{"time_iso": sim_time_iso, "grid": grid}]
             out_dir = resolve_output_dir()
-            write_coverage_grid_csv(timesteps, BASE_DIR / "coverage_grid.csv", include_doppler=True, output_dir=out_dir)
+            write_coverage_grid_csv(
+                timesteps,
+                BASE_DIR / "coverage_grid.csv",
+                include_doppler=True,
+                output_dir=out_dir,
+                clutter=_run_clutter_envelope_from_tally(
+                    clutter_mode,
+                    clutter_percentile,
+                    frequency_hz,
+                    _get_coverage_run_clutter_tally(us.progress, coverage_run_id),
+                ),
+            )
             us.progress.add_message("Started coverage_grid.csv (continuous logging enabled)")
             if area_mode == "polygon":
                 _mark_polygons_clean(us, polygon_regions)
@@ -7369,7 +7424,17 @@ def globe():
 
             us.progress.add_message("Writing coverage data to CSV...")
             out_dir = resolve_output_dir()
-            write_coverage_grid_csv(timesteps, BASE_DIR / "coverage_grid.csv", output_dir=out_dir)
+            write_coverage_grid_csv(
+                timesteps,
+                BASE_DIR / "coverage_grid.csv",
+                output_dir=out_dir,
+                clutter=_run_clutter_envelope_from_tally(
+                    clutter_mode,
+                    clutter_percentile,
+                    frequency_hz,
+                    _get_coverage_run_clutter_tally(us.progress, coverage_run_id),
+                ),
+            )
             total_rows = sum(len(ts.get("grid", [])) for ts in timesteps)
             us.progress.add_message(f"Wrote {len(timesteps)} timesteps ({total_rows:,} rows) to coverage_grid.csv")
             _mark_polygons_clean(us, polygon_regions)
@@ -7451,7 +7516,17 @@ def globe():
             # Write full temporal CSV
             us.progress.add_message("Writing coverage data to CSV...")
             out_dir = resolve_output_dir()
-            write_coverage_grid_csv(timesteps, BASE_DIR / "coverage_grid.csv", output_dir=out_dir)
+            write_coverage_grid_csv(
+                timesteps,
+                BASE_DIR / "coverage_grid.csv",
+                output_dir=out_dir,
+                clutter=_run_clutter_envelope_from_tally(
+                    clutter_mode,
+                    clutter_percentile,
+                    frequency_hz,
+                    _get_coverage_run_clutter_tally(us.progress, coverage_run_id),
+                ),
+            )
             total_rows = sum(len(ts.get("grid", [])) for ts in timesteps)
             us.progress.add_message(f"Wrote {len(timesteps)} timesteps ({total_rows:,} rows) to coverage_grid.csv")
 
@@ -7826,7 +7901,17 @@ def poll():
         try:
             out_dir = resolve_run_output_dir(run_id)
             write_coverage_grid_csv(
-                [timestep], BASE_DIR / "coverage_grid.csv", append=True, include_doppler=True, output_dir=out_dir
+                [timestep],
+                BASE_DIR / "coverage_grid.csv",
+                append=True,
+                include_doppler=True,
+                output_dir=out_dir,
+                clutter=_run_clutter_envelope_from_tally(
+                    us.coverage_aoi.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                    us.coverage_aoi.get("clutter_percentile"),
+                    us.coverage_aoi.get("frequency_hz", 0.0),
+                    _get_coverage_run_clutter_tally(us.progress, run_id),
+                ),
             )
         except (OSError, PermissionError) as e:
             # File locked (e.g., opened in Excel) - stop session
@@ -8136,6 +8221,7 @@ def view_poll():
                 time_iso=time_iso,
                 out_path=out_path,
                 rf_params=us.point_analysis_rf_params,
+                clutter_tally=point_clutter_tally,
             )
             point_clutter_tally = _record_point_run_clutter_result(us.progress, run_id, point_result)
             us.live_point_analysis_timesteps.append(
@@ -8403,6 +8489,8 @@ def rf_log():
     candidates.append(BASE_DIR)
 
     filename = "point_analysis.csv"
+    if request.args.get("download") == "manifest":
+        filename = export_manifest_path(Path(filename)).name
     if run_id:
         if out_dir is not None and (Path(out_dir) / filename).exists():
             return send_from_directory(str(Path(out_dir)), filename, as_attachment=True)
@@ -8544,6 +8632,8 @@ def coverage_log():
         candidates.append(BASE_DIR)
 
     filename = "coverage_grid.csv"
+    if request.args.get("download") == "manifest":
+        filename = export_manifest_path(Path(filename)).name
     for folder in candidates:
         path = Path(folder) / filename
         if path.exists():
@@ -8557,27 +8647,30 @@ def coverage_log():
 def multibeam_log():
     """Open multibeam CINR CSV."""
     us = get_user_state()
-    # Use same candidate lookup as other logs (user Current/project folder, then BASE_DIR)
+    run_id = request.args.get("run_id")
     out_dir = None
     try:
-        out_dir = resolve_output_dir()
+        out_dir = resolve_run_output_dir(run_id, create=False)
     except Exception:
         out_dir = None
 
     candidates = []
     if out_dir is not None:
         candidates.append(out_dir)
-    if us.active_project_name:
-        try:
-            active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
+    if not run_id:
+        if us.active_project_name:
+            try:
+                active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
 
-            if out_dir is None or Path(active_dir) != Path(out_dir):
-                candidates.append(active_dir)
-        except RuntimeError:
-            pass
-    candidates.append(BASE_DIR)
+                if out_dir is None or Path(active_dir) != Path(out_dir):
+                    candidates.append(active_dir)
+            except RuntimeError:
+                pass
+        candidates.append(BASE_DIR)
 
     filename = "multibeam_cinr.csv"
+    if request.args.get("download") == "manifest":
+        filename = export_manifest_path(Path(filename)).name
     for folder in candidates:
         path = Path(folder) / filename
         if path.exists():
@@ -9749,7 +9842,13 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
         # replace previous outputs instead of leaving stale files behind.
 
         csv_files_copied = []
-        run_scoped_csvs = {"point_analysis.csv", "coverage_grid.csv", "satellite_footprint.csv"}
+        run_scoped_csvs = {
+            "point_analysis.csv",
+            "coverage_grid.csv",
+            "satellite_footprint.csv",
+            "multibeam_cinr.csv",
+            "multibeam_footprint.csv",
+        }
         for csv_name in [
             "point_analysis.csv",
             "coverage_grid.csv",
@@ -9779,6 +9878,13 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                 try:
                     shutil.copy2(str(src_csv), str(dst_csv))
                     csv_files_copied.append(csv_name)
+                    src_manifest = export_manifest_path(src_csv)
+                    dst_manifest = export_manifest_path(dst_csv)
+                    if src_manifest.is_file():
+                        shutil.copy2(str(src_manifest), str(dst_manifest))
+                        csv_files_copied.append(src_manifest.name)
+                    else:
+                        dst_manifest.unlink(missing_ok=True)
                 except OSError as e:
                     print(f"Warning: Failed to copy {csv_name}: {e}")
 
@@ -11985,6 +12091,13 @@ def footprint():
                         REPO_ROOT / "multibeam_cinr.csv",
                         output_dir=out_dir,
                         include_clutter_column=False,
+                        clutter=multibeam_clutter
+                        or _run_clutter_envelope_from_tally(
+                            rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                            rf_params.get("clutter_percentile"),
+                            rf_params.get("freq_hz", 0.0),
+                            multibeam_clutter_tally,
+                        ),
                     )
 
                 # 5. Store data in dedicated global

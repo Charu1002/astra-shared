@@ -111,6 +111,7 @@ const PointAnalysis = {
         if (!runId) return;
         const links = [
             ['pointLogLink', '/rf_log?project=current'],
+            ['pointManifestLink', '/rf_log?project=current&download=manifest'],
             ['accessReportHref', '/access_report'],
             ['timeSeriesHref', '/time_series_plot'],
         ];
