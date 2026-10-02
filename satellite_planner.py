@@ -2067,6 +2067,25 @@ def user_files_zip(project_name: str):
     selected_files: list[tuple[Path, str]] = []
     seen: set[str] = set()
 
+    def _contained_project_file(filename: str) -> Path | None:
+        """Resolve one project member, or None when it is not a file inside the project.
+
+        Every member goes through this -- the names the client ticked and the sidecars
+        paired with them alike. Path.is_file() and ZipFile.write() both follow symbolic
+        links, so a member that resolves outside the project would otherwise be read
+        through and archived under an in-project name.
+        """
+        if not filename or filename in PROJECT_DOWNLOAD_BLACKLIST:
+            return None
+        if Path(filename).name != filename:
+            return None
+        candidate = (folder / filename).resolve()
+        try:
+            candidate.relative_to(folder_resolved)
+        except ValueError:
+            return None
+        return candidate if candidate.is_file() else None
+
     for raw_name in filenames:
         if not isinstance(raw_name, str):
             continue
@@ -2075,33 +2094,27 @@ def user_files_zip(project_name: str):
             continue
         seen.add(filename)
 
-        if filename in PROJECT_DOWNLOAD_BLACKLIST:
-            continue
-        if Path(filename).name != filename:
-            continue
-
-        requested = (folder / filename).resolve()
-        try:
-            requested.relative_to(folder_resolved)
-        except ValueError:
-            continue
-        if requested.is_file():
+        requested = _contained_project_file(filename)
+        if requested is not None:
             selected_files.append((requested, filename))
 
     # A CSV's clutter sidecar travels with it. The dedicated download routes pair them
     # via ?download=manifest; here the client sends a list of ticked names, and a user
     # who ticks only the CSV would otherwise receive the indistinguishable export the
     # sidecar exists to prevent (PH4-01). Pairing server-side keeps every client honest
-    # and stays additive -- nothing is removed and no CSV-only caller changes.
+    # and stays additive -- nothing is removed and no CSV-only caller changes. The paired
+    # name is validated exactly as a ticked one is, so pairing cannot admit a member that
+    # an explicit request would refuse.
     for csv_path, _selected_name in list(selected_files):
         if csv_path.suffix.lower() != ".csv":
             continue
-        manifest_path = export_manifest_path(csv_path)
-        manifest_name = manifest_path.name
-        if manifest_name in seen or not manifest_path.is_file():
+        manifest_name = export_manifest_path(csv_path).name
+        if manifest_name in seen:
             continue
         seen.add(manifest_name)
-        selected_files.append((manifest_path, manifest_name))
+        manifest_path = _contained_project_file(manifest_name)
+        if manifest_path is not None:
+            selected_files.append((manifest_path, manifest_name))
 
     if not selected_files:
         return jsonify({"error": "No downloadable files selected"}), 400

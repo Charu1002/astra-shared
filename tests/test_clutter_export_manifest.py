@@ -6,6 +6,7 @@ import zipfile
 from io import BytesIO
 from pathlib import Path
 
+import pytest
 from astra_shared.clutter_config import ClutterTally, build_clutter_envelope
 
 import csv_writers
@@ -546,3 +547,68 @@ def test_publish_survives_a_sidecar_that_is_not_a_manifest(tmp_path, monkeypatch
         run_dir = tmp_path / "runs" / "odd-sidecar-run"
         assert (run_dir / "coverage_grid.csv").is_file(), body
         assert not (run_dir / "coverage_grid.meta.json").exists(), body
+
+
+def _zip_project(tmp_path, monkeypatch, user: str = "zip-containment"):
+    """A project folder plus a client ready to post to the zip route."""
+    monkeypatch.setattr(sp, "PROJECTS_DIR", tmp_path)
+    folder = tmp_path / user / "DemoProject"
+    folder.mkdir(parents=True)
+    (folder / "config.json").write_text(json.dumps({"name": "DemoProject"}), encoding="utf-8")
+    (folder / "coverage_grid.csv").write_text("time_iso\n2026-01-01\n", encoding="utf-8")
+    return folder
+
+
+def test_project_zip_pairing_refuses_a_sidecar_that_escapes_the_project(tmp_path, monkeypatch):
+    """A symlinked sidecar must not ride into the archive on the CSV's ticket.
+
+    An explicitly requested member is resolved and checked against the project folder.
+    The paired sidecar has to clear the same check: Path.is_file() and ZipFile.write()
+    both follow links, so a sidecar pointing outside would otherwise be read through and
+    archived under an in-project name (CP4R2-01).
+    """
+    outside = tmp_path / "outside-the-project.json"
+    outside.write_text(json.dumps({"secret": "not for the archive"}), encoding="utf-8")
+    folder = _zip_project(tmp_path, monkeypatch)
+    link = folder / "coverage_grid.meta.json"
+    try:
+        link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("symbolic links are not available in this environment")
+
+    with sp.APP.test_client() as client:
+        with client.session_transaction() as session:
+            session["user"] = {"sub": "zip-containment"}
+        resp = client.post(
+            "/user_files/DemoProject/download_zip", json={"filenames": ["coverage_grid.csv"]}
+        )
+
+    assert resp.status_code == 200, resp.get_json()
+    archive = zipfile.ZipFile(BytesIO(resp.data))
+    assert archive.namelist() == ["coverage_grid.csv"]
+    assert b"not for the archive" not in resp.data
+
+
+def test_project_zip_pairing_still_includes_an_ordinary_sidecar(tmp_path, monkeypatch):
+    """The boundary check must not cost the pairing it was added around."""
+    folder = _zip_project(tmp_path, monkeypatch, user="zip-ordinary")
+    csv_writers.write_export_manifest(
+        folder / "coverage_grid.csv",
+        {"model": "worldcover_p2108_p833", "rf_schema_version": 1, "percentile": 50, "notices": []},
+    )
+
+    with sp.APP.test_client() as client:
+        with client.session_transaction() as session:
+            session["user"] = {"sub": "zip-ordinary"}
+        csv_only = client.post(
+            "/user_files/DemoProject/download_zip", json={"filenames": ["coverage_grid.csv"]}
+        )
+        both = client.post(
+            "/user_files/DemoProject/download_zip",
+            json={"filenames": ["coverage_grid.csv", "coverage_grid.meta.json"]},
+        )
+
+    expected = ["coverage_grid.csv", "coverage_grid.meta.json"]
+    assert sorted(zipfile.ZipFile(BytesIO(csv_only.data)).namelist()) == expected
+    # ticking both must not duplicate an entry
+    assert sorted(zipfile.ZipFile(BytesIO(both.data)).namelist()) == expected
