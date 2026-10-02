@@ -1184,6 +1184,33 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
 
     // === MODE-SPECIFIC LOGIC ===
 
+    // Download handlers are installed unconditionally, outside the mode-selection
+    // branches below. They used to be assigned inside the final `else` (live polling),
+    // while the template block that calls them renders only when const_mode != 'live' --
+    // exact inverse conditions. So fixed, playback, single-timestep synthetic/replay and
+    // GEO multibeam rendered links to functions that were never defined, and the CSV
+    // links that worked before Phase 4 stopped working (PH4-02). Polling and Stop stay
+    // mode-specific; these must not.
+    window.openCoverageLog = function() {
+        const runId = new URLSearchParams(window.location.search).get('run_id');
+        window.location.href = '/coverage_log' + (runId ? '?run_id=' + encodeURIComponent(runId) : '');
+    };
+
+    window.openCoverageManifest = function() {
+        const runId = new URLSearchParams(window.location.search).get('run_id');
+        window.location.href = '/coverage_log?download=manifest'
+            + (runId ? '&run_id=' + encodeURIComponent(runId) : '');
+    };
+
+    window.openMultibeamLog = function(manifest) {
+        const runId = new URLSearchParams(window.location.search).get('run_id');
+        const params = new URLSearchParams();
+        if (manifest) params.set('download', 'manifest');
+        if (runId) params.set('run_id', runId);
+        const query = params.toString();
+        window.location.href = '/multibeam_log' + (query ? '?' + query : '');
+    };
+
     if (isMultibeam) {
         // ==================== MULTIBEAM CINR MODE (STATIC) ====================
         // GEO + multibeam: single timestep, no time progression
@@ -1523,27 +1550,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             } catch (e) {
                 console.error('Stop recording error:', e);
             }
-        };
-
-        // Open coverage log function (global)
-        window.openCoverageLog = function() {
-            const runId = new URLSearchParams(window.location.search).get('run_id');
-            window.location.href = '/coverage_log' + (runId ? '?run_id=' + encodeURIComponent(runId) : '');
-        };
-
-        window.openCoverageManifest = function() {
-            const runId = new URLSearchParams(window.location.search).get('run_id');
-            window.location.href = '/coverage_log?download=manifest'
-                + (runId ? '&run_id=' + encodeURIComponent(runId) : '');
-        };
-
-        window.openMultibeamLog = function(manifest) {
-            const runId = new URLSearchParams(window.location.search).get('run_id');
-            const params = new URLSearchParams();
-            if (manifest) params.set('download', 'manifest');
-            if (runId) params.set('run_id', runId);
-            const query = params.toString();
-            window.location.href = '/multibeam_log' + (query ? '?' + query : '');
         };
 
         function showStopped(finalTime) {

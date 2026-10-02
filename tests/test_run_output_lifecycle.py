@@ -118,7 +118,7 @@ def test_project_overwrite_removes_stale_manifest_when_source_has_none(tmp_path,
     assert not (saved_dir / "coverage_grid.meta.json").exists()
 
 
-def test_live_run_does_not_seed_stale_point_csv(tmp_path, monkeypatch):
+def test_seed_false_does_not_copy_the_top_level_point_csv(tmp_path, monkeypatch):
     monkeypatch.setattr(sp, "resolve_output_dir", lambda: tmp_path)
     (tmp_path / "point_analysis.csv").write_text("scope\nold-run\n", encoding="utf-8")
 

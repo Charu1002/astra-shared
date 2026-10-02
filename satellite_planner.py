@@ -1733,20 +1733,58 @@ def resolve_run_output_dir(run_id: str | None = None, *, create: bool = True) ->
     return run_dir
 
 
-def _copy_point_analysis_csv_to_run(run_id: str | None, *, seed: bool) -> None:
-    """Seed a prepared non-live run from the CSV it just produced."""
-    if not seed:
-        return
+def _publish_prepared_exports_to_run(run_id: str | None, *csv_names: str) -> None:
+    """Copy a prepared export and its sidecar into the run folder the viewer will ask for.
+
+    Preparation writes through resolve_output_dir() (the user's Current folder), while a
+    run-scoped download resolves resolve_run_output_dir(run_id, create=False) and
+    deliberately refuses to fall back to Current -- that refusal is what keeps one run
+    from serving another's output. Without this publish step the two never meet and a
+    just-prepared run's own CSV and manifest both 404 (PH4-03). Publishing is the right
+    side to fix: restoring a Current fallback in the download would reopen the leak.
+    """
     output_dir = resolve_output_dir()
     run_output_dir = resolve_run_output_dir(run_id)
     if output_dir is None or run_output_dir is None:
         return
-    point_csv = output_dir / "point_analysis.csv"
-    if point_csv.is_file():
-        shutil.copy2(point_csv, run_output_dir / point_csv.name)
-        manifest = export_manifest_path(point_csv)
-        if manifest.is_file():
-            shutil.copy2(manifest, run_output_dir / manifest.name)
+    if run_output_dir == output_dir:
+        # resolve_run_output_dir() falls back to the output directory itself when the
+        # run id is empty. Publishing would then mean copying a file onto itself, and
+        # the clear-then-write below would remove the user's own sidecar first. No
+        # current caller can arrive without an id; this keeps the next one safe.
+        logging.warning("Skipping run output publish: no run id for %s", ", ".join(csv_names))
+        return
+    for csv_name in csv_names:
+        src_csv = output_dir / csv_name
+        if not src_csv.is_file():
+            continue
+        src_manifest = export_manifest_path(src_csv)
+        try:
+            # Clear the destination sidecar first. If anything below fails, the run
+            # folder is left with a CSV and no manifest -- unidentified, which is the
+            # safe end -- rather than a CSV beside the previous run's manifest.
+            write_export_manifest(run_output_dir / src_csv.name, None)
+            shutil.copy2(src_csv, run_output_dir / src_csv.name)
+            if src_manifest.is_file():
+                # Re-emit rather than copy, so the destination is written through the
+                # same tmp-then-replace path as every other sidecar and a partial write
+                # cannot leave a truncated manifest to be believed.
+                with src_manifest.open(encoding="utf-8") as handle:
+                    payload = json.load(handle)
+                if not isinstance(payload, dict):
+                    # Valid JSON, but not a manifest. Leave the CSV unidentified rather
+                    # than failing the preparation that produced it.
+                    raise ValueError(f"{src_manifest.name} is not a manifest object")
+                write_export_manifest(run_output_dir / src_csv.name, payload.get("clutter"))
+        except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+            logging.warning("Could not publish %s into run %s: %s", csv_name, run_id, exc)
+
+
+def _copy_point_analysis_csv_to_run(run_id: str | None, *, seed: bool) -> None:
+    """Seed a prepared run from the point CSV it just produced."""
+    if not seed:
+        return
+    _publish_prepared_exports_to_run(run_id, "point_analysis.csv")
 
 
 def _run_output_keep_set(us: UserState) -> set[str]:
@@ -2049,6 +2087,21 @@ def user_files_zip(project_name: str):
             continue
         if requested.is_file():
             selected_files.append((requested, filename))
+
+    # A CSV's clutter sidecar travels with it. The dedicated download routes pair them
+    # via ?download=manifest; here the client sends a list of ticked names, and a user
+    # who ticks only the CSV would otherwise receive the indistinguishable export the
+    # sidecar exists to prevent (PH4-01). Pairing server-side keeps every client honest
+    # and stays additive -- nothing is removed and no CSV-only caller changes.
+    for csv_path, _selected_name in list(selected_files):
+        if csv_path.suffix.lower() != ".csv":
+            continue
+        manifest_path = export_manifest_path(csv_path)
+        manifest_name = manifest_path.name
+        if manifest_name in seen or not manifest_path.is_file():
+            continue
+        seen.add(manifest_name)
+        selected_files.append((manifest_path, manifest_name))
 
     if not selected_files:
         return jsonify({"error": "No downloadable files selected"}), 400
@@ -5369,7 +5422,13 @@ def view():
         run_id = _store_new_live_run(
             params, new_live_payload, us, "point", run_id=preparation_run_id
         ) or preparation_run_id
-        _copy_point_analysis_csv_to_run(run_id, seed=const_mode != "live")
+        # Seed the run folder from the CSV this preparation just wrote -- live included.
+        # Phase 3 skipped live here to stop a run seeding itself from an *earlier* run's
+        # top-level CSV; that cannot happen when this preparation wrote the file itself,
+        # and skipping it left the live run's output split across two files while the
+        # manifest counted both (PH4-05).
+        seed_run_csv = initial_point_result is not None if const_mode == "live" else True
+        _copy_point_analysis_csv_to_run(run_id, seed=seed_run_csv)
         point_result = initial_point_result if const_mode == "live" else _http_result
         prepared_tally = ClutterTally.from_dict((point_result or {}).get("clutter_counts"))
         prepared_view_data = {
@@ -7087,6 +7146,7 @@ def globe():
                 ),
             )
             us.progress.add_message("Wrote multibeam_cinr.csv")
+            _publish_prepared_exports_to_run(coverage_run_id, "multibeam_cinr.csv")
 
             # Build payload (static single-timestep, like fixed mode)
             # Slim grid and AOI to remove fields only needed for CSV (already written above)
@@ -7268,6 +7328,7 @@ def globe():
                 ),
             )
             us.progress.add_message("Wrote coverage_grid.csv (single snapshot for fixed satellite)")
+            _publish_prepared_exports_to_run(coverage_run_id, "coverage_grid.csv")
             if area_mode == "polygon":
                 _mark_polygons_clean(us, polygon_regions)
 
@@ -7357,6 +7418,7 @@ def globe():
                 ),
             )
             us.progress.add_message("Started coverage_grid.csv (continuous logging enabled)")
+            _publish_prepared_exports_to_run(coverage_run_id, "coverage_grid.csv")
             if area_mode == "polygon":
                 _mark_polygons_clean(us, polygon_regions)
 
@@ -7437,6 +7499,7 @@ def globe():
             )
             total_rows = sum(len(ts.get("grid", [])) for ts in timesteps)
             us.progress.add_message(f"Wrote {len(timesteps)} timesteps ({total_rows:,} rows) to coverage_grid.csv")
+            _publish_prepared_exports_to_run(coverage_run_id, "coverage_grid.csv")
             _mark_polygons_clean(us, polygon_regions)
 
             first_ts = timesteps[0]
@@ -7529,6 +7592,7 @@ def globe():
             )
             total_rows = sum(len(ts.get("grid", [])) for ts in timesteps)
             us.progress.add_message(f"Wrote {len(timesteps)} timesteps ({total_rows:,} rows) to coverage_grid.csv")
+            _publish_prepared_exports_to_run(coverage_run_id, "coverage_grid.csv")
 
             # Use first timestep for visualization
             first_ts = timesteps[0]
@@ -12099,6 +12163,10 @@ def footprint():
                             multibeam_clutter_tally,
                         ),
                     )
+                    # The footprint viewer's CINR links carry this run's id, and
+                    # /multibeam_log offers no Current fallback once one is supplied, so
+                    # the export has to be published where the viewer will look.
+                    _publish_prepared_exports_to_run(footprint_run_id, "multibeam_cinr.csv")
 
                 # 5. Store data in dedicated global
                 viewer_satellites = [
