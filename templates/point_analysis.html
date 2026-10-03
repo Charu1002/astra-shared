@@ -24,13 +24,13 @@
     <div class="info" style="margin-top: 8px;">
         <a id="pointLogLink" href="/rf_log?project=current" style="color: #26c6da;">Open Point Analysis</a>
         &nbsp;|&nbsp;<a id="pointManifestLink" href="/rf_log?project=current&amp;download=manifest" style="color: #26c6da;">Clutter Manifest</a>
-        {% if const_mode in ('synthetic', 'live') %}
+        {% if const_mode in ('synthetic', 'live', 'geo', 'fixed') %}
         <span id="accessReportLink"{% if const_mode == 'live' %} style="display:none;"{% endif %}>
             &nbsp;|&nbsp;<a id="accessReportHref" href="/access_report" target="_blank" style="color: #26c6da;">Access Report &#8599;</a>
         </span>
         {% endif %}
         {% if const_mode in ('synthetic', 'live', 'geo', 'fixed') %}
-            {% if const_mode in ('synthetic', 'live') %}&nbsp;|&nbsp;{% endif %}<a id="timeSeriesHref" href="/time_series_plot" target="_blank" style="color: #26c6da;">Time Series Plot &#8599;</a>
+            &nbsp;|&nbsp;<a id="timeSeriesHref" href="/time_series_plot" target="_blank" style="color: #26c6da;">Time Series Plot &#8599;</a>
         {% endif %}
     </div>
     <div id="recordingPanel">

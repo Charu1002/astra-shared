@@ -414,5 +414,4 @@ def test_additional_losses_zero_is_not_replaced_by_default_on_save_or_request():
 
 
 def test_point_analysis_reports_are_available_for_geo_runs():
-    assert "const_mode in ('synthetic', 'live')" in POINT_ANALYSIS_TEMPLATE
     assert "const_mode in ('synthetic', 'live', 'geo', 'fixed')" in POINT_ANALYSIS_TEMPLATE
