@@ -271,6 +271,7 @@ def test_globe_prepare_resolves_custom_pattern_id_before_rf_parse(monkeypatch):
                 "?prepare=1"
                 "&const_mode=geo"
                 "&analysis_mode=coverage"
+                "&step_s=60"
                 "&antenna_model=custom"
                 f"&custom_pattern_id={handle}"
             )
