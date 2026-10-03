@@ -1605,11 +1605,16 @@ function validateAntennaParameterInputs() {
 
 function validateAnalysisParameterInputs(analysisMode) {
     if (analysisMode === 'point') {
-        return validateNativeInputs([
+        const selectors = [
             '[name="point_lat"]',
             '[name="point_lon"]',
             '[name="point_min_el"]',
-        ]);
+        ];
+        const constMode = document.querySelector('input[name="const_mode"]:checked')?.value;
+        if (constMode === 'geo') {
+            selectors.push('[name="geo_duration_h"]', '[name="geo_step_s"]');
+        }
+        return validateNativeInputs(selectors);
     }
     if (analysisMode === 'coverage') {
         return validateNativeInputs([
@@ -2072,6 +2077,18 @@ function updateSettingsVisibility() {
     const syntheticComputation = document.getElementById('synthetic-computation-settings');
     if (syntheticPlayback) syntheticPlayback.style.display = showSyntheticCoverage ? '' : 'none';
     if (syntheticComputation) syntheticComputation.style.display = showSyntheticCoverage ? '' : 'none';
+
+    // GEO Coverage uses the visible coverage timing fields, but has a longer
+    // supported cadence than Synthetic Coverage.
+    const coverageStep = document.querySelector('[name="coverage_step_s"]');
+    if (coverageStep) {
+        const geoCoverage = isGeo && isCoverage;
+        coverageStep.min = geoCoverage ? '60' : '10';
+        coverageStep.max = geoCoverage ? '3600' : '600';
+        if (geoCoverage && Number(coverageStep.value) < 60) {
+            coverageStep.value = '60';
+        }
+    }
 
     // Simulation Time duration/step fields (only for Synthetic + Point Analysis)
     // Hidden for Coverage/Footprint modes since they use their own duration settings
@@ -2723,6 +2740,14 @@ if (runBtn) {
             return;
         }
 
+        if (constMode === 'fixed' && !validateNativeInputs([
+            '[name="fixed_sat_lat"]',
+            '[name="fixed_sat_lon"]',
+            '[name="fixed_sat_alt_km"]'
+        ])) {
+            return;
+        }
+
         if (constMode === 'synthetic' && !validateTotalSatelliteCount()) {
             return;
         }
@@ -2986,8 +3011,8 @@ if (runBtn) {
             } else if (constMode === 'geo') {
                 params.set('time_mult', document.querySelector('[name="time_multiplier"]').value);
                 params.set('refresh_sec', document.querySelector('[name="refresh_sec"]').value);
-                params.set('duration_h', document.querySelector('[name="geo_duration_h"]')?.value || '1');
-                params.set('step_s', document.querySelector('[name="geo_step_s"]')?.value || '300');
+                params.set('duration_h', document.querySelector('[name="coverage_duration_h"]').value);
+                params.set('step_s', document.querySelector('[name="coverage_step_s"]').value);
             } else {
                 // Live mode: recording duration
                 params.set('live_recording_duration_h', document.querySelector('[name="live_recording_duration_h"]').value);
@@ -3260,12 +3285,12 @@ function renderGeoSatelliteList() {
                        onchange="updateGeoSatellite(${sat.id}, 'name', this.value)">
                 <div class="geo-sat-field">
                     <label>Lon (°E)</label>
-                    <input type="number" class="geo-sat-lon" value="${sat.lon}" step="any" min="-180" max="180"
+                    <input type="number" class="geo-sat-lon" value="${sat.lon}" step="any" min="-180" max="180" required
                            onchange="updateGeoSatellite(${sat.id}, 'lon', this.value)">
                 </div>
                 <div class="geo-sat-field">
                     <label>Inc (°)</label>
-                    <input type="number" class="geo-sat-inc" value="${sat.inc}" step="any" min="0" max="90"
+                    <input type="number" class="geo-sat-inc" value="${sat.inc}" step="any" min="0" max="90" required
                            onchange="updateGeoSatellite(${sat.id}, 'inc', this.value)">
                 </div>
             </div>
@@ -3294,22 +3319,14 @@ function validateGeoSatellitesForUi() {
     const geoSource = document.querySelector('input[name="geo_source"]:checked')?.value || 'manual';
     if (geoSource !== 'manual') return true;
 
-    syncGeoSatellitesFromDom();
-    const errors = [];
-    geoSatellites.forEach((sat, index) => {
-        const label = (sat.name || `GEO-${index + 1}`).trim();
-        if (!Number.isFinite(sat.lon) || sat.lon < -180 || sat.lon > 180) {
-            errors.push(`${label}: longitude must be between -180 and +180 degrees.`);
-        }
-        if (!Number.isFinite(sat.inc) || sat.inc < 0 || sat.inc > 90) {
-            errors.push(`${label}: inclination must be between 0 and 90 degrees.`);
-        }
-    });
-
-    if (errors.length > 0) {
-        alert(errors.join('\n'));
-        return false;
+    const satelliteInputs = document.querySelectorAll(
+        '#geo-satellite-list .geo-sat-lon, #geo-satellite-list .geo-sat-inc'
+    );
+    for (const input of satelliteInputs) {
+        if (!validateNativeInput(input)) return false;
     }
+
+    syncGeoSatellitesFromDom();
     return true;
 }
 

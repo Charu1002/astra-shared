@@ -3551,6 +3551,14 @@ def _validate_geo_point_timing(params: dict) -> str | None:
     return None
 
 
+def _validate_geo_coverage_timing(params: dict) -> str | None:
+    """Validate GEO Coverage timing without silently clamping the step."""
+    step_s = _to_float_or_none(params.get("step_s"))
+    if step_s is None or not 60.0 <= step_s <= 3600.0:
+        return "GEO Coverage time step must be between 60 and 3600 seconds."
+    return None
+
+
 def _validate_fixed_satellite_params(params: dict) -> str | None:
     """Validate fixed-satellite coordinates before Point Analysis or Footprint."""
     lat = _to_float_or_none(params.get("fixed_sat_lat", 0.0))
@@ -6647,10 +6655,15 @@ def globe():
             step_s = 60  # Not used in live mode (no pre-computation)
             time_multiplier = 1.0  # Not used in live mode (real-time)
         elif const_mode == "geo":
+            timing_error = _validate_geo_coverage_timing(params)
+            if timing_error:
+                us.progress.error = timing_error
+                us.progress.complete = True
+                return jsonify({"ready": False, "error": timing_error}), 400
             time_multiplier = _get_float(params, "time_mult", 18.0, min_val=1.0, max_val=100.0)
             refresh_sec = _get_int(params, "refresh_sec", 5, min_val=1, max_val=60)
             duration_h = _get_float(params, "duration_h", DEFAULT_COVERAGE_DURATION_H, min_val=0.1, max_val=48.0)
-            step_s = _get_int(params, "step_s", DEFAULT_COVERAGE_STEP_S, min_val=10, max_val=3600)
+            step_s = _get_int(params, "step_s", DEFAULT_COVERAGE_STEP_S, min_val=60, max_val=3600)
         else:
             # Synthetic mode: UI refresh, pre-computation duration and step, time multiplier
             time_multiplier = _get_float(params, "time_mult", 18.0, min_val=1.0, max_val=100.0)
