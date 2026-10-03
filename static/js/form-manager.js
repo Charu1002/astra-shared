@@ -1534,6 +1534,11 @@ function setNativeRangeValidationMessage(input) {
 
     if (!input.validity.rangeUnderflow && !input.validity.rangeOverflow) return;
 
+    if (input.name === 'max_gain_dbi') {
+        input.setCustomValidity('TX Antenna Gain must be between 10 and 60 dBi.');
+        return;
+    }
+
     const min = input.getAttribute('min');
     const max = input.getAttribute('max');
     if (min !== null && max !== null) {
@@ -3080,9 +3085,11 @@ if (runBtn) {
             return;
         }
 
-        // Check if we should use saved TLEs (only for live mode)
-        // Skip saved TLEs if user selected "fresh" replay mode (want new TLEs)
-        const useSavedTles = replayOptionsVisible && replayMode === 'fresh' ? false :
+        // Skip saved TLEs when the active live analysis explicitly starts fresh.
+        const startsFreshLiveSession =
+            (replayOptionsVisible && replayMode === 'fresh') ||
+            (analysisMode === 'footprint' && fpReplayOptionsVisible && fpReplayMode === 'fresh');
+        const useSavedTles = startsFreshLiveSession ? false :
             (window.shouldUseSavedTles && window.shouldUseSavedTles());
         if (constMode === 'live' && getLiveSourceMode() === 'category' && useSavedTles) {
             const savedTlesData = window.getSavedTlesWithMetadata();
