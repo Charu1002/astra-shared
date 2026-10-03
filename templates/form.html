@@ -1198,10 +1198,10 @@
                             <button type="button" id="polygonImportClearBtn" class="custom-pattern-btn custom-pattern-btn-secondary">Clear</button>
                         </div>
                         <div class="field-hint" id="polygonImportStatus">
-                            Supports GeoJSON (.geojson/.json). A file with multiple polygon features becomes multiple
-                            named polygons; a single MultiPolygon becomes one polygon. KML/KMZ support is coming in a
-                            later release. The imported shape is shown read-only on the globe for confirmation before
-                            you run the simulation.
+                            Supports GeoJSON (.geojson/.json). A file with multiple polygon features is merged into
+                            one polygon entry named after the file; a single feature (or MultiPolygon) keeps its own
+                            name. KML/KMZ support is coming in a later release. The imported shape is shown read-only
+                            on the globe for confirmation before you run the simulation.
                         </div>
                     </div>
 
