@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from astra_shared.geo_math import ecef_to_geodetic, latlon_to_ecef, teme_to_ecef, teme_vel_to_ecef
+from astra_shared.clutter_config import ClutterTally, build_clutter_envelope
 from astra_shared.param_parsing import _get_float, _get_int
-from astra_shared.worldcover import clutter_loss_and_class
 from sgp4.api import jday
 
 from cli_config import (
@@ -26,8 +26,7 @@ from cli_config import (
     resolve_epoch,
 )
 from config_ui import GEO_PRESETS
-from csv_writers import write_all_footprints_csv, write_coverage_grid_csv
-from polygon_geometry import filter_points_to_shape
+from csv_writers import write_all_footprints_csv, write_coverage_grid_csv, write_export_manifest
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import constellation_geo_build as _constellation_geo_build_http
@@ -37,6 +36,7 @@ from engine_client import constellation_live_positions as _constellation_live_po
 from engine_client import radio_coverage as _radio_coverage_http
 from engine_client import radio_footprint as _radio_footprint_http
 from engine_client import radio_rf_log as _radio_rf_log_http
+from polygon_geometry import filter_points_to_shape
 
 # ---------------------------------------------------------------------------
 # Progress helper
@@ -515,7 +515,6 @@ def compute_coverage_timestep(
     rf_params: dict,
     analysis_params: dict,
     bbox: tuple[float, float, float, float] | None,
-    clutter_func: Callable | None,
 ) -> dict:
     """Compute one coverage timestep.
 
@@ -525,8 +524,6 @@ def compute_coverage_timestep(
         rf_params: Canonical RF params from parse_rf_params().
         analysis_params: Analysis-mode-specific dict.
         bbox: Optional bounding box (min_lon, min_lat, max_lon, max_lat).
-        clutter_func: Optional clutter function, or None.
-
     Returns:
         Dict with 'time_iso' and 'grid' keys.
     """
@@ -560,7 +557,12 @@ def compute_coverage_timestep(
     if result is None:
         raise RuntimeError("Coverage computation requires the radio engine (USE_ENGINE_HTTP=1)")
     grid, _bounds = result
-    return {"time_iso": sim_time.isoformat(), "grid": grid}
+    return {
+        "time_iso": sim_time.isoformat(),
+        "grid": grid,
+        "clutter": getattr(result, "clutter", None),
+        "clutter_counts": getattr(result, "clutter_counts", None),
+    }
 
 
 def compute_polygon_coverage_timestep(
@@ -597,6 +599,7 @@ def compute_polygon_coverage_timestep(
         return {"time_iso": sim_time.isoformat(), "grid": []}
 
     flat_grid: list[dict] = []
+    clutter_tally = ClutterTally()
     for region in regions:
         region_grid: list[dict] = []
         for comp in region["components"]:
@@ -616,6 +619,7 @@ def compute_polygon_coverage_timestep(
             if result is None:
                 raise RuntimeError("Polygon coverage computation requires the radio engine (USE_ENGINE_HTTP=1)")
             grid, _bounds = result
+            clutter_tally.merge(ClutterTally.from_dict(getattr(result, "clutter_counts", None)))
             for pt in grid:
                 pt["polygon_id"] = region["id"]
                 pt["polygon_name"] = region["name"]
@@ -623,7 +627,38 @@ def compute_polygon_coverage_timestep(
             region_grid.extend(grid)
         flat_grid.extend(filter_points_to_shape(region_grid, region["parts"]))
 
-    return {"time_iso": sim_time.isoformat(), "grid": flat_grid}
+    return {
+        "time_iso": sim_time.isoformat(),
+        "grid": flat_grid,
+        "clutter": build_clutter_envelope(rf_params, clutter_tally),
+        "clutter_counts": clutter_tally.to_dict(),
+    }
+
+
+def aggregate_clutter_timesteps(rf_params: dict, timesteps: list[dict]) -> dict:
+    tally = ClutterTally()
+    notices = []
+    seen_notice_codes = set()
+    for timestep in timesteps:
+        tally.merge(ClutterTally.from_dict(timestep.get("clutter_counts")))
+        for notice in (timestep.get("clutter") or {}).get("notices", []):
+            code = notice.get("code")
+            if code not in seen_notice_codes:
+                seen_notice_codes.add(code)
+                notices.append(notice)
+    envelope = build_clutter_envelope(rf_params, tally)
+    for notice in notices:
+        if notice.get("code") not in {item.get("code") for item in envelope.get("notices", [])}:
+            envelope.setdefault("notices", []).append(notice)
+    return envelope
+
+
+def _log_clutter_notices(envelope: dict | None, log: ProgressCb = None) -> None:
+    logger = log or _noop_progress
+    for notice in (envelope or {}).get("notices", []):
+        message = notice.get("message") or notice.get("code")
+        if message:
+            logger(f"  Clutter notice: {message}")
 
 
 def compute_footprint_timestep(
@@ -650,13 +685,14 @@ def compute_footprint_timestep(
     if not positions:
         return {"timestamp": sim_time.isoformat(), "footprints": []}
 
-    # Footprint computation excludes clutter/atmospheric
+    # Footprint computation excludes atmospheric and PFD fields.  Keep the
+    # versioned clutter keys so the radio-engine payload normalizer can reject
+    # or accept the request through the same path as every other CLI mode.
     fp_rf = {
         k: v
         for k, v in rf_params.items()
         if k
         not in (
-            "clutter_enable",
             "atmospheric_mode",
             "availability_percent",
             "compute_pfd",
@@ -671,7 +707,12 @@ def compute_footprint_timestep(
     if "error" in _fp_result:
         return {"timestamp": sim_time.isoformat(), "footprints": [], "error": _fp_result["error"]}
 
-    return {"timestamp": sim_time.isoformat(), "footprints": _fp_result["footprints"]}
+    return {
+        "timestamp": sim_time.isoformat(),
+        "footprints": _fp_result["footprints"],
+        "clutter": _fp_result.get("clutter"),
+        "clutter_counts": _fp_result.get("clutter_counts"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -720,14 +761,34 @@ def run_point_analysis(
             _f.write(_http_result["error"] + "\n")
             if _http_result.get("detail"):
                 _f.write(_http_result["detail"] + "\n")
+        # An error file describes no run, so any sidecar from a previous run must go:
+        # a manifest beside a file it does not describe is believed (PH4-04).
+        write_export_manifest(out_path, None)
         log(f"RF log error: {_http_result['error']}")
     else:
         import csv as _csv
 
+        _log_clutter_notices(_http_result.get("clutter"), log)
         with out_path.open("w", newline="", encoding="utf-8") as _f:
             _w = _csv.writer(_f)
             _w.writerow(_http_result["columns"])
             _w.writerows(_http_result["rows"])
+        # The CSV is written directly here rather than through csv_writers, so the
+        # sidecar has to be published explicitly. Without it a CLI export is
+        # unidentified, and an enabled-mode run over a disabled-mode one would leave the
+        # older sidecar claiming model: disabled beside the new file (PH4-04).
+        write_export_manifest(
+            out_path,
+            aggregate_clutter_timesteps(
+                point_rf,
+                [
+                    {
+                        "clutter_counts": _http_result.get("clutter_counts"),
+                        "clutter": _http_result.get("clutter"),
+                    }
+                ],
+            ),
+        )
 
     log(f"Point analysis written to {out_path}")
     return out_path
@@ -764,12 +825,6 @@ def run_coverage(
     # Resolve bounding box from country preset
     bbox = resolve_bbox(analysis_params, progress_cb=log)
 
-    # Setup clutter
-    clutter_func_arg = None
-    if rf_params.get("clutter_enable"):
-        _cv = rf_params.get("clutter_values")
-        _cf = rf_params.get("clutter_fallback")
-        clutter_func_arg = lambda lat, lon: clutter_loss_db(lat, lon, 0, loss_table=_cv, fallback_db=_cf)  # noqa: E731
     sat_count = (
         state.constellation_params.get("sats_per_plane", 0) * state.constellation_params.get("planes", 0)
         if state.constellation_params
@@ -823,13 +878,14 @@ def run_coverage(
             rf_params,
             analysis_params,
             bbox,
-            clutter_func_arg,
         )
         timesteps.append(ts)
         pct = int((i + 1) / n_steps * 100)
         log(f"  Timestep {i + 1}/{n_steps} ({pct}%): {len(ts.get('grid', []))} grid points")
 
-    write_coverage_grid_csv(timesteps, out_path)
+    clutter_envelope = aggregate_clutter_timesteps(rf_params, timesteps)
+    write_coverage_grid_csv(timesteps, out_path, clutter=clutter_envelope)
+    _log_clutter_notices(clutter_envelope, log)
     log(f"Coverage written to {out_path}")
     return out_path
 
@@ -877,8 +933,7 @@ def run_polygon_coverage(
         else len(state.satellites)
     )
     log(
-        f"Polygon coverage: {n_steps} timesteps, {duration_h}h @ {step_s}s, {sat_count} sats, "
-        f"{len(regions)} polygon(s)"
+        f"Polygon coverage: {n_steps} timesteps, {duration_h}h @ {step_s}s, {sat_count} sats, {len(regions)} polygon(s)"
     )
     for region in regions:
         n_parts = len(region["components"])
@@ -928,7 +983,9 @@ def run_polygon_coverage(
         pct = int((i + 1) / n_steps * 100)
         log(f"  Timestep {i + 1}/{n_steps} ({pct}%): {len(ts.get('grid', []))} grid points")
 
-    write_coverage_grid_csv(timesteps, out_path)
+    clutter_envelope = aggregate_clutter_timesteps(rf_params, timesteps)
+    write_coverage_grid_csv(timesteps, out_path, clutter=clutter_envelope)
+    _log_clutter_notices(clutter_envelope, log)
     log(f"Coverage written to {out_path}")
     return out_path
 
@@ -1013,6 +1070,7 @@ def run_footprint(
         log(f"  Timestep {i + 1}/{n_steps} ({pct}%): {fp_count} footprints")
 
     write_all_footprints_csv(timesteps, out_path)
+    _log_clutter_notices(aggregate_clutter_timesteps(rf_params, timesteps), log)
     log(f"Footprint written to {out_path}")
     return out_path
 
@@ -1059,12 +1117,6 @@ def run_multibeam_cinr(
     # Resolve bounding box from country preset
     bbox = resolve_bbox(analysis_params, progress_cb=log)
 
-    # Setup clutter
-    clutter_func = None
-    if rf_params.get("clutter_enable"):
-        _cv = rf_params.get("clutter_values")
-        _cf = rf_params.get("clutter_fallback")
-        clutter_func = lambda lat, lon: clutter_loss_and_class(lat, lon, 0, loss_table=_cv, fallback_db=_cf)  # noqa: E731
     # Propagate — single timestep for GEO
     if state.constellation_params and state.constellation_params.get("mode") == "geo":
         p = state.constellation_params
@@ -1090,9 +1142,9 @@ def run_multibeam_cinr(
 
     # Build rf_kwargs excluding keys not accepted by compute_multibeam_cinr_grid
     _exclude_keys = {
-        "clutter_enable",
-        "clutter_values",
-        "clutter_fallback",
+        "rf_schema_version",
+        "clutter_mode",
+        "clutter_percentile",
         "atmospheric_mode",
         "availability_percent",
         "aperture_radius_wl",
@@ -1100,7 +1152,7 @@ def run_multibeam_cinr(
     }
     rf_kwargs = {k: v for k, v in rf_params.items() if k not in _exclude_keys}
 
-    grid, bounds = compute_multibeam_cinr_grid(
+    result = compute_multibeam_cinr_grid(
         sat_lat=sat["lat"],
         sat_lon=sat["lon"],
         sat_alt_km=sat["alt_km"],
@@ -1113,17 +1165,37 @@ def run_multibeam_cinr(
         step_km=step_km,
         bbox=bbox,
         min_el_deg=min_el_deg,
-        clutter_func=clutter_func,
+        clutter_mode=rf_params.get("clutter_mode", "disabled"),
+        clutter_percentile=rf_params.get("clutter_percentile"),
         progress_callback=log,
         **rf_kwargs,
     )
+    grid, bounds = result
 
+    _log_clutter_notices(getattr(result, "clutter", None), log)
     log(f"  Grid: {len(grid)} points computed")
 
     # Write CSV
     sat_info = {"lat": sat["lat"], "lon": sat["lon"], "alt_km": sat["alt_km"], "name": sat["name"]}
     timestamp_iso = state.epoch.isoformat()
-    write_multibeam_cinr_csv(grid, timestamp_iso, sat_info, beams, freq_reuse_factor, bandwidth_mhz, out_path)
+    write_multibeam_cinr_csv(
+        grid,
+        timestamp_iso,
+        sat_info,
+        beams,
+        freq_reuse_factor,
+        bandwidth_mhz,
+        out_path,
+        clutter=aggregate_clutter_timesteps(
+            rf_params,
+            [
+                {
+                    "clutter_counts": getattr(result, "clutter_counts", None),
+                    "clutter": getattr(result, "clutter", None),
+                }
+            ],
+        ),
+    )
 
     log(f"Multibeam CINR written to {out_path}")
     return out_path

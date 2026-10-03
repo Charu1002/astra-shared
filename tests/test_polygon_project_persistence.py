@@ -43,6 +43,7 @@ def _cleanup():
 def _minimal_coverage_config(polygon_entry: dict) -> dict:
     return {
         "name": TEST_PROJECT_NAME,
+        "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": None},
         "constellation": {"mode": "synthetic"},
         "analysis": {
             "mode": "coverage",
@@ -325,6 +326,7 @@ class TestPathTraversalHardening:
             malicious_id = "../outside_secret"
             config = {
                 "name": TEST_PROJECT_NAME,
+                "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": None},
                 "constellation": {"mode": "synthetic"},
                 "analysis": {
                     "mode": "coverage",
@@ -380,6 +382,7 @@ class TestPathTraversalHardening:
         )
         config = {
             "name": TEST_PROJECT_NAME,
+            "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": None},
             "constellation": {"mode": "synthetic"},
             "analysis": {
                 "mode": "coverage",

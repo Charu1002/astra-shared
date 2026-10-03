@@ -17,11 +17,13 @@ Secrets: MANAGE_SECRET, MANAGE_KC_CLIENT_ID, MANAGE_KC_CLIENT_SECRET env vars
 from __future__ import annotations
 
 import base64
+import codecs
 import csv
 import io
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -35,7 +37,7 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from authlib.integrations.flask_client import OAuth
 from flask import (
@@ -573,6 +575,161 @@ def start_all_services() -> tuple[bool, str]:
     return False, f"Primary service did not reach RUNNING within {START_TIMEOUT_S}s"
 
 
+# ── Engine service token (SEC-006) ─────────────────────────────────────────────
+# Both engines refuse to start without ENGINE_SECRET_TOKEN, and the UI must
+# send the same value. deploy.ps1 sets it on all three services, but only since
+# 4 Aug 2026 (e9eeed3): a server installed earlier and updated only through
+# Pull Latest has the new engine code and no token, and the constellation
+# engine exits on every start. This repairs that from the console, so the fix
+# does not need Remote Desktop.
+#
+# It only ever fills a gap. A token already present is never changed, and
+# services that disagree are left alone -- picking one would silently break
+# whichever side lost. The value is never logged or returned.
+
+ENGINE_TOKEN_VAR = "ENGINE_SECRET_TOKEN"
+_NSSM_PARAMS_KEY = r"SYSTEM\CurrentControlSet\Services\{}\Parameters"
+
+
+def _read_service_env(svc: str) -> list[str] | None:
+    """AppEnvironmentExtra entries of an NSSM service; None if it has no Parameters key."""
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _NSSM_PARAMS_KEY.format(svc)) as key:
+            try:
+                value, _ = winreg.QueryValueEx(key, "AppEnvironmentExtra")
+            except FileNotFoundError:
+                return []
+    except FileNotFoundError:
+        return None
+    entries = [value] if isinstance(value, str) else list(value or [])
+    return [e for e in entries if e]
+
+
+def _write_service_env(svc: str, entries: list[str]) -> None:
+    import winreg
+
+    with winreg.OpenKey(
+        winreg.HKEY_LOCAL_MACHINE, _NSSM_PARAMS_KEY.format(svc), 0, winreg.KEY_SET_VALUE
+    ) as key:
+        winreg.SetValueEx(key, "AppEnvironmentExtra", 0, winreg.REG_MULTI_SZ, entries)
+
+
+def _env_value(entries: list[str], name: str) -> str:
+    prefix = name + "="
+    for e in entries:
+        if e.startswith(prefix):
+            return e[len(prefix):].strip()
+    return ""
+
+
+def ensure_engine_token() -> tuple[bool, str]:
+    """Make sure every managed service carries the same ENGINE_SECRET_TOKEN.
+
+    Call with the services STOPPED: NSSM reads the environment when it starts
+    the process, so a value written here takes effect on the next start.
+
+    - all services agree          -> nothing written
+    - some have it, others don't  -> the existing value is copied to the rest
+    - none have it                -> a new random value is written to all
+    - services disagree           -> nothing written, returns failure
+    Other environment entries are preserved.
+    """
+    if not _ALL_SERVICES:
+        return True, "No services configured (skipped)"
+    if sys.platform != "win32":
+        return True, "Not a Windows service host (skipped)"
+
+    envs: dict[str, list[str]] = {}
+    try:
+        for svc in _ALL_SERVICES:
+            env = _read_service_env(svc)
+            if env is None:
+                return False, f"{svc} has no NSSM Parameters key -- is it installed as an NSSM service?"
+            envs[svc] = env
+    except OSError as exc:
+        return False, f"Could not read service settings: {exc}"
+
+    current = {svc: _env_value(env, ENGINE_TOKEN_VAR) for svc, env in envs.items()}
+    distinct = {v for v in current.values() if v}
+    if len(distinct) > 1:
+        return False, (
+            f"{ENGINE_TOKEN_VAR} differs between {', '.join(current)} -- left unchanged. "
+            "Engine calls from the UI will be rejected. Set one value on all services "
+            "(re-run deploy.ps1 with it in deploy.env)."
+        )
+
+    missing = [svc for svc, v in current.items() if not v]
+    if not missing:
+        return True, f"{ENGINE_TOKEN_VAR} set on all services"
+
+    if distinct:
+        token, how = next(iter(distinct)), "copied the existing value"
+    else:
+        token, how = secrets.token_hex(32), "generated a new value"
+
+    written: list[str] = []
+    try:
+        for svc in missing:
+            entries = [e for e in envs[svc] if not e.startswith(ENGINE_TOKEN_VAR + "=")]
+            _write_service_env(svc, entries + [f"{ENGINE_TOKEN_VAR}={token}"])
+            written.append(svc)
+    except PermissionError:
+        return False, (
+            f"No permission to write service settings (wrote {written or 'none'}). The manage "
+            "service must run as LocalSystem or an administrator; otherwise set "
+            f"{ENGINE_TOKEN_VAR} over Remote Desktop."
+        )
+    except OSError as exc:
+        return False, f"Could not write service settings (wrote {written or 'none'}): {exc}"
+
+    log.warning("%s was missing on %s -- %s", ENGINE_TOKEN_VAR, ", ".join(missing), how)
+    return True, f"{ENGINE_TOKEN_VAR} was missing on {', '.join(missing)} -- {how}"
+
+
+# ── Service log clearing ───────────────────────────────────────────────────────
+# NSSM appends to logs\stdout.log / stderr.log across every start, so after a
+# failed start the Service Logs page mixes old and new runs. Clearing before a
+# start leaves only the run being deployed. The previous content is kept as
+# <name>.prev.log -- one generation -- so a cleared log can still be recovered
+# over Remote Desktop; the Service Logs page shows only the current file.
+
+
+def _service_log_dirs() -> list[tuple[str, Path]]:
+    """(service_name, logs dir) for every managed service, primary first."""
+    pairs = [(SERVICE_NAME, REPO_PATH)] + [(r["service_name"], r["path"]) for r in EXTRA_REPOS]
+    return [(svc, path / "logs") for svc, path in pairs if svc]
+
+
+def clear_service_logs() -> tuple[bool, str]:
+    """Move each service's stdout/stderr log aside. Call with services STOPPED.
+
+    A file still held open (a service that did not stop) cannot be moved on
+    Windows; it is left in place and reported, and the rest are still cleared.
+    """
+    cleared: list[str] = []
+    failed: list[str] = []
+    for svc, log_dir in _service_log_dirs():
+        for names in _LOG_FILE_CANDIDATES.values():
+            for name in names:
+                path = log_dir / name
+                if not path.is_file() or path.stat().st_size == 0:
+                    continue
+                try:
+                    os.replace(path, path.with_name(f"{path.stem}.prev{path.suffix}"))
+                    cleared.append(f"{svc}/{name}")
+                except OSError as exc:
+                    failed.append(f"{svc}/{name} ({exc.strerror or exc})")
+    if failed:
+        return False, f"Could not clear: {', '.join(failed)}" + (
+            f"; cleared {len(cleared)} other file(s)" if cleared else ""
+        )
+    if not cleared:
+        return True, "No service logs to clear"
+    return True, f"Cleared {len(cleared)} file(s) (previous kept as *.prev.log)"
+
+
 # ── Health check ───────────────────────────────────────────────────────────────
 
 
@@ -716,6 +873,363 @@ def auto_rollback(
     return False, f"Health check failed after rollback to {target_hash[:8]}", h
 
 
+# ── nginx app timeout ──────────────────────────────────────────────────────────
+# nginx gives up on the app after proxy_read_timeout -- 60s when unset -- and
+# shows the user a 504 while the app is still working. deploy.ps1 writes 300s,
+# but servers configured from ToolConfig/nginx_*.conf before 27 Sep 2026 have no
+# value on the app location, so they cut every request off at one minute.
+#
+# This edits ONLY that timeout, inside the location blocks that proxy to the app
+# (the host:port of health_url). Everything else in nginx.conf is specific to the
+# server -- certificates, the /manage allowlist, auth -- and is kept byte for
+# byte. The console is itself served through this nginx, so a bad edit would
+# lock us out of the tool that repairs it: the file is backed up first, the new
+# one must pass `nginx -t` before a reload, and any failure puts the original
+# back. A reload (not a restart) lets the request that asked for it finish.
+
+NGINX_DIR = Path(os.environ.get("NGINX_DIR", "").strip() or CONFIG.get("nginx_dir") or r"C:\nginx")
+NGINX_CONF = NGINX_DIR / "conf" / "nginx.conf"
+NGINX_APP_READ_TIMEOUT_S = 300
+NGINX_DEFAULT_READ_TIMEOUT_S = 60
+_NGINX_TIME_UNITS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800, "M": 2592000, "y": 31536000}
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _nginx_time_s(value: str) -> float | None:
+    """nginx time value ("300", "300s", "5m", "1m30s") in seconds; None if not one."""
+    parts = re.findall(r"(\d+)(ms|s|m|h|d|w|M|y)?", value)
+    if not parts or "".join(n + u for n, u in parts) != value:
+        return None
+    return sum(int(n) * _NGINX_TIME_UNITS[u or "s"] for n, u in parts)
+
+
+def _nginx_parse(text: str) -> dict:
+    """Blocks and directives of an nginx config, with the offsets needed to edit it.
+
+    Each block: {name, args, directives, blocks, parent, line}. Each directive:
+    {name, args, arg_spans, start, end} -- offsets into text, end just past ';'.
+    Comments, quoted strings and ${var} are honoured. Raises ValueError on
+    unbalanced braces, so a file we cannot read reliably is never edited.
+    """
+    root: dict = {"name": "", "args": [], "directives": [], "blocks": [], "parent": None, "line": 0}
+    stack = [root]
+    words: list[str] = []
+    spans: list[tuple[int, int]] = []
+    stmt_start = 0
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c.isspace():
+            i += 1
+            continue
+        if c == "#":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if c in ";{}":
+            if c == ";" and words:
+                stack[-1]["directives"].append(
+                    {"name": words[0], "args": words[1:], "arg_spans": spans[1:], "start": stmt_start, "end": i + 1}
+                )
+            elif c == "{":
+                block = {
+                    "name": words[0] if words else "",
+                    "args": words[1:],
+                    "directives": [],
+                    "blocks": [],
+                    "parent": stack[-1],
+                    "line": text.count("\n", 0, stmt_start if words else i) + 1,
+                }
+                stack[-1]["blocks"].append(block)
+                stack.append(block)
+            elif c == "}":
+                if len(stack) == 1:
+                    raise ValueError(f"unbalanced '}}' on line {text.count(chr(10), 0, i) + 1}")
+                stack.pop()
+            words, spans = [], []
+            i += 1
+            continue
+        start = i
+        if c in "\"'":
+            i += 1
+            while i < n and text[i] != c:
+                i += 2 if text[i] == "\\" else 1
+            if i >= n:
+                raise ValueError(f"unterminated quote on line {text.count(chr(10), 0, start) + 1}")
+            i += 1
+            word = text[start + 1 : i - 1]
+        else:
+            while i < n and not text[i].isspace() and text[i] not in ";{}":
+                if text[i] == "$" and i + 1 < n and text[i + 1] == "{":
+                    close = text.find("}", i)
+                    i = close + 1 if close != -1 else n
+                else:
+                    i += 1
+            word = text[start:i]
+        if not words:
+            stmt_start = start
+        words.append(word)
+        spans.append((start, i))
+    if len(stack) != 1:
+        raise ValueError("unbalanced '{' -- a block is never closed")
+    return root
+
+
+def _app_upstream() -> tuple[str, int]:
+    parts = urlsplit(HEALTH_URL)
+    return (parts.hostname or "127.0.0.1"), (parts.port or (443 if parts.scheme == "https" else 80))
+
+
+def _proxies_to_app(block: dict, host: str, port: int) -> dict | None:
+    """The block's proxy_pass directive when it points at the app, else None."""
+    hosts = _LOOPBACK_HOSTS if host in _LOOPBACK_HOSTS else {host}
+    for d in block["directives"]:
+        if d["name"] != "proxy_pass" or not d["args"]:
+            continue
+        target = urlsplit(d["args"][0])
+        try:
+            target_port = target.port or (443 if target.scheme == "https" else 80)
+        except ValueError:
+            continue
+        if target.hostname in hosts and target_port == port:
+            return d
+    return None
+
+
+def _app_locations(root: dict) -> list[tuple[dict, dict]]:
+    """(location block, its proxy_pass) for every location that proxies to the app."""
+    host, port = _app_upstream()
+    found: list[tuple[dict, dict]] = []
+
+    def walk(block: dict) -> None:
+        for child in block["blocks"]:
+            if child["name"] == "location":
+                pp = _proxies_to_app(child, host, port)
+                if pp is not None:
+                    found.append((child, pp))
+            walk(child)
+
+    walk(root)
+    return found
+
+
+def _effective_read_timeout(block: dict) -> tuple[float | None, str, dict | None]:
+    """(seconds, where it comes from, the directive if the location sets it itself).
+
+    nginx inherits proxy_read_timeout from the enclosing server and http blocks;
+    with none anywhere it is 60s. None seconds = a value nginx would reject.
+    """
+    b, own = block, True
+    while b is not None:
+        for d in b["directives"]:
+            if d["name"] == "proxy_read_timeout" and d["args"]:
+                return _nginx_time_s(d["args"][0]), (b["name"] or "main"), (d if own else None)
+        b, own = b["parent"], False
+    return float(NGINX_DEFAULT_READ_TIMEOUT_S), "nginx default", None
+
+
+def _describe_location(block: dict) -> str:
+    return f"location {' '.join(block['args'])} (line {block['line']})"
+
+
+def nginx_with_app_timeout(text: str) -> tuple[str, list[str]]:
+    """text with every app location's read timeout raised to the target.
+
+    Returns (new text, one line per change). Raises ValueError when the file
+    cannot be parsed or no location proxies to the app -- nothing to edit safely.
+    """
+    target = NGINX_APP_READ_TIMEOUT_S
+    locations = _app_locations(_nginx_parse(text))
+    if not locations:
+        host, port = _app_upstream()
+        raise ValueError(
+            f"no location in nginx.conf proxies to {host}:{port} (it may be in an included file)"
+        )
+
+    newline = "\r\n" if "\r\n" in text else "\n"
+    edits: list[tuple[int, int, str]] = []  # (start, end, replacement)
+    changes: list[str] = []
+    for block, proxy_pass in locations:
+        seconds, source, own = _effective_read_timeout(block)
+        if seconds is not None and seconds >= target:
+            continue
+        before = "unreadable" if seconds is None else f"{seconds:g}s from {source}"
+        if own is not None:
+            start, end = own["arg_spans"][0]
+            edits.append((start, end, f"{target}s"))
+        else:
+            line_end = text.find("\n", proxy_pass["end"])
+            line_end = len(text) if line_end == -1 else line_end
+            if line_end > 0 and text[line_end - 1] == "\r":
+                line_end -= 1
+            rest = text[proxy_pass["end"] : line_end].strip()
+            if rest and not rest.startswith("#"):
+                # proxy_pass shares its line with more config (e.g. a one-line
+                # block); a new line after it could land outside the block.
+                edits.append((proxy_pass["end"], proxy_pass["end"], f" proxy_read_timeout {target}s;"))
+            else:
+                line_start = text.rfind("\n", 0, proxy_pass["start"]) + 1
+                indent = text[line_start : proxy_pass["start"]]
+                indent = indent if not indent.strip() else ""
+                edits.append((line_end, line_end, f"{newline}{indent}proxy_read_timeout {target}s;"))
+        changes.append(f"{_describe_location(block)}: {before} -> {target}s")
+
+    new_text = text
+    for start, end, repl in sorted(edits, reverse=True):
+        new_text = new_text[:start] + repl + new_text[end:]
+
+    # The edit must leave a file that parses and gives every app location the
+    # target -- checked here, before the file is touched, not after.
+    for block, _ in _app_locations(_nginx_parse(new_text)):
+        seconds, _, _ = _effective_read_timeout(block)
+        if seconds is None or seconds < target:
+            raise ValueError(f"internal check failed for {_describe_location(block)} -- nothing changed")
+    return new_text, changes
+
+
+def _read_nginx_conf() -> tuple[str, bool]:
+    """(text, had a UTF-8 BOM). Raises OSError / UnicodeDecodeError."""
+    raw = NGINX_CONF.read_bytes()
+    bom = raw.startswith(codecs.BOM_UTF8)
+    return raw.decode("utf-8-sig"), bom
+
+
+def nginx_timeout_status() -> dict:
+    """What the console shows: the app locations and their effective read timeout."""
+    status: dict = {
+        "conf_path": str(NGINX_CONF),
+        "target_s": NGINX_APP_READ_TIMEOUT_S,
+        "state": "error",
+        "locations": [],
+        "message": "",
+    }
+    if not NGINX_CONF.is_file():
+        status["message"] = f"nginx.conf not found at {NGINX_CONF} (set nginx_dir in manage_config.json)"
+        return status
+    try:
+        text, _ = _read_nginx_conf()
+        locations = _app_locations(_nginx_parse(text))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        status["message"] = f"Could not read nginx.conf: {exc}"
+        return status
+    if not locations:
+        host, port = _app_upstream()
+        status["message"] = f"No location in nginx.conf proxies to {host}:{port} (it may be in an included file)"
+        return status
+    low = False
+    for block, _ in locations:
+        seconds, source, _ = _effective_read_timeout(block)
+        low = low or seconds is None or seconds < NGINX_APP_READ_TIMEOUT_S
+        status["locations"].append(
+            {"location": " ".join(block["args"]), "line": block["line"], "timeout_s": seconds, "source": source}
+        )
+    status["state"] = "needs_fix" if low else "ok"
+    status["message"] = "; ".join(
+        f"location {loc['location']}: "
+        + ("unreadable value" if loc["timeout_s"] is None else f"{loc['timeout_s']:g}s ({loc['source']})")
+        for loc in status["locations"]
+    )
+    return status
+
+
+def _run_nginx(*args: str) -> tuple[bool, str]:
+    """Run nginx.exe from NGINX_DIR, as the nginx service does (NSSM AppDirectory)."""
+    exe = NGINX_DIR / "nginx.exe"
+    if not exe.is_file():
+        return False, f"nginx.exe not found at {exe}"
+    try:
+        r = subprocess.run(
+            [str(exe), *args],
+            cwd=str(NGINX_DIR),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"nginx {' '.join(args)} timed out"
+    except OSError as exc:
+        return False, f"could not run nginx: {exc}"
+    return r.returncode == 0, ((r.stdout or "") + (r.stderr or "")).strip()
+
+
+def fix_nginx_app_timeout() -> tuple[bool, list[dict], str]:
+    """Raise the app's proxy_read_timeout to the target and reload nginx.
+
+    Returns (ok, steps, message). On any failure after the file is written the
+    original is restored, so nginx keeps running the config it had.
+    """
+    steps: list[dict] = []
+
+    def step(name: str, ok: bool, msg: str = "") -> None:
+        steps.append({"name": name, "success": ok, "message": msg})
+        log.info("nginx step [%s] %s -- %s", "OK" if ok else "FAIL", name, msg[:200])
+
+    if not NGINX_CONF.is_file():
+        msg = f"nginx.conf not found at {NGINX_CONF} (set nginx_dir in manage_config.json)"
+        step("Read nginx.conf", False, msg)
+        return False, steps, msg
+    try:
+        text, bom = _read_nginx_conf()
+        new_text, changes = nginx_with_app_timeout(text)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        msg = f"{exc} -- nginx.conf not changed; set proxy_read_timeout {NGINX_APP_READ_TIMEOUT_S}s by hand"
+        step("Read nginx.conf", False, msg)
+        return False, steps, msg
+    step("Read nginx.conf", True, str(NGINX_CONF))
+
+    if not changes:
+        msg = f"Already {NGINX_APP_READ_TIMEOUT_S}s or more -- nothing changed"
+        step("Check timeout", True, msg)
+        return True, steps, msg
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = NGINX_CONF.with_name(f"nginx.conf.bak-{stamp}")
+    try:
+        shutil.copy2(NGINX_CONF, backup)
+    except OSError as exc:
+        msg = f"Could not back up nginx.conf: {exc} -- nothing changed"
+        step("Back up nginx.conf", False, msg)
+        return False, steps, msg
+    step("Back up nginx.conf", True, str(backup))
+
+    def restore(reason: str) -> str:
+        try:
+            shutil.copy2(backup, NGINX_CONF)
+            return f"{reason} -- original nginx.conf restored"
+        except OSError as exc:
+            log.error("nginx.conf restore failed: %s", exc)
+            return f"{reason} -- RESTORE FAILED ({exc}); copy {backup} over {NGINX_CONF} by hand"
+
+    tmp = NGINX_CONF.with_name(f"nginx.conf.new-{stamp}")
+    try:
+        tmp.write_bytes((codecs.BOM_UTF8 if bom else b"") + new_text.encode("utf-8"))
+        os.replace(tmp, NGINX_CONF)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        msg = restore(f"Could not write nginx.conf: {exc}")
+        step("Write nginx.conf", False, msg)
+        return False, steps, msg
+    step("Write nginx.conf", True, "; ".join(changes))
+
+    ok_t, out_t = _run_nginx("-t")
+    if not ok_t:
+        msg = restore(f"nginx -t rejected the new config: {out_t[-400:]}")
+        step("Test config (nginx -t)", False, msg)
+        return False, steps, msg
+    step("Test config (nginx -t)", True, out_t.splitlines()[-1] if out_t else "ok")
+
+    ok_r, out_r = _run_nginx("-s", "reload")
+    if not ok_r:
+        msg = restore(f"nginx -s reload failed: {out_r[-400:]}")
+        step("Reload nginx", False, msg)
+        return False, steps, msg
+    step("Reload nginx", True, out_r or "reloaded")
+
+    log.warning("nginx app proxy_read_timeout raised: %s (backup %s)", "; ".join(changes), backup)
+    return True, steps, f"App timeout set to {NGINX_APP_READ_TIMEOUT_S}s and nginx reloaded"
+
+
 # ── Manage self-update ─────────────────────────────────────────────────────────
 
 
@@ -763,6 +1277,7 @@ def deploy_sequence(
     target_hash: str | None,
     user: dict,
     ip: str,
+    clear_logs: bool = False,
 ) -> dict:
     """
     Full atomic deploy sequence with automatic rollback on health failure.
@@ -822,6 +1337,19 @@ def deploy_sequence(
     if not ok:
         _audit("error", "failed", "not_checked", 0)
         return {"status": "error", "steps": steps, "from_commit": from_commit, "to_commit": to_commit}
+
+    # Services are stopped, so a token written now is picked up on every start
+    # below, including the auto-rollback ones. A failure here is reported but
+    # does not abort the deploy: nothing was changed, so the services are no
+    # worse off than before.
+    ok_tok, msg_tok = ensure_engine_token()
+    add_step("Engine token", ok_tok, msg_tok)
+
+    # Once, here, and not before the auto-rollback starts below: the log of a
+    # version that failed its health check is what explains the rollback.
+    if clear_logs:
+        ok_cl, msg_cl = clear_service_logs()
+        add_step("Clear service logs", ok_cl, msg_cl)
 
     # ── Step 3: git operation on all repos ────────────────────────────────────
     global _last_fetch_ts
@@ -1714,6 +2242,14 @@ def api_user_delete(sub: str):
     )
     return jsonify({"deleted": {"projects": projects, "files": file_count, "bytes": size_bytes}})
 
+def _clear_logs_requested() -> bool:
+    """The dashboard's "Clear service logs" option; on unless explicitly false."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return True
+    return data.get("clear_logs", True) is not False
+
+
 @APP.route("/manage/api/pull", methods=["POST"])
 @admin_required
 def api_pull():
@@ -1722,7 +2258,7 @@ def api_pull():
     ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
     restart_manage = False
     try:
-        result = deploy_sequence("pull", None, session["user"], ip)
+        result = deploy_sequence("pull", None, session["user"], ip, clear_logs=_clear_logs_requested())
         restart_manage = result.pop("restart_manage", False)
         return jsonify(result)
     except Exception:
@@ -1763,6 +2299,13 @@ def api_restart():
         ok_stop, msg_stop = stop_all_services()
         add_step("Stop services", ok_stop, msg_stop)
 
+        ok_tok, msg_tok = ensure_engine_token()
+        add_step("Engine token", ok_tok, msg_tok)
+
+        if _clear_logs_requested():
+            ok_cl, msg_cl = clear_service_logs()
+            add_step("Clear service logs", ok_cl, msg_cl)
+
         # Attempt the start even when the stop timed out — some services may
         # already be down and starting is the only way back to a good state.
         ok_start, msg_start = start_all_services()
@@ -1778,7 +2321,7 @@ def api_restart():
                 f"HTTP {h.get('http_status')} in {h.get('elapsed_ms')}ms",
             )
 
-        status = "success" if (ok_stop and ok_start and h["healthy"]) else "error"
+        status = "success" if (ok_stop and ok_tok and ok_start and h["healthy"]) else "error"
         head = git_current_head()
         write_audit_log(
             user=user.get("username", "unknown"),
@@ -1802,6 +2345,47 @@ def api_restart():
         return jsonify({"status": status, "steps": steps, "message": message})
     except Exception:
         log.exception("Unexpected error in api_restart")
+        return jsonify({"error": "Unexpected server error", "status": "error"}), 500
+    finally:
+        release_lock()
+
+
+@APP.route("/manage/api/nginx")
+@admin_required
+def api_nginx():
+    return jsonify(nginx_timeout_status())
+
+
+@APP.route("/manage/api/nginx/fix-timeout", methods=["POST"])
+@admin_required
+def api_nginx_fix_timeout():
+    """Raise the app's nginx proxy_read_timeout and reload nginx (no service restart)."""
+    # The deploy lock keeps this from running while a pull or restart is.
+    if not acquire_lock():
+        return jsonify({"error": "Deploy already in progress"}), 409
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
+    try:
+        start_ts = time.time()
+        user = session["user"]
+        ok, steps, message = fix_nginx_app_timeout()
+        head = git_current_head()
+        write_audit_log(
+            user=user.get("username", "unknown"),
+            user_sub=user.get("sub", ""),
+            ip=ip,
+            action="nginx-timeout",
+            from_commit=head,
+            to_commit=head,
+            result="success" if ok else "error",
+            service_restart_result="not restarted",
+            health_result="n/a",
+            health_http_status=0,
+            duration_ms=int((time.time() - start_ts) * 1000),
+            output_tail=message[-500:],
+        )
+        return jsonify({"status": "success" if ok else "error", "steps": steps, "message": message})
+    except Exception:
+        log.exception("Unexpected error in api_nginx_fix_timeout")
         return jsonify({"error": "Unexpected server error", "status": "error"}), 500
     finally:
         release_lock()
@@ -1843,7 +2427,9 @@ def api_rollback():
         return jsonify({"error": "Deploy already in progress"}), 409
     ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
     try:
-        result = deploy_sequence("rollback", commit_hash, session["user"], ip)
+        result = deploy_sequence(
+            "rollback", commit_hash, session["user"], ip, clear_logs=_clear_logs_requested()
+        )
         return jsonify(result)
     except Exception:
         log.exception("Unexpected error in deploy_sequence (rollback)")

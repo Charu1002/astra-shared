@@ -6,6 +6,9 @@
 (function() {
     'use strict';
 
+    const openedRunId = new URLSearchParams(window.location.search).get('run_id');
+    if (openedRunId && window.opener?.storeCurrentRunId) window.opener.storeCurrentRunId(openedRunId);
+
     // === Animation Debug Instrumentation ===
     // Activated via ?debug=animation URL parameter. Zero overhead when disabled.
     const ANIM_DEBUG = new URLSearchParams(window.location.search).get('debug') === 'animation';
@@ -111,6 +114,11 @@
         }
     }
 
+    function updateClutterNotices(envelope) {
+        const container = document.getElementById('clutter-notices');
+        window.ClutterNotices?.updateContainer(container, envelope, 'coords');
+    }
+
     function addNumberMetric(lines, label, value, digits, suffix) {
         if (value !== null && value !== undefined) {
             lines.push(`<div class="coords">${label}: ${formatFixed(value, digits, suffix)}</div>`);
@@ -199,6 +207,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     }
 
     const data = JSON.parse(configEl.dataset.config);
+    updateClutterNotices(data.clutter);
     const constMode = configEl.dataset.constMode;
     const cesiumToken = configEl.dataset.cesiumToken;
     const refreshSec = parseInt(configEl.dataset.refreshSec, 10) || 5;
@@ -1175,6 +1184,33 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
 
     // === MODE-SPECIFIC LOGIC ===
 
+    // Download handlers are installed unconditionally, outside the mode-selection
+    // branches below. They used to be assigned inside the final `else` (live polling),
+    // while the template block that calls them renders only when const_mode != 'live' --
+    // exact inverse conditions. So fixed, playback, single-timestep synthetic/replay and
+    // GEO multibeam rendered links to functions that were never defined, and the CSV
+    // links that worked before Phase 4 stopped working (PH4-02). Polling and Stop stay
+    // mode-specific; these must not.
+    window.openCoverageLog = function() {
+        const runId = new URLSearchParams(window.location.search).get('run_id');
+        window.location.href = '/coverage_log' + (runId ? '?run_id=' + encodeURIComponent(runId) : '');
+    };
+
+    window.openCoverageManifest = function() {
+        const runId = new URLSearchParams(window.location.search).get('run_id');
+        window.location.href = '/coverage_log?download=manifest'
+            + (runId ? '&run_id=' + encodeURIComponent(runId) : '');
+    };
+
+    window.openMultibeamLog = function(manifest) {
+        const runId = new URLSearchParams(window.location.search).get('run_id');
+        const params = new URLSearchParams();
+        if (manifest) params.set('download', 'manifest');
+        if (runId) params.set('run_id', runId);
+        const query = params.toString();
+        window.location.href = '/multibeam_log' + (query ? '?' + query : '');
+    };
+
     if (isMultibeam) {
         // ==================== MULTIBEAM CINR MODE (STATIC) ====================
         // GEO + multibeam: single timestep, no time progression
@@ -1516,12 +1552,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             }
         };
 
-        // Open coverage log function (global)
-        window.openCoverageLog = function() {
-            const runId = new URLSearchParams(window.location.search).get('run_id');
-            window.location.href = '/coverage_log' + (runId ? '?run_id=' + encodeURIComponent(runId) : '');
-        };
-
         function showStopped(finalTime) {
             if (recordingPanel) recordingPanel.style.display = 'none';
             if (stoppedPanel) {
@@ -1540,6 +1570,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 const resp = await fetch('/poll' + (runId ? '?run_id=' + encodeURIComponent(runId) : ''));
                 const pollData = await resp.json();
                 if (pollSequence !== latestPollSequence) return;
+
+                updateClutterNotices(pollData.clutter);
 
                 if (pollData.polygons && pollData.polygons.length > 0) {
                     // Polygon-Based Coverage Prediction: Live mode polling for a

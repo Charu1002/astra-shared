@@ -190,7 +190,8 @@ def run_coverage_simulation(params: dict, timeout: int = 180) -> pd.DataFrame:
         "antenna_model": "gaussian",
         "beamwidth": 3.0,
         "aperture_radius_wl": 10,
-        "clutter_mode": "disable",
+        "rf_schema_version": 1,
+        "clutter_mode": "disabled",
         # ITU-R S.672 defaults
         "max_gain_dbi": 30.0,
         "ln_db": -20.0,
@@ -209,7 +210,8 @@ def run_coverage_simulation(params: dict, timeout: int = 180) -> pd.DataFrame:
     url = f"{BASE_URL}/globe"
 
     try:
-        requests.get(url, params=full_params, timeout=timeout)
+        response = requests.get(url, params=full_params, timeout=timeout)
+        response.raise_for_status()
 
         if not wait_for_csv(CSV_PATH, timeout=60):
             pytest.fail(f"CSV file not created at {CSV_PATH}")

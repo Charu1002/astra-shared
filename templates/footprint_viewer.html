@@ -22,6 +22,7 @@
 <div id="info">
     <div class="metrics">{{ constellation_name }} Footprints{% if multibeam %} - Multibeam{% endif %}</div>
     <div class="coords">Rx Threshold: {{ rx_power_threshold_dbm }} dBm</div>
+    <div id="clutter-notices"></div>
     {% if const_mode != 'live' %}
     <div class="coords">{{ num_timesteps }} timesteps pre-computed</div>
     {% else %}
@@ -32,7 +33,8 @@
         {% if multibeam %}
         <a href="#" onclick="window.location.href='/multibeam_footprint_log'; return false;">Open Multibeam Footprint CSV</a>
         <br>
-        <a href="#" onclick="window.location.href='/multibeam_log'; return false;">Open CINR Grid CSV</a>
+        <a href="#" onclick="openMultibeamLog(false); return false;">Open CINR Grid CSV</a>
+        &nbsp;|&nbsp;<a href="#" onclick="openMultibeamLog(true); return false;">Clutter Manifest</a>
         {% else %}
         <a href="#" onclick="window.location.href='/footprint_log'; return false;">Open Footprint CSV in Excel</a>
         {% endif %}
@@ -79,7 +81,7 @@
      data-rx-threshold="{{ rx_power_threshold_dbm }}"
      data-epoch-iso="{{ epoch_iso or '' }}"
      data-multibeam="{{ 'true' if multibeam else 'false' }}"
-     data-clutter-enabled="{{ 'true' if attr.get('clutter_enabled') else 'false' }}"
+     data-clutter-model="{{ attr.get('clutter_model') or 'disabled' }}"
      data-live-data-enabled="{{ 'true' if attr.get('live_data_enabled') else 'false' }}"
      data-orbital-provider="{{ attr.get('orbital_provider') or '' }}"
      style="display:none;"></div>
@@ -92,6 +94,7 @@
 <script src="{{ url_for('static', filename='js/heatmap-generator.js') }}"></script>
 {% endif %}
 <script src="{{ url_for('static', filename='js/attribution-modal.js') }}"></script>
+<script src="{{ url_for('static', filename='js/clutter-notices.js') }}"></script>
 <script src="{{ url_for('static', filename='js/footprint-viewer.js') }}"></script>
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 {% endblock %}

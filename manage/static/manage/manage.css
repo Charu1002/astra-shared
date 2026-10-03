@@ -162,6 +162,15 @@ html, body {
   flex-wrap: wrap;
   margin-bottom: 16px;
 }
+.action-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
 
 /* ── Buttons ──────────────────────────────────────────────────────────────── */
 .btn {
@@ -236,6 +245,18 @@ html, body {
 }
 
 .lkg-panel.hidden { display: none; }
+
+/* ── nginx app timeout ────────────────────────────────────────────────────── */
+.nginx-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.nginx-info { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 13px; }
+.nginx-detail { color: var(--text-muted); font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+#btn-nginx-timeout.hidden { display: none; }
 
 .lkg-info { font-size: 13px; }
 .lkg-info .lkg-title { font-weight: 600; color: var(--green); margin-bottom: 3px; }

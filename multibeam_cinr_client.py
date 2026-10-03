@@ -33,7 +33,8 @@ def compute_multibeam_cinr_grid(
     freq_hz: float = 12e9,
     antenna_model: str = "gaussian",
     min_el_deg: float = 5.0,
-    clutter_func=None,
+    clutter_mode: str = "disabled",
+    clutter_percentile: float | None = 50.0,
     max_gain_dbi: float = 30.0,
     ln_db: float = -20.0,
     ellipticity_ratio: float = 1.0,
@@ -55,7 +56,10 @@ def compute_multibeam_cinr_grid(
     pfd_l25_dbw_m2: float | None = None,
     progress_callback=None,
 ) -> tuple[list[dict], dict]:
-    """Compute CINR grid by delegating to the radio engine over HTTP."""
+    """Compute CINR grid by delegating to the radio engine over HTTP.
+
+    Clutter is computed by the engine from versioned RF fields.
+    """
     if not beams:
         return [], {}
     if system_noise_temp_k is None:
@@ -88,6 +92,9 @@ def compute_multibeam_cinr_grid(
         "pfd_ref_bw_hz": pfd_ref_bw_hz,
         "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
         "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
+        "rf_schema_version": 1,
+        "clutter_mode": clutter_mode,
+        "clutter_percentile": clutter_percentile,
     }
 
     result = _radio_multibeam_cinr_http(

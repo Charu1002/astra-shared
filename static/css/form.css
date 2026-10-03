@@ -1040,13 +1040,13 @@ body {
     display: flex;
     align-items: center;
     gap: 8px;
-    max-width: 360px;
+    width: min(100%, 460px);
 }
 
 .epoch-input-group input {
     flex: 1;
     max-width: none;
-    min-width: 0;
+    min-width: 260px;
 }
 
 .epoch-reset-btn {
@@ -1904,6 +1904,21 @@ a:hover {
 }
 .clutter-table td:first-child {
     color: var(--clutter-label-text, var(--color-text, #e5f0ff));
+}
+#clutter-routing-section {
+    margin-top: 12px;
+}
+#clutter-notice-band:not([hidden]) {
+    margin: 10px 0;
+    padding: 8px 12px;
+    border-left: 3px solid #d59a42;
+    background: color-mix(in srgb, #d59a42 12%, transparent);
+    color: var(--color-text, #e5f0ff);
+    font-style: normal;
+    font-size: 11px;
+}
+#clutter-notice-band div + div {
+    margin-top: 5px;
 }
 .clutter-table tfoot td {
     border-top: 1px solid var(--clutter-panel-border, var(--color-border-subtle, #101827));

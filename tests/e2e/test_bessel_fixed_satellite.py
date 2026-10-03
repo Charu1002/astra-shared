@@ -158,7 +158,7 @@ class TestBesselFixedSatellite:
         page.wait_for_timeout(300)
 
         page.select_option("select[name='antenna_model']", "bessel")
-        page.select_option("select[name='clutter_mode']", "disable")
+        page.select_option("select[name='clutter_mode']", "disabled")
         page.wait_for_timeout(300)
 
         # 5. Run simulation

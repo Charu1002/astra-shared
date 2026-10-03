@@ -20,6 +20,8 @@ const NUM_TIMESTEPS = parseInt(configEl.dataset.numTimesteps || '0', 10);
 const RX_THRESHOLD = parseFloat(configEl.dataset.rxThreshold || '-110');
 const EPOCH_ISO = configEl.dataset.epochIso || null;
 const IS_MULTIBEAM = configEl.dataset.multibeam === 'true';
+const openedRunId = new URLSearchParams(window.location.search).get('run_id');
+if (openedRunId && window.opener?.storeCurrentRunId) window.opener.storeCurrentRunId(openedRunId);
 
 function positionFootprintPanels() {
     const info = document.getElementById('info');
@@ -183,6 +185,13 @@ const multibeamConfig = config.multibeam_config || null;
 const beamFootprints = config.beam_footprints || null;
 const cinrGrid = config.cinr_grid || null;
 const cinrBounds = config.cinr_bounds || null;
+
+function updateClutterNotices(envelope) {
+    const container = document.getElementById('clutter-notices');
+    window.ClutterNotices?.updateContainer(container, envelope, 'coords');
+}
+
+updateClutterNotices(config.clutter);
 
 // Frequency group colors (matching coverage-viewer.js)
 const FREQ_GROUP_COLORS = ['#4e79a7', '#e15759', '#76b7b2', '#f28e2b'];
@@ -715,6 +724,8 @@ function loadTimestep(index) {
                 return;
             }
 
+            updateClutterNotices(data.clutter);
+
             const renderT0 = ANIM_DEBUG ? performance.now() : 0;
             renderFootprints(data.footprints || [], data.satellites || []);
             if (ANIM_DEBUG) {
@@ -805,6 +816,7 @@ function pollFootprints() {
 
             // Update recording timer
             updateRecordingTimer(data.elapsed_seconds || 0);
+            updateClutterNotices(data.clutter);
 
             // Render footprints
             const renderT0 = ANIM_DEBUG ? performance.now() : 0;
@@ -879,6 +891,15 @@ function parseTimeString(timeStr) {
 function openFootprintLog() {
     const runId = new URLSearchParams(window.location.search).get('run_id');
     window.location.href = '/footprint_log' + (runId ? '?run_id=' + encodeURIComponent(runId) : '');
+}
+
+function openMultibeamLog(manifest) {
+    const runId = new URLSearchParams(window.location.search).get('run_id');
+    const params = new URLSearchParams();
+    if (manifest) params.set('download', 'manifest');
+    if (runId) params.set('run_id', runId);
+    const query = params.toString();
+    window.location.href = '/multibeam_log' + (query ? '?' + query : '');
 }
 
 // Expose to global scope for HTML onclick

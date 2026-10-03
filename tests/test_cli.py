@@ -21,6 +21,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from cli_config import load_config, validate_config
+from engine_client import GridResult
+import cli_engine
+from csv_writers import export_manifest_path, write_export_manifest
 
 ISS_L1 = "1 25544U 98067A   24168.55834491  .00016717  00000+0  30443-3 0  9998"
 ISS_L2 = "2 25544  51.6416  16.4891 0005051 113.7533  12.0918 15.49515343457566"
@@ -85,6 +88,224 @@ def _mock_constellation_geo_positions_http(satellites, epoch_iso, timesteps, **k
         }
     ]
     return dict.fromkeys(timesteps, positions)
+
+
+def test_cli_footprint_keeps_versioned_clutter_fields(monkeypatch):
+    captured = {}
+    envelope = {
+        "model": "worldcover_p2108_p833",
+        "rf_schema_version": 1,
+        "percentile": 50.0,
+        "notices": [{"code": "clutter.data_unavailable", "message": "1 of 1 clutter lookups had no data."}],
+    }
+    counts = {"total": 1, "data_unavailable": 1, "rasterio_unavailable": False}
+
+    def fake_footprint(satellites, rf_params, rx_power_threshold_dbm, timestamp_iso):
+        captured.update(rf_params)
+        return {
+            "footprints": [{"has_footprint": True}],
+            "clutter": envelope,
+            "clutter_counts": counts,
+        }
+
+    state = cli_engine.ConstellationState(
+        epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
+        precomputed_positions={
+            "2026-01-01T00:00:00+00:00": [{"id": "GEO", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}]
+        },
+    )
+    rf_params = {
+        "rf_schema_version": 1,
+        "clutter_mode": "worldcover_p2108_p833",
+        "clutter_percentile": 50.0,
+        "freq_hz": 12e9,
+        "eirp_dbw": 70.0,
+    }
+
+    monkeypatch.setattr(cli_engine, "_radio_footprint_http", fake_footprint)
+
+    result = cli_engine.compute_footprint_timestep(state, state.epoch, rf_params, -130.0)
+
+    assert result["footprints"] == [{"has_footprint": True}]
+    assert result["clutter"] == envelope
+    assert result["clutter_counts"] == counts
+    notices = cli_engine.aggregate_clutter_timesteps(rf_params, [result])["notices"]
+    assert notices[0]["code"] == "clutter.data_unavailable"
+    assert captured["rf_schema_version"] == 1
+    assert captured["clutter_mode"] == "worldcover_p2108_p833"
+    assert captured["clutter_percentile"] == 50.0
+
+
+def test_cli_coverage_logs_clutter_notices(monkeypatch, tmp_path: Path):
+    messages = []
+    envelope = {
+        "model": "worldcover_p2108_p833",
+        "rf_schema_version": 1,
+        "percentile": 50.0,
+        "notices": [{"code": "clutter.data_unavailable", "message": "1 of 1 clutter lookups had no data."}],
+    }
+    counts = {"total": 1, "data_unavailable": 1, "rasterio_unavailable": False}
+
+    def fake_coverage(*args, **kwargs):
+        return GridResult([{"lat": 0.0, "lon": 77.0, "rx": -95.0}], {}, envelope, counts)
+
+    monkeypatch.setattr(cli_engine, "_radio_coverage_http", fake_coverage)
+    written: dict = {}
+
+    def capture_write(timesteps, out_path, **kwargs):
+        written["clutter"] = kwargs.get("clutter")
+
+    monkeypatch.setattr(cli_engine, "write_coverage_grid_csv", capture_write)
+    state = cli_engine.ConstellationState(
+        epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
+        precomputed_positions={
+            "2026-01-01T00:00:00+00:00": [{"id": "GEO", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}]
+        },
+    )
+    rf_params = {
+        "rf_schema_version": 1,
+        "clutter_mode": "worldcover_p2108_p833",
+        "clutter_percentile": 50.0,
+        "freq_hz": 12e9,
+    }
+    analysis_params = {"duration_h": 1 / 3600, "step_s": 1, "lat": 0.0, "lon": 77.0}
+
+    cli_engine.run_coverage(state, {}, rf_params, analysis_params, tmp_path, progress_cb=messages.append)
+
+    assert any("Clutter notice:" in msg for msg in messages)
+
+    # The notice log is not the deliverable: the sidecar is. Pin that the envelope
+    # reaches the writer, so a CLI export cannot go out unidentified (PH4-04).
+    assert written["clutter"] is not None
+    assert written["clutter"]["model"] == "worldcover_p2108_p833"
+    assert written["clutter"]["percentile"] == 50.0
+    notice = next(
+        item
+        for item in written["clutter"]["notices"]
+        if item["code"] == "clutter.data_unavailable"
+    )
+    assert (notice["count"], notice["total"]) == (1, 1)
+
+
+def test_cli_point_analysis_logs_clutter_notices(monkeypatch, tmp_path: Path):
+    messages = []
+    envelope = {
+        "model": "worldcover_p2108_p833",
+        "rf_schema_version": 1,
+        "percentile": 50.0,
+        "notices": [{"code": "clutter.data_unavailable", "message": "1 of 1 clutter lookups had no data."}],
+    }
+
+    def fake_rf_log(*args, **kwargs):
+        return {
+            "columns": ["time_iso", "sat_id", "rx_dbm"],
+            "rows": [["2026-01-01T00:00:00Z", "GEO", -95.0]],
+            "clutter": envelope,
+            "clutter_counts": {"total": 1, "data_unavailable": 1, "rasterio_unavailable": False},
+        }
+
+    monkeypatch.setattr(cli_engine, "_radio_rf_log_http", fake_rf_log)
+    state = cli_engine.ConstellationState(
+        epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
+        sat_payload=[{"id": "GEO", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}],
+    )
+    rf_params = {
+        "rf_schema_version": 1,
+        "clutter_mode": "worldcover_p2108_p833",
+        "clutter_percentile": 50.0,
+        "freq_hz": 12e9,
+    }
+    analysis_params = {"lat": 0.0, "lon": 77.0, "min_el": 5.0}
+
+    cli_engine.run_point_analysis(state, {}, rf_params, analysis_params, tmp_path, progress_cb=messages.append)
+
+    assert any("Clutter notice:" in msg for msg in messages)
+
+
+def test_cli_footprint_logs_clutter_notices(monkeypatch, tmp_path: Path):
+    messages = []
+    envelope = {
+        "model": "worldcover_p2108_p833",
+        "rf_schema_version": 1,
+        "percentile": 50.0,
+        "notices": [{"code": "clutter.test.interim", "message": "Interim clutter notice"}],
+    }
+
+    def fake_footprint(*args, **kwargs):
+        return {
+            "footprints": [{"has_footprint": True}],
+            "clutter": envelope,
+            "clutter_counts": {"total": 1, "data_unavailable": 0, "rasterio_unavailable": False},
+        }
+
+    monkeypatch.setattr(cli_engine, "_radio_footprint_http", fake_footprint)
+    monkeypatch.setattr(cli_engine, "write_all_footprints_csv", lambda timesteps, out_path: None)
+    state = cli_engine.ConstellationState(
+        epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
+        precomputed_positions={
+            "2026-01-01T00:00:00+00:00": [{"id": "GEO", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}]
+        },
+    )
+    rf_params = {
+        "rf_schema_version": 1,
+        "clutter_mode": "worldcover_p2108_p833",
+        "clutter_percentile": 50.0,
+        "freq_hz": 6e9,
+    }
+    analysis_params = {"duration_h": 1 / 3600, "step_s": 1, "rx_power_threshold_dbm": -110}
+
+    cli_engine.run_footprint(state, {}, rf_params, analysis_params, tmp_path, progress_cb=messages.append)
+
+    assert any("Clutter notice: Interim clutter notice" in msg for msg in messages)
+
+
+def test_cli_multibeam_logs_clutter_notices(monkeypatch, tmp_path: Path):
+    messages = []
+    envelope = {
+        "model": "worldcover_p2108_p833",
+        "rf_schema_version": 1,
+        "percentile": 50.0,
+        "notices": [{"code": "clutter.data_unavailable", "message": "1 of 1 clutter lookups had no data."}],
+    }
+
+    def fake_multibeam(*args, **kwargs):
+        return GridResult(
+            [{"lat": 0.0, "lon": 77.0, "cinr_db": 12.0, "cn_db": 13.0}],
+            {},
+            envelope,
+            {"total": 1, "data_unavailable": 1, "rasterio_unavailable": False},
+        )
+
+    monkeypatch.setattr("multibeam_cinr_client.compute_multibeam_cinr_grid", fake_multibeam)
+    monkeypatch.setattr(cli_engine, "_constellation_geo_positions_http", _mock_constellation_geo_positions_http)
+    monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+    state = cli_engine.ConstellationState(
+        epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
+        constellation_params={
+            "mode": "geo",
+            "satellites": [{"name": "GEO", "lon": 77.0}],
+            "epoch_iso": "2026-01-01T00:00:00+00:00",
+        },
+    )
+    rf_params = {
+        "rf_schema_version": 1,
+        "clutter_mode": "worldcover_p2108_p833",
+        "clutter_percentile": 50.0,
+        "freq_hz": 12e9,
+        "eirp_dbw": 70.0,
+    }
+    analysis_params = {
+        "beams": [{"label": "B1", "target_lat": 0.0, "target_lon": 77.0, "freq_group": 1}],
+        "freq_reuse_factor": 1,
+        "lat": 0.0,
+        "lon": 77.0,
+        "side_length_km": 10.0,
+        "granularity_km": 10.0,
+    }
+
+    cli_engine.run_multibeam_cinr(state, {}, rf_params, analysis_params, tmp_path, progress_cb=messages.append)
+
+    assert any("Clutter notice:" in msg for msg in messages)
 
 
 def _mock_constellation_build_http(
@@ -315,7 +536,9 @@ def _make_config(analysis_mode: str = "coverage") -> dict:
             "rx_gain_dbi": 0,
             "beamwidth_deg": 4.5,
             "antenna_model": "gaussian",
-            "clutter_mode": "disable",
+            "rf_schema_version": 1,
+            "clutter_mode": "disabled",
+            "clutter_percentile": None,
             "additional_losses_db": 0,
             "polarization_loss_db": 0,
         },
@@ -760,7 +983,9 @@ def _make_multibeam_config() -> dict:
             "rx_gain_dbi": 0,
             "beamwidth_deg": 4.5,
             "antenna_model": "gaussian",
-            "clutter_mode": "disable",
+            "rf_schema_version": 1,
+            "clutter_mode": "disabled",
+            "clutter_percentile": None,
             "additional_losses_db": 0,
             "polarization_loss_db": 0,
         },
@@ -1022,7 +1247,9 @@ def _make_gui_autosave_config() -> dict:
             "rx_gain_dbi": 0,
             "beamwidth_deg": 4.5,
             "antenna_model": "gaussian",
-            "clutter_mode": "disable",
+            "rf_schema_version": 1,
+            "clutter_mode": "disabled",
+            "clutter_percentile": None,
             "additional_losses_db": 0,
             "polarization_loss_db": 0,
         },
@@ -1288,3 +1515,198 @@ class TestCliGuiConfigCompat:
 
         assert len(rows) >= 1, "Expected at least 1 data row"
         assert "cinr_db" in columns, "Expected cinr_db column in multibeam output"
+
+
+def _point_state():
+    return cli_engine.ConstellationState(
+        epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
+        precomputed_positions={},
+        sat_payload=[{"id": "SAT-1"}],
+    )
+
+
+_POINT_RF = {
+    "rf_schema_version": 1,
+    "clutter_mode": "worldcover_p2108_p833",
+    "clutter_percentile": 80.0,
+    "freq_hz": 12e9,
+}
+
+
+def _read_sidecar(csv_path: Path):
+    manifest = export_manifest_path(csv_path)
+    if not manifest.is_file():
+        return None
+    return json.loads(manifest.read_text(encoding="utf-8"))["clutter"]
+
+
+def test_cli_point_analysis_publishes_its_sidecar(monkeypatch, tmp_path: Path):
+    """A CLI export with no sidecar has unidentified provenance (PH4-04).
+
+    It also has to replace an older one: a disabled-mode sidecar left beside an
+    enabled-mode CSV is an explicit false description, which is worse than none.
+    """
+    result = {
+        "columns": ["timestamp", "sat_id", "received_power_dbm"],
+        "rows": [["2026-01-01T00:00:00Z", "SAT-1", -95.0]],
+        "clutter_counts": {"total": 2, "data_unavailable": 1, "rasterio_unavailable": False},
+    }
+    monkeypatch.setattr(cli_engine, "_radio_rf_log_http", lambda *a, **k: result)
+    out_path = tmp_path / "point_analysis.csv"
+    write_export_manifest(
+        out_path,
+        {"model": "disabled", "rf_schema_version": 1, "percentile": None, "notices": []},
+    )
+
+    cli_engine.run_point_analysis(
+        _point_state(), {}, _POINT_RF, {"lat": 12.9, "lon": 77.6}, tmp_path
+    )
+
+    block = _read_sidecar(out_path)
+    assert block is not None, "the CLI point export must carry a sidecar"
+    assert block["model"] == "worldcover_p2108_p833"
+    assert block["percentile"] == 80.0
+    notice = next(
+        item for item in block["notices"] if item["code"] == "clutter.data_unavailable"
+    )
+    assert (notice["count"], notice["total"]) == (1, 2)
+
+
+def test_cli_point_analysis_error_clears_a_stale_sidecar(monkeypatch, tmp_path: Path):
+    """An error file describes no run, so a previous run's sidecar must not survive it."""
+    monkeypatch.setattr(
+        cli_engine,
+        "_radio_rf_log_http",
+        lambda *a, **k: {"error": "engine unavailable", "detail": "connection refused"},
+    )
+    out_path = tmp_path / "point_analysis.csv"
+    write_export_manifest(
+        out_path,
+        {
+            "model": "worldcover_p2108_p833",
+            "rf_schema_version": 1,
+            "percentile": 80.0,
+            "notices": [],
+        },
+    )
+
+    cli_engine.run_point_analysis(
+        _point_state(), {}, _POINT_RF, {"lat": 12.9, "lon": 77.6}, tmp_path
+    )
+
+    assert "engine unavailable" in out_path.read_text(encoding="utf-8")
+    assert _read_sidecar(out_path) is None
+
+
+def _capture_clutter(monkeypatch, module_attr: str) -> dict:
+    """Replace a writer with one that records the envelope it was handed."""
+    captured: dict = {}
+
+    def capture(*args, **kwargs):
+        captured["clutter"] = kwargs.get("clutter")
+
+    monkeypatch.setattr(cli_engine, module_attr, capture)
+    return captured
+
+
+def test_cli_polygon_coverage_passes_the_envelope_to_the_writer(monkeypatch, tmp_path: Path):
+    """PH4-04: polygon coverage is a separate writer call and needs its own sidecar."""
+    counts = {"total": 4, "data_unavailable": 3, "rasterio_unavailable": False}
+    monkeypatch.setattr(
+        cli_engine,
+        "compute_polygon_coverage_timestep",
+        lambda *a, **k: {"time_iso": "2026-01-01T00:00:00Z", "grid": [], "clutter_counts": counts},
+    )
+    monkeypatch.setattr(
+        cli_engine,
+        "build_polygon_regions",
+        lambda *a, **k: ([{"name": "r1", "components": [[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]], "bbox": (0.0, 0.0, 1.0, 1.0), "step_km": 10.0}], None),
+    )
+    captured = _capture_clutter(monkeypatch, "write_coverage_grid_csv")
+    rf_params = {
+        "rf_schema_version": 1,
+        "clutter_mode": "worldcover_p2108_p833",
+        "clutter_percentile": 25.0,
+        "freq_hz": 12e9,
+    }
+    state = cli_engine.ConstellationState(
+        epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc), precomputed_positions={}
+    )
+
+    cli_engine.run_polygon_coverage(
+        state,
+        {},
+        rf_params,
+        {"polygons": ["r1.geojson"], "duration_h": 0.1, "step_s": 3600},
+        tmp_path,
+    )
+
+    assert captured["clutter"] is not None, "polygon coverage must publish a sidecar"
+    assert captured["clutter"]["model"] == "worldcover_p2108_p833"
+    assert captured["clutter"]["percentile"] == 25.0
+
+
+def test_cli_multibeam_cinr_passes_the_envelope_to_the_writer(monkeypatch, tmp_path: Path):
+    """PH4-04: the CLI multibeam CINR export is clutter-capable and needs its sidecar.
+
+    run_multibeam_cinr imports its writer locally, so the patch target is csv_writers.
+    """
+    captured: dict = {}
+
+    def capture(*args, **kwargs):
+        captured["clutter"] = kwargs.get("clutter")
+
+    envelope = {
+        "model": "worldcover_p2108_p833",
+        "rf_schema_version": 1,
+        "percentile": 50.0,
+        "notices": [],
+    }
+
+    def fake_multibeam(*args, **kwargs):
+        return GridResult(
+            [{"lat": 0.0, "lon": 77.0, "cinr_db": 12.0, "cn_db": 13.0}],
+            {},
+            envelope,
+            {"total": 6, "data_unavailable": 5, "rasterio_unavailable": False},
+        )
+
+    monkeypatch.setattr("multibeam_cinr_client.compute_multibeam_cinr_grid", fake_multibeam)
+    monkeypatch.setattr(
+        cli_engine, "_constellation_geo_positions_http", _mock_constellation_geo_positions_http
+    )
+    monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", capture)
+    state = cli_engine.ConstellationState(
+        epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
+        constellation_params={
+            "mode": "geo",
+            "satellites": [{"name": "GEO", "lon": 77.0}],
+            "epoch_iso": "2026-01-01T00:00:00+00:00",
+        },
+    )
+    rf_params = {
+        "rf_schema_version": 1,
+        "clutter_mode": "worldcover_p2108_p833",
+        "clutter_percentile": 50.0,
+        "freq_hz": 12e9,
+        "eirp_dbw": 70.0,
+    }
+    analysis_params = {
+        "beams": [{"label": "B1", "target_lat": 0.0, "target_lon": 77.0, "freq_group": 1}],
+        "freq_reuse_factor": 1,
+        "lat": 0.0,
+        "lon": 77.0,
+        "side_length_km": 10.0,
+        "granularity_km": 10.0,
+    }
+
+    cli_engine.run_multibeam_cinr(state, {}, rf_params, analysis_params, tmp_path)
+
+    assert captured["clutter"] is not None, "multibeam CINR must publish a sidecar"
+    assert captured["clutter"]["model"] == "worldcover_p2108_p833"
+    notice = next(
+        item
+        for item in captured["clutter"]["notices"]
+        if item["code"] == "clutter.data_unavailable"
+    )
+    assert (notice["count"], notice["total"]) == (5, 6)

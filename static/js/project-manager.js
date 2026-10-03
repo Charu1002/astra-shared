@@ -12,19 +12,46 @@ function getCurrentEpochIsoString() {
     return now.toISOString().split('.')[0] + 'Z';
 }
 
+function syncEpochInputTitle() {
+    const epochInput = document.querySelector('[name="epoch"]');
+    if (!epochInput) return;
+    const value = epochInput.value?.trim();
+    epochInput.title = value ? `Full Epoch (UTC): ${value}` : 'Full Epoch (UTC)';
+}
+
 function setEpochInputToCurrent(force = false) {
     const epochInput = document.querySelector('[name="epoch"]');
     if (!epochInput) return null;
     const existing = epochInput.value?.trim();
     if (!force && existing) {
+        syncEpochInputTitle();
         return existing;
     }
     const isoNow = getCurrentEpochIsoString();
     epochInput.value = isoNow;
+    syncEpochInputTitle();
     if (force) {
         epochInput.dispatchEvent(new Event('change', { bubbles: true }));
     }
     return isoNow;
+}
+
+function formatProjectTimestamp(value) {
+    const raw = String(value ?? "").trim();
+    if (!raw) return "";
+
+    const parsed = new Date(raw);
+    if (!Number.isNaN(parsed.getTime())) {
+        const pad = (value) => String(value).padStart(2, "0");
+        const day = pad(parsed.getDate());
+        const month = pad(parsed.getMonth() + 1);
+        const year = parsed.getFullYear();
+        const hours = pad(parsed.getHours());
+        const minutes = pad(parsed.getMinutes());
+        return `${day}-${month}-${year} ${hours}:${minutes}`;
+    }
+
+    return raw;
 }
 
 // =====================================================================
@@ -70,6 +97,20 @@ function restoreLiveSourceInput(savedTles, liveSource) {
         textarea.value = inputText;
     }
 }
+
+const clutterSettings = { mode: 'disabled', percentile: 50 };
+
+function syncClutterSettingsFromForm() {
+    const modeInput = document.querySelector('[name="clutter_mode"]');
+    const percentileInput = document.querySelector('[name="clutter_percentile"]');
+    if (modeInput) clutterSettings.mode = modeInput.value;
+    if (percentileInput && percentileInput.value !== '') {
+        clutterSettings.percentile = Number(percentileInput.value);
+    }
+}
+
+document.querySelector('[name="clutter_mode"]')?.addEventListener('change', syncClutterSettingsFromForm);
+document.querySelector('[name="clutter_percentile"]')?.addEventListener('input', syncClutterSettingsFromForm);
 
 function handleUnavailableLiveSourceV2(live) {
     const liveSourceSelect = document.getElementById('live_source_select');
@@ -129,6 +170,7 @@ function collectFormData() {
 
     const data = {
         schema_version: 2,
+        clutter: { ...clutterSettings },
         constellation: {
             mode: constMode,
             synthetic: {
@@ -188,24 +230,17 @@ function collectFormData() {
             num_elements_y: parseInt(document.querySelector('[name="num_elements_y"]')?.value || 8),
             spacing_wl: parseFloat(document.querySelector('[name="spacing_wl"]')?.value || 0.5),
             element_exponent: parseFloat(document.querySelector('[name="element_exponent"]')?.value || 1.3),
-            clutter_mode: document.querySelector('[name="clutter_mode"]')?.value || 'disable',
-            clutter_values: (() => {
-                const inputs = document.querySelectorAll('#clutter-table-body input[data-class-id]');
-                if (inputs.length === 0) return undefined;
-                const vals = {};
-                inputs.forEach(inp => { vals[inp.dataset.classId] = parseFloat(inp.value) || 0; });
-                return vals;
-            })(),
-            clutter_fallback: (() => {
-                const raw = document.getElementById('clutter_fallback')?.value;
-                const value = parseFloat(raw);
-                return Number.isFinite(value) ? value : 0.0;
-            })(),
+            rf_schema_version: 1,
+            clutter_mode: clutterSettings.mode,
+            clutter_percentile: clutterSettings.percentile,
             // ITU-R P.618 atmospheric parameters
             atmospheric_mode: document.querySelector('[name="atmospheric_mode"]')?.value || 'disable',
             availability_percent: parseFloat(document.querySelector('[name="availability_percent"]')?.value || 99.0),
             // Additional losses
-            additional_losses_db: parseFloat(document.querySelector('[name="additional_losses_db"]')?.value) || 2.0,
+            additional_losses_db: (() => {
+                const value = parseFloat(document.querySelector('[name="additional_losses_db"]')?.value);
+                return Number.isFinite(value) ? value : 2.0;
+            })(),
             polarization_loss_db: parseFloat(document.querySelector('[name="polarization_loss_db"]')?.value) || 0.0,
             modulation: document.querySelector('[name="modulation"]')?.value || 'QPSK',
             data_rate_bps: (() => {
@@ -333,7 +368,10 @@ function populateForm(data) {
     }
     if (synth.duration_h !== undefined) document.querySelector('[name="duration_h"]').value = synth.duration_h;
     if (synth.step_s !== undefined) document.querySelector('[name="step_s"]').value = synth.step_s;
-    if (synth.epoch !== undefined) document.querySelector('[name="epoch"]').value = synth.epoch;
+    if (synth.epoch !== undefined) {
+        document.querySelector('[name="epoch"]').value = synth.epoch;
+        syncEpochInputTitle();
+    }
 
     // Live params
     const live = data.constellation?.live || {};
@@ -590,8 +628,10 @@ function populateForm(data) {
     if (rf.spacing_wl !== undefined) document.querySelector('[name="spacing_wl"]').value = rf.spacing_wl;
     if (rf.element_exponent !== undefined) document.querySelector('[name="element_exponent"]').value = rf.element_exponent;
     if (rf.clutter_mode !== undefined) {
-        document.querySelector('[name="clutter_mode"]').value = rf.clutter_mode;
-        // Dispatch change to show/hide clutter values section BEFORE populating inputs
+        clutterSettings.mode = data.clutter?.mode ?? rf.clutter_mode;
+        clutterSettings.percentile = data.clutter?.percentile ?? rf.clutter_percentile ?? 50;
+        document.querySelector('[name="clutter_mode"]').value = clutterSettings.mode;
+        document.querySelector('[name="clutter_percentile"]').value = clutterSettings.percentile;
         document.getElementById('clutter_mode')?.dispatchEvent(new Event('change'));
     }
     // ITU-R P.618 atmospheric loss. Was never restored at all -- loading a
@@ -607,17 +647,6 @@ function populateForm(data) {
     if (rf.availability_percent !== undefined) {
         const availInput = document.querySelector('[name="availability_percent"]');
         if (availInput) availInput.value = rf.availability_percent;
-    }
-    // Restore custom clutter values (section must be visible first)
-    if (rf.clutter_values !== undefined && typeof rf.clutter_values === 'object') {
-        Object.entries(rf.clutter_values).forEach(([classId, val]) => {
-            const input = document.querySelector(`[data-class-id="${classId}"]`);
-            if (input) input.value = val;
-        });
-    }
-    if (rf.clutter_fallback !== undefined) {
-        const fbInput = document.getElementById('clutter_fallback');
-        if (fbInput) fbInput.value = rf.clutter_fallback;
     }
     // Additional losses
     if (rf.additional_losses_db !== undefined) document.querySelector('[name="additional_losses_db"]').value = rf.additional_losses_db;
@@ -1034,9 +1063,10 @@ function loadProject(filename) {
     }
 
     return fetch('/load_project/' + encodeURIComponent(filename))
-        .then(r => {
-            if (!r.ok) throw new Error('Project not found');
-            return r.json();
+        .then(async r => {
+            const data = await r.json();
+            if (!r.ok) throw new Error(data.error || 'Project could not be loaded');
+            return data;
         })
         .then(data => {
             console.log('[ProjectManager] Loaded data:', data);
@@ -1060,7 +1090,7 @@ function loadProject(filename) {
         })
         .catch(err => {
             console.error('[ProjectManager] Load error:', err);
-            showProjectMessage('Load failed', true);
+            showProjectMessage(err.message || 'Load failed', true);
         })
         .finally(() => {
             if (typeof hideSaveOverlay === 'function') {
@@ -1372,6 +1402,7 @@ function saveProject(name, overwrite = false) {
         return;
     }
     formData.name = name;
+    if (window.currentProjectRunId) formData.run_id = window.currentProjectRunId;
     if (overwrite) formData.overwrite = true;
 
     // Start save operation
@@ -1411,7 +1442,7 @@ function saveProject(name, overwrite = false) {
             if (ex.constellation_mode) detailLines.push(`Constellation: ${ex.constellation_mode}`);
             if (ex.antenna_model)      detailLines.push(`Antenna model: ${ex.antenna_model}`);
             if (ex.country)            detailLines.push(`Country: ${ex.country}`);
-            if (ex.modified_at)        detailLines.push(`Last saved: ${ex.modified_at.split('T')[0]}`);
+            if (ex.modified_at)        detailLines.push(`Last saved: ${formatProjectTimestamp(ex.modified_at)}`);
             
             const detail = detailLines.length
                 ? '\n\nExisting project:\n' + detailLines.map(l => '  \u2022 ' + l).join('\n')
@@ -1647,6 +1678,13 @@ if (epochResetBtn) {
     });
 }
 
+const epochInput = document.getElementById('epochInput');
+if (epochInput) {
+    syncEpochInputTitle();
+    epochInput.addEventListener('input', syncEpochInputTitle);
+    epochInput.addEventListener('change', syncEpochInputTitle);
+}
+
 // Enter key in save input
 document.getElementById('projectNameInput').addEventListener('keypress', (e) => {
     if (e.key === 'Enter') {
@@ -1729,6 +1767,7 @@ refreshProjectList();
 (() => {
     let pmProjects = [];
     let pmSortState = { key: "modified", direction: "desc" };
+    const pmSelectedProjects = new Set();
     const PROJECT_MANAGER_LIMIT_MB = 5 * 1024;
 
     function escapeHtml(value) {
@@ -1961,6 +2000,49 @@ refreshProjectList();
         return Array.from(tbody.rows);
     }
 
+    function getVisibleProjectRows() {
+        return getRows().filter((row) => row.dataset.projectFilename && row.style.display !== "none");
+    }
+
+    function getSelectedProjectDetails() {
+        return Array.from(pmSelectedProjects)
+            .map((filename) => {
+                const project = pmProjects.find((item) => item.filename === filename) || {};
+                return {
+                    filename,
+                    name: project.name || project.filename || filename,
+                };
+            })
+            .filter((project) => project.filename);
+    }
+
+    function updateBulkSelectionUi() {
+        const selectedCount = pmSelectedProjects.size;
+        const summaryEl = document.getElementById("pmBulkDeleteSummary");
+        if (summaryEl) {
+            summaryEl.textContent = selectedCount > 0
+                ? `${selectedCount} project${selectedCount === 1 ? "" : "s"} selected`
+                : "No projects selected";
+        }
+
+        const bulkDeleteBtn = document.getElementById("pmBulkDeleteBtn");
+        if (bulkDeleteBtn) {
+            bulkDeleteBtn.disabled = selectedCount === 0 || isSaving || isDeleting;
+            bulkDeleteBtn.textContent = selectedCount > 0
+                ? `Delete Selected (${selectedCount})`
+                : "Delete Selected";
+        }
+
+        const selectAll = document.getElementById("pmSelectAllProjects");
+        if (!selectAll) return;
+
+        const visibleRows = getVisibleProjectRows();
+        const selectedVisibleCount = visibleRows.filter((row) => pmSelectedProjects.has(row.dataset.projectFilename)).length;
+        selectAll.disabled = visibleRows.length === 0 || isSaving || isDeleting;
+        selectAll.checked = visibleRows.length > 0 && selectedVisibleCount === visibleRows.length;
+        selectAll.indeterminate = selectedVisibleCount > 0 && selectedVisibleCount < visibleRows.length;
+    }
+
     function updateProjectCount() {
         const countEl = document.getElementById("pmProjectCount");
         if (!countEl) return;
@@ -2017,6 +2099,7 @@ refreshProjectList();
             tbody.appendChild(emptyRow);
             updateProjectCount();
             updateStorageUsage();
+            updateBulkSelectionUi();
             return;
         }
 
@@ -2028,8 +2111,7 @@ refreshProjectList();
             const sizeMb = typeof project.size_mb === "number" ? project.size_mb : 0;
             const sizeLabel = formatSizeFromMb(sizeMb);
 
-            const modifiedRaw = project.modified_at || "";
-            const modifiedLabel = modifiedRaw.split("T")[0] || modifiedRaw;
+            const modifiedLabel = formatProjectTimestamp(project.modified_at);
 
             const downloadable = Array.isArray(project.downloadable) ? project.downloadable : [];
 
@@ -2065,6 +2147,7 @@ refreshProjectList();
             const analysisMode = escapeHtml(project.analysis_mode || "-");
             const projectFilename = escapeHtml(project.filename || "");
             const serialNumber = Number.isInteger(project._pmOriginalIndex) ? project._pmOriginalIndex + 1 : index + 1;
+            const isSelected = project.filename && pmSelectedProjects.has(project.filename);
 
             tr.innerHTML = `
                 <td>${serialNumber}</td>
@@ -2087,11 +2170,14 @@ refreshProjectList();
                     <a href="#" class="pm-load-link" title="Open" data-filename="${projectFilename}">Open</a>
                 </td>
                 <td>
-                    <button type="button" class="project-delete-btn" title="Delete project">
-                        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                            <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"></path>
-                        </svg>
-                    </button>
+                    <div class="pm-delete-cell">
+                        <input type="checkbox" class="pm-project-select" value="${projectFilename}" aria-label="Select ${displayName} for deletion" ${isSelected ? "checked" : ""}>
+                        <button type="button" class="project-delete-btn" title="Delete project">
+                            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                                <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"></path>
+                            </svg>
+                        </button>
+                    </div>
                 </td>
             `;
 
@@ -2101,8 +2187,11 @@ refreshProjectList();
         updateProjectCount();
         updateStorageUsage();
         applySearchFilter();
+        updateBulkSelectionUi();
         wireDropdowns();
         wireDeleteButtons();
+        wireSelectionControls();
+        wireBulkDeleteButton();
         wireRowDoubleClick();
         wireLoadLinks();
     }
@@ -2118,6 +2207,12 @@ refreshProjectList();
                         ...project,
                         _pmOriginalIndex: index,
                     }));
+                }
+                const currentFilenames = new Set(pmProjects.map((project) => project.filename).filter(Boolean));
+                for (const filename of Array.from(pmSelectedProjects)) {
+                    if (!currentFilenames.has(filename)) {
+                        pmSelectedProjects.delete(filename);
+                    }
                 }
                 renderProjects();
             })
@@ -2163,7 +2258,7 @@ refreshProjectList();
             const row = event.target.closest("tr");
             if (!row || !row.dataset.projectFilename) return;
 
-            if (event.target.closest(".project-delete-btn") || event.target.closest(".pm-dropdown")) {
+            if (event.target.closest(".project-delete-btn") || event.target.closest(".pm-dropdown") || event.target.closest(".pm-project-select")) {
                 return;
             }
 
@@ -2191,6 +2286,150 @@ refreshProjectList();
 
             handleProjectLoad(filename);
         });
+    }
+
+    function wireSelectionControls() {
+        const tbody = document.querySelector("#pmProjectTable tbody");
+        if (tbody && tbody.dataset.pmSelectionBound !== "1") {
+            tbody.dataset.pmSelectionBound = "1";
+            tbody.addEventListener("change", (event) => {
+                const checkbox = event.target.closest(".pm-project-select");
+                if (!checkbox || !tbody.contains(checkbox)) return;
+
+                const row = checkbox.closest("tr");
+                const filename = row && row.dataset.projectFilename;
+                if (!filename) return;
+
+                if (checkbox.checked) {
+                    pmSelectedProjects.add(filename);
+                } else {
+                    pmSelectedProjects.delete(filename);
+                }
+                updateBulkSelectionUi();
+            });
+        }
+
+        const selectAll = document.getElementById("pmSelectAllProjects");
+        if (selectAll && selectAll.dataset.pmSelectionBound !== "1") {
+            selectAll.dataset.pmSelectionBound = "1";
+            selectAll.addEventListener("change", () => {
+                const shouldSelect = selectAll.checked;
+                for (const row of getVisibleProjectRows()) {
+                    const filename = row.dataset.projectFilename;
+                    const checkbox = row.querySelector(".pm-project-select");
+                    if (!filename || !checkbox) continue;
+
+                    checkbox.checked = shouldSelect;
+                    if (shouldSelect) {
+                        pmSelectedProjects.add(filename);
+                    } else {
+                        pmSelectedProjects.delete(filename);
+                    }
+                }
+                updateBulkSelectionUi();
+            });
+        }
+    }
+
+    function wireBulkDeleteButton() {
+        const btn = document.getElementById("pmBulkDeleteBtn");
+        if (btn && btn.dataset.pmBulkDeleteBound !== "1") {
+            btn.dataset.pmBulkDeleteBound = "1";
+            btn.addEventListener("click", () => {
+                deleteSelectedProjects();
+            });
+        }
+
+    }
+
+    async function deleteSelectedProjects() {
+        if (isSaving || isDeleting) {
+            return;
+        }
+
+        const selected = getSelectedProjectDetails();
+        if (!selected.length) {
+            updateBulkSelectionUi();
+            return;
+        }
+
+        await deleteProjectBatch(selected);
+    }
+
+    function shouldResetActiveProjectAfterBulkDelete(currentProjectName, projects, deleted) {
+        const deletedFilenames = new Set(deleted.map((item) => item && item.name).filter(Boolean));
+        const deletedDisplayNames = new Set(
+            projects.filter((project) => deletedFilenames.has(project.filename)).map((project) => project.name)
+        );
+        return Boolean(currentProjectName && deletedDisplayNames.has(currentProjectName));
+    }
+
+    async function deleteProjectBatch(projects) {
+        const preview = projects.slice(0, 5).map((project) => `  \u2022 ${project.name}`).join("\n");
+        const more = projects.length > 5 ? `\n  \u2022 ...and ${projects.length - 5} more` : "";
+        const confirmed = await showConfirm(
+            "Delete Selected Projects",
+            `Delete ${projects.length} selected project${projects.length === 1 ? "" : "s"}?\n\n${preview}${more}\n\nThis will also delete any associated project files.`,
+            "Delete",
+            "Cancel",
+            true
+        );
+        if (!confirmed) return;
+
+        isDeleting = true;
+        let shouldResetAfterDelete = false;
+        document.querySelectorAll(".project-delete-btn, .pm-project-select, #pmSelectAllProjects, #pmBulkDeleteBtn").forEach((el) => {
+            el.disabled = true;
+            el.classList.add("disabled");
+        });
+        updateBulkSelectionUi();
+
+        fetchJson("/delete_projects", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ names: projects.map((project) => project.filename) }),
+        })
+            .then((r) => r.json())
+            .then((data) => {
+                const deleted = Array.isArray(data.deleted) ? data.deleted : [];
+                const failed = Array.isArray(data.failed) ? data.failed : [];
+                for (const item of deleted) {
+                    if (item && item.name) {
+                        pmSelectedProjects.delete(item.name);
+                    }
+                }
+
+                if (shouldResetActiveProjectAfterBulkDelete(currentProjectName, projects, deleted)) {
+                    shouldResetAfterDelete = true;
+                }
+
+                if (failed.length) {
+                    showProjectMessage(`Deleted ${deleted.length} project(s). ${failed.length} failed.`, true);
+                    console.error("[ProjectManagerPanel] Bulk delete failures:", failed);
+                } else {
+                    showProjectMessage(`Deleted ${deleted.length} project(s).`);
+                }
+
+                if (typeof refreshProjectList === "function") {
+                    refreshProjectList();
+                }
+                loadProjects();
+            })
+            .catch((err) => {
+                console.error("[ProjectManagerPanel] Bulk delete failed:", err);
+                showProjectMessage("Delete failed: " + err.message, true);
+            })
+            .finally(() => {
+                isDeleting = false;
+                document.querySelectorAll(".project-delete-btn, .pm-project-select, #pmSelectAllProjects, #pmBulkDeleteBtn").forEach((el) => {
+                    el.disabled = false;
+                    el.classList.remove("disabled");
+                });
+                updateBulkSelectionUi();
+                if (shouldResetAfterDelete) {
+                    newProject(true);
+                }
+            });
     }
 
     function wireDeleteButtons() {
@@ -2259,6 +2498,8 @@ refreshProjectList();
                 matchCount += 1;
             }
         }
+
+        updateBulkSelectionUi();
 
         const tbody = document.querySelector("#pmProjectTable tbody");
         if (!tbody) return;
@@ -2663,7 +2904,7 @@ function showReplayOptions(sessionData) {
     const rf = sessionData.rf_settings;
     if (rf) {
         const features = [];
-        if (rf.clutter_enabled) features.push('Clutter');
+        if (rf.clutter_mode === 'worldcover_p2108_p833') features.push('Clutter');
         if (rf.atmospheric_mode && rf.atmospheric_mode !== 'disable') {
             features.push(`Atm: ${rf.atmospheric_mode}`);
         }
@@ -2800,6 +3041,11 @@ window.storeFetchedTles = function(tles, source) {
         satellites: tles
     };
     console.log(`[ProjectManager] Stored ${tles.length} TLEs for project save`);
+};
+
+window.storeCurrentRunId = function(runId) {
+    if (typeof runId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(runId)) return;
+    window.currentProjectRunId = runId;
 };
 
 /**

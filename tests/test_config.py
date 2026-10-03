@@ -12,10 +12,10 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "astra-constellation-engine"))
 
 from astra_shared.defaults import (
-    CLUTTER_FALLBACK_DB,
-    CLUTTER_LOSS_DB,
+    CLUTTER_CLASS_LABELS,
     WORLDCOVER_S3_BASE,
 )
+from astra_shared.clutter import CLASS_TO_BRANCH, ClutterBranch
 from astra_shared.worldcover import load_city_boundary
 
 from config_ui import (
@@ -63,24 +63,10 @@ class TestWorldCoverConfig(unittest.TestCase):
         self.assertIsInstance(WORLDCOVER_S3_BASE, str)
         self.assertTrue(WORLDCOVER_S3_BASE.startswith("https://"))
 
-    def test_clutter_loss_db_has_entries(self):
-        """CLUTTER_LOSS_DB should have land cover class mappings."""
-        self.assertIsInstance(CLUTTER_LOSS_DB, dict)
-        self.assertGreater(len(CLUTTER_LOSS_DB), 0)
-
-    def test_clutter_loss_values_are_non_negative(self):
-        """Clutter loss values should be non-negative."""
-        for class_id, loss in CLUTTER_LOSS_DB.items():
-            self.assertIsInstance(class_id, int)
-            self.assertIsInstance(loss, (int, float))
-            self.assertGreaterEqual(loss, 0.0)
-
-    def test_clutter_fallback_is_non_negative(self):
-        """CLUTTER_FALLBACK_DB should be non-negative."""
-        self.assertIsInstance(CLUTTER_FALLBACK_DB, (int, float))
-        self.assertGreaterEqual(CLUTTER_FALLBACK_DB, 0.0)
-        self.assertEqual(CLUTTER_FALLBACK_DB, 0.0)
-
+    def test_worldcover_classes_have_model_routes(self):
+        self.assertEqual(set(CLUTTER_CLASS_LABELS), set(CLASS_TO_BRANCH))
+        self.assertEqual(CLASS_TO_BRANCH[50], ClutterBranch.P2108)
+        self.assertEqual(CLASS_TO_BRANCH[10], ClutterBranch.P833)
 
 class TestConstellationConfig(unittest.TestCase):
     """Tests for constellation configuration."""
