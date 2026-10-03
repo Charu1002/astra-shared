@@ -443,22 +443,20 @@ class TestRfToPayload:
         assert payload["system_noise_temp_k"] == 290.0
         assert payload["bandwidth_hz"] is None
 
-    def test_invalid_custom_antenna_falls_back_to_gaussian(self):
-        payload = _rf_to_payload(
-            _versioned_rf(**{
-                "antenna_model": "custom",
-                "custom_antenna": {
-                    "validation": {
-                        "is_valid": False,
-                        "errors": ["no_pattern_loaded"],
-                        "warnings": [],
-                    }
-                },
-            })
-        )
-
-        assert payload["antenna_model"] == "gaussian"
-        assert "custom_antenna" not in payload
+    def test_invalid_custom_antenna_is_rejected(self):
+        with pytest.raises(ValueError, match="requires a valid custom_antenna payload"):
+            _rf_to_payload(
+                _versioned_rf(**{
+                    "antenna_model": "custom",
+                    "custom_antenna": {
+                        "validation": {
+                            "is_valid": False,
+                            "errors": ["no_pattern_loaded"],
+                            "warnings": [],
+                        }
+                    },
+                })
+            )
 
     def test_valid_custom_antenna_is_preserved(self):
         custom_antenna = {

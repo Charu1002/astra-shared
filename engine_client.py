@@ -643,7 +643,10 @@ def _rf_to_payload(rf_params: dict) -> dict:
     antenna_model = str(rf_params.get("antenna_model", "gaussian")).strip().lower()
     custom_antenna = rf_params.get("custom_antenna")
     if antenna_model == "custom" and not _custom_antenna_is_valid(custom_antenna):
-        antenna_model = "gaussian"
+        raise ValueError(
+            "Custom antenna model requires a valid custom_antenna payload; "
+            "upload or select a valid custom pattern before running."
+        )
 
     payload = {
         "eirp_dbw": rf_params.get("eirp_dbw", 70.0),
