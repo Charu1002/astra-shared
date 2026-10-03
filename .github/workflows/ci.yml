@@ -44,9 +44,8 @@ jobs:
         with:
           node-version: "20"
 
-      # Temporary Phase 3 pin: remove after astra-shared clutter/phase3 merges to main.
       - name: Install astra-shared
-        run: pip install "git+https://github.com/NetsimAstra/astra-shared.git@119c1d64d654e14b3e9e6db668d70ec92ce1ca1c"
+        run: pip install "git+https://github.com/NetsimAstra/astra-shared.git"
 
       - name: Install dependencies
         run: pip install -r requirements.txt ruff
@@ -70,6 +69,7 @@ jobs:
           node tests/js/test_point_value.js
           node tests/js/test_cache_lru.js
           node tests/js/test_clutter_notices.js
+          node tests/js/test_attribution_clutter.js
           node tests/js/test_project_bulk_delete_reset.js
           node tests/js/test_manage_confirm_modal.js
           node tests/js/test_loading_progress_run_id.js

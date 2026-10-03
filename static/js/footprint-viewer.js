@@ -893,6 +893,15 @@ function openFootprintLog() {
     window.location.href = '/footprint_log' + (runId ? '?run_id=' + encodeURIComponent(runId) : '');
 }
 
+function openMultibeamLog(manifest) {
+    const runId = new URLSearchParams(window.location.search).get('run_id');
+    const params = new URLSearchParams();
+    if (manifest) params.set('download', 'manifest');
+    if (runId) params.set('run_id', runId);
+    const query = params.toString();
+    window.location.href = '/multibeam_log' + (query ? '?' + query : '');
+}
+
 // Expose to global scope for HTML onclick
 window.stopRecording = stopRecording;
 window.openFootprintLog = openFootprintLog;

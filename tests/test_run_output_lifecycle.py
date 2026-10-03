@@ -41,18 +41,37 @@ def test_live_save_prefers_explicit_run_output_and_preserves_fallbacks(tmp_path,
 
     (current_dir / "point_analysis.csv").write_text("scope\ncurrent\n", encoding="utf-8")
     (run_dir / "point_analysis.csv").write_text("scope\nrun\n", encoding="utf-8")
+    (run_dir / "point_analysis.meta.json").write_text(
+        '{"export_schema_version": 1, "clutter": {"model": "worldcover_p2108_p833", '
+        '"rf_schema_version": 1, "percentile": 80.0}}\n',
+        encoding="utf-8",
+    )
     (current_dir / "satellite_footprint.csv").write_text("scope\nfootprint-current\n", encoding="utf-8")
     (run_dir / "satellite_footprint.csv").write_text("scope\nfootprint-run\n", encoding="utf-8")
     (current_dir / "coverage_grid.csv").write_text("scope\ncoverage-current\n", encoding="utf-8")
+    (current_dir / "coverage_grid.meta.json").write_text('{"kind": "coverage"}\n', encoding="utf-8")
     (current_dir / "multibeam_cinr.csv").write_text("scope\nmultibeam-current\n", encoding="utf-8")
+    (current_dir / "multibeam_cinr.meta.json").write_text('{"kind": "multibeam"}\n', encoding="utf-8")
 
     sp._do_save_project(_config(project_name, "live-run-1"), user_id=user_id)
 
     saved_dir = project_dir(project_name, user_id)
     assert (saved_dir / "point_analysis.csv").read_text(encoding="utf-8") == "scope\nrun\n"
+    assert json.loads((saved_dir / "point_analysis.meta.json").read_text(encoding="utf-8")) == {
+        "export_schema_version": 1,
+        "clutter": {
+            "model": "worldcover_p2108_p833",
+            "rf_schema_version": 1,
+            "percentile": 80.0,
+        },
+    }
     assert (saved_dir / "coverage_grid.csv").read_text(encoding="utf-8") == "scope\ncoverage-current\n"
+    assert json.loads((saved_dir / "coverage_grid.meta.json").read_text(encoding="utf-8")) == {"kind": "coverage"}
     assert (saved_dir / "satellite_footprint.csv").read_text(encoding="utf-8") == "scope\nfootprint-run\n"
     assert (saved_dir / "multibeam_cinr.csv").read_text(encoding="utf-8") == "scope\nmultibeam-current\n"
+    assert json.loads((saved_dir / "multibeam_cinr.meta.json").read_text(encoding="utf-8")) == {
+        "kind": "multibeam"
+    }
     assert "run_id" not in json.loads((saved_dir / "config.json").read_text(encoding="utf-8"))
 
 
@@ -77,7 +96,29 @@ def test_save_without_run_id_uses_current_output(tmp_path, monkeypatch):
     )
 
 
-def test_live_run_does_not_seed_stale_point_csv(tmp_path, monkeypatch):
+def test_project_overwrite_removes_stale_manifest_when_source_has_none(tmp_path, monkeypatch):
+    user_id = "stale-manifest-user"
+    project_name = "stale-manifest-project"
+
+    def project_dir(name, user_id=None):
+        return tmp_path / str(user_id or "anonymous") / name
+
+    monkeypatch.setattr(sp, "PROJECTS_DIR", tmp_path)
+    monkeypatch.setattr(sp, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(sp, "get_project_dir", project_dir)
+    current_dir = project_dir("Current", user_id)
+    saved_dir = project_dir(project_name, user_id)
+    current_dir.mkdir(parents=True)
+    saved_dir.mkdir(parents=True)
+    (current_dir / "coverage_grid.csv").write_text("scope\nnew\n", encoding="utf-8")
+    (saved_dir / "coverage_grid.meta.json").write_text('{"stale": true}\n', encoding="utf-8")
+
+    sp._do_save_project(_config(project_name), user_id=user_id)
+
+    assert not (saved_dir / "coverage_grid.meta.json").exists()
+
+
+def test_seed_false_does_not_copy_the_top_level_point_csv(tmp_path, monkeypatch):
     monkeypatch.setattr(sp, "resolve_output_dir", lambda: tmp_path)
     (tmp_path / "point_analysis.csv").write_text("scope\nold-run\n", encoding="utf-8")
 

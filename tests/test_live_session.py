@@ -279,7 +279,7 @@ class TestPollSessionTracking:
         assert "elapsed_seconds" in data
         assert "duration_seconds" in data
 
-    def test_poll_clutter_tally_survives_progress_reset(self, client):
+    def test_poll_clutter_tally_survives_progress_reset(self, client, tmp_path):
         """A reset during poll compute must not move counts to the shared tally."""
         us = sp.get_user_state(USER_ID)
         run_id = "coverage-reset-run"
@@ -339,10 +339,11 @@ class TestPollSessionTracking:
                 clutter_counts={"total": 1, "data_unavailable": 1},
             )
 
+        run_dir = tmp_path / run_id
         with (
             patch.object(sp, "propagate_satellite_positions", return_value=mock_sat),
             patch.object(sp, "_radio_coverage_http", side_effect=_coverage_after_reset),
-            patch.object(sp, "write_coverage_grid_csv", lambda *args, **kwargs: None),
+            patch.object(sp, "resolve_run_output_dir", return_value=run_dir),
         ):
             response = client.get(f"/poll?run_id={run_id}")
 
@@ -354,6 +355,13 @@ class TestPollSessionTracking:
         assert data_unavailable["count"] == 3
         assert data_unavailable["total"] == 3
         assert us.progress.clutter_tally.total == 0
+        manifest = json.loads((run_dir / "coverage_grid.meta.json").read_text(encoding="utf-8"))
+        manifest_notice = next(
+            notice
+            for notice in manifest["clutter"]["notices"]
+            if notice["code"] == "clutter.data_unavailable"
+        )
+        assert (manifest_notice["count"], manifest_notice["total"]) == (3, 3)
 
     def test_poll_auto_stops_when_duration_exceeded(self, client):
         """Test that /poll auto-stops session when duration is exceeded."""
@@ -483,7 +491,12 @@ class TestCoverageCSVLogging:
                     ],
                 }
             ]
-            sp.write_coverage_grid_csv(timesteps2, temp_path, append=True)
+            sp.write_coverage_grid_csv(
+                timesteps2,
+                temp_path,
+                append=True,
+                clutter={"model": "disabled", "rf_schema_version": 1, "percentile": None, "notices": []},
+            )
 
             # Verify file has both entries (header + 2 data rows)
             with open(temp_path) as f:

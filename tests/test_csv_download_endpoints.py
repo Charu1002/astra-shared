@@ -105,6 +105,25 @@ class TestCSVEndpoints:
         actual = resp.data.decode("utf-8").replace("\r\n", "\n")
         assert actual == content
 
+    @pytest.mark.parametrize(
+        "endpoint,filename",
+        [
+            ("/rf_log?download=manifest", "point_analysis.meta.json"),
+            ("/coverage_log?download=manifest", "coverage_grid.meta.json"),
+            ("/multibeam_log?download=manifest", "multibeam_cinr.meta.json"),
+        ],
+    )
+    def test_clutter_manifest_download(self, production_client, endpoint, filename):
+        client, tmp_path = production_client
+        content = '{"export_schema_version": 1, "clutter": {"model": "disabled"}}\n'
+        (tmp_path / filename).write_text(content, encoding="utf-8")
+
+        resp = client.get(endpoint)
+
+        assert resp.status_code == 200
+        assert filename in resp.headers.get("Content-Disposition", "")
+        assert resp.get_data(as_text=True).replace("\r\n", "\n") == content
+
     def test_coverage_grid_download_includes_cn_headers(self, production_client):
         client, tmp_path = production_client
         csv_path = tmp_path / "coverage_grid.csv"
@@ -120,6 +139,28 @@ class TestCSVEndpoints:
         assert "cn0_db_hz" in body
         assert "cn_db" in body
         assert "g_over_t_db_per_k" in body
+
+    @pytest.mark.parametrize(
+        "download,filename",
+        [
+            ("", "multibeam_cinr.csv"),
+            ("&download=manifest", "multibeam_cinr.meta.json"),
+        ],
+    )
+    def test_multibeam_download_is_run_scoped(self, production_client, download, filename):
+        import satellite_planner as sp
+
+        client, tmp_path = production_client
+        run_dir = tmp_path / "runs" / "runabc123"
+        run_dir.mkdir(parents=True)
+        (tmp_path / filename).write_text("shared\n", encoding="utf-8")
+        (run_dir / filename).write_text("run\n", encoding="utf-8")
+
+        with patch.object(sp, "resolve_run_output_dir", return_value=run_dir):
+            resp = client.get(f"/multibeam_log?run_id=runabc123{download}")
+
+        assert resp.status_code == 200
+        assert resp.data.decode("utf-8").replace("\r\n", "\n") == "run\n"
 
     @pytest.mark.parametrize(
         "endpoint,filename",
@@ -155,6 +196,66 @@ class TestCSVEndpoints:
 
         assert resp.status_code == 404
         assert not (tmp_path / "runs" / "missing-run").exists()
+
+    def test_rf_manifest_download_uses_requested_run(self, production_client):
+        import satellite_planner as sp
+
+        client, tmp_path = production_client
+        run_dir = tmp_path / "runs" / "point-run"
+        run_dir.mkdir(parents=True)
+        (tmp_path / "point_analysis.meta.json").write_text('{"run": "shared"}\n', encoding="utf-8")
+        (run_dir / "point_analysis.meta.json").write_text('{"run": "point-run"}\n', encoding="utf-8")
+
+        with patch.object(sp, "resolve_output_dir", return_value=tmp_path):
+            resp = client.get("/rf_log?download=manifest&run_id=point-run")
+
+        assert resp.status_code == 200
+        assert resp.get_json() == {"run": "point-run"}
+
+    def test_coverage_manifest_download_uses_requested_run(self, production_client):
+        import satellite_planner as sp
+
+        client, tmp_path = production_client
+        run_dir = tmp_path / "runs" / "coverage-run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "coverage_grid.meta.json").write_text('{"run": "coverage-run"}\n', encoding="utf-8")
+
+        with patch.object(sp, "resolve_output_dir", return_value=tmp_path):
+            resp = client.get("/coverage_log?download=manifest&run_id=coverage-run")
+
+        assert resp.status_code == 200
+        assert resp.get_json() == {"run": "coverage-run"}
+
+    def test_unknown_multibeam_run_does_not_fall_back_to_shared_manifest(self, production_client):
+        import satellite_planner as sp
+
+        client, tmp_path = production_client
+        (tmp_path / "multibeam_cinr.meta.json").write_text('{"run": "shared"}\n', encoding="utf-8")
+
+        with patch.object(sp, "resolve_run_output_dir", return_value=None):
+            resp = client.get("/multibeam_log?download=manifest&run_id=missing-run")
+
+        assert resp.status_code == 404
+
+    @pytest.mark.parametrize(
+        "download,filename",
+        [
+            ("", "multibeam_cinr.csv"),
+            ("&download=manifest", "multibeam_cinr.meta.json"),
+        ],
+    )
+    def test_existing_multibeam_run_without_file_does_not_fall_back(self, production_client, download, filename):
+        import satellite_planner as sp
+
+        client, tmp_path = production_client
+        run_dir = tmp_path / "runs" / "run-without-export"
+        run_dir.mkdir(parents=True)
+        (tmp_path / filename).write_text("shared\n", encoding="utf-8")
+
+        with patch.object(sp, "resolve_run_output_dir", return_value=run_dir):
+            resp = client.get(f"/multibeam_log?run_id=run-without-export{download}")
+
+        assert resp.status_code == 404
 
     def test_multibeam_cinr_download_includes_cn_headers(self, production_client):
         client, tmp_path = production_client

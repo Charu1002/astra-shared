@@ -11,9 +11,38 @@ Extracted from satellite_planner.py.
 from __future__ import annotations
 
 import csv
+import json
 import math
 import os
 from pathlib import Path
+
+EXPORT_MANIFEST_SCHEMA_VERSION = 1
+_CLUTTER_UNSET = object()
+
+
+def export_manifest_path(csv_path: Path) -> Path:
+    """Return the Phase 4 sidecar path for an exported CSV."""
+    return Path(csv_path).with_suffix(".meta.json")
+
+
+def write_export_manifest(csv_path: Path, clutter: dict | None) -> Path | None:
+    """Atomically replace or remove the sidecar for one CSV export."""
+    manifest_path = export_manifest_path(csv_path)
+    if clutter is None:
+        manifest_path.unlink(missing_ok=True)
+        return None
+
+    payload = {
+        "export_schema_version": EXPORT_MANIFEST_SCHEMA_VERSION,
+        "clutter": clutter,
+    }
+    tmp_path = manifest_path.with_suffix(manifest_path.suffix + ".tmp")
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    with tmp_path.open("w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(str(tmp_path), str(manifest_path))
+    return manifest_path
 
 # Single source of truth for footprint CSV column headers.
 FOOTPRINT_CSV_COLUMNS = [
@@ -219,6 +248,7 @@ def write_coverage_grid_csv(
     append: bool = False,
     include_doppler: bool = True,
     output_dir: Path | None = None,
+    clutter: dict | None | object = _CLUTTER_UNSET,
 ) -> None:
     """
     Write coverage grid data to CSV in RF log format (temporal format).
@@ -258,6 +288,8 @@ def write_coverage_grid_csv(
         include_doppler: If True, include doppler_hz column (synthetic mode).
                          If False, exclude it (live mode has no velocity data).
         output_dir: If provided, write to this directory instead of out_path's directory.
+        clutter: Run-scoped clutter envelope for the sidecar manifest. Append
+                 calls must provide it so an older sidecar cannot be removed.
     """
     if not timesteps:
         return
@@ -393,12 +425,15 @@ def write_coverage_grid_csv(
                 writer.writerow(row)
 
     if append:
+        if clutter is _CLUTTER_UNSET:
+            raise ValueError("coverage CSV append requires a clutter envelope")
         include_header = not final_path.exists()
         with final_path.open("a", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             if include_header:
                 writer.writerow(headers)
             _write_rows(writer)
+        write_export_manifest(final_path, clutter)
         return
 
     tmp_path = final_path.parent / (final_path.name + ".tmp")
@@ -407,6 +442,7 @@ def write_coverage_grid_csv(
         writer.writerow(headers)
         _write_rows(writer)
     os.replace(str(tmp_path), str(final_path))
+    write_export_manifest(final_path, None if clutter is _CLUTTER_UNSET else clutter)
 
 
 def write_footprint_csv(
@@ -480,6 +516,7 @@ def write_multibeam_cinr_csv(
     out_path: Path,
     output_dir: Path | None = None,
     include_clutter_column: bool = True,
+    clutter: dict | None = None,
 ) -> None:
     """
     Write multibeam CINR grid data to CSV.
@@ -575,6 +612,7 @@ def write_multibeam_cinr_csv(
             _append_digital_link_cells(row, pt)
             _append_pfd_cells(row, pt, include_multibeam=True)
             writer.writerow(row)
+    write_export_manifest(final_path, clutter)
 
 
 def write_multibeam_footprint_csv(

@@ -194,9 +194,17 @@ class TestReadyRestoresPreparedView:
         monkeypatch.setattr(sp, "build_live_coverage_constellation", build_live)
         monkeypatch.setattr(sp, "propagate_satellite_positions", lambda *_a, **_kw: [{"id": "PREPARED-SAT"}])
         written_runs = []
+        writer_tallies = []
 
         def write_live_csv(**kwargs):
             written_runs.append((kwargs["ground_lat"], kwargs["ground_lon"], kwargs["rf_params"]["clutter_mode"], kwargs["rf_params"]["clutter_percentile"]))
+            writer_tallies.append(
+                {
+                    "run_tally": kwargs["clutter_tally"],
+                    "shared_tally": sp.get_user_state().progress.clutter_tally,
+                    "total_before": kwargs["clutter_tally"].total,
+                }
+            )
             return {
                 "columns": ["timestamp", "sat_id", "cn_db"],
                 "rows": [],
@@ -239,6 +247,11 @@ class TestReadyRestoresPreparedView:
             (12.9716, 77.5946, "worldcover_p2108_p833", 80.0),
             (12.9716, 77.5946, "worldcover_p2108_p833", 80.0),
         ]
+        assert [entry["total_before"] for entry in writer_tallies] == [0, 1]
+        assert all(
+            entry["run_tally"] is not entry["shared_tally"]
+            for entry in writer_tallies
+        )
 
 
 class TestGeoEngineUnavailableMarksRunFailed:
