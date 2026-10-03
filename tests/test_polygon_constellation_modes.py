@@ -349,6 +349,7 @@ class TestPolygonMultibeamRejection:
                     "rf_schema_version": "1",
                     "clutter_mode": "disabled",
                     "clutter_percentile": "",
+                    "step_s": "60",
                     "multibeam_enabled": "1",
                     "multibeam_json": '[{"lat": 0, "lon": 77.5, "beamwidth_deg": 2.0}]',
                 },
