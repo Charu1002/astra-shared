@@ -413,5 +413,5 @@ def test_additional_losses_zero_is_not_replaced_by_default_on_save_or_request():
     assert "document.querySelector('[name='additional_losses_db']')?.value || '2.0'" not in FORM_MANAGER
 
 
-def test_point_analysis_reports_are_available_for_geo_runs():
-    assert "const_mode in ('synthetic', 'live', 'geo', 'fixed')" in POINT_ANALYSIS_TEMPLATE
+def test_point_analysis_access_report_is_available_only_for_orbital_runs():
+    assert "const_mode in ('synthetic', 'live')" in POINT_ANALYSIS_TEMPLATE
