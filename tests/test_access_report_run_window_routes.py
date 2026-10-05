@@ -245,3 +245,37 @@ def test_project_resave_from_a_source_without_a_window_removes_the_old_one(env):
         _save(client, "kdorb2", run_id, overwrite=True)
 
     assert not (project / "point_analysis.run.json").exists()
+
+
+def test_rev1_time_series_route_ignores_another_runs_sidecar_settings(env, monkeypatch):
+    import time_series_plot
+
+    tmp_path, sent = env
+    seen = {}
+    monkeypatch.setattr(time_series_plot, "build_pfd_analysis_data", lambda df, config: seen.setdefault("config", config))
+    with APP.test_client() as client:
+        run_id = _prepare(client)
+        sidecar = next((tmp_path / "projects").rglob(f"runs/{run_id}/point_analysis.run.json"))
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        data["run_id"] = "someone-else"
+        sidecar.write_text(json.dumps(data), encoding="utf-8")
+        assert client.get("/time_series_plot", query_string={"run_id": run_id}).status_code == 200
+
+    assert seen["config"] == {}
+
+
+def test_rev1_project_save_hands_the_saved_config_to_the_exporter(env, monkeypatch):
+    import access_report
+
+    tmp_path, sent = env
+    calls = []
+    real = access_report.compute_and_write_csvs
+    monkeypatch.setattr(
+        access_report, "compute_and_write_csvs", lambda *a, **k: (calls.append(k), real(*a, **k))[1]
+    )
+    with APP.test_client() as client:
+        run_id = _prepare(client)
+        _save(client, "kdorb2", run_id)
+
+    assert calls and calls[0]["config"]["constellation"]["mode"] == "synthetic"
+    assert calls[0]["config"]["rf"]["rf_schema_version"] == 1

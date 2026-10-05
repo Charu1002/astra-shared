@@ -9081,11 +9081,11 @@ def time_series_plot():
     us = get_user_state()
     from time_series_plot import build_time_series_context
 
-    csv_path, sources, _expected_run_id, error = _resolve_point_report_inputs(us)
+    csv_path, sources, expected_run_id, error = _resolve_point_report_inputs(us)
     if error is not None:
         return error
 
-    context = build_time_series_context(csv_path, BASE_DIR, sources=sources)
+    context = build_time_series_context(csv_path, BASE_DIR, sources=sources, expected_run_id=expected_run_id)
     return render_template("time_series_plot.html", **context)
 
 
@@ -10493,7 +10493,9 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                     from access_report import compute_and_write_csvs
 
                     update_progress("Generating access report CSVs...")
-                    compute_and_write_csvs(project_dir / "point_analysis.csv", project_dir)
+                    # The config about to become this project's config.json,
+                    # which its Access Report reads first: same step, same gaps.
+                    compute_and_write_csvs(project_dir / "point_analysis.csv", project_dir, config=data)
                 except Exception as e:
                     print(f"Warning: Failed to generate access report CSVs: {e}")
 

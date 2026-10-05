@@ -358,3 +358,33 @@ def test_geo_live_window_starts_at_the_engines_sampled_instant(engines, monkeypa
     window = _window(tmp_path, body["run_id"])
     assert window["start_iso"] == "2026-01-01T00:00:00Z"
     assert window["end_iso"] == "2026-01-01T00:15:00Z"
+
+
+def test_rev1_cross_tab_prepare_a_then_b_then_stop_a_keeps_as_start(live):
+    """Prepare A, prepare B (B's seed now in the shared UserState), stop A:
+    A's closed window carries A's simulated start, from A's own record."""
+    tmp_path, state = live
+    with APP.test_client() as client:
+        run_a = _prepare(client, state, first_visible=True)
+        start_a = sp.get_user_state().point_analysis_run_window["start_iso"]
+
+        def build_live_b(**kwargs):
+            us = sp.get_user_state(kwargs["user_id"])
+            us.constellation_sats = [{"id": "SAT-1"}]
+            us.session_tles = {"source": "category", "satellites": [{"norad_id": 1}]}
+            us.constellation_epoch = SAVED_EPOCH + sp._dt.timedelta(days=3)
+            us.using_saved_epoch = True
+            return [{"id": "SAT-1"}]
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(sp, "build_live_coverage_constellation", build_live_b)
+            run_b = _prepare(client, state, first_visible=True)
+        assert sp.get_user_state().point_analysis_run_window["run_id"] == run_b
+
+        state["visible"] = [True]
+        client.get(f"/view_poll?run_id={run_a}")
+        client.post(f"/stop_point_analysis?run_id={run_a}")
+
+    closed = _window(tmp_path, run_a)
+    assert closed["start_iso"] == start_a == "2026-09-29T06:00:00Z"
+    assert closed["run_id"] == run_a

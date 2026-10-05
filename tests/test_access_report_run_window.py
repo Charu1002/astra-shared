@@ -480,8 +480,9 @@ def test_p11_time_series_context_forwards_sources(tmp_path):
         build_time_series_context(csv, tmp_path, sources=[tmp_path / "x.json"])
         build_time_series_context(csv, tmp_path)
 
-    assert loader.call_args_list[0].kwargs == {"sources": [tmp_path / "x.json"]}
-    assert loader.call_args_list[1].kwargs == {"sources": None}
+    assert loader.call_args_list[0].kwargs["sources"] == [tmp_path / "x.json"]
+    assert loader.call_args_list[1].kwargs["sources"] is None
+    assert len(loader.call_args_list[0].kwargs["df"]) == 2  # every row, before rank-one filtering
 
 
 # ---------------------------------------------------------------------------
@@ -732,3 +733,102 @@ def test_parse_live_epoch_never_reads_a_naive_value_as_host_local(sp, monkeypatc
     )
     assert sp._parse_live_epoch("2026-10-05T10:00:00") == dt.datetime(2026, 10, 5, 10, 0, tzinfo=dt.timezone.utc)
     assert sp._parse_live_epoch("2026-10-05T10:00:00+05:30") == dt.datetime(2026, 10, 5, 4, 30, tzinfo=dt.timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# Codex rev1: a rejected sidecar supplies neither window nor settings (F1);
+# page and saved CSVs agree under live jitter (F2)
+# ---------------------------------------------------------------------------
+
+_FOREIGN_CONFIG = {"rf": {"frequency_ghz": 99, "pfd_l0_dbw_m2": -999, "pfd_l25_dbw_m2": -998}}
+
+
+@pytest.mark.parametrize("case", ["other_run", "other_csv", "unknown_schema"])
+def test_rev1_f1_rejected_sidecar_supplies_no_settings(tmp_path, case):
+    from time_series_plot import build_time_series_context
+
+    csv = _write_csv(tmp_path / "point_analysis.csv", _minutes(0, 1, 2))
+    _write_window(
+        csv,
+        T0,
+        T0 + pd.Timedelta(hours=6),
+        run_id="run-B" if case == "other_run" else "run-A",
+        binding={"rows": 99} if case == "other_csv" else None,
+        config=_FOREIGN_CONFIG,
+    )
+    if case == "unknown_schema":
+        data = json.loads(run_window_path(csv).read_text(encoding="utf-8"))
+        data["schema_version"] = 2
+        run_window_path(csv).write_text(json.dumps(data), encoding="utf-8")
+    sources = report_config_sources(csv)
+
+    ctx = _report(csv, sources=sources, expected_run_id="run-A")
+    assert ctx["summary"]["window_source"] == "data"
+    assert ctx["metadata"]["freq_ghz"] is None
+    assert _load_config_metadata(csv, tmp_path, sources=sources, expected_run_id="run-A") == {}
+
+    with patch("time_series_plot.build_pfd_analysis_data", side_effect=lambda df, config: config) as pfd:
+        build_time_series_context(csv, tmp_path, sources=sources, expected_run_id="run-A")
+    assert pfd.call_args.args[1] == {}
+
+
+def test_rev1_f1_trusted_sidecar_still_supplies_settings(tmp_path):
+    from time_series_plot import build_time_series_context
+
+    csv = _write_csv(tmp_path / "point_analysis.csv", _minutes(0, 1, 2))
+    _write_window(csv, T0, T0 + pd.Timedelta(hours=6), run_id="run-A", config=_FOREIGN_CONFIG)
+    sources = report_config_sources(csv)
+
+    assert _report(csv, sources=sources, expected_run_id="run-A")["metadata"]["freq_ghz"] == 99
+    with patch("time_series_plot.build_pfd_analysis_data", side_effect=lambda df, config: config) as pfd:
+        build_time_series_context(csv, tmp_path, sources=sources, expected_run_id="run-A")
+    assert pfd.call_args.args[1]["rf"]["pfd_l0_dbw_m2"] == -999
+
+
+def test_rev1_f1_open_live_seed_settings_are_this_runs(tmp_path):
+    """An open live seed has no end and no binding yet -- by design; its
+    settings are still the running run's own."""
+    csv = _write_csv(tmp_path / "point_analysis.csv", _minutes(0, 1))
+    write_run_window(
+        csv,
+        {"run_id": "run-A", "const_mode": "live", "start_iso": _iso(T0), "end_iso": None,
+         "step_s": 5.0, "csv": None, "config": _FOREIGN_CONFIG},
+    )
+
+    config = _load_config_metadata(csv, tmp_path, sources=report_config_sources(csv), expected_run_id="run-A")
+    assert config == _FOREIGN_CONFIG
+
+
+def test_rev1_f2_page_and_saved_csvs_agree_under_live_jitter(tmp_path):
+    """Visible rows at 0, 5.02, 12.53 s with a 5 s nominal step: 7.51 s breaks
+    the exact-multiple rule, so the near-match fallback decides. Page and
+    saved CSVs must pick the same step whatever config each was handed."""
+    seconds = [0, 5.02, 12.53]
+    csv = _write_csv(tmp_path / "point_analysis.csv", [(T0 + pd.Timedelta(seconds=s), "SAT-1") for s in seconds])
+    _write_window(
+        csv, T0, T0 + pd.Timedelta(seconds=12.53), step_s=5.0, run_id="run-A", const_mode="live",
+        config={"constellation": {"mode": "live", "live": {"polling_interval_s": 5}}},
+    )
+
+    ctx = _report(csv, sources=report_config_sources(csv), expected_run_id="run-A")
+    for config in (None, {}, {"constellation": {"mode": "live", "live": {"polling_interval_s": 5}}}):
+        out = tmp_path / f"out-{len(str(config))}"
+        compute_and_write_csvs(csv, out, config=config)
+        saved_gaps = pd.read_csv(out / "gap_intervals.csv")
+        saved_accesses = pd.read_csv(out / "access_intervals.csv")
+        assert len(saved_gaps) == len(ctx["gaps"]) == 1
+        assert len(saved_accesses) == len(ctx["accesses"]) == 2
+
+
+def test_rev1_f2_data_span_exporter_uses_the_config_it_is_given(tmp_path):
+    """No sidecar: the saved project's page reads the project config.json
+    first, and project save hands that same config to the exporter."""
+    seconds = [0, 5.02, 12.53]
+    csv = _write_csv(tmp_path / "point_analysis.csv", [(T0 + pd.Timedelta(seconds=s), "SAT-1") for s in seconds])
+    config = {"constellation": {"mode": "live", "live": {"polling_interval_s": 5}}}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+    ctx = _report(csv, sources=report_config_sources(csv))
+    compute_and_write_csvs(csv, tmp_path / "out", config=config)
+
+    assert len(pd.read_csv(tmp_path / "out" / "gap_intervals.csv")) == len(ctx["gaps"]) == 1

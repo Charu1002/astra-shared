@@ -431,6 +431,26 @@ def _binding_matches(stored, df: pd.DataFrame) -> bool:
     return True
 
 
+def _run_window_provenance(sidecar: dict, df: pd.DataFrame, expected_run_id: str | None) -> str | None:
+    """Why a sidecar does not belong to this run and CSV, or None if it does.
+
+    One check for both of a sidecar's uses -- its window and its settings --
+    so a sidecar rejected as another run's window can never still supply
+    that run's frequency or PFD limits. An open live seed (no end yet, so no
+    binding yet) is this run's by its run_id alone; any binding that is
+    present must match.
+    """
+    if expected_run_id is not None and str(sidecar.get("run_id") or "") != str(expected_run_id):
+        return "run window belongs to another run"
+    stored = sidecar.get("csv")
+    if stored is None:
+        open_live_seed = sidecar.get("const_mode") == "live" and not sidecar.get("end_iso")
+        return None if open_live_seed else "run window describes a different CSV"
+    if not _binding_matches(stored, df):
+        return "run window describes a different CSV"
+    return None
+
+
 def load_run_window(csv_path: Path) -> dict | None:
     """Read the run-window sidecar next to a CSV, or None if absent/invalid."""
     sidecar = run_window_path(Path(csv_path))
@@ -512,14 +532,13 @@ def resolve_analysis_window(
     sidecar = load_run_window(csv_path)
     if sidecar is None:
         return data_window(None)
-    if expected_run_id is not None and str(sidecar.get("run_id") or "") != str(expected_run_id):
-        return data_window("run window belongs to another run")
+    reason = _run_window_provenance(sidecar, df, expected_run_id)
+    if reason:
+        return data_window(reason)
     start = _parse_timestamp(sidecar.get("start_iso"))
     end = _parse_timestamp(sidecar.get("end_iso"))
     if start is None or end is None or end < start:
         return data_window("run window has no complete start/end")
-    if not _binding_matches(sidecar.get("csv"), df):
-        return data_window("run window describes a different CSV")
     run_step = _positive_float(sidecar.get("step_s"))
     slack_s = run_step or 0.0
     if (start - first).total_seconds() > _START_TOLERANCE_S or (last - end).total_seconds() > slack_s:
@@ -532,10 +551,14 @@ def resolve_analysis_window(
     # The engine's grid can put the last sample up to one step past the
     # nominal end, and truncation can put the first a fraction of a second
     # before the start; widen to cover both so no row is outside the window.
+    # A trusted run window's own step is also the near-match candidate: live
+    # polling jitter can break the exact-multiple rule, and falling back to
+    # whatever config the caller happened to load would let the page and the
+    # saved interval CSVs pick different steps for the same run.
     return AnalysisWindow(
         min(start, first),
         max(end, last),
-        resolve_step_s(sorted_ts, run_step, config_step_s),
+        resolve_step_s(sorted_ts, run_step, run_step if run_step is not None else config_step_s),
         "run",
     )
 
@@ -837,23 +860,36 @@ def format_gap_csv(gaps: list[GapInterval]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def compute_and_write_csvs(csv_path: Path, output_dir: Path) -> None:
+def _analyse(csv_path: Path, df: pd.DataFrame, config: dict, expected_run_id: str | None):
+    """Window, accesses and gaps for one CSV -- the single computation behind
+    both the Access Report page and the saved interval CSVs, so the two can
+    only disagree if they are handed different configs."""
+    metadata = _extract_metadata_from_config(config, df)
+    window = resolve_analysis_window(
+        csv_path, df, expected_run_id=expected_run_id, config_step_s=metadata.get("step_s")
+    )
+    accesses = compute_access_intervals(df, sampling_step_s=window.step_s)
+    gaps, _ = _compute_system_gaps_from_timestamps(df, window=window)
+    return metadata, window, accesses, gaps
+
+
+def compute_and_write_csvs(csv_path: Path, output_dir: Path, *, config: dict | None = None) -> None:
     """Parse point_analysis.csv and write access/gap interval CSVs.
 
     Args:
         csv_path: Path to point_analysis.csv.
         output_dir: Directory to write access_intervals.csv and gap_intervals.csv.
+        config: The config the report on this CSV will read. Project save
+            passes the config it is about to write as the project's
+            config.json, which the saved project's Access Report reads first
+            -- so the saved CSVs and the page use the same step.
     """
     try:
         df = parse_point_analysis_csv(csv_path)
         if df.empty:
             return
 
-        # Same window as the report, so a saved project's gap_intervals.csv
-        # matches what the Access Report shows for it.
-        window = resolve_analysis_window(Path(csv_path), df)
-        accesses = compute_access_intervals(df, sampling_step_s=window.step_s)
-        gaps, _ = _compute_system_gaps_from_timestamps(df, window=window)
+        _metadata, _window, accesses, gaps = _analyse(Path(csv_path), df, config or {}, None)
 
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -875,13 +911,32 @@ def compute_and_write_csvs(csv_path: Path, output_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _read_config_source(path: Path) -> dict:
+def _read_config_source(path: Path, *, df: pd.DataFrame | None = None, expected_run_id: str | None = None) -> dict:
     """Read one config source; {} if absent or unusable.
 
-    A run-window sidecar carries its config under ``"config"``; a project
-    config.json is the config itself.
+    A project config.json is the config itself. A run-window sidecar carries
+    its config under ``"config"``, and it is used only when the sidecar
+    passes the same provenance check as its window (schema, run_id, CSV
+    binding) -- another run's sidecar must not supply this run's settings.
     """
     path = Path(path)
+    if path.name.endswith(".run.json"):
+        csv_path = path.with_name(path.name[: -len(".run.json")] + ".csv")
+        sidecar = load_run_window(csv_path)
+        if sidecar is None:
+            return {}
+        if df is None:
+            try:
+                df = parse_point_analysis_csv(csv_path)
+            except Exception as exc:
+                logger.warning("Ignoring run window settings for unreadable %s: %s", csv_path, exc)
+                return {}
+        reason = _run_window_provenance(sidecar, df, expected_run_id)
+        if reason:
+            logger.info("Ignoring run window settings in %s: %s", path, reason)
+            return {}
+        inner = sidecar.get("config")
+        return inner if isinstance(inner, dict) else {}
     if not path.is_file():
         return {}
     try:
@@ -890,12 +945,7 @@ def _read_config_source(path: Path) -> dict:
     except (OSError, ValueError) as exc:  # ValueError: bad JSON or not UTF-8
         logger.warning("Failed to read %s: %s", path.name, exc)
         return {}
-    if not isinstance(data, dict):
-        return {}
-    if path.name.endswith(".run.json"):
-        inner = data.get("config")
-        return inner if isinstance(inner, dict) else {}
-    return data
+    return data if isinstance(data, dict) else {}
 
 
 def report_config_sources(csv_path: Path, fallback_config: Path | None = None) -> list[Path]:
@@ -915,7 +965,14 @@ def report_config_sources(csv_path: Path, fallback_config: Path | None = None) -
     return sources
 
 
-def _load_config_metadata(csv_path: Path, base_dir: Path, *, sources: list[Path] | None = None) -> dict:
+def _load_config_metadata(
+    csv_path: Path,
+    base_dir: Path,
+    *,
+    sources: list[Path] | None = None,
+    expected_run_id: str | None = None,
+    df: pd.DataFrame | None = None,
+) -> dict:
     """Load simulation metadata from config JSON files.
 
     With ``sources``, the first of those files that yields a config wins and
@@ -930,13 +987,15 @@ def _load_config_metadata(csv_path: Path, base_dir: Path, *, sources: list[Path]
         csv_path: Path to point_analysis.csv.
         base_dir: Application base directory.
         sources: Explicit, ordered config files to try instead.
+        expected_run_id: The run being viewed, for a sidecar source.
+        df: The parsed CSV, for a sidecar source's binding check.
 
     Returns:
         Config dict (or empty dict if unavailable).
     """
     if sources is not None:
         for source in sources:
-            config = _read_config_source(source)
+            config = _read_config_source(source, df=df, expected_run_id=expected_run_id)
             if config:
                 return config
         return {}
@@ -1086,23 +1145,18 @@ def build_report_context(
         return {"error": "No satellites were visible during the simulation."}
 
     # Load metadata
-    config = _load_config_metadata(csv_path, base_dir, sources=sources)
-    metadata = _extract_metadata_from_config(config, df)
+    config = _load_config_metadata(
+        csv_path, base_dir, sources=sources, expected_run_id=expected_run_id, df=df
+    )
 
     # The window every statistic below is measured over (KD-ORB-2)
-    window = resolve_analysis_window(
-        csv_path, df, expected_run_id=expected_run_id, config_step_s=metadata.get("step_s")
-    )
+    metadata, window, accesses, gaps = _analyse(csv_path, df, config, expected_run_id)
 
     # With only the data to go on, one timestamp has no span to measure. A
     # run window still does: a single visible sample inside a known run.
     sorted_ts = sorted(df["timestamp"].unique())
     if window.source == "data" and len(sorted_ts) < 2:
         return {"error": "Insufficient data for access analysis (need \u22652 timesteps)."}
-
-    # Compute intervals
-    accesses = compute_access_intervals(df, sampling_step_s=window.step_s)
-    gaps, _ = _compute_system_gaps_from_timestamps(df, window=window)
 
     # Summary statistics
     summary = compute_summary_statistics(accesses, gaps, window.total_s)
