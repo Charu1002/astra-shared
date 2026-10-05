@@ -240,24 +240,6 @@ class TestComputeAccessIntervals:
         assert compute_access_intervals(df) == []
 
 
-def test_system_gaps_include_configured_leading_and_trailing_window_edges():
-    timestamps = pd.to_datetime(
-        ["2026-01-01T00:01:00Z", "2026-01-01T00:02:00Z"], utc=True
-    )
-    df = pd.DataFrame({"timestamp": timestamps, "sat_id": ["SAT-1", "SAT-1"]})
-
-    gaps, _ = _compute_system_gaps_from_timestamps(
-        df,
-        analysis_start="2026-01-01T00:00:00Z",
-        analysis_end="2026-01-01T00:03:00Z",
-    )
-
-    assert [(gap.start, gap.end, gap.duration_s) for gap in gaps] == [
-        ("2026-01-01 00:00:00+00:00", "2026-01-01 00:01:00+00:00", 60.0),
-        ("2026-01-01 00:02:00+00:00", "2026-01-01 00:03:00+00:00", 60.0),
-    ]
-
-
 # ---------------------------------------------------------------------------
 # Tests: compute_gap_intervals / _compute_system_gaps_from_timestamps
 # ---------------------------------------------------------------------------

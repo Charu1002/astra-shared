@@ -258,8 +258,6 @@ def compute_gap_intervals(df: pd.DataFrame) -> list[GapInterval]:
 
 def _compute_system_gaps_from_timestamps(
     df: pd.DataFrame,
-    analysis_start=None,
-    analysis_end=None,
 ) -> tuple[list[GapInterval], list]:
     """Return system-level gaps and sorted unique timestamps.
 
@@ -279,20 +277,8 @@ def _compute_system_gaps_from_timestamps(
     step = deltas.mode().iloc[0]
     step_s = step.total_seconds()
 
-    # Gaps: include the configured leading/trailing window edges as well as
-    # consecutive present timestamps separated by more than one step.
+    # Gaps: consecutive present timestamps separated by more than one step
     gaps: list[GapInterval] = []
-    analysis_start = _parse_timestamp(analysis_start)
-    analysis_end = _parse_timestamp(analysis_end)
-    if analysis_start is not None and analysis_start < sorted_ts[0]:
-        gaps.append(
-            GapInterval(
-                start=str(analysis_start),
-                end=str(sorted_ts[0]),
-                duration_s=(sorted_ts[0] - analysis_start).total_seconds(),
-            )
-        )
-
     for i in range(1, len(sorted_ts)):
         delta_s = (sorted_ts[i] - sorted_ts[i - 1]).total_seconds()
         if delta_s > step_s * 1.5:  # Allow 50% tolerance for step jitter
@@ -306,15 +292,6 @@ def _compute_system_gaps_from_timestamps(
                     duration_s=delta_s,
                 )
             )
-
-    if analysis_end is not None and analysis_end > sorted_ts[-1]:
-        gaps.append(
-            GapInterval(
-                start=str(sorted_ts[-1]),
-                end=str(analysis_end),
-                duration_s=(analysis_end - sorted_ts[-1]).total_seconds(),
-            )
-        )
 
     return gaps, sorted_ts
 
@@ -448,8 +425,6 @@ def compute_per_satellite_revisit(
 def build_timeline_data(
     df: pd.DataFrame,
     gaps: list[GapInterval] | None = None,
-    analysis_start=None,
-    analysis_end=None,
 ) -> dict:
     """Build timeline visualization data (Gantt chart + simultaneous count).
 
@@ -479,11 +454,8 @@ def build_timeline_data(
         }
 
     sorted_ts = sorted(df["timestamp"].unique())
-    t_start = _parse_timestamp(analysis_start) or sorted_ts[0]
-    t_end = _parse_timestamp(analysis_end) or sorted_ts[-1]
-    if t_start > sorted_ts[0] or t_end < sorted_ts[-1]:
-        t_start = sorted_ts[0]
-        t_end = sorted_ts[-1]
+    t_start = sorted_ts[0]
+    t_end = sorted_ts[-1]
     total_s = max((t_end - t_start).total_seconds(), 1e-9)
 
     # Per-satellite access bars
@@ -721,7 +693,6 @@ def _extract_metadata_from_config(config: dict, df: pd.DataFrame) -> dict:
         )
         meta["duration_h"] = syn.get("duration_h")
         meta["step_s"] = syn.get("step_s")
-        meta["analysis_start"] = syn.get("epoch")
     elif const_mode == "live":
         live = const.get("live", {})
         meta["const_description"] = (
@@ -730,24 +701,10 @@ def _extract_metadata_from_config(config: dict, df: pd.DataFrame) -> dict:
         analysis = config.get("analysis", {}).get("point", {})
         meta["duration_h"] = analysis.get("recording_duration_h")
         meta["step_s"] = live.get("polling_interval_s")
-        meta["analysis_start"] = live.get("scenario_epoch") or live.get("epoch")
     else:
         meta["const_description"] = f"Constellation mode: {const_mode}"
         meta["duration_h"] = None
         meta["step_s"] = None
-        meta["analysis_start"] = None
-
-    meta["analysis_start"] = _parse_timestamp(meta.get("analysis_start"))
-    try:
-        duration_s = float(meta.get("duration_h")) * 3600.0
-    except (TypeError, ValueError):
-        duration_s = None
-    if meta["analysis_start"] is not None and duration_s is not None and duration_s > 0:
-        meta["analysis_end"] = meta["analysis_start"] + pd.Timedelta(seconds=duration_s)
-        meta["analysis_duration_s"] = duration_s
-    else:
-        meta["analysis_end"] = None
-        meta["analysis_duration_s"] = None
 
     # RF parameters
     rf = config.get("rf", {})
@@ -772,21 +729,6 @@ def _extract_metadata_from_config(config: dict, df: pd.DataFrame) -> dict:
         meta["satellite_ids"] = []
 
     return meta
-
-
-def _parse_timestamp(value):
-    """Return a UTC timestamp for a configured value, or None if unavailable."""
-    if value in (None, ""):
-        return None
-    try:
-        timestamp = pd.Timestamp(value)
-        if timestamp.tzinfo is None:
-            timestamp = timestamp.tz_localize("UTC")
-        else:
-            timestamp = timestamp.tz_convert("UTC")
-        return timestamp
-    except (TypeError, ValueError):
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -828,20 +770,15 @@ def build_report_context(csv_path: Path, base_dir: Path) -> dict:
     if len(sorted_ts) < 2:
         return {"error": "Insufficient data for access analysis (need \u22652 timesteps)."}
 
+    total_duration_s = (sorted_ts[-1] - sorted_ts[0]).total_seconds()
+
     # Load metadata
     config = _load_config_metadata(csv_path, base_dir)
     metadata = _extract_metadata_from_config(config, df)
-    analysis_start = metadata.get("analysis_start")
-    analysis_end = metadata.get("analysis_end")
-    total_duration_s = metadata.get("analysis_duration_s") or (sorted_ts[-1] - sorted_ts[0]).total_seconds()
 
     # Compute intervals
     accesses = compute_access_intervals(df, sampling_step_s=metadata.get("step_s"))
-    gaps, _ = _compute_system_gaps_from_timestamps(
-        df,
-        analysis_start=analysis_start,
-        analysis_end=analysis_end,
-    )
+    gaps, _ = _compute_system_gaps_from_timestamps(df)
 
     # Summary statistics
     summary = compute_summary_statistics(accesses, gaps, total_duration_s)
@@ -851,12 +788,7 @@ def build_report_context(csv_path: Path, base_dir: Path) -> dict:
     summary["max_simultaneous"] = int(vis_counts.max()) if not vis_counts.empty else 0
 
     # Timeline data
-    timeline = build_timeline_data(
-        df,
-        gaps=gaps,
-        analysis_start=analysis_start,
-        analysis_end=analysis_end,
-    )
+    timeline = build_timeline_data(df, gaps=gaps)
 
     # CSV strings for download
     access_csv = format_access_csv(accesses)
