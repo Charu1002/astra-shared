@@ -3596,6 +3596,46 @@ def _validate_cn_rf_inputs(params: dict) -> list[str]:
     return errors
 
 
+def _validate_geo_point_timing(params: dict) -> str | None:
+    """Validate GEO Point Analysis timing without silently clamping the step."""
+    step_s = _to_float_or_none(params.get("step_s"))
+    if step_s is None or not 60.0 <= step_s <= 3600.0:
+        return "GEO Point Analysis step must be between 60 and 3600 seconds."
+
+    duration_h = _to_float_or_none(params.get("duration_h"))
+    if duration_h is None or not 0.1 <= duration_h <= 48.0:
+        return "GEO Point Analysis duration must be between 0.1 and 48 hours."
+
+    total_steps = int(math.ceil(duration_h * 3600.0 / step_s))
+    if total_steps > MAX_TIMESTEPS:
+        return f"Too many timesteps ({total_steps}). Max: {MAX_TIMESTEPS}"
+    return None
+
+
+def _validate_geo_coverage_timing(params: dict) -> str | None:
+    """Validate GEO Coverage timing without silently clamping the step."""
+    step_s = _to_float_or_none(params.get("step_s"))
+    if step_s is None or not 60.0 <= step_s <= 3600.0:
+        return "GEO Coverage time step must be between 60 and 3600 seconds."
+    return None
+
+
+def _validate_fixed_satellite_params(params: dict) -> str | None:
+    """Validate fixed-satellite coordinates before Point Analysis or Footprint."""
+    lat = _to_float_or_none(params.get("fixed_sat_lat", 0.0))
+    if lat is None or not -90.0 <= lat <= 90.0:
+        return "Fixed satellite latitude must be between -90 and 90 degrees."
+
+    lon = _to_float_or_none(params.get("fixed_sat_lon", 0.0))
+    if lon is None or not -180.0 <= lon <= 180.0:
+        return "Fixed satellite longitude must be between -180 and 180 degrees."
+
+    alt_km = _to_float_or_none(params.get("fixed_sat_alt_km", 500.0))
+    if alt_km is None or not 100.0 <= alt_km <= 40000.0:
+        return "Fixed satellite altitude must be between 100 and 40000 km."
+    return None
+
+
 def _reject_invalid_cn_rf_inputs(params: dict):
     errors = _validate_cn_rf_inputs(params)
     if not errors:
@@ -4886,6 +4926,24 @@ def view():
         _remove_stale_last_run_config_from_current()
         us.progress.add_message("Starting point analysis...")
 
+    if const_mode == "geo":
+        timing_error = _validate_geo_point_timing(params)
+        if timing_error:
+            us.progress.error = timing_error
+            us.progress.complete = True
+            if prepare_mode:
+                return jsonify({"ready": False, "error": timing_error}), 400
+            return _ready_run_error_page(timing_error, 400)
+
+    if const_mode == "fixed":
+        fixed_satellite_error = _validate_fixed_satellite_params(params)
+        if fixed_satellite_error:
+            us.progress.error = fixed_satellite_error
+            us.progress.complete = True
+            if prepare_mode:
+                return jsonify({"ready": False, "error": fixed_satellite_error}), 400
+            return _ready_run_error_page(fixed_satellite_error, 400)
+
     # RF parameters (common to both modes)
     invalid_rf_response = _reject_invalid_cn_rf_inputs(params)
     if invalid_rf_response is not None:
@@ -4942,9 +5000,16 @@ def view():
         )
         step_s = polling_interval_s
     else:
-        # Synthetic mode: simulation duration and time step
+        # Synthetic and GEO simulation duration and time step. GEO validates
+        # raw input above before this parser can clamp it.
         duration_h = _get_float(params, "duration_h", 6.0, min_val=0.1, max_val=48.0)
-        step_s = _get_float(params, "step_s", 60.0, min_val=1.0, max_val=600.0)
+        step_s = _get_float(
+            params,
+            "step_s",
+            60.0,
+            min_val=60.0 if const_mode == "geo" else 1.0,
+            max_val=3600.0 if const_mode == "geo" else 600.0,
+        )
     start_dt = _dt.datetime.now(_dt.timezone.utc)
 
     # Check if we can use cached data (skip computation in ready mode)
@@ -6651,10 +6716,15 @@ def globe():
             step_s = 60  # Not used in live mode (no pre-computation)
             time_multiplier = 1.0  # Not used in live mode (real-time)
         elif const_mode == "geo":
+            timing_error = _validate_geo_coverage_timing(params)
+            if timing_error:
+                us.progress.error = timing_error
+                us.progress.complete = True
+                return jsonify({"ready": False, "error": timing_error}), 400
             time_multiplier = _get_float(params, "time_mult", 18.0, min_val=1.0, max_val=100.0)
             refresh_sec = _get_int(params, "refresh_sec", 5, min_val=1, max_val=60)
             duration_h = _get_float(params, "duration_h", DEFAULT_COVERAGE_DURATION_H, min_val=0.1, max_val=48.0)
-            step_s = _get_int(params, "step_s", DEFAULT_COVERAGE_STEP_S, min_val=10, max_val=3600)
+            step_s = _get_int(params, "step_s", DEFAULT_COVERAGE_STEP_S, min_val=60, max_val=3600)
         else:
             # Synthetic mode: UI refresh, pre-computation duration and step, time multiplier
             time_multiplier = _get_float(params, "time_mult", 18.0, min_val=1.0, max_val=100.0)
@@ -11702,6 +11772,12 @@ def footprint():
 
     # Parse parameters
     const_mode = params.get("const_mode", "synthetic")
+    if const_mode == "fixed":
+        fixed_satellite_error = _validate_fixed_satellite_params(params)
+        if fixed_satellite_error:
+            us.progress.error = fixed_satellite_error
+            us.progress.complete = True
+            return jsonify({"error": fixed_satellite_error}), 400
     us.progress.reset()
     us.engine_cancel_event.clear()
     print(f"[DEBUG] /footprint prepare: const_mode={const_mode}", flush=True)

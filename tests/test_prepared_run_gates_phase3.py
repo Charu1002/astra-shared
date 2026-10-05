@@ -280,6 +280,7 @@ def test_globe_ready_route_refuses_a_changed_request(monkeypatch):
         "cov_side": "10",
         "grid_granularity": "10",
         "min_el_deg": "0",
+        "step_s": "60",
     }
 
     with sp.APP.test_client() as client:

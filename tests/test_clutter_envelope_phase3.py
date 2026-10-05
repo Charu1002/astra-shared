@@ -125,6 +125,7 @@ def _multibeam_prepare_params() -> dict:
         "cov_side": "10",
         "grid_granularity": "10",
         "min_el_deg": "0",
+        "step_s": "60",
         "prepare": "1",
     }
 
