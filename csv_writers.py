@@ -44,6 +44,37 @@ def write_export_manifest(csv_path: Path, clutter: dict | None) -> Path | None:
     os.replace(str(tmp_path), str(manifest_path))
     return manifest_path
 
+
+# KD-ORB-2: the analysis window a point_analysis.csv was sampled over. The CSV
+# holds only rows where a satellite was visible, so its own first/last row
+# cannot say when the run started or ended; this sidecar records what the
+# server actually asked the engine for. It is a sibling of the clutter manifest
+# rather than a field inside it, because write_export_manifest(csv, None)
+# deletes the manifest and the two have independent lifetimes.
+RUN_WINDOW_SCHEMA_VERSION = 1
+
+
+def run_window_path(csv_path: Path) -> Path:
+    """Return the run-window sidecar path for a point-analysis CSV."""
+    return Path(csv_path).with_suffix(".run.json")
+
+
+def write_run_window(csv_path: Path, window: dict | None) -> Path | None:
+    """Atomically replace or remove the run-window sidecar for one CSV."""
+    sidecar = run_window_path(csv_path)
+    if window is None:
+        sidecar.unlink(missing_ok=True)
+        return None
+
+    payload = {"schema_version": RUN_WINDOW_SCHEMA_VERSION, **window}
+    tmp_path = sidecar.with_suffix(sidecar.suffix + ".tmp")
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    with tmp_path.open("w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(str(tmp_path), str(sidecar))
+    return sidecar
+
 # Single source of truth for footprint CSV column headers.
 FOOTPRINT_CSV_COLUMNS = [
     "timestamp",

@@ -46,7 +46,10 @@
     function updateDurations() {
         var dur = summary.total_duration_s;
         var el = document.getElementById("analysisDuration");
-        if (el) el.textContent = formatDuration(dur);
+        // Say what the duration is measured over: the run's own window (gaps at
+        // the start and end count) or only the span of visible rows.
+        var windowLabel = summary.window_source === "run" ? " (run window)" : " (data span)";
+        if (el) el.textContent = formatDuration(dur) + windowLabel;
 
         var fields = [
             ["accessMin", summary.access_duration_min_s],

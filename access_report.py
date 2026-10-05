@@ -23,6 +23,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from csv_writers import RUN_WINDOW_SCHEMA_VERSION, run_window_path
+
 logger = logging.getLogger(__name__)
 
 
@@ -48,6 +50,37 @@ class GapInterval:
     start: str  # ISO timestamp
     end: str  # ISO timestamp
     duration_s: float
+
+
+@dataclass
+class AnalysisWindow:
+    """The period the report's statistics are measured over.
+
+    ``source == "run"``: the run's own sampled window, read from the
+    ``point_analysis.run.json`` sidecar and checked against the CSV. Gaps at
+    the start and end of the run count (KD-ORB-2).
+
+    ``source == "data"``: the span of the CSV's visible rows. No edge gaps --
+    used whenever the sidecar is missing, belongs to another run or CSV, or
+    does not contain the data.
+    """
+
+    start: pd.Timestamp
+    end: pd.Timestamp
+    step_s: float | None
+    source: str
+
+    @property
+    def total_s(self) -> float:
+        return (self.end - self.start).total_seconds()
+
+
+# Leading/trailing gaps shorter than this are rounding artefacts of the
+# engine's whole-second grid or a live run's microsecond start, not coverage.
+_MAX_EDGE_GAP_NOISE_S = 1.0
+# How far before the CSV's first row a run window may start and still be
+# believed: the engine truncates the epoch's microseconds (orbit_propagation).
+_START_TOLERANCE_S = 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -101,8 +134,10 @@ def parse_point_analysis_csv(csv_path: Path) -> pd.DataFrame:
     if rename_map:
         df = df.rename(columns=rename_map)
 
-    # Parse timestamps
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    # Parse timestamps. ISO8601 per element: a live CSV mixes forms (the first
+    # row at a saved epoch without microseconds, later polls with them), and
+    # inferring one format from the first row rejects the rest.
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, format="ISO8601")
     df = df.sort_values(["timestamp", "sat_id"]).reset_index(drop=True)
     return df
 
@@ -258,42 +293,274 @@ def compute_gap_intervals(df: pd.DataFrame) -> list[GapInterval]:
 
 def _compute_system_gaps_from_timestamps(
     df: pd.DataFrame,
+    window: AnalysisWindow | None = None,
+    step_s: float | None = None,
 ) -> tuple[list[GapInterval], list]:
     """Return system-level gaps and sorted unique timestamps.
 
     The CSV only contains rows for visible satellites, so timestamps where
     *no* row exists represent global gaps.  We detect gaps by finding
     consecutive present timestamps separated by more than one nominal step.
+
+    With a ``window`` whose source is ``"run"``, the stretch from the window
+    start to the first visible row, and from the last visible row to the
+    window end, are gaps too (KD-ORB-2). A ``"data"`` window adds none.
+
+    ``step_s`` defaults to the window's step, then to the smallest positive
+    timestamp difference.
     """
     sorted_ts = sorted(df["timestamp"].unique())
-    if len(sorted_ts) < 2:
+    if not sorted_ts:
         return [], sorted_ts
 
-    # Detect the nominal step from the most-common inter-timestamp delta
-    deltas = pd.Series(sorted_ts).diff().dropna()
-    if deltas.empty:
-        return [], sorted_ts
+    if step_s is None and window is not None:
+        step_s = window.step_s
+    if step_s is None:
+        step_s = _infer_sampling_step_seconds(df)
 
-    step = deltas.mode().iloc[0]
-    step_s = step.total_seconds()
+    gaps: list[GapInterval] = []
+    edge_gaps = window is not None and window.source == "run"
+    min_edge_s = min(_MAX_EDGE_GAP_NOISE_S, step_s / 2.0) if step_s else _MAX_EDGE_GAP_NOISE_S
+
+    if edge_gaps:
+        lead_s = (sorted_ts[0] - window.start).total_seconds()
+        if lead_s >= min_edge_s:
+            gaps.append(GapInterval(start=str(window.start), end=str(sorted_ts[0]), duration_s=lead_s))
 
     # Gaps: consecutive present timestamps separated by more than one step
-    gaps: list[GapInterval] = []
-    for i in range(1, len(sorted_ts)):
-        delta_s = (sorted_ts[i] - sorted_ts[i - 1]).total_seconds()
-        if delta_s > step_s * 1.5:  # Allow 50% tolerance for step jitter
-            # Gap spans from the last present timestamp to the next
-            gap_start = sorted_ts[i - 1]
-            gap_end = sorted_ts[i]
-            gaps.append(
-                GapInterval(
-                    start=str(gap_start),
-                    end=str(gap_end),
-                    duration_s=delta_s,
+    if step_s:
+        for i in range(1, len(sorted_ts)):
+            delta_s = (sorted_ts[i] - sorted_ts[i - 1]).total_seconds()
+            if delta_s > step_s * 1.5:  # Allow 50% tolerance for step jitter
+                # Gap spans from the last present timestamp to the next
+                gaps.append(
+                    GapInterval(
+                        start=str(sorted_ts[i - 1]),
+                        end=str(sorted_ts[i]),
+                        duration_s=delta_s,
+                    )
                 )
-            )
+
+    if edge_gaps:
+        trail_s = (window.end - sorted_ts[-1]).total_seconds()
+        if trail_s >= min_edge_s:
+            gaps.append(GapInterval(start=str(sorted_ts[-1]), end=str(window.end), duration_s=trail_s))
 
     return gaps, sorted_ts
+
+
+# ---------------------------------------------------------------------------
+# Analysis window (KD-ORB-2)
+# ---------------------------------------------------------------------------
+
+
+def _parse_timestamp(value) -> pd.Timestamp | None:
+    """Return a UTC timestamp for a stored value, or None if unavailable.
+
+    A naive value is UTC; an aware one is converted, never relabelled.
+    """
+    if value in (None, ""):
+        return None
+    try:
+        timestamp = pd.Timestamp(value)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(timestamp):
+        return None
+    if timestamp.tzinfo is None:
+        return timestamp.tz_localize("UTC")
+    return timestamp.tz_convert("UTC")
+
+
+def compute_csv_binding(df: pd.DataFrame) -> dict | None:
+    """Identify the CSV a run-window sidecar describes.
+
+    Row count plus the earliest and latest parsed instants. Writer and reader
+    both call this on the parsed DataFrame, so the comparison never depends
+    on how a timestamp happened to be written (offset, naive, microseconds)
+    or on row order.
+    """
+    if df is None or df.empty:
+        return None
+    return {
+        "rows": int(len(df)),
+        "first_ts": df["timestamp"].min().isoformat(),
+        "last_ts": df["timestamp"].max().isoformat(),
+    }
+
+
+def compute_csv_binding_for_rows(columns, rows) -> dict | None:
+    """compute_csv_binding() for rows about to be written, without re-reading
+    the file -- another preparation may already have replaced it in Current.
+    None when there is no visible row (the sidecar then has nothing to bind)."""
+    if not rows or not columns or "timestamp" not in columns:
+        return None
+    try:
+        df = pd.DataFrame(list(rows), columns=list(columns))
+        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, format="ISO8601")
+    except (TypeError, ValueError) as exc:
+        logger.warning("Could not bind run window to the written rows: %s", exc)
+        return None
+    return compute_csv_binding(df)
+
+
+def compute_csv_binding_for_path(csv_path: Path) -> dict | None:
+    """compute_csv_binding() for a CSV on disk; None if it cannot be parsed."""
+    try:
+        return compute_csv_binding(parse_point_analysis_csv(Path(csv_path)))
+    except Exception as exc:  # malformed / error-text CSV: no binding, no window
+        logger.warning("Could not bind run window to %s: %s", csv_path, exc)
+        return None
+
+
+def _binding_matches(stored, df: pd.DataFrame) -> bool:
+    if not isinstance(stored, dict):
+        return False
+    actual = compute_csv_binding(df)
+    if actual is None:
+        return False
+    try:
+        if int(stored.get("rows")) != actual["rows"]:
+            return False
+    except (TypeError, ValueError):
+        return False
+    for key in ("first_ts", "last_ts"):
+        stored_ts = _parse_timestamp(stored.get(key))
+        if stored_ts is None or stored_ts != _parse_timestamp(actual[key]):
+            return False
+    return True
+
+
+def _run_window_provenance(sidecar: dict, df: pd.DataFrame, expected_run_id: str | None) -> str | None:
+    """Why a sidecar does not belong to this run and CSV, or None if it does.
+
+    One check for both of a sidecar's uses -- its window and its settings --
+    so a sidecar rejected as another run's window can never still supply
+    that run's frequency or PFD limits. An open live seed (no end yet, so no
+    binding yet) is this run's by its run_id alone; any binding that is
+    present must match.
+    """
+    if expected_run_id is not None and str(sidecar.get("run_id") or "") != str(expected_run_id):
+        return "run window belongs to another run"
+    stored = sidecar.get("csv")
+    if stored is None:
+        open_live_seed = sidecar.get("const_mode") == "live" and not sidecar.get("end_iso")
+        return None if open_live_seed else "run window describes a different CSV"
+    if not _binding_matches(stored, df):
+        return "run window describes a different CSV"
+    return None
+
+
+def load_run_window(csv_path: Path) -> dict | None:
+    """Read the run-window sidecar next to a CSV, or None if absent/invalid."""
+    sidecar = run_window_path(Path(csv_path))
+    if not sidecar.is_file():
+        return None
+    try:
+        with sidecar.open(encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as exc:  # ValueError: bad JSON or not UTF-8
+        logger.warning("Ignoring unreadable run window %s: %s", sidecar, exc)
+        return None
+    if not isinstance(data, dict) or data.get("schema_version") != RUN_WINDOW_SCHEMA_VERSION:
+        logger.warning("Ignoring run window %s with unknown schema", sidecar)
+        return None
+    return data
+
+
+def _positive_float(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def resolve_step_s(sorted_ts: list, run_step_s=None, config_step_s=None) -> float | None:
+    """Pick the sampling step used to split accesses and detect gaps.
+
+    1. The run window's step, if every visible-row delta is (within 1 % of a
+       step) a whole number of steps. Holds vacuously with a single row.
+    2. Otherwise a config step, only if it matches the smallest delta to 1 %;
+       a stale config step must not split every access.
+    3. Otherwise the smallest delta.
+
+    The most-common delta is never used: with sparse visibility it can be a
+    multiple of the step, and live polling jitter makes it arbitrary.
+    """
+    deltas = [
+        (current - previous).total_seconds()
+        for previous, current in zip(sorted_ts, sorted_ts[1:])
+        if (current - previous).total_seconds() > 0
+    ]
+    run_step = _positive_float(run_step_s)
+    if run_step is not None:
+        tolerance = 0.01 * run_step
+        if all(round(d / run_step) >= 1 and abs(d - round(d / run_step) * run_step) <= tolerance for d in deltas):
+            return run_step
+    min_delta = min(deltas) if deltas else None
+    config_step = _positive_float(config_step_s)
+    if config_step is not None and min_delta is not None and abs(config_step - min_delta) <= 0.01 * min_delta:
+        return config_step
+    if min_delta is not None:
+        return min_delta
+    return config_step
+
+
+def resolve_analysis_window(
+    csv_path: Path,
+    df: pd.DataFrame,
+    *,
+    expected_run_id: str | None = None,
+    config_step_s=None,
+) -> AnalysisWindow:
+    """Return the window a report over ``df`` is measured on.
+
+    The run's sidecar is believed only when it belongs to the run being
+    viewed, describes this exact CSV, has an end (a live run gets one at
+    stop), and contains every visible row. Anything else falls back to the
+    data span -- which is what made a stale epoch harmless again.
+    """
+    sorted_ts = sorted(df["timestamp"].unique())
+    first, last = sorted_ts[0], sorted_ts[-1]
+
+    def data_window(reason: str | None) -> AnalysisWindow:
+        if reason:
+            logger.info("Access report uses the data span for %s: %s", csv_path, reason)
+        return AnalysisWindow(first, last, resolve_step_s(sorted_ts, None, config_step_s), "data")
+
+    sidecar = load_run_window(csv_path)
+    if sidecar is None:
+        return data_window(None)
+    reason = _run_window_provenance(sidecar, df, expected_run_id)
+    if reason:
+        return data_window(reason)
+    start = _parse_timestamp(sidecar.get("start_iso"))
+    end = _parse_timestamp(sidecar.get("end_iso"))
+    if start is None or end is None or end < start:
+        return data_window("run window has no complete start/end")
+    run_step = _positive_float(sidecar.get("step_s"))
+    slack_s = run_step or 0.0
+    if (start - first).total_seconds() > _START_TOLERANCE_S or (last - end).total_seconds() > slack_s:
+        logger.warning(
+            "Ignoring run window %s..%s for %s: it does not contain the data %s..%s",
+            start, end, csv_path, first, last,
+        )
+        return data_window(None)
+
+    # The engine's grid can put the last sample up to one step past the
+    # nominal end, and truncation can put the first a fraction of a second
+    # before the start; widen to cover both so no row is outside the window.
+    # A trusted run window's own step is also the near-match candidate: live
+    # polling jitter can break the exact-multiple rule, and falling back to
+    # whatever config the caller happened to load would let the page and the
+    # saved interval CSVs pick different steps for the same run.
+    return AnalysisWindow(
+        min(start, first),
+        max(end, last),
+        resolve_step_s(sorted_ts, run_step, run_step if run_step is not None else config_step_s),
+        "run",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -340,9 +607,16 @@ def compute_summary_statistics(
     else:
         min_gap = max_gap = mean_gap = 0.0
 
-    # Coverage time
+    # Coverage time. Gaps are measured inside the analysis window, so they can
+    # never exceed it; if they do, the window is wrong (the -41900 % report)
+    # and the clamp only keeps the tile honest while the warning says why.
     total_gap_time = sum(gap_durations)
     covered_time = T - total_gap_time
+    if covered_time < 0 or covered_time > T:
+        logger.warning(
+            "Coverage out of range (gaps %.1fs over a %.1fs window); clamping", total_gap_time, T
+        )
+        covered_time = min(max(covered_time, 0.0), T)
     coverage_pct = 100.0 * covered_time / T
 
     # Time Average Gap: TAGap = sum(gap_i^2) / T
@@ -425,6 +699,7 @@ def compute_per_satellite_revisit(
 def build_timeline_data(
     df: pd.DataFrame,
     gaps: list[GapInterval] | None = None,
+    window: AnalysisWindow | None = None,
 ) -> dict:
     """Build timeline visualization data (Gantt chart + simultaneous count).
 
@@ -433,6 +708,10 @@ def build_timeline_data(
         gaps: System-level gap intervals.  When provided, zero-count
             entries are injected into ``sim_count`` so the line chart
             drops to zero during coverage gaps.
+        window: The analysis window from :func:`resolve_analysis_window`.
+            The axis spans it, so it matches the summary's T; every row
+            lies inside it, so every fraction is within [0, 1]. Defaults to
+            the data span.
 
     Returns:
         Dictionary with keys:
@@ -454,12 +733,12 @@ def build_timeline_data(
         }
 
     sorted_ts = sorted(df["timestamp"].unique())
-    t_start = sorted_ts[0]
-    t_end = sorted_ts[-1]
+    t_start = window.start if window is not None else sorted_ts[0]
+    t_end = window.end if window is not None else sorted_ts[-1]
     total_s = max((t_end - t_start).total_seconds(), 1e-9)
 
-    # Per-satellite access bars
-    accesses = compute_access_intervals(df)
+    # Per-satellite access bars, split on the same step as the summary
+    accesses = compute_access_intervals(df, sampling_step_s=window.step_s if window is not None else None)
 
     # Get unique satellites ordered by first appearance
     sat_order: list[str] = []
@@ -581,20 +860,36 @@ def format_gap_csv(gaps: list[GapInterval]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def compute_and_write_csvs(csv_path: Path, output_dir: Path) -> None:
+def _analyse(csv_path: Path, df: pd.DataFrame, config: dict, expected_run_id: str | None):
+    """Window, accesses and gaps for one CSV -- the single computation behind
+    both the Access Report page and the saved interval CSVs, so the two can
+    only disagree if they are handed different configs."""
+    metadata = _extract_metadata_from_config(config, df)
+    window = resolve_analysis_window(
+        csv_path, df, expected_run_id=expected_run_id, config_step_s=metadata.get("step_s")
+    )
+    accesses = compute_access_intervals(df, sampling_step_s=window.step_s)
+    gaps, _ = _compute_system_gaps_from_timestamps(df, window=window)
+    return metadata, window, accesses, gaps
+
+
+def compute_and_write_csvs(csv_path: Path, output_dir: Path, *, config: dict | None = None) -> None:
     """Parse point_analysis.csv and write access/gap interval CSVs.
 
     Args:
         csv_path: Path to point_analysis.csv.
         output_dir: Directory to write access_intervals.csv and gap_intervals.csv.
+        config: The config the report on this CSV will read. Project save
+            passes the config it is about to write as the project's
+            config.json, which the saved project's Access Report reads first
+            -- so the saved CSVs and the page use the same step.
     """
     try:
         df = parse_point_analysis_csv(csv_path)
         if df.empty:
             return
 
-        accesses = compute_access_intervals(df)
-        gaps, _ = _compute_system_gaps_from_timestamps(df)
+        _metadata, _window, accesses, gaps = _analyse(Path(csv_path), df, config or {}, None)
 
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -616,10 +911,74 @@ def compute_and_write_csvs(csv_path: Path, output_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _load_config_metadata(csv_path: Path, base_dir: Path) -> dict:
+def _read_config_source(path: Path, *, df: pd.DataFrame | None = None, expected_run_id: str | None = None) -> dict:
+    """Read one config source; {} if absent or unusable.
+
+    A project config.json is the config itself. A run-window sidecar carries
+    its config under ``"config"``, and it is used only when the sidecar
+    passes the same provenance check as its window (schema, run_id, CSV
+    binding) -- another run's sidecar must not supply this run's settings.
+    """
+    path = Path(path)
+    if path.name.endswith(".run.json"):
+        csv_path = path.with_name(path.name[: -len(".run.json")] + ".csv")
+        sidecar = load_run_window(csv_path)
+        if sidecar is None:
+            return {}
+        if df is None:
+            try:
+                df = parse_point_analysis_csv(csv_path)
+            except Exception as exc:
+                logger.warning("Ignoring run window settings for unreadable %s: %s", csv_path, exc)
+                return {}
+        reason = _run_window_provenance(sidecar, df, expected_run_id)
+        if reason:
+            logger.info("Ignoring run window settings in %s: %s", path, reason)
+            return {}
+        inner = sidecar.get("config")
+        return inner if isinstance(inner, dict) else {}
+    if not path.is_file():
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as exc:  # ValueError: bad JSON or not UTF-8
+        logger.warning("Failed to read %s: %s", path.name, exc)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def report_config_sources(csv_path: Path, fallback_config: Path | None = None) -> list[Path]:
+    """Config sources for a report on ``csv_path`` that never leave its run.
+
+    The CSV's own folder first (a saved project's config.json), then the
+    server-written config inside the CSV's own run-window sidecar, then an
+    optional caller-chosen fallback (a user's own Current/config.json, which
+    is the client's form snapshot). Never the app-global LastRunConfig.json,
+    which belongs to no particular run.
+    """
+    csv_path = Path(csv_path)
+    own_config = csv_path.parent / "config.json"
+    sources = [own_config, run_window_path(csv_path)]
+    if fallback_config is not None and Path(fallback_config) != own_config:
+        sources.append(Path(fallback_config))
+    return sources
+
+
+def _load_config_metadata(
+    csv_path: Path,
+    base_dir: Path,
+    *,
+    sources: list[Path] | None = None,
+    expected_run_id: str | None = None,
+    df: pd.DataFrame | None = None,
+) -> dict:
     """Load simulation metadata from config JSON files.
 
-    Search order:
+    With ``sources``, the first of those files that yields a config wins and
+    nothing else is consulted (see :func:`report_config_sources`).
+
+    Without it (legacy / no-user dev path), the search order is:
     1. ``config.json`` in the same directory as the CSV (saved project)
     2. ``LastRunConfig.json`` at ``base_dir`` (fresh run)
     3. Fallback: empty dict
@@ -627,10 +986,20 @@ def _load_config_metadata(csv_path: Path, base_dir: Path) -> dict:
     Args:
         csv_path: Path to point_analysis.csv.
         base_dir: Application base directory.
+        sources: Explicit, ordered config files to try instead.
+        expected_run_id: The run being viewed, for a sidecar source.
+        df: The parsed CSV, for a sidecar source's binding check.
 
     Returns:
         Config dict (or empty dict if unavailable).
     """
+    if sources is not None:
+        for source in sources:
+            config = _read_config_source(source, df=df, expected_run_id=expected_run_id)
+            if config:
+                return config
+        return {}
+
     # 1. Project config.json next to CSV
     project_config = csv_path.parent / "config.json"
     if project_config.exists():
@@ -736,12 +1105,21 @@ def _extract_metadata_from_config(config: dict, df: pd.DataFrame) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def build_report_context(csv_path: Path, base_dir: Path) -> dict:
+def build_report_context(
+    csv_path: Path,
+    base_dir: Path,
+    *,
+    sources: list[Path] | None = None,
+    expected_run_id: str | None = None,
+) -> dict:
     """Build the full report context for the access_report.html template.
 
     Args:
         csv_path: Path to point_analysis.csv.
         base_dir: Application base directory (for LastRunConfig.json fallback).
+        sources: Explicit config sources (see :func:`_load_config_metadata`).
+        expected_run_id: The run being viewed; a run-window sidecar written
+            for any other run is ignored.
 
     Returns:
         Dictionary containing all template variables:
@@ -766,29 +1144,32 @@ def build_report_context(csv_path: Path, base_dir: Path) -> dict:
     if df.empty:
         return {"error": "No satellites were visible during the simulation."}
 
+    # Load metadata
+    config = _load_config_metadata(
+        csv_path, base_dir, sources=sources, expected_run_id=expected_run_id, df=df
+    )
+
+    # The window every statistic below is measured over (KD-ORB-2)
+    metadata, window, accesses, gaps = _analyse(csv_path, df, config, expected_run_id)
+
+    # With only the data to go on, one timestamp has no span to measure. A
+    # run window still does: a single visible sample inside a known run.
     sorted_ts = sorted(df["timestamp"].unique())
-    if len(sorted_ts) < 2:
+    if window.source == "data" and len(sorted_ts) < 2:
         return {"error": "Insufficient data for access analysis (need \u22652 timesteps)."}
 
-    total_duration_s = (sorted_ts[-1] - sorted_ts[0]).total_seconds()
-
-    # Load metadata
-    config = _load_config_metadata(csv_path, base_dir)
-    metadata = _extract_metadata_from_config(config, df)
-
-    # Compute intervals
-    accesses = compute_access_intervals(df, sampling_step_s=metadata.get("step_s"))
-    gaps, _ = _compute_system_gaps_from_timestamps(df)
-
     # Summary statistics
-    summary = compute_summary_statistics(accesses, gaps, total_duration_s)
+    summary = compute_summary_statistics(accesses, gaps, window.total_s)
+    summary["window_source"] = window.source
+    summary["window_start"] = str(window.start)
+    summary["window_end"] = str(window.end)
 
     # Max simultaneous satellites
     vis_counts = df.groupby("timestamp")["sat_id"].nunique()
     summary["max_simultaneous"] = int(vis_counts.max()) if not vis_counts.empty else 0
 
     # Timeline data
-    timeline = build_timeline_data(df, gaps=gaps)
+    timeline = build_timeline_data(df, gaps=gaps, window=window)
 
     # CSV strings for download
     access_csv = format_access_csv(accesses)
