@@ -186,6 +186,62 @@ def test_load_project_preserves_disabled_clutter_percentile():
             shutil.rmtree(project_dir)
 
 
+def test_load_project_upgrades_legacy_top_level_rf():
+    project_name = "Phase3LegacyRfProject"
+    project_dir = sp.get_project_dir(project_name, user_id="dev-local-user")
+    project_dir.mkdir(parents=True, exist_ok=True)
+    (project_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "name": project_name,
+                "rf": {
+                    "frequency_ghz": 12,
+                    "clutter_enable": True,
+                    "clutter_values": {"50": 8.0},
+                    "clutter_fallback": 0,
+                    "clutter_percentile": 80.0,
+                },
+                "constellation": {"mode": "synthetic"},
+                "analysis": {"mode": "point", "point": {"lat": 12.9716, "lon": 77.5946, "min_el": 10}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    try:
+        with APP.test_client() as client:
+            response = client.get(f"/load_project/{project_name}")
+        assert response.status_code == 200
+        rf = response.get_json()["rf"]
+        assert rf["rf_schema_version"] == 1
+        assert rf["clutter_mode"] == "worldcover_p2108_p833"
+        assert rf["clutter_percentile"] == 80.0
+        assert "clutter_enable" not in rf
+        assert "clutter_values" not in rf
+    finally:
+        if project_dir.exists():
+            import shutil
+
+            shutil.rmtree(project_dir)
+
+
+def test_legacy_shared_link_upgrades_clutter_query_on_loading_page():
+    params = _query_params()
+    params.pop("rf_schema_version")
+    params.pop("clutter_mode")
+    params["clutter_enable"] = "on"
+
+    with APP.test_client() as client:
+        response = client.get("/view_loading", query_string=params)
+
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert "rf_schema_version=1" in body
+    assert "clutter_mode=worldcover_p2108_p833" in body
+    assert "clutter_percentile=99.999" in body
+    assert "clutter_enable" not in body
+
+
 def test_load_project_restores_disabled_percentile_type_without_defaulting_invalid_values():
     numeric = sp._load_saved_clutter_fields({"mode": "disabled", "percentile": "80.5"})
     invalid = sp._load_saved_clutter_fields({"mode": "disabled", "percentile": "bad"})
@@ -280,6 +336,42 @@ def test_rejected_save_run_config_is_not_logged(monkeypatch):
 
     assert response.status_code == 422
     assert logged == []
+
+
+def test_import_project_upgrades_legacy_top_level_rf():
+    payload = _valid_project_config()
+    project_name = "Phase3LegacyImportProject"
+    payload["name"] = project_name
+    payload["rf"] = {
+        "frequency_ghz": 12,
+        "clutter_mode": "disable",
+        "clutter_values": {"50": 8.0},
+        "clutter_fallback": 0,
+    }
+    project_dir = sp.get_project_dir(project_name, user_id="dev-local-user")
+    body = BytesIO(json.dumps(payload).encode("utf-8"))
+
+    try:
+        with APP.test_client() as client:
+            response = client.post(
+                "/import_project?overwrite=1",
+                data={"config_file": (body, "project.json")},
+                content_type="multipart/form-data",
+            )
+
+        assert response.status_code == 200
+        stored = json.loads((project_dir / "config.json").read_text(encoding="utf-8"))
+        rf = stored["rf"]
+        assert rf["rf_schema_version"] == 1
+        assert rf["clutter_mode"] == "disabled"
+        assert rf["clutter_percentile"] == 50.0
+        assert "clutter_values" not in rf
+        assert "clutter_fallback" not in rf
+    finally:
+        if project_dir.exists():
+            import shutil
+
+            shutil.rmtree(project_dir)
 
 
 def test_import_project_rejects_old_clutter_fields():

@@ -150,6 +150,7 @@ from astra_shared.defaults import (
     ADDITIONAL_LOSSES_DB_MAX,
     ADDITIONAL_LOSSES_DB_MIN,
     CLUTTER_CLASS_LABELS,
+    CLUTTER_PERCENTILE_INPUT_MAX,
     POLARIZATION_LOSS_DB_MAX,
     POLARIZATION_LOSS_DB_MIN,
 )
@@ -1349,6 +1350,53 @@ def _slim_loading_query_params(params) -> dict:
     return slim
 
 
+def _legacy_clutter_enabled(block: dict) -> bool:
+    if "clutter_mode" in block:
+        value = block["clutter_mode"]
+    elif "clutter_enable" in block:
+        value = block["clutter_enable"]
+    elif "clutter_enabled" in block:
+        value = block["clutter_enabled"]
+    else:
+        return False
+    if isinstance(value, bool):
+        return value
+    normalized = str(value).strip().lower()
+    if normalized == CLUTTER_MODE_WORLDCOVER:
+        return True
+    if normalized in {"true", "1", "yes", "on", "enable", "enabled"}:
+        return True
+    if normalized in {"false", "0", "no", "off", "disable", "disabled"}:
+        return False
+    raise ClutterConfigError(f"unsupported old clutter boolean {value!r}")
+
+
+def _upgrade_legacy_rf_settings_for_read(block: dict | None) -> dict:
+    """Upgrade old saved/shared-link RF settings at read boundaries only."""
+    if not isinstance(block, dict):
+        return {}
+    upgraded = dict(block)
+    if "rf_schema_version" in upgraded:
+        return upgraded
+    enabled = _legacy_clutter_enabled(upgraded)
+    for field in OLD_CLUTTER_FIELDS:
+        upgraded.pop(field, None)
+    upgraded["rf_schema_version"] = RF_SCHEMA_VERSION
+    upgraded["clutter_mode"] = CLUTTER_MODE_WORLDCOVER if enabled else CLUTTER_MODE_DISABLED
+    if upgraded.get("clutter_percentile") in (None, ""):
+        upgraded["clutter_percentile"] = 50.0
+    elif enabled:
+        try:
+            percentile = float(upgraded["clutter_percentile"])
+        except (TypeError, ValueError):
+            pass
+        else:
+            if math.isfinite(percentile) and percentile >= 100.0:
+                upgraded["clutter_percentile"] = CLUTTER_PERCENTILE_INPUT_MAX
+    normalize_clutter_rf(upgraded)
+    return upgraded
+
+
 def _project_custom_antenna_path(project_dir: Path) -> Path:
     return project_dir / CUSTOM_ANTENNA_PROJECT_FILENAME
 
@@ -2527,9 +2575,16 @@ def _load_saved_clutter_fields(block: dict | None) -> dict:
     return normalized
 
 
-def _load_saved_rf_settings(block: dict | None, *, label: str = "rf_settings") -> dict:
+def _load_saved_rf_settings(
+    block: dict | None,
+    *,
+    label: str = "rf_settings",
+    upgrade_legacy: bool = False,
+) -> dict:
     if not isinstance(block, dict) or not block:
         raise ClutterConfigError(f"{label} must include versioned clutter settings")
+    if upgrade_legacy:
+        block = _upgrade_legacy_rf_settings_for_read(block)
     normalized = normalize_clutter_rf(block)
     restored = dict(block)
     restored.update(normalized)
@@ -2563,6 +2618,12 @@ def _validate_project_rf_on_write(data: dict) -> None:
             block = analysis.get(mode)
             if isinstance(block, dict):
                 _validate_saved_aoi_clutter(block.get("clutter"))
+
+
+def _upgrade_imported_project_rf_settings(data: dict) -> None:
+    rf = data.get("rf")
+    if isinstance(rf, dict) and rf:
+        data["rf"] = _upgrade_legacy_rf_settings_for_read(rf)
 
 
 def _record_clutter_grid_result(progress, result) -> None:
@@ -4714,7 +4775,7 @@ def view():
     user_id = get_user_id()
     us = get_user_state(user_id)
 
-    params = request.args.to_dict()
+    params = _upgrade_legacy_rf_settings_for_read(request.args.to_dict())
     _restore_new_live_run_from_request(us, "point")
 
     if params.get("replay_mode") == "1":
@@ -5694,7 +5755,7 @@ def view_loading():
     us.progress.reset()
     us.engine_cancel_event.clear()
 
-    params = _slim_loading_query_params(request.args)
+    params = _slim_loading_query_params(_upgrade_legacy_rf_settings_for_read(request.args.to_dict()))
     run_id = uuid.uuid4().hex
     params["run_id"] = run_id
     _register_point_preparation(us, run_id)
@@ -10494,6 +10555,7 @@ def import_project():
 
     # Normalize GUI/CLI differences then validate schema
     normalize_config(payload)
+    _upgrade_imported_project_rf_settings(payload)
     errors = validate_config(payload)
     if errors:
         return jsonify({"error": "Invalid config", "messages": errors}), 400
@@ -10618,7 +10680,7 @@ def load_project(name):
         with open(config_path, encoding="utf-8") as f:
             data = json.load(f)
         try:
-            data["rf"] = _load_saved_rf_settings(data.get("rf", {}), label="rf")
+            data["rf"] = _load_saved_rf_settings(data.get("rf", {}), label="rf", upgrade_legacy=True)
             build_clutter_config(data["rf"])
             if "clutter" in data:
                 fields = _load_saved_clutter_fields(data.get("clutter"))
