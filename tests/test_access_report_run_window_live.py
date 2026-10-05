@@ -184,8 +184,9 @@ def test_failed_live_prepare_leaves_no_older_window_in_current(live):
 
 
 def test_p8e_ready_render_does_not_move_the_live_start(live):
-    """The ready render re-runs the live branch (new initial time, rewritten
-    Current) but must not replace the run's seed: stop still writes the
+    """Today a live ready render takes the cached branch and skips the live
+    block entirely; this guards a future change that re-runs it (new initial
+    time) or captures the session there -- stop must still write the
     prepare-time start, which is the run folder's first row."""
     tmp_path, state = live
     with APP.test_client() as client:
@@ -331,3 +332,29 @@ def test_synthetic_window_records_the_step_sent_to_the_engine(engines):
     assert window["step_s"] == 30.0
     assert window["duration_h"] == 0.25
     assert "csv" in window and window["csv"]["rows"] == 2
+
+
+def test_geo_live_window_starts_at_the_engines_sampled_instant(engines, monkeypatch):
+    """The GEO-live engine call uses its own now(); the window must take the
+    start the engine echoes, not the UI's start_dt."""
+    tmp_path, calls = engines
+    echoed = "2026-01-01T00:00:00+00:00"
+
+    def live_build(**kwargs):
+        return {
+            "period_s": 86164.0,
+            "start_iso": echoed,
+            "sat_payload": [{"id": "GEO-1", "positions": [echoed, 42164000.0, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+            "plane_meta": [],
+            "ring_series": [],
+        }
+
+    monkeypatch.setattr(sp, "_constellation_live_build_http", live_build)
+    params = _synthetic_params(const_mode="geo", geo_source="live", geo_category="100", max_geo_sats="5")
+    with APP.test_client() as client:
+        body = client.get("/view", query_string={**params, "prepare": "1"}).get_json()
+    assert body.get("ready") is True, body
+
+    window = _window(tmp_path, body["run_id"])
+    assert window["start_iso"] == "2026-01-01T00:00:00Z"
+    assert window["end_iso"] == "2026-01-01T00:15:00Z"

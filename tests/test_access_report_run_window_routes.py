@@ -188,7 +188,7 @@ def test_no_run_id_report_ignores_base_dir_csv_for_a_logged_in_user(env):
     assert resp.status_code == 404
 
 
-def _save(client, name, run_id):
+def _save(client, name, run_id, overwrite=False):
     import time
 
     response = client.post(
@@ -196,6 +196,7 @@ def _save(client, name, run_id):
         json={
             "name": name,
             "run_id": run_id,
+            "overwrite": overwrite,
             "constellation": {"mode": "synthetic"},
             "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": 50},
         },
@@ -229,3 +230,18 @@ def test_p3_project_save_copies_the_window_from_the_csvs_own_run(env):
         assert resp.status_code == 200
         names = zipfile.ZipFile(io.BytesIO(resp.data)).namelist()
     assert any(n.endswith("point_analysis.run.json") for n in names), names
+
+
+def test_project_resave_from_a_source_without_a_window_removes_the_old_one(env):
+    tmp_path, sent = env
+    with APP.test_client() as client:
+        run_id = _prepare(client, epoch="2026-10-05T04:30:00Z")
+        _save(client, "kdorb2", run_id)
+        project = next((tmp_path / "projects").rglob("kdorb2"))
+        assert (project / "point_analysis.run.json").exists()
+
+        run_window = next((tmp_path / "projects").rglob(f"runs/{run_id}/point_analysis.run.json"))
+        run_window.unlink()
+        _save(client, "kdorb2", run_id, overwrite=True)
+
+    assert not (project / "point_analysis.run.json").exists()
