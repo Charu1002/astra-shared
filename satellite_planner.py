@@ -1818,6 +1818,7 @@ def _publish_prepared_exports_to_run(run_id: str | None, *csv_names: str) -> Non
             # folder is left with a CSV and no manifest -- unidentified, which is the
             # safe end -- rather than a CSV beside the previous run's manifest.
             write_export_manifest(run_output_dir / src_csv.name, None)
+            write_run_window(run_output_dir / src_csv.name, None)
             shutil.copy2(src_csv, run_output_dir / src_csv.name)
             if src_manifest.is_file():
                 # Re-emit rather than copy, so the destination is written through the
@@ -1838,12 +1839,12 @@ def _publish_prepared_exports_to_run(run_id: str | None, *csv_names: str) -> Non
 def _publish_run_window(src_csv: Path, dst_csv: Path, run_id: str) -> None:
     """Carry a CSV's run-window sidecar into the run folder with it (KD-ORB-2).
 
-    Cleared first, like the manifest, so a failure leaves the run on the data
-    span rather than beside an older window. Re-emitted only when the window
-    was written for this run: Current is shared by a user's concurrent
+    The caller has already cleared the destination, beside the manifest and
+    before the CSV copy, so a failure anywhere leaves the run on the data span
+    rather than beside an older window. Re-emitted only when the window was
+    written for this run: Current is shared by a user's concurrent
     preparations, and a window from another one must not be believed here.
     """
-    write_run_window(dst_csv, None)
     src_window = run_window_path(src_csv)
     if not src_window.is_file():
         return
@@ -1863,7 +1864,6 @@ def _to_utc(value: _dt.datetime) -> _dt.datetime:
 
 
 def _point_run_window(
-    csv_path: Path,
     *,
     run_id: str | None,
     const_mode: str,
@@ -1874,20 +1874,18 @@ def _point_run_window(
     min_el_deg: float,
     ground: tuple[float, float],
     config: dict,
-) -> dict | None:
-    """Build the run-window sidecar for a point CSV just written, or None.
+    binding: dict | None,
+) -> dict:
+    """Build the run-window sidecar for a point CSV.
 
     ``start``/``end`` are the window the server asked the engine to sample,
     not the CSV's visible rows. ``config`` is the server-resolved subset in
     the shape access_report._extract_metadata_from_config reads, so the
     report header and Time Series PFD limits never need LastRunConfig.json.
-    The ``csv`` binding ties the window to this exact file.
+    ``binding`` ties the window to this exact file; without one (no visible
+    row yet) the report cannot use the window, but a live run's seed still
+    can, and gets its binding when it stops.
     """
-    from access_report import compute_csv_binding_for_path
-
-    binding = compute_csv_binding_for_path(csv_path)
-    if binding is None:
-        return None
     return {
         "run_id": str(run_id or ""),
         "const_mode": const_mode,
@@ -1961,6 +1959,10 @@ def _close_live_point_run_window(us: UserState, run_id: str | None) -> None:
         return
     from access_report import compute_csv_binding_for_path
 
+    # Read from disk: a live CSV is appended poll by poll. Stop and view_poll
+    # share _serialize_point_live_state, so no append lands mid-read; if one
+    # ever did, the binding would not match and the report would only fall
+    # back to the data span.
     binding = compute_csv_binding_for_path(csv_path)
     if binding is None:
         return
@@ -5436,8 +5438,9 @@ def view():
             # the wall clock in point_analysis_session_start; they differ under
             # a saved epoch. The seed rides with the run record (UserState is
             # shared by a user's tabs), so stop closes the right run's window.
+            # The seed needs no binding -- nothing may be visible yet, and stop
+            # binds the window to the finished CSV.
             live_window = _point_run_window(
-                out_path,
                 run_id=preparation_run_id,
                 const_mode="live",
                 start=initial_sim_time,
@@ -5447,10 +5450,11 @@ def view():
                 min_el_deg=min_el_deg,
                 ground=(point_lat, point_lon),
                 config=_live_point_run_window_config(us, category_id, max_sats),
+                binding=None,
             )
-            us.point_analysis_run_window = (
-                {k: v for k, v in live_window.items() if k not in ("csv", "end_iso")} if live_window else None
-            )
+            us.point_analysis_run_window = {
+                k: v for k, v in live_window.items() if k not in ("csv", "end_iso")
+            }
             write_run_window(out_path, live_window)
 
             if prepare_mode:
@@ -5558,6 +5562,12 @@ def view():
                 num_planes = 1
                 sats_per_plane = len(sat_data) if sat_data else 0
                 constellation_name = f"GEO Live ({sats_per_plane} sats)"
+                # The engine was called with its own now(), so its echoed start is
+                # the instant it sampled from -- the only exact start for the window.
+                live_start = _parse_live_epoch(start_iso)
+                if live_start is not None:
+                    run_window_start = live_start.replace(microsecond=0)
+                    run_window_end = run_window_start + _dt.timedelta(seconds=max(1.0, duration_h * 3600.0))
                 # Skip the normal GEO build below since we used live TLEs
                 geo_satellites = []  # Empty to skip manual build
             except Exception as e:
@@ -5788,10 +5798,16 @@ def view():
                         "duration_h": duration_h,
                         "step_s": step_s,
                     }
+                # Bound to the rows written above, not a re-read of the file:
+                # another preparation may already have replaced it in Current.
+                from access_report import compute_csv_binding_for_rows
+
+                binding = compute_csv_binding_for_rows(_http_result.get("columns"), _http_result.get("rows"))
                 write_run_window(
                     rf_log_csv,
-                    _point_run_window(
-                        rf_log_csv,
+                    None
+                    if binding is None
+                    else _point_run_window(
                         run_id=preparation_run_id,
                         const_mode=const_mode,
                         start=run_window_start,
@@ -5805,6 +5821,7 @@ def view():
                             "analysis": {"point": {"lat": point_lat, "lon": point_lon, "min_el": min_el_deg}},
                             "rf": _point_run_window_rf(point_rf),
                         },
+                        binding=binding,
                     ),
                 )
     # Prepare mode: finish only after CSV/logging is done, then return JSON for loading page.

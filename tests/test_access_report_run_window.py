@@ -169,6 +169,27 @@ def test_w4_real_trailing_gap_is_counted(tmp_path):
     assert ctx["summary"]["total_duration_s"] == 30 * 60
 
 
+def test_w5_sub_second_lead_before_the_first_row_is_not_a_gap(tmp_path):
+    """Window starts 0.4 s before the first row: under the 1 s noise floor."""
+    csv = _write_csv(tmp_path / "point_analysis.csv", _minutes(0, 1, 2, 3))
+    _write_window(csv, T0 - pd.Timedelta(seconds=0.4), T0 + pd.Timedelta(minutes=3))
+
+    ctx = _report(csv, expected_run_id="run-1")
+
+    assert ctx["summary"]["window_source"] == "run"
+    assert ctx["gaps"] == []
+
+
+def test_w5_sub_second_tail_after_the_last_row_is_not_a_gap(tmp_path):
+    csv = _write_csv(tmp_path / "point_analysis.csv", _minutes(0, 1, 2, 3))
+    _write_window(csv, T0, T0 + pd.Timedelta(minutes=3, seconds=0.4))
+
+    ctx = _report(csv, expected_run_id="run-1")
+
+    assert ctx["summary"]["window_source"] == "run"
+    assert ctx["gaps"] == []
+
+
 def test_w5_fractional_second_epoch_adds_no_edge_gap(tmp_path):
     """The engine truncates the epoch's microseconds; that is not a gap."""
     csv = _write_csv(tmp_path / "point_analysis.csv", _minutes(0, 1, 2, 3))
@@ -382,7 +403,14 @@ def test_s2_run_step_is_kept_with_sparse_visibility():
 
 def test_s3_multiple_tolerance_is_absolute_not_relative_to_the_delta():
     assert resolve_step_s(_ts(0, 6030), 60.0, None) == 6030.0  # 30 s off a multiple: rejected
+    assert resolve_step_s(_ts(0, 6001), 60.0, None) == 6001.0  # 1 s off: outside 0.6 s
     assert resolve_step_s(_ts(0, 6000.4), 60.0, None) == 60.0  # 0.4 s off: within 0.6 s
+
+
+def test_s3_a_delta_shorter_than_half_a_step_is_not_a_multiple():
+    """round(0.5 / 60) == 0, and 0.5 s is within 0.6 s of 0 * 60 -- only the
+    k >= 1 guard stops a sub-step delta from validating the run step."""
+    assert resolve_step_s(_ts(0, 0.5, 60.5), 60.0, None) == 0.5
 
 
 def test_s_run_step_holds_vacuously_for_a_single_row():
@@ -473,18 +501,48 @@ def test_write_run_window_round_trips_and_none_removes(tmp_path):
 
 def test_unknown_schema_is_ignored(tmp_path):
     csv = _write_csv(tmp_path / "point_analysis.csv", _minutes(40, 41))
-    run_window_path(csv).write_text(
-        json.dumps({"schema_version": 2, "start_iso": _iso(T0), "end_iso": _iso(T0 + pd.Timedelta(hours=1))}),
-        encoding="utf-8",
-    )
+    _write_window(csv, T0, T0 + pd.Timedelta(hours=1))  # otherwise valid, incl. binding
+    data = json.loads(run_window_path(csv).read_text(encoding="utf-8"))
+    assert _report(csv)["summary"]["window_source"] == "run"
+    data["schema_version"] = 2
+    run_window_path(csv).write_text(json.dumps(data), encoding="utf-8")
 
     assert _report(csv)["summary"]["window_source"] == "data"
 
 
-def test_compute_system_gaps_without_window_keeps_legacy_behaviour():
-    df = pd.DataFrame({"timestamp": pd.to_datetime(_ts(0, 60, 120, 600)), "sat_id": "S"})
+def test_unreadable_sidecar_is_ignored_not_a_500(tmp_path):
+    csv = _write_csv(tmp_path / "point_analysis.csv", _minutes(0, 1))
+    run_window_path(csv).write_bytes(bytes([0xFF, 0xFE]) + b" not utf-8 " + bytes([0x81]))
+
+    ctx = _report(csv, sources=report_config_sources(csv))
+
+    assert ctx["summary"]["window_source"] == "data"
+
+
+def test_timeline_bars_split_on_the_run_step_like_the_summary(tmp_path):
+    """Sparse 120 s deltas with a 60 s run step: three separate accesses in
+    the summary, so three bars -- not one merged bar from an inferred step."""
+    csv = _write_csv(tmp_path / "point_analysis.csv", _minutes(0, 2, 4))
+    _write_window(csv, T0, T0 + pd.Timedelta(minutes=4))
+
+    ctx = _report(csv)
+
+    assert ctx["summary"]["total_accesses"] == 3
+    assert len(ctx["timeline"]["bars"]) == 3
+
+
+def test_report_config_sources_prefer_the_sidecar_over_the_client_snapshot(tmp_path):
+    csv = _write_csv(tmp_path / "point_analysis.csv", _minutes(0, 1))
+    snapshot = tmp_path / "Current" / "config.json"
+    assert report_config_sources(csv, snapshot) == [tmp_path / "config.json", run_window_path(csv), snapshot]
+    assert report_config_sources(csv, tmp_path / "config.json") == [tmp_path / "config.json", run_window_path(csv)]
+
+
+def test_compute_system_gaps_without_window_uses_the_smallest_delta_not_the_mode():
+    """Deltas 120,120,120,60: the mode (120) would report no gaps at all."""
+    df = pd.DataFrame({"timestamp": pd.to_datetime(_ts(0, 120, 240, 360, 420)), "sat_id": "S"})
     gaps, _ = _compute_system_gaps_from_timestamps(df)
-    assert [(g.duration_s) for g in gaps] == [480.0]
+    assert [g.duration_s for g in gaps] == [120.0, 120.0, 120.0]
 
 
 def test_resolve_analysis_window_widens_to_cover_every_row(tmp_path):
@@ -520,13 +578,24 @@ def test_publish_carries_the_window_only_for_the_same_run(sp, tmp_path):
     csv = _write_csv(current / "point_analysis.csv", _minutes(0, 1))
     dst = run_dir / "point_analysis.csv"
 
-    _write_window(csv, T0, T0 + pd.Timedelta(minutes=1), run_id="run-1")
-    sp._publish_run_window(csv, dst, "run-1")
-    assert json.loads(run_window_path(dst).read_text(encoding="utf-8"))["run_id"] == "run-1"
+    with patch.object(sp, "resolve_output_dir", return_value=current), patch.object(
+        sp, "resolve_run_output_dir", return_value=run_dir
+    ):
+        _write_window(csv, T0, T0 + pd.Timedelta(minutes=1), run_id="run-1")
+        sp._publish_prepared_exports_to_run("run-1", "point_analysis.csv")
+        assert json.loads(run_window_path(dst).read_text(encoding="utf-8"))["run_id"] == "run-1"
 
-    _write_window(csv, T0, T0 + pd.Timedelta(minutes=1), run_id="run-2")
-    sp._publish_run_window(csv, dst, "run-1")
-    assert not run_window_path(dst).exists()  # cleared, not left stale
+        _write_window(csv, T0, T0 + pd.Timedelta(minutes=1), run_id="run-2")
+        sp._publish_prepared_exports_to_run("run-1", "point_analysis.csv")
+        assert not run_window_path(dst).exists()  # cleared, not left stale
+
+        # A manifest that fails to re-emit must not leave the old window behind.
+        _write_window(csv, T0, T0 + pd.Timedelta(minutes=1), run_id="run-1")
+        sp._publish_prepared_exports_to_run("run-1", "point_analysis.csv")
+        (current / "point_analysis.meta.json").write_text("[1]", encoding="utf-8")
+        _write_window(csv, T0, T0 + pd.Timedelta(minutes=1), run_id="run-1")
+        sp._publish_prepared_exports_to_run("run-1", "point_analysis.csv")
+        assert not run_window_path(dst).exists()
 
 
 def _live_us(sp, run_id: str, start: dt.datetime, polls: list[dt.datetime]):
@@ -647,15 +716,19 @@ def test_to_utc_treats_naive_as_utc_and_converts_aware(sp):
     )
 
 
-def test_parse_live_epoch_reads_a_naive_value_as_utc_whatever_the_host_zone(sp, monkeypatch):
-    import time
+def test_parse_live_epoch_never_reads_a_naive_value_as_host_local(sp, monkeypatch):
+    """Platform-independent: a naive astimezone() call -- the server-local
+    trap -- raises here, so it cannot pass just because the host is on UTC."""
+    import types
 
-    if not hasattr(time, "tzset"):
-        pytest.skip("cannot change the process zone on this platform")
-    monkeypatch.setenv("TZ", "Asia/Kolkata")
-    time.tzset()
-    try:
-        assert sp._parse_live_epoch("2026-10-05T10:00:00") == dt.datetime(2026, 10, 5, 10, 0, tzinfo=dt.timezone.utc)
-    finally:
-        monkeypatch.delenv("TZ")
-        time.tzset()
+    class _NoNaiveAstimezone(dt.datetime):
+        def astimezone(self, tz=None):
+            if self.tzinfo is None:
+                raise AssertionError("naive datetime read as server-local time")
+            return super().astimezone(tz)
+
+    monkeypatch.setattr(
+        sp, "_dt", types.SimpleNamespace(datetime=_NoNaiveAstimezone, timezone=dt.timezone, timedelta=dt.timedelta)
+    )
+    assert sp._parse_live_epoch("2026-10-05T10:00:00") == dt.datetime(2026, 10, 5, 10, 0, tzinfo=dt.timezone.utc)
+    assert sp._parse_live_epoch("2026-10-05T10:00:00+05:30") == dt.datetime(2026, 10, 5, 4, 30, tzinfo=dt.timezone.utc)

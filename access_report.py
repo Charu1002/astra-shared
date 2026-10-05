@@ -389,6 +389,21 @@ def compute_csv_binding(df: pd.DataFrame) -> dict | None:
     }
 
 
+def compute_csv_binding_for_rows(columns, rows) -> dict | None:
+    """compute_csv_binding() for rows about to be written, without re-reading
+    the file -- another preparation may already have replaced it in Current.
+    None when there is no visible row (the sidecar then has nothing to bind)."""
+    if not rows or not columns or "timestamp" not in columns:
+        return None
+    try:
+        df = pd.DataFrame(list(rows), columns=list(columns))
+        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, format="ISO8601")
+    except (TypeError, ValueError) as exc:
+        logger.warning("Could not bind run window to the written rows: %s", exc)
+        return None
+    return compute_csv_binding(df)
+
+
 def compute_csv_binding_for_path(csv_path: Path) -> dict | None:
     """compute_csv_binding() for a CSV on disk; None if it cannot be parsed."""
     try:
@@ -424,7 +439,7 @@ def load_run_window(csv_path: Path) -> dict | None:
     try:
         with sidecar.open(encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:  # ValueError: bad JSON or not UTF-8
         logger.warning("Ignoring unreadable run window %s: %s", sidecar, exc)
         return None
     if not isinstance(data, dict) or data.get("schema_version") != RUN_WINDOW_SCHEMA_VERSION:
@@ -863,8 +878,8 @@ def compute_and_write_csvs(csv_path: Path, output_dir: Path) -> None:
 def _read_config_source(path: Path) -> dict:
     """Read one config source; {} if absent or unusable.
 
-    A run-window sidecar carries its config under ``"config"``, as does
-    LastRunConfig.json; a project config.json is the config itself.
+    A run-window sidecar carries its config under ``"config"``; a project
+    config.json is the config itself.
     """
     path = Path(path)
     if not path.is_file():
@@ -872,12 +887,12 @@ def _read_config_source(path: Path) -> dict:
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:  # ValueError: bad JSON or not UTF-8
         logger.warning("Failed to read %s: %s", path.name, exc)
         return {}
     if not isinstance(data, dict):
         return {}
-    if path.name.endswith(".run.json") or path.name == "LastRunConfig.json":
+    if path.name.endswith(".run.json"):
         inner = data.get("config")
         return inner if isinstance(inner, dict) else {}
     return data
@@ -886,16 +901,17 @@ def _read_config_source(path: Path) -> dict:
 def report_config_sources(csv_path: Path, fallback_config: Path | None = None) -> list[Path]:
     """Config sources for a report on ``csv_path`` that never leave its run.
 
-    The CSV's own folder first (a project's config.json), then an optional
-    caller-chosen fallback (a user's own Current/config.json), then the
-    server-written config inside the CSV's run-window sidecar. Never the
-    app-global LastRunConfig.json, which belongs to no particular run.
+    The CSV's own folder first (a saved project's config.json), then the
+    server-written config inside the CSV's own run-window sidecar, then an
+    optional caller-chosen fallback (a user's own Current/config.json, which
+    is the client's form snapshot). Never the app-global LastRunConfig.json,
+    which belongs to no particular run.
     """
     csv_path = Path(csv_path)
-    sources = [csv_path.parent / "config.json"]
-    if fallback_config is not None:
+    own_config = csv_path.parent / "config.json"
+    sources = [own_config, run_window_path(csv_path)]
+    if fallback_config is not None and Path(fallback_config) != own_config:
         sources.append(Path(fallback_config))
-    sources.append(run_window_path(csv_path))
     return sources
 
 
