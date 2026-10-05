@@ -123,6 +123,10 @@ class UserState:
     point_analysis_session_duration: float = 0.0
     point_analysis_ground: tuple | None = None
     point_analysis_rf_params: dict | None = None
+    # The live run's Access Report window, minus its end and CSV binding
+    # (added at stop). Per run: serialised in the run record, never trusted
+    # from another tab's session (KD-ORB-2).
+    point_analysis_run_window: dict | None = None
     precomputed_point_analysis_timesteps: list = field(default_factory=list)
     live_point_analysis_timesteps: list = field(default_factory=list)
     point_live_sessions_by_run: dict[str, dict] = field(default_factory=dict)

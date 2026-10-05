@@ -26,7 +26,7 @@ from cli_config import (
     resolve_epoch,
 )
 from config_ui import GEO_PRESETS
-from csv_writers import write_all_footprints_csv, write_coverage_grid_csv, write_export_manifest
+from csv_writers import write_all_footprints_csv, write_coverage_grid_csv, write_export_manifest, write_run_window
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import constellation_geo_build as _constellation_geo_build_http
@@ -756,6 +756,10 @@ def run_point_analysis(
 
     point_rf = {**rf_params, "min_el_deg": min_el}
     _http_result = _radio_rf_log_http(state.sat_payload, ground_lat, ground_lon, point_rf)
+    # The CLI does not write a run window: a window left by an earlier UI run in
+    # this folder would describe a different CSV, so it goes before the rewrite
+    # and the Access Report falls back to the data span (KD-ORB-2, as PH4-04).
+    write_run_window(out_path, None)
     if "error" in _http_result:
         with out_path.open("w", encoding="utf-8") as _f:
             _f.write(_http_result["error"] + "\n")

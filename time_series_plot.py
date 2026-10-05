@@ -9,8 +9,12 @@ import pandas as pd
 from access_report import _load_config_metadata, parse_point_analysis_csv
 
 
-def build_time_series_context(csv_path: Path, base_dir: Path) -> dict:
-    """Build template data for the Time Series Plot page."""
+def build_time_series_context(csv_path: Path, base_dir: Path, *, sources: list[Path] | None = None) -> dict:
+    """Build template data for the Time Series Plot page.
+
+    ``sources`` is forwarded to the config loader; the routes pass the run's
+    own sources so the PFD limits never come from a shared LastRunConfig.
+    """
     csv_path = Path(csv_path)
     base_dir = Path(base_dir)
 
@@ -23,7 +27,7 @@ def build_time_series_context(csv_path: Path, base_dir: Path) -> dict:
         return {"error": "No satellites were visible during the simulation."}
 
     df = _rank_one_rows(df)
-    config = _load_config_metadata(csv_path, base_dir)
+    config = _load_config_metadata(csv_path, base_dir, sources=sources)
     return {
         "received_power_series": build_metric_time_series_data(
             df,

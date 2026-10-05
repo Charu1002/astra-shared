@@ -191,7 +191,13 @@ from config_ui import (
     USA_STATES,
     WORLDCOVER_DIR,
 )
-from csv_writers import export_manifest_path, write_coverage_grid_csv, write_export_manifest
+from csv_writers import (
+    export_manifest_path,
+    run_window_path,
+    write_coverage_grid_csv,
+    write_export_manifest,
+    write_run_window,
+)
 from engine_client import bind_engine_cancel_event, engine_failures, get_retry_status
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
@@ -1824,8 +1830,166 @@ def _publish_prepared_exports_to_run(run_id: str | None, *csv_names: str) -> Non
                     # than failing the preparation that produced it.
                     raise ValueError(f"{src_manifest.name} is not a manifest object")
                 write_export_manifest(run_output_dir / src_csv.name, payload.get("clutter"))
+            _publish_run_window(src_csv, run_output_dir / src_csv.name, run_id)
         except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
             logging.warning("Could not publish %s into run %s: %s", csv_name, run_id, exc)
+
+
+def _publish_run_window(src_csv: Path, dst_csv: Path, run_id: str) -> None:
+    """Carry a CSV's run-window sidecar into the run folder with it (KD-ORB-2).
+
+    Cleared first, like the manifest, so a failure leaves the run on the data
+    span rather than beside an older window. Re-emitted only when the window
+    was written for this run: Current is shared by a user's concurrent
+    preparations, and a window from another one must not be believed here.
+    """
+    write_run_window(dst_csv, None)
+    src_window = run_window_path(src_csv)
+    if not src_window.is_file():
+        return
+    with src_window.open(encoding="utf-8") as handle:
+        payload = json.load(handle)
+    if not isinstance(payload, dict) or str(payload.get("run_id") or "") != str(run_id):
+        return
+    payload.pop("schema_version", None)
+    write_run_window(dst_csv, payload)
+
+
+def _to_utc(value: _dt.datetime) -> _dt.datetime:
+    """A naive datetime is UTC; an aware one is converted, never relabelled."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=_dt.timezone.utc)
+    return value.astimezone(_dt.timezone.utc)
+
+
+def _point_run_window(
+    csv_path: Path,
+    *,
+    run_id: str | None,
+    const_mode: str,
+    start: _dt.datetime,
+    end: _dt.datetime | None,
+    duration_h: float,
+    step_s: float,
+    min_el_deg: float,
+    ground: tuple[float, float],
+    config: dict,
+) -> dict | None:
+    """Build the run-window sidecar for a point CSV just written, or None.
+
+    ``start``/``end`` are the window the server asked the engine to sample,
+    not the CSV's visible rows. ``config`` is the server-resolved subset in
+    the shape access_report._extract_metadata_from_config reads, so the
+    report header and Time Series PFD limits never need LastRunConfig.json.
+    The ``csv`` binding ties the window to this exact file.
+    """
+    from access_report import compute_csv_binding_for_path
+
+    binding = compute_csv_binding_for_path(csv_path)
+    if binding is None:
+        return None
+    return {
+        "run_id": str(run_id or ""),
+        "const_mode": const_mode,
+        "start_iso": _dt_to_z(start),
+        "end_iso": _dt_to_z(end),
+        "duration_h": float(duration_h),
+        "step_s": float(step_s),
+        "min_el_deg": float(min_el_deg),
+        "ground": {"lat": float(ground[0]), "lon": float(ground[1])},
+        "csv": binding,
+        "config": _jsonable(config),
+    }
+
+
+def _live_point_run_window_config(us: UserState, category_id, max_sats) -> dict:
+    """Config block of a live point run's window, from the session's own state."""
+    ground = us.point_analysis_ground or (None, None)
+    rf_params = us.point_analysis_rf_params or {}
+    return {
+        "constellation": {
+            "mode": "live",
+            "live": {
+                "constellation": category_id,
+                "max_sats": max_sats,
+                "polling_interval_s": us.cached_polling_interval,
+            },
+        },
+        "analysis": {
+            "point": {
+                "lat": ground[0],
+                "lon": ground[1],
+                "min_el": rf_params.get("min_el_deg"),
+                "recording_duration_h": (us.point_analysis_session_duration or 0.0) / 3600.0,
+            }
+        },
+        "rf": _point_run_window_rf(rf_params),
+    }
+
+
+def _close_live_point_run_window(us: UserState, run_id: str | None) -> None:
+    """Give a stopped live point run its end, so its report counts edge gaps.
+
+    The end is the last *poll* -- not the last visible row, which would make
+    the window the data span and hide a trailing gap. Written into the run
+    folder view_poll appends to, from the window seed stored with this run's
+    record, and only once: a window that already has an end is never
+    replaced (a second stop from another tab must not shorten it).
+    """
+    seed = us.point_analysis_run_window
+    if not run_id or not isinstance(seed, dict) or not us.live_point_analysis_timesteps:
+        return
+    if str(seed.get("run_id") or "") != str(run_id):
+        return
+    run_dir = resolve_run_output_dir(run_id, create=False)
+    if run_dir is None or not run_dir.is_dir():
+        return
+    csv_path = run_dir / "point_analysis.csv"
+    if not csv_path.is_file():
+        return
+    existing = run_window_path(csv_path)
+    if existing.is_file():
+        try:
+            with existing.open(encoding="utf-8") as handle:
+                current = json.load(handle)
+            if isinstance(current, dict) and current.get("end_iso"):
+                return
+        except (OSError, ValueError):
+            pass
+    end = _parse_run_dt(us.live_point_analysis_timesteps[-1].get("time_iso"))
+    if end is None:
+        return
+    from access_report import compute_csv_binding_for_path
+
+    binding = compute_csv_binding_for_path(csv_path)
+    if binding is None:
+        return
+    try:
+        write_run_window(csv_path, {**seed, "end_iso": _dt_to_z(end), "csv": binding})
+    except OSError as exc:
+        logging.warning("Could not close the run window for %s: %s", run_id, exc)
+
+
+def _display_number(value):
+    """550.0 -> 550, so the report header reads as the form did."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return value
+    return int(number) if number.is_integer() else number
+
+
+def _point_run_window_rf(rf_params: dict) -> dict:
+    """The RF fields the report header and Time Series PFD panel read."""
+    freq_hz = rf_params.get("freq_hz") or rf_params.get("frequency_hz")
+    return {
+        "frequency_ghz": (float(freq_hz) / 1e9) if freq_hz else None,
+        "eirp_dbw": rf_params.get("eirp_dbw"),
+        "rx_gain_dbi": rf_params.get("rx_gain_dbi"),
+        "pfd_limit_band": rf_params.get("pfd_limit_band"),
+        "pfd_l0_dbw_m2": rf_params.get("pfd_l0_dbw_m2"),
+        "pfd_l25_dbw_m2": rf_params.get("pfd_l25_dbw_m2"),
+    }
 
 
 def _copy_point_analysis_csv_to_run(run_id: str | None, *, seed: bool) -> None:
@@ -1979,6 +2143,7 @@ def _capture_point_live_session(us: UserState, run_id: str) -> None:
         "point_analysis_rf_params": copy.deepcopy(us.point_analysis_rf_params),
         "live_point_analysis_timesteps": copy.deepcopy(us.live_point_analysis_timesteps),
         "precomputed_point_analysis_timesteps": copy.deepcopy(us.precomputed_point_analysis_timesteps),
+        "point_analysis_run_window": copy.deepcopy(us.point_analysis_run_window),
     }
     while len(us.point_live_sessions_by_run) > 5:
         us.point_live_sessions_by_run.pop(next(iter(us.point_live_sessions_by_run)))
@@ -2004,6 +2169,7 @@ def _restore_point_live_session(us: UserState, run_id: str) -> bool:
     us.precomputed_point_analysis_timesteps = copy.deepcopy(
         snapshot.get("precomputed_point_analysis_timesteps", [])
     )
+    us.point_analysis_run_window = copy.deepcopy(snapshot.get("point_analysis_run_window"))
     return True
 
 
@@ -2156,13 +2322,15 @@ def user_files_zip(project_name: str):
     for csv_path, _selected_name in list(selected_files):
         if csv_path.suffix.lower() != ".csv":
             continue
-        manifest_name = export_manifest_path(csv_path).name
-        if manifest_name in seen:
-            continue
-        seen.add(manifest_name)
-        manifest_path = _contained_project_file(manifest_name)
-        if manifest_path is not None:
-            selected_files.append((manifest_path, manifest_name))
+        # The run-window sidecar (KD-ORB-2) pairs the same way, so a downloaded
+        # project reproduces the Access Report it was saved with.
+        for sidecar_name in (export_manifest_path(csv_path).name, run_window_path(csv_path).name):
+            if sidecar_name in seen:
+                continue
+            seen.add(sidecar_name)
+            sidecar_path = _contained_project_file(sidecar_name)
+            if sidecar_path is not None:
+                selected_files.append((sidecar_path, sidecar_name))
 
     if not selected_files:
         return jsonify({"error": "No downloadable files selected"}), 400
@@ -2252,7 +2420,7 @@ def build_coverage_constellation(
     us = get_user_state(user_id)
 
     resolved_epoch = epoch or _dt.datetime.now(_dt.timezone.utc)
-    us.constellation_epoch = resolved_epoch
+    us.constellation_epoch = _to_utc(resolved_epoch)
     us.constellation_params = {
         "planes": planes,
         "sats_per_plane": sats_per_plane,
@@ -2350,7 +2518,7 @@ def build_live_coverage_constellation(
     else:
         epoch = _dt.datetime.now(_dt.timezone.utc)
         us.using_saved_epoch = False
-    us.constellation_epoch = epoch
+    us.constellation_epoch = _to_utc(epoch)
 
     # Build Satrec objects
     satellites = []
@@ -2414,7 +2582,7 @@ def build_geo_coverage_constellation(
 
     if epoch is None:
         epoch = _dt.datetime.now(_dt.timezone.utc)
-    us.constellation_epoch = epoch
+    us.constellation_epoch = _to_utc(epoch)
 
     # Store params — positions fetched per-poll from constellation engine
     us.constellation_params = {
@@ -4329,7 +4497,9 @@ def _parse_live_epoch(value: str | None) -> _dt.datetime | None:
     if not value:
         return None
     try:
-        return _dt.datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(_dt.timezone.utc)
+        # _to_utc, not a bare astimezone(): that would read a naive epoch as
+        # server-local time and shift it by the host's offset.
+        return _to_utc(_dt.datetime.fromisoformat(str(value).replace("Z", "+00:00")))
     except (TypeError, ValueError):
         return None
 
@@ -4477,6 +4647,7 @@ def _new_live_run_record(
             "timesteps": _jsonable(us.live_point_analysis_timesteps),
             "replay_timesteps": _jsonable(us.precomputed_point_analysis_timesteps),
             "clutter_tally": point_clutter_tally,
+            "run_window": _jsonable(us.point_analysis_run_window),
         },
         "coverage": {
             "session_active": us.live_session_active,
@@ -4597,6 +4768,10 @@ def _restore_new_live_run_from_request(
     )
     us.live_point_analysis_timesteps = point.get("timesteps") or []
     us.precomputed_point_analysis_timesteps = point.get("replay_timesteps") or []
+    # A record minted before run windows existed has none: clear rather than
+    # keep whatever another tab's run left in the shared UserState.
+    run_window = point.get("run_window")
+    us.point_analysis_run_window = run_window if isinstance(run_window, dict) else None
     with us.progress.clutter_tally_lock:
         us.progress.point_clutter_tally_by_run.setdefault(
             run_id, ClutterTally.from_dict(point.get("clutter_tally"))
@@ -5011,6 +5186,10 @@ def view():
             max_val=3600.0 if const_mode == "geo" else 600.0,
         )
     start_dt = _dt.datetime.now(_dt.timezone.utc)
+    # The window the engine is asked to sample, for the Access Report's
+    # run-window sidecar (KD-ORB-2). Set only where it is known exactly.
+    run_window_start: _dt.datetime | None = None
+    run_window_end: _dt.datetime | None = None
 
     # Check if we can use cached data (skip computation in ready mode)
     view_cache_fingerprint = _point_view_cache_fingerprint(params, rf, const_mode)
@@ -5231,6 +5410,7 @@ def view():
             # Write initial CSV with header (new file)
             out_dir = resolve_output_dir()
             out_path = (out_dir / "point_analysis.csv") if out_dir is not None else (BASE_DIR / "point_analysis.csv")
+            write_run_window(out_path, None)
             initial_point_tally = _get_point_run_clutter_tally(us.progress, preparation_run_id)
             initial_point_result = write_point_analysis_live_csv(
                 satellites=initial_positions,
@@ -5250,6 +5430,28 @@ def view():
                     "satellites": initial_positions,
                 }
             )
+            # Open window: a live run has no end until it is stopped, and the
+            # report treats a window without one as the data span. Its start is
+            # the simulated instant of the first row (initial_sim_time) -- not
+            # the wall clock in point_analysis_session_start; they differ under
+            # a saved epoch. The seed rides with the run record (UserState is
+            # shared by a user's tabs), so stop closes the right run's window.
+            live_window = _point_run_window(
+                out_path,
+                run_id=preparation_run_id,
+                const_mode="live",
+                start=initial_sim_time,
+                end=None,
+                duration_h=duration_h,
+                step_s=step_s,
+                min_el_deg=min_el_deg,
+                ground=(point_lat, point_lon),
+                config=_live_point_run_window_config(us, category_id, max_sats),
+            )
+            us.point_analysis_run_window = (
+                {k: v for k, v in live_window.items() if k not in ("csv", "end_iso")} if live_window else None
+            )
+            write_run_window(out_path, live_window)
 
             if prepare_mode:
                 us.progress.add_message(f"Live session started (max {duration_h * 60:.0f} min)")
@@ -5286,6 +5488,10 @@ def view():
                 [sim_time.isoformat().replace("+00:00", "Z"), sat_x_m, sat_y_m, sat_z_m, 0.0, 0.0, 0.0]
             )
         start_iso = fixed_positions[0]  # Use first timestep ISO as start_iso
+        # The grid is start + i*step for i < n_steps, so it ends one step short of
+        # start + duration; a window ending there would invent a trailing gap.
+        run_window_start = start_dt
+        run_window_end = start_dt + _dt.timedelta(seconds=(n_steps - 1) * step_s)
 
         sat_data = [
             {
@@ -5396,6 +5602,11 @@ def view():
                 )
             except ValueError:
                 start_dt = _dt.datetime.now(_dt.timezone.utc)
+            # A naive epoch is UTC; an offset one is converted before it reaches the
+            # engine, which would otherwise relabel it (KD-ORB-2).
+            start_dt = _to_utc(start_dt)
+            run_window_start = start_dt.replace(microsecond=0)
+            run_window_end = run_window_start + _dt.timedelta(seconds=max(1.0, duration_h * 3600.0))
 
             _geo_result = _constellation_geo_build_http(
                 satellites=geo_satellites,
@@ -5461,6 +5672,11 @@ def view():
             )
         except ValueError:
             start_dt = _dt.datetime.now(_dt.timezone.utc)
+        # A naive epoch is UTC; an offset one is converted before it reaches the
+        # engine, which would otherwise relabel it (KD-ORB-2).
+        start_dt = _to_utc(start_dt)
+        run_window_start = start_dt.replace(microsecond=0)
+        run_window_end = run_window_start + _dt.timedelta(seconds=max(1.0, duration_h * 3600.0))
 
         _result = _constellation_build_http(
             planes=num_planes,
@@ -5533,6 +5749,10 @@ def view():
         )
         _record_clutter_job_result(us.progress, _http_result)
         point_cn_metrics = {}
+        # Removed before the CSV is rewritten: a crash between the two leaves no
+        # window at all (the report falls back to the data span), never an old
+        # window beside a new CSV.
+        write_run_window(rf_log_csv, None)
         if "error" in _http_result:
             with rf_log_csv.open("w", encoding="utf-8") as _f:
                 _f.write(_http_result["error"] + "\n")
@@ -5556,6 +5776,37 @@ def view():
                     ClutterTally.from_dict(_http_result.get("clutter_counts")),
                 ),
             )
+            if run_window_start is not None and run_window_end is not None:
+                constellation_cfg: dict = {"mode": const_mode}
+                if const_mode == "synthetic":
+                    constellation_cfg["synthetic"] = {
+                        "pattern": constellation_pattern,
+                        "num_planes": num_planes,
+                        "sats_per_plane": sats_per_plane,
+                        "altitude_km": _display_number(alt_km),
+                        "inclination_deg": _display_number(inc_deg),
+                        "duration_h": duration_h,
+                        "step_s": step_s,
+                    }
+                write_run_window(
+                    rf_log_csv,
+                    _point_run_window(
+                        rf_log_csv,
+                        run_id=preparation_run_id,
+                        const_mode=const_mode,
+                        start=run_window_start,
+                        end=run_window_end,
+                        duration_h=duration_h,
+                        step_s=step_s,
+                        min_el_deg=min_el_deg,
+                        ground=(point_lat, point_lon),
+                        config={
+                            "constellation": constellation_cfg,
+                            "analysis": {"point": {"lat": point_lat, "lon": point_lon, "min_el": min_el_deg}},
+                            "rf": _point_run_window_rf(point_rf),
+                        },
+                    ),
+                )
     # Prepare mode: finish only after CSV/logging is done, then return JSON for loading page.
     if prepare_mode:
         run_id = _store_new_live_run(
@@ -8415,6 +8666,8 @@ def view_poll():
         if us.point_analysis_session_active and elapsed_seconds >= us.point_analysis_session_duration:
             us.point_analysis_session_active = False
             print(f"[ViewPoll] Session auto-stopped after {elapsed_seconds:.1f}s (duration limit)")
+            # This poll writes no row, so the run ended at the previous poll.
+            _close_live_point_run_window(us, run_id)
 
     # Log to CSV if session is active
     if us.point_analysis_session_active and us.point_analysis_ground and us.point_analysis_rf_params:
@@ -8446,6 +8699,7 @@ def view_poll():
             # File locked (e.g., opened in Excel) - stop session
             us.point_analysis_session_active = False
             write_error = f"Cannot write to CSV (file may be open in another application): {e}"
+            _close_live_point_run_window(us, run_id)
             print(f"[ViewPoll] Write error, session stopped: {e}")
 
     params_payload = _run_params_payload(run)
@@ -8491,6 +8745,9 @@ def stop_point_analysis():
 
     was_active = us.point_analysis_session_active
     us.point_analysis_session_active = False
+    if was_active:
+        # Before the timesteps move to replay: the last one is the last poll.
+        _close_live_point_run_window(us, run_id)
 
     num_timesteps = len(us.live_point_analysis_timesteps)
     if num_timesteps > 0:
@@ -8713,12 +8970,19 @@ def rf_log():
     return ("Point analysis file not found. Run a simulation first.", 404)
 
 
-@APP.route("/access_report")
-@login_required
-def access_report():
-    """Access Report page — satellite visibility statistics from point_analysis.csv."""
-    us = get_user_state()
-    from access_report import build_report_context, find_output_csv
+def _resolve_point_report_inputs(us: UserState):
+    """Pick the point CSV a report page reads, plus where its config comes from.
+
+    Returns ``(csv_path, sources, expected_run_id, error_response)``.
+
+    A run-scoped request reads only that run's folder: its CSV, and config
+    from the run folder or the run-window sidecar the server wrote there
+    (KD-ORB-2) -- never another run's, and never the app-global
+    LastRunConfig.json, whose stale epoch produced the -41900 % report. A
+    logged-in user without a run id gets their Current folder or active
+    project; the shared BASE_DIR copies are only for the no-user dev path.
+    """
+    from access_report import find_output_csv, report_config_sources
 
     run_id = request.args.get("run_id")
     out_dir = None
@@ -8726,6 +8990,7 @@ def access_report():
         out_dir = resolve_run_output_dir(run_id, create=False)
     except Exception:
         out_dir = None
+    user_id = _current_user_id_or_none()
 
     candidates: list[Path] = []
     if out_dir is not None:
@@ -8733,7 +8998,7 @@ def access_report():
     if run_id:
         candidates = candidates[:1]
         if not candidates:
-            return ("Point analysis not found for this run.", 404)
+            return None, None, None, ("Point analysis not found for this run.", 404)
     else:
         if us.active_project_name:
             try:
@@ -8743,14 +9008,38 @@ def access_report():
                     candidates.append(active_dir)
             except RuntimeError:
                 pass
-        candidates.append(BASE_DIR)
+        if user_id is None:
+            candidates.append(BASE_DIR)
 
     csv_path = find_output_csv("point_analysis.csv", candidates)
     if csv_path is None:
-        return ("Point analysis not found. Run a simulation first.", 404)
+        return None, None, None, ("Point analysis not found. Run a simulation first.", 404)
+
+    if user_id is None:
+        return csv_path, None, None, None  # legacy search, dev path only
+    if run_id:
+        return csv_path, report_config_sources(csv_path), run_id, None
+    current_config = None
+    try:
+        current_config = get_project_dir(CURRENT_PROJECT_FOLDER, user_id) / "config.json"
+    except RuntimeError:
+        current_config = None
+    return csv_path, report_config_sources(csv_path, current_config), None, None
+
+
+@APP.route("/access_report")
+@login_required
+def access_report():
+    """Access Report page — satellite visibility statistics from point_analysis.csv."""
+    us = get_user_state()
+    from access_report import build_report_context
+
+    csv_path, sources, expected_run_id, error = _resolve_point_report_inputs(us)
+    if error is not None:
+        return error
 
     download = request.args.get("download")
-    context = build_report_context(csv_path, BASE_DIR)
+    context = build_report_context(csv_path, BASE_DIR, sources=sources, expected_run_id=expected_run_id)
 
     if download == "access_csv":
         return Response(
@@ -8773,39 +9062,13 @@ def access_report():
 def time_series_plot():
     """Time Series Plot page from point_analysis.csv."""
     us = get_user_state()
-    from access_report import find_output_csv
     from time_series_plot import build_time_series_context
 
-    run_id = request.args.get("run_id")
-    out_dir = None
-    try:
-        out_dir = resolve_run_output_dir(run_id, create=False)
-    except Exception:
-        out_dir = None
+    csv_path, sources, _expected_run_id, error = _resolve_point_report_inputs(us)
+    if error is not None:
+        return error
 
-    candidates: list[Path] = []
-    if out_dir is not None:
-        candidates.append(out_dir)
-    if run_id:
-        candidates = candidates[:1]
-        if not candidates:
-            return ("Point analysis not found for this run.", 404)
-    else:
-        if us.active_project_name:
-            try:
-                active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
-
-                if out_dir is None or Path(active_dir) != Path(out_dir):
-                    candidates.append(active_dir)
-            except RuntimeError:
-                pass
-        candidates.append(BASE_DIR)
-
-    csv_path = find_output_csv("point_analysis.csv", candidates)
-    if csv_path is None:
-        return ("Point analysis not found. Run a simulation first.", 404)
-
-    context = build_time_series_context(csv_path, BASE_DIR)
+    context = build_time_series_context(csv_path, BASE_DIR, sources=sources)
     return render_template("time_series_plot.html", **context)
 
 
@@ -10093,6 +10356,15 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                         csv_files_copied.append(src_manifest.name)
                     else:
                         dst_manifest.unlink(missing_ok=True)
+                    # The run window travels only from the folder the CSV came
+                    # from; anything else would pair this CSV with another run's.
+                    src_window = run_window_path(src_csv)
+                    dst_window = run_window_path(dst_csv)
+                    if src_window.is_file():
+                        shutil.copy2(str(src_window), str(dst_window))
+                        csv_files_copied.append(src_window.name)
+                    else:
+                        dst_window.unlink(missing_ok=True)
                 except OSError as e:
                     print(f"Warning: Failed to copy {csv_name}: {e}")
 
