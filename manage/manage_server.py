@@ -462,6 +462,101 @@ def git_log(n: int = 20) -> list[dict]:
     return entries
 
 
+# ── Release branch selection ───────────────────────────────────────────────────
+# Pull Latest takes an optional branch name. A repo already on that branch is
+# pulled, as before; a repo on any other branch (or on a detached HEAD left by a
+# rollback) is switched to it first. Every customer served from this host runs
+# the same code, so one name applies to all managed repos. The name is saved to
+# manage_config.json only once the deploy passes its health check, so a failed
+# switch leaves the console pulling the branch it was on.
+
+_BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
+
+
+def valid_branch_name(name: str) -> bool:
+    """A plain branch name, safe to pass to git as an argument.
+
+    The leading character can never be '-', so the name cannot be read as an
+    option. The remaining rules are git's own (check-ref-format) that the
+    character class does not already exclude.
+    """
+    if not isinstance(name, str) or not _BRANCH_NAME_RE.match(name):
+        return False
+    return not (
+        ".." in name
+        or "//" in name
+        or "/." in name
+        or name.endswith(("/", ".", ".lock"))
+        or name == "HEAD"
+    )
+
+
+def configured_branch(repo_path: Path) -> str:
+    """The branch manage_config.json names for this repo."""
+    for r in EXTRA_REPOS:
+        if r["path"] == repo_path:
+            return r["branch"]
+    return GIT_BRANCH
+
+
+def git_current_branch(repo_path: Path | None = None) -> str:
+    """Checked-out branch name, or "HEAD" when detached (e.g. after a rollback)."""
+    ok, out = _git(["rev-parse", "--abbrev-ref", "HEAD"], repo_path)
+    return out.strip() if ok else ""
+
+
+def save_branch(branch: str) -> None:
+    """Make `branch` the configured branch for every repo, in memory and on disk."""
+    global GIT_BRANCH
+    # Memory first: the repos are already on `branch`, so even if the file
+    # cannot be written this process must not pull them back to the old one.
+    # Raises when the file write fails -- that only matters after a restart.
+    GIT_BRANCH = branch
+    CONFIG["git_branch"] = branch
+    for r in EXTRA_REPOS:
+        r["branch"] = branch
+
+    config_path = BASE_DIR / "manage_config.json"
+    cfg = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    cfg["git_branch"] = branch
+    for er in cfg.get("extra_repos", []):
+        er["git_branch"] = branch
+    tmp = config_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=4), encoding="utf-8")
+    os.replace(tmp, config_path)
+
+
+def repos_off_branch() -> list[dict]:
+    """Repos checked out on a named branch other than the configured one.
+
+    Pull Latest switches them to the configured branch, so the dashboard asks
+    before it does. A detached HEAD (left by a rollback) is not listed: putting
+    it back on the branch is what a pull is expected to do.
+    """
+    off = []
+    for rp in _ALL_REPO_PATHS:
+        cur = git_current_branch(rp)
+        want = configured_branch(rp)
+        if cur and cur != "HEAD" and cur != want:
+            off.append({"repo": rp.name, "branch": cur, "configured": want})
+    return off
+
+
+def git_remote_branches() -> list[str]:
+    """Branch names on origin, as last fetched, for the primary repo."""
+    ok, out = _git(["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"])
+    if not ok:
+        return []
+    names = []
+    for line in out.splitlines():
+        name = line.strip()
+        if name.startswith("origin/"):
+            name = name[len("origin/"):]
+        if name and name != "HEAD" and name != "origin":
+            names.append(name)
+    return sorted(set(names))
+
+
 _last_fetch_ts: float = 0.0
 _FETCH_TTL_S: int = 300  # Only fetch from remote once every 5 minutes
 
@@ -489,6 +584,8 @@ def git_status() -> dict:
         "date": date.strip(),
         "is_dirty": bool(dirty.strip()) if ok_d else False,
         "commits_behind": int(behind.strip()) if ok_b and behind.strip().isdigit() else 0,
+        "target_branch": GIT_BRANCH,
+        "off_branch": repos_off_branch(),
     }
 
 
@@ -813,6 +910,7 @@ def write_audit_log(
     health_http_status: int,
     duration_ms: int,
     output_tail: str,
+    target_branch: str | None = None,
 ) -> None:
     entry = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -820,7 +918,7 @@ def write_audit_log(
         "user_sub": user_sub,
         "ip": ip,
         "action": action,
-        "target_branch": GIT_BRANCH,
+        "target_branch": target_branch or GIT_BRANCH,
         "from_commit": from_commit,
         "to_commit": to_commit,
         "result": result,
@@ -1278,14 +1376,20 @@ def deploy_sequence(
     user: dict,
     ip: str,
     clear_logs: bool = False,
+    branch: str | None = None,
 ) -> dict:
     """
     Full atomic deploy sequence with automatic rollback on health failure.
 
     Flow:
       1. Record from_commit for ALL repos
+         pull: when a repo must change branch, check the branch exists on origin
+               for every such repo -- before anything is stopped
       2. Stop ALL services (primary UI first, engines after)
-      3a. pull:     git pull origin <branch> on all repos (engines first, UI last)
+      3a. pull:     per repo (engines first, UI last), git switch <branch> if it is
+                    on another branch, then git pull origin <branch>.
+                    `branch` overrides the configured branch for every repo; None
+                    keeps each repo's configured branch.
       3b. rollback: git checkout <hash> on primary; git checkout <last_good> on each engine
       4. Start ALL services (engines first, UI last)
       5. Health check on primary
@@ -1311,6 +1415,7 @@ def deploy_sequence(
 
     def _audit(result: str, svc: str, hr: str, hstatus: int) -> None:
         write_audit_log(
+            target_branch=branch,
             user=username,
             user_sub=user_sub,
             ip=ip,
@@ -1330,6 +1435,37 @@ def deploy_sequence(
     to_commit = from_commit
     _restart_manage = False
     extra_from_commits: dict[str, str] = {str(r["path"]): git_current_head(r["path"]) for r in EXTRA_REPOS}
+
+    # Per repo: (path, branch to pull, branch checked out now). A repo on another branch,
+    # or detached, is switched before its pull. One whose HEAD git cannot read
+    # is left to the pull, which reports the problem.
+    pull_plan: list[tuple[Path, str, str]] = []
+    # repo -> branch it was on before a switch ("" when it was detached)
+    switched: dict[Path, str] = {}
+    if action == "pull":
+        for rp in _ALL_REPO_PATHS:
+            pull_plan.append((rp, branch or configured_branch(rp), git_current_branch(rp)))
+
+        # A missing branch is found here, with every service still running,
+        # rather than after half the repos have been switched.
+        missing: list[str] = []
+        for rp, want, cur in pull_plan:
+            if not cur or cur == want:
+                continue
+            ok_f, out_f = _git(["fetch", "origin", want], rp)
+            ok_v, _ = _git(["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{want}"], rp)
+            if not (ok_f and ok_v):
+                missing.append(f"[{rp.name}] {out_f[-200:] or 'not on origin'}")
+        if missing:
+            add_step(f"Branch '{branch or GIT_BRANCH}' on origin", False, " | ".join(missing)[-500:])
+            _audit("error", "not_stopped", "not_checked", 0)
+            return {
+                "status": "error",
+                "steps": steps,
+                "from_commit": from_commit,
+                "to_commit": to_commit,
+                "message": "Branch not found on origin for every repo. Nothing was changed.",
+            }
 
     # ── Step 2: stop all services ──────────────────────────────────────────────
     ok, msg = stop_all_services()
@@ -1360,12 +1496,17 @@ def deploy_sequence(
         _last_fetch_ts = 0.0  # Force fresh fetch on next status call
 
         # Pull engine repos first, primary (UI) last
-        for rp in _ALL_REPO_PATHS:
-            repo_branch = GIT_BRANCH
-            for r in EXTRA_REPOS:
-                if r["path"] == rp:
-                    repo_branch = r["branch"]
+        for rp, repo_branch, cur in pull_plan:
+            if cur and cur != repo_branch:
+                # -C: the server mirrors origin, so a local copy of the branch
+                # left from an earlier visit is reset to origin's, not merged.
+                ok_s, out_s = _git(["switch", "-C", repo_branch, "--track", f"origin/{repo_branch}"], rp)
+                combined_out.append(f"[{rp.name}] switch {cur} -> {repo_branch}: {out_s[-200:]}")
+                if not ok_s:
+                    all_git_ok = False
+                    log.warning("git switch %s failed on %s: %s", repo_branch, rp.name, out_s[-200:])
                     break
+                switched[rp] = "" if cur == "HEAD" else cur
             ok_r, out_r = _git(["pull", "origin", repo_branch], rp)
             combined_out.append(f"[{rp.name}] {out_r[-300:]}")
             if not ok_r:
@@ -1373,6 +1514,19 @@ def deploy_sequence(
                 log.warning("git pull failed on %s: %s", rp.name, out_r[-200:])
 
         add_step("Git pull (all repos)", all_git_ok, " | ".join(combined_out)[-500:])
+
+        if not all_git_ok and switched:
+            # Put every switched repo back where it was, so a failed switch does
+            # not leave the services running a mix of two branches.
+            undo: list[str] = []
+            undo_ok = True
+            for rp, prev in switched.items():
+                # A branch is restored by name, a detached HEAD by its commit.
+                back = prev or (from_commit if rp == REPO_PATH else extra_from_commits.get(str(rp), ""))
+                ok_u, out_u = _git(["checkout", back], rp) if back else (False, "no previous ref")
+                undo_ok = undo_ok and ok_u
+                undo.append(f"[{rp.name}] {back[:12]}: {out_u[-150:]}")
+            add_step("Undo branch switch", undo_ok, " | ".join(undo)[-500:])
 
         # Install any new packages added to requirements.txt since last deploy
         pip_ok   = True
@@ -1461,6 +1615,25 @@ def deploy_sequence(
         cmsg = entries[0]["subject"] if entries else ""
         extra_to_commits = {str(r["path"]): git_current_head(r["path"]) for r in EXTRA_REPOS}
         write_last_good(to_commit, short, cmsg, username, extra_to_commits)
+        if action == "pull" and branch and branch != GIT_BRANCH:
+            try:
+                save_branch(branch)
+                add_step("Save branch", True, f"manage_config.json now pulls '{branch}'")
+            except Exception as exc:
+                log.exception("Could not save branch %s to manage_config.json", branch)
+                add_step("Save branch", False, f"deployed, but manage_config.json not updated: {exc}")
+                _audit("warning_branch_not_saved", "running", "healthy", h.get("http_status", 0))
+                return {
+                    "status": "warning",
+                    "steps": steps,
+                    "from_commit": from_commit,
+                    "to_commit": to_commit,
+                    "message": (
+                        f"Deployed '{branch}', but manage_config.json could not be updated. "
+                        f"Set git_branch to '{branch}' in it, then restart the manage service "
+                        "(nssm restart netsim-astra-manage) to load any updated console code."
+                    ),
+                }
         _audit("success", "running", "healthy", h.get("http_status", 0))
         return {"status": "success", "steps": steps, "from_commit": from_commit, "to_commit": to_commit, "restart_manage": _restart_manage}
 
@@ -1471,6 +1644,11 @@ def deploy_sequence(
     add_step(f"Rollback to from_commit {from_commit[:8]}", ok_rb, msg_rb)
 
     if ok_rb:
+        # The rollback checks out commits. A repo that was switched off a branch
+        # goes back onto it: the same commit, so nothing needs restarting.
+        for rp, prev in switched.items():
+            if prev:
+                _git(["checkout", prev], rp)
         _audit("warning_auto_rolled_back", "running", "healthy", h_rb.get("http_status", 0))
         return {
             "status": "warning",
@@ -2250,15 +2428,52 @@ def _clear_logs_requested() -> bool:
     return data.get("clear_logs", True) is not False
 
 
+def _branch_requested() -> str | None:
+    """The dashboard's branch field; None (keep the configured branch) when absent."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return None
+    value = data.get("branch")
+    if value is None:
+        return None
+    return str(value).strip() or None
+
+
+@APP.route("/manage/api/branches")
+@admin_required
+def api_branches():
+    """Branches on origin (as of the last fetch), for the dashboard's branch field."""
+    return jsonify({"configured": GIT_BRANCH, "branches": git_remote_branches()})
+
+
 @APP.route("/manage/api/pull", methods=["POST"])
 @admin_required
 def api_pull():
+    branch = _branch_requested()
+    if branch is not None and not valid_branch_name(branch):
+        return jsonify({"error": f"Not a valid branch name: {branch!r}", "status": "error"}), 400
+    data = request.get_json(silent=True)
+    expected = data.get("expected_branch") if isinstance(data, dict) else None
     if not acquire_lock():
         return jsonify({"error": "Deploy already in progress"}), 409
+    # Checked under the lock: a page opened before another admin changed the
+    # branch must not silently switch every repo back to the one it shows.
+    if expected is not None and str(expected).strip() != GIT_BRANCH:
+        release_lock()
+        return jsonify({
+            "error": f"The configured branch is now '{GIT_BRANCH}', not '{expected}'. Reload the page.",
+            "status": "error",
+            "code": "branch_changed",
+            "configured": GIT_BRANCH,
+        }), 412
+    if branch == GIT_BRANCH:
+        branch = None  # unchanged: each repo keeps the branch its config names
     ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
     restart_manage = False
     try:
-        result = deploy_sequence("pull", None, session["user"], ip, clear_logs=_clear_logs_requested())
+        result = deploy_sequence(
+            "pull", None, session["user"], ip, clear_logs=_clear_logs_requested(), branch=branch
+        )
         restart_manage = result.pop("restart_manage", False)
         return jsonify(result)
     except Exception:

@@ -9,6 +9,8 @@ let _deploying = false;
 let _currentHead = '';
 let _lastGoodHash = null;
 let _confirmCallback = null;
+let _configuredBranch = '';
+let _offBranch = [];   // repos on a named branch other than the configured one
 
 // ── DOM helpers ───────────────────────────────────────────────────────────────
 const el  = id => document.getElementById(id);
@@ -30,6 +32,68 @@ function setDeploying(on) {
     b.classList.toggle('loading', on);
   });
   document.querySelectorAll('.btn-rollback-row').forEach(b => { b.disabled = on; });
+  if (el('opt-branch')) el('opt-branch').disabled = on;
+}
+
+// ── Branch field ──────────────────────────────────────────────────────────────
+// Same name as the configured branch: pull it. Any other name: every repo is
+// switched to it, then pulled (the server checks it exists on origin first).
+const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,99}$/;
+const branchValue = () => (el('opt-branch') ? el('opt-branch').value.trim() : _configuredBranch);
+
+function updatePullLabel() {
+  const b = branchValue();
+  el('btn-pull-label').textContent =
+    !b || b === _configuredBranch ? `Pull Latest from ${_configuredBranch}` : `Switch to ${b} & Pull`;
+}
+
+async function refreshBranches() {
+  const { ok, data } = await apiFetch('/manage/api/branches');
+  if (!ok) return;
+  const list = el('branch-list');
+  list.replaceChildren(...(data.branches || []).map(name => {
+    const o = document.createElement('option');
+    o.value = name;
+    return o;
+  }));
+}
+
+function onPullClick() {
+  if (_deploying) return;
+  const b = branchValue();
+  if (!b || !BRANCH_RE.test(b) || b.includes('..') || b.endsWith('.lock')) {
+    renderBannerOnly('error', `✗ Not a valid branch name: ${b || '(empty)'}`);
+    return;
+  }
+  if (b === _configuredBranch) {
+    if (!_offBranch.length) {
+      pullLatest(null);
+      return;
+    }
+    const rows = _offBranch
+      .map(r => `<li><code>${esc(r.repo)}</code> is on <code>${esc(r.branch)}</code></li>`)
+      .join('');
+    openConfirmModal(
+      'Confirm Branch Switch',
+      `These repos are not on <code>${esc(_configuredBranch)}</code>:
+       <ul>${rows}</ul>
+       Pull Latest will switch them to <code>${esc(_configuredBranch)}</code>, then pull,
+       and restart the services.`,
+      `Yes, Switch to ${_configuredBranch}`,
+      () => pullLatest(null),
+    );
+    return;
+  }
+  openConfirmModal(
+    'Confirm Branch Switch',
+    `Every repo will be switched from <code>${esc(_configuredBranch)}</code> to
+     <code>${esc(b)}</code> and pulled, then the services restart.
+     <br><br>
+     All customers on this server move to <code>${esc(b)}</code>. If the health check
+     fails, the previous version is restored automatically and the branch is not changed.`,
+    `Yes, Switch to ${b}`,
+    () => pullLatest(b),
+  );
 }
 
 // ── Fetch wrapper ─────────────────────────────────────────────────────────────
@@ -51,6 +115,14 @@ async function refreshStatus() {
 
   // Branch badge
   el('status-branch').textContent = data.branch || '—';
+
+  // Configured branch: after a successful switch the field shows the new one.
+  if (data.target_branch && data.target_branch !== _configuredBranch) {
+    _configuredBranch = data.target_branch;
+    if (el('opt-branch')) el('opt-branch').value = _configuredBranch;
+  }
+  _offBranch = Array.isArray(data.off_branch) ? data.off_branch : [];
+  updatePullLabel();
 
   // State badge
   const badgeEl = el('status-badge');
@@ -197,13 +269,23 @@ function renderPending(label) {
 }
 
 // ── Pull Latest ───────────────────────────────────────────────────────────────
-async function pullLatest() {
+// branch: null to pull the configured branch, or the name to switch to.
+// expected_branch lets the server refuse if another admin changed the branch
+// after this page loaded, rather than this page switching it back unasked.
+async function pullLatest(branch) {
   if (_deploying) return;
   setDeploying(true);
   renderPending('Connecting to server…');
 
   try {
-    const { ok, status, data } = await apiFetch('/manage/api/pull', { method: 'POST', body: actionBody() });
+    const extra = { expected_branch: _configuredBranch };
+    if (branch) extra.branch = branch;
+    const { ok, status, data } = await apiFetch('/manage/api/pull', { method: 'POST', body: actionBody(extra) });
+    if (status === 412) {
+      await refreshStatus();
+      renderBannerOnly('warning', `⚠ ${data.error || 'The configured branch changed. Reload the page.'}`);
+      return;
+    }
     if (status === 409) {
       // Another deploy is running (possibly a previous request that timed out in the browser
       // but is still executing on the server). Poll until the lock clears, then refresh.
@@ -440,7 +522,9 @@ function esc(s) {
 // ── Init ──────────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', async () => {
   // Static button bindings (no inline onclick — required for CSP)
-  el('btn-pull').addEventListener('click', pullLatest);
+  _configuredBranch = el('opt-branch').dataset.configured || '';
+  el('btn-pull').addEventListener('click', onPullClick);
+  el('opt-branch').addEventListener('input', updatePullLabel);
   el('btn-restart').addEventListener('click', confirmRestart);
   el('btn-nginx-timeout').addEventListener('click', confirmNginxTimeout);
   el('btn-rollback-lkg').addEventListener('click', rollbackToLastGood);
@@ -461,5 +545,5 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // Load all panels
   await refreshStatus();
-  await Promise.all([refreshLog(), refreshLastGood(), refreshNginx()]);
+  await Promise.all([refreshLog(), refreshLastGood(), refreshNginx(), refreshBranches()]);
 });
