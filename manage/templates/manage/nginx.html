@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <title>NetSim Astra — nginx</title>
+  <link rel="stylesheet" href="/static/manage/manage.css">
+</head>
+<body>
+
+<!-- ── Header ──────────────────────────────────────────────────────────────── -->
+<header class="header">
+  <div class="header-title">
+    <span class="logo-dot"></span>
+    NetSim Astra &mdash; nginx
+  </div>
+  <div class="user-strip">
+    <a href="/manage" class="btn-logout">&larr; Dashboard</a>
+    <span>Logged in as <span class="username">{{ session.user.username }}</span> (deploy-admin)</span>
+    <a href="/manage/logout" class="btn-logout">Logout</a>
+  </div>
+</header>
+
+<!-- ── Main content ────────────────────────────────────────────────────────── -->
+<main class="page page-wide">
+
+  <div id="result-banner" class="banner"></div>
+
+  <!-- ── Hostnames ────────────────────────────────────────────────────────── -->
+  <p class="section-title">Customer hostnames</p>
+  <div class="card">
+    <p class="nginx-note">
+      Every name below opens this server's app. Before adding a customer's name:
+    </p>
+    <ol class="nginx-note nginx-steps">
+      <li>Point its DNS record at this server. The wildcard certificate covers any
+          <code>*.netsim-astra.com</code> name.</li>
+      <li>In the Keycloak this server signs in with &mdash; <code>{{ kc_base }}</code>,
+          realm <code>{{ kc_realm }}</code> &mdash; add <code>https://&lt;name&gt;/*</code> to the
+          <code>heatmap-web</code> client's Valid Redirect URIs and <code>https://&lt;name&gt;</code>
+          to its Web Origins. If <code>/manage</code> will be opened on the new name, also add
+          <code>https://&lt;name&gt;/manage/callback</code> to the <code>manage-server</code> client.</li>
+    </ol>
+    <ul id="host-list" class="host-list">
+      <li class="log-loading-inline">Loading&hellip;</li>
+    </ul>
+    <div class="actions-row host-add">
+      <input type="text" id="host-input" class="host-input" placeholder="customer.netsim-astra.com"
+             spellcheck="false" autocomplete="off" maxlength="253">
+      <button id="btn-host-add" class="btn btn-primary">
+        <div class="spinner"></div>
+        <span class="btn-label">Add hostname</span>
+      </button>
+    </div>
+    <div id="host-blocks" class="nginx-detail"></div>
+  </div>
+
+  <!-- ── Step progress ────────────────────────────────────────────────────── -->
+  <div id="progress-panel" class="card progress-panel">
+    <p class="section-title section-title-tight">Progress</p>
+    <ul id="step-list" class="step-list"></ul>
+  </div>
+
+  <!-- ── nginx.conf (read-only) ───────────────────────────────────────────── -->
+  <p class="section-title">nginx.conf <span class="nginx-detail">(read-only)</span></p>
+  <div class="card">
+    <div class="logs-controls">
+      <button id="btn-conf-refresh" class="btn btn-secondary btn-sm">
+        <span class="btn-label">Refresh</span>
+      </button>
+      <span id="conf-meta" class="logs-updated">&mdash;</span>
+    </div>
+    <div class="log-pane">
+      <pre id="conf-text" class="conf-text">Loading&hellip;</pre>
+    </div>
+  </div>
+
+</main>
+
+<!-- ── Confirmation modal ────────────────────────────────────────────────────── -->
+<div id="modal-overlay" class="modal-overlay">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-title" id="modal-title">Confirm</div>
+    <div class="modal-body" id="modal-body"></div>
+    <div class="modal-actions">
+      <button id="btn-modal-cancel" class="btn btn-secondary">Cancel</button>
+      <button id="btn-modal-confirm" class="btn btn-danger">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/manage/nginx.js"></script>
+</body>
+</html>

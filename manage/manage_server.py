@@ -1281,14 +1281,30 @@ def fix_nginx_app_timeout() -> tuple[bool, list[dict], str]:
         step("Check timeout", True, msg)
         return True, steps, msg
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    ok, msg = _apply_nginx_conf(new_text, bom, "; ".join(changes), step)
+    if not ok:
+        return False, steps, msg
+    log.warning("nginx app proxy_read_timeout raised: %s (%s)", "; ".join(changes), msg)
+    return True, steps, f"App timeout set to {NGINX_APP_READ_TIMEOUT_S}s and nginx reloaded"
+
+
+def _apply_nginx_conf(new_text: str, bom: bool, summary: str, step) -> tuple[bool, str]:
+    """Back up nginx.conf, write new_text, `nginx -t`, reload; restore on any failure.
+
+    step(name, ok, msg) records progress. Returns (ok, message); on success the
+    message names the backup. The console is served through this nginx, so a
+    config nginx rejects must never be left in place.
+    """
+    # Microseconds: two edits in one second must not share a backup name, or
+    # the second would overwrite the copy of the original.
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     backup = NGINX_CONF.with_name(f"nginx.conf.bak-{stamp}")
     try:
         shutil.copy2(NGINX_CONF, backup)
     except OSError as exc:
         msg = f"Could not back up nginx.conf: {exc} -- nothing changed"
         step("Back up nginx.conf", False, msg)
-        return False, steps, msg
+        return False, msg
     step("Back up nginx.conf", True, str(backup))
 
     def restore(reason: str) -> str:
@@ -1307,25 +1323,359 @@ def fix_nginx_app_timeout() -> tuple[bool, list[dict], str]:
         tmp.unlink(missing_ok=True)
         msg = restore(f"Could not write nginx.conf: {exc}")
         step("Write nginx.conf", False, msg)
-        return False, steps, msg
-    step("Write nginx.conf", True, "; ".join(changes))
+        return False, msg
+    step("Write nginx.conf", True, summary)
 
     ok_t, out_t = _run_nginx("-t")
     if not ok_t:
         msg = restore(f"nginx -t rejected the new config: {out_t[-400:]}")
         step("Test config (nginx -t)", False, msg)
-        return False, steps, msg
-    step("Test config (nginx -t)", True, out_t.splitlines()[-1] if out_t else "ok")
+        return False, msg
+    # A config can pass with warnings (e.g. "conflicting server name ...
+    # ignored") that matter; show them, not just the final "successful" line.
+    t_lines = out_t.splitlines()
+    t_warn = [ln.strip() for ln in t_lines if "[warn]" in ln]
+    step("Test config (nginx -t)", True, "; ".join(t_warn + t_lines[-1:]) if t_lines else "ok")
 
     ok_r, out_r = _run_nginx("-s", "reload")
     if not ok_r:
         msg = restore(f"nginx -s reload failed: {out_r[-400:]}")
         step("Reload nginx", False, msg)
-        return False, steps, msg
+        return False, msg
     step("Reload nginx", True, out_r or "reloaded")
+    _prune_nginx_backups()
+    return True, f"backup {backup}"
 
-    log.warning("nginx app proxy_read_timeout raised: %s (backup %s)", "; ".join(changes), backup)
-    return True, steps, f"App timeout set to {NGINX_APP_READ_TIMEOUT_S}s and nginx reloaded"
+
+_NGINX_BACKUP_RE = re.compile(r"nginx\.conf\.bak-\d{8}-\d{6}(-\d{6})?")
+
+
+def _prune_nginx_backups() -> None:
+    """Keep the newest NGINX_BACKUPS_KEPT backups this console wrote.
+
+    Only names the console itself writes (nginx.conf.bak-YYYYmmdd-HHMMSS[-ffffff])
+    are counted or removed: a backup an admin made by hand may be the only
+    known-good copy, and is never touched.
+    """
+    backups = sorted(
+        f for f in NGINX_CONF.parent.glob("nginx.conf.bak-*") if _NGINX_BACKUP_RE.fullmatch(f.name)
+    )
+    for old in backups[:-NGINX_BACKUPS_KEPT]:
+        try:
+            old.unlink()
+        except OSError as exc:
+            log.warning("Could not remove old nginx backup %s: %s", old, exc)
+
+
+# ── nginx page: view nginx.conf, manage the app's hostnames ─────────────────────
+# Several customers can be served by one install, each on its own subdomain
+# (<customer>.netsim-astra.com) pointing at the same app. Adding a customer is
+# then one more name in server_name -- in the server block(s) that proxy to the
+# app and in any http->https redirect block that serves only those names.
+#
+# This holds for every kind of server: a TETCOS host running Keycloak
+# (ToolConfig/nginx_tetcos.conf), a customer host that signs in against TETCOS's
+# Keycloak (nginx_others.conf), and either one written by deploy.ps1.
+#
+# Only server_name is edited, through the same back-up / nginx -t / reload /
+# restore path as the timeout fix, and only the names themselves change: the
+# rest of each directive, comments included, is kept. Other sites' blocks
+# (Keycloak's auth.*, a catch-all redirect, a default_server) are never touched:
+# a block is in scope only if it proxies to the app, or every name it serves is
+# a plain hostname of the app. A name another site already serves is refused,
+# and the hostname this page is being viewed on cannot be removed -- that would
+# lock the admin out of the page that puts it back.
+
+NGINX_VIEW_MAX_BYTES = 512 * 1024
+NGINX_BACKUPS_KEPT = 20
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+
+
+def valid_hostname(name: str) -> bool:
+    """A plain lower-case DNS name with at least one dot (no wildcard, port, regex or IP)."""
+    return (
+        isinstance(name, str)
+        and bool(_HOSTNAME_RE.fullmatch(name))
+        and any(c.isalpha() for c in name.rsplit(".", 1)[-1])
+    )
+
+
+def _server_blocks(root: dict) -> list[dict]:
+    found: list[dict] = []
+
+    def walk(block: dict) -> None:
+        for child in block["blocks"]:
+            if child["name"] == "server":
+                found.append(child)
+            walk(child)
+
+    walk(root)
+    return found
+
+
+def _server_of(block: dict | None) -> dict | None:
+    while block is not None and block["name"] != "server":
+        block = block["parent"]
+    return block
+
+
+def _server_name_directives(server: dict) -> list[dict]:
+    """Every server_name in the block -- nginx serves the names of all of them."""
+    return [d for d in server["directives"] if d["name"] == "server_name"]
+
+
+def _server_names(server: dict) -> list[str]:
+    """The block's names, lower-cased, in file order, without repeats."""
+    names: list[str] = []
+    for d in _server_name_directives(server):
+        for a in d["args"]:
+            if a.lower() not in names:
+                names.append(a.lower())
+    return names
+
+
+def _listen_desc(server: dict) -> str:
+    listens = [" ".join(d["args"]) for d in server["directives"] if d["name"] == "listen" and d["args"]]
+    return ", ".join(listens) or "80"
+
+
+def _app_server_scope(root: dict) -> tuple[list[dict], list[dict]]:
+    """(server blocks that proxy to the app, all blocks a hostname edit applies to).
+
+    Raises ValueError when there is no app server block or one has no server_name.
+    """
+    app_servers: list[dict] = []
+    for loc, _ in _app_locations(root):
+        srv = _server_of(loc)
+        if srv is not None and all(srv is not a for a in app_servers):
+            app_servers.append(srv)
+    if not app_servers:
+        host, port = _app_upstream()
+        raise ValueError(f"no server block in nginx.conf proxies to {host}:{port} (it may be in an included file)")
+    app_names: set[str] = set()
+    for srv in app_servers:
+        names = _server_names(srv)
+        if not names:
+            raise ValueError(f"the app's server block (line {srv['line']}) has no server_name -- edit it by hand")
+        app_names.update(n for n in names if valid_hostname(n))
+    scope = list(app_servers)
+    for srv in _server_blocks(root):
+        if any(srv is a for a in scope):
+            continue
+        names = _server_names(srv)
+        # Plain hostnames only: "_", "" or a pattern marks a catch-all or a
+        # default_server, which belongs to no one site.
+        if names and all(valid_hostname(n) and n in app_names for n in names):
+            scope.append(srv)  # e.g. the port-80 redirect for the same names
+    return app_servers, scope
+
+
+def _foreign_owner(root: dict, scope: list[dict], name: str) -> dict | None:
+    """A server block outside scope that already serves `name`, if any."""
+    for srv in _server_blocks(root):
+        if all(srv is not s for s in scope) and name in _server_names(srv):
+            return srv
+    return None
+
+
+def nginx_hostnames_status() -> dict:
+    """The app's hostnames and the server blocks a hostname edit applies to."""
+    status: dict = {
+        "conf_path": str(NGINX_CONF),
+        "state": "error",
+        "hostnames": [],
+        "patterns": [],
+        "blocks": [],
+        "message": "",
+    }
+    if not NGINX_CONF.is_file():
+        status["message"] = f"nginx.conf not found at {NGINX_CONF} (set nginx_dir in manage_config.json)"
+        return status
+    try:
+        text, _ = _read_nginx_conf()
+        app_servers, scope = _app_server_scope(_nginx_parse(text))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        status["message"] = f"Could not read the app's hostnames: {exc}"
+        return status
+    for srv in scope:
+        is_app = any(srv is a for a in app_servers)
+        names = _server_names(srv)
+        status["blocks"].append({"line": srv["line"], "listen": _listen_desc(srv), "app": is_app, "names": names})
+        if is_app:
+            for n in names:
+                bucket = status["hostnames"] if valid_hostname(n) else status["patterns"]
+                if n not in bucket:
+                    bucket.append(n)
+    status["state"] = "ok"
+    return status
+
+
+def _token_edits_for_remove(text: str, d: dict, name: str) -> list[tuple[int, int, str]]:
+    """Edits deleting each `name` argument of directive d, keeping everything else.
+
+    The whole directive goes only when `name` was all it held.
+    """
+    hits = [i for i, a in enumerate(d["args"]) if a.lower() == name]
+    if len(hits) == len(d["args"]):
+        line_start = text.rfind("\n", 0, d["start"]) + 1
+        line_end = text.find("\n", d["end"])
+        line_end = len(text) if line_end == -1 else line_end
+        before = text[line_start : d["start"]]
+        after = text[d["end"] : line_end].strip()
+        if not before.strip() and (not after or after.startswith("#")):
+            # The directive has its line to itself (a comment after it is
+            # about it): the whole line goes, newline included.
+            return [(line_start, min(line_end + 1, len(text)), "")]
+        # Shares its line with other config: only the directive and the
+        # spaces after it go, so the neighbours keep their layout.
+        end = d["end"]
+        while end < len(text) and text[end] in " \t":
+            end += 1
+        return [(d["start"], end, "")]
+    edits = []
+    for i in hits:
+        a, b = d["arg_spans"][i]
+        # Take the spaces before the name with it, never a newline or comment.
+        while a > 0 and text[a - 1] in " \t":
+            a -= 1
+        edits.append((a, b, ""))
+    return edits
+
+
+def nginx_with_hostname(text: str, name: str, add: bool) -> tuple[str, list[str]]:
+    """text with `name` added to / removed from every in-scope server block.
+
+    Returns (new text, one line per changed block); no changes when there is
+    nothing to do. Only the name tokens change -- the rest of each server_name,
+    comments included, is kept. Raises ValueError when it cannot be done safely.
+    """
+    root = _nginx_parse(text)
+    app_servers, scope = _app_server_scope(root)
+    if add:
+        owner = _foreign_owner(root, scope, name)
+        if owner is not None:
+            raise ValueError(
+                f"{name} is already in a server block this page does not manage (line {owner['line']}, "
+                f"listen {_listen_desc(owner)}) -- edit nginx.conf by hand"
+            )
+    edits: list[tuple[int, int, str]] = []
+    changes: list[str] = []
+    for srv in scope:
+        names = _server_names(srv)
+        present = name in names
+        if present == add:
+            continue
+        directives = _server_name_directives(srv)
+        if add:
+            last = directives[0]["arg_spans"][-1][1]
+            edits.append((last, last, f" {name}"))
+        else:
+            if all(n == name for n in names):
+                raise ValueError(
+                    f"{name} is the only name of the server block on line {srv['line']} -- edit nginx.conf by hand"
+                )
+            for d in directives:
+                edits.extend(_token_edits_for_remove(text, d, name))
+        changes.append(f"server block line {srv['line']} (listen {_listen_desc(srv)}): {'+' if add else '-'}{name}")
+
+    new_text = text
+    for start, end, repl in sorted(edits, reverse=True):
+        new_text = new_text[:start] + repl + new_text[end:]
+
+    # Checked before the file is touched: the result parses, the same blocks
+    # are in scope, and the name is exactly where it should be.
+    if changes:
+        new_app, new_scope = _app_server_scope(_nginx_parse(new_text))
+        if len(new_app) != len(app_servers) or len(new_scope) != len(scope):
+            raise ValueError("internal check failed: the edit changed which server blocks are in scope -- nothing changed")
+        for srv in new_scope:
+            if (name in _server_names(srv)) != add:
+                raise ValueError(f"internal check failed for the server block on line {srv['line']} -- nothing changed")
+    return new_text, changes
+
+
+def request_hosts() -> set[str]:
+    """Every hostname this request could have been addressed to.
+
+    request.host honours X-Forwarded-Host (ProxyFix x_host=1); the Host header
+    nginx actually received is kept too, so a client-sent X-Forwarded-Host
+    cannot hide the address the page is really open on.
+    """
+    hosts = {request.host}
+    orig = request.environ.get("werkzeug.proxy_fix.orig") or {}
+    if orig.get("HTTP_HOST"):
+        hosts.add(orig["HTTP_HOST"])
+    return {re.sub(r":\d+$", "", h.strip().lower()) for h in hosts if h}
+
+
+def change_nginx_hostname(name: str, add: bool, current_hosts: set[str]) -> tuple[bool, list[dict], str]:
+    """Add or remove one of the app's hostnames and reload nginx. Returns (ok, steps, message)."""
+    steps: list[dict] = []
+
+    def step(sname: str, ok: bool, msg: str = "") -> None:
+        steps.append({"name": sname, "success": ok, "message": msg})
+        log.info("nginx step [%s] %s -- %s", "OK" if ok else "FAIL", sname, msg[:200])
+
+    name = (name or "").strip().lower()
+    if not valid_hostname(name):
+        msg = f"Not a valid hostname: {name!r} (use e.g. customer.netsim-astra.com)"
+        step("Check hostname", False, msg)
+        return False, steps, msg
+    if not add and name in current_hosts:
+        msg = f"{name} is the address this page is open on -- remove it while signed in on another hostname"
+        step("Check hostname", False, msg)
+        return False, steps, msg
+
+    if not NGINX_CONF.is_file():
+        msg = f"nginx.conf not found at {NGINX_CONF} (set nginx_dir in manage_config.json)"
+        step("Read nginx.conf", False, msg)
+        return False, steps, msg
+    try:
+        text, bom = _read_nginx_conf()
+        new_text, changes = nginx_with_hostname(text, name, add)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        msg = f"{exc} -- nginx.conf not changed"
+        step("Read nginx.conf", False, msg)
+        return False, steps, msg
+    step("Read nginx.conf", True, str(NGINX_CONF))
+
+    if not changes:
+        msg = f"{name} is already {'served' if add else 'not served'} -- nothing changed"
+        step("Check hostname", True, msg)
+        return True, steps, msg
+
+    ok, msg = _apply_nginx_conf(new_text, bom, "; ".join(changes), step)
+    if not ok:
+        return False, steps, msg
+    verb = "added" if add else "removed"
+    log.warning("nginx hostname %s %s: %s (%s)", name, verb, "; ".join(changes), msg)
+    test_msg = next((s["message"] for s in steps if s["name"] == "Test config (nginx -t)"), "")
+    warnings = test_msg if "[warn]" in test_msg else ""
+    return True, steps, f"{name} {verb} and nginx reloaded" + (f" -- nginx warned: {warnings}" if warnings else "")
+
+
+def nginx_conf_view() -> dict:
+    """nginx.conf as text for the read-only view (it names certificate files, never holds keys)."""
+    view: dict = {"conf_path": str(NGINX_CONF), "text": "", "truncated": False, "modified": "", "message": ""}
+    if not NGINX_CONF.is_file():
+        view["message"] = f"nginx.conf not found at {NGINX_CONF} (set nginx_dir in manage_config.json)"
+        return view
+    try:
+        raw = NGINX_CONF.read_bytes()
+        view["modified"] = datetime.fromtimestamp(NGINX_CONF.stat().st_mtime, timezone.utc).isoformat()
+    except OSError as exc:
+        view["message"] = f"Could not read nginx.conf: {exc}"
+        return view
+    view["truncated"] = len(raw) > NGINX_VIEW_MAX_BYTES
+    view["text"] = raw[:NGINX_VIEW_MAX_BYTES].decode("utf-8-sig", errors="replace")
+    return view
+
+
+def nginx_page_state() -> dict:
+    """Everything the nginx page shows, in one call: /manage is rate-limited by nginx."""
+    return {"hostnames": nginx_hostnames_status(), "conf": nginx_conf_view()}
 
 
 # ── Manage self-update ─────────────────────────────────────────────────────────
@@ -2601,6 +2951,69 @@ def api_nginx_fix_timeout():
         return jsonify({"status": "success" if ok else "error", "steps": steps, "message": message})
     except Exception:
         log.exception("Unexpected error in api_nginx_fix_timeout")
+        return jsonify({"error": "Unexpected server error", "status": "error"}), 500
+    finally:
+        release_lock()
+
+
+@APP.route("/manage/nginx")
+@admin_required
+def manage_nginx():
+    return render_template(
+        "manage/nginx.html",
+        csrf_token=_csrf_token(),
+        kc_base=KEYCLOAK_BASE,
+        kc_realm=KC_REALM,
+    )
+
+
+@APP.route("/manage/api/nginx/page")
+@admin_required
+def api_nginx_page():
+    state = nginx_page_state()
+    state["current_hosts"] = sorted(request_hosts())
+    return jsonify(state)
+
+
+@APP.route("/manage/api/nginx/hostnames", methods=["POST"])
+@admin_required
+def api_nginx_hostname_change():
+    """Add or remove one of the app's hostnames in nginx.conf and reload nginx."""
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
+    action = data.get("action")
+    if action not in ("add", "remove"):
+        return jsonify({"error": "action must be 'add' or 'remove'", "status": "error"}), 400
+    name = str(data.get("name") or "")
+    # The deploy lock keeps this from running while a pull, restart or other
+    # nginx edit is.
+    if not acquire_lock():
+        return jsonify({"error": "Deploy already in progress"}), 409
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
+    try:
+        start_ts = time.time()
+        user = session["user"]
+        ok, steps, message = change_nginx_hostname(name, action == "add", request_hosts())
+        head = git_current_head()
+        write_audit_log(
+            user=user.get("username", "unknown"),
+            user_sub=user.get("sub", ""),
+            ip=ip,
+            action=f"nginx-hostname-{action}",
+            from_commit=head,
+            to_commit=head,
+            result="success" if ok else "error",
+            service_restart_result="not restarted",
+            health_result="n/a",
+            health_http_status=0,
+            duration_ms=int((time.time() - start_ts) * 1000),
+            output_tail=f"{name.strip().lower()[:253]}: {message}"[-500:],
+        )
+        state = nginx_page_state()
+        state["current_hosts"] = sorted(request_hosts())
+        return jsonify({"status": "success" if ok else "error", "steps": steps, "message": message, "page": state})
+    except Exception:
+        log.exception("Unexpected error in api_nginx_hostname_change")
         return jsonify({"error": "Unexpected server error", "status": "error"}), 500
     finally:
         release_lock()
