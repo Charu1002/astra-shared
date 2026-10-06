@@ -172,6 +172,19 @@ html, body {
   user-select: none;
 }
 
+.branch-field { cursor: default; }
+.branch-field input {
+  width: 200px;
+  max-width: 50vw;
+  padding: 6px 8px;
+  font: inherit;
+  font-family: var(--mono);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
 /* ── Buttons ──────────────────────────────────────────────────────────────── */
 .btn {
   display: inline-flex;

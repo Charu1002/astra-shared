@@ -54,9 +54,15 @@
 
   <!-- ── Actions ──────────────────────────────────────────────────────────── -->
   <div class="actions-row">
+    <label class="action-option branch-field" title="Branch to deploy on every repo. The same name as now pulls it; a different name switches every repo to it, then pulls. All customers on this server move together.">
+      Branch
+      <input type="text" id="opt-branch" list="branch-list" value="{{ branch }}"
+             data-configured="{{ branch }}" spellcheck="false" autocomplete="off" maxlength="100">
+      <datalist id="branch-list"></datalist>
+    </label>
     <button id="btn-pull" class="btn btn-primary">
       <div class="spinner"></div>
-      <span class="btn-label">Pull Latest from {{ branch }}</span>
+      <span class="btn-label" id="btn-pull-label">Pull Latest from {{ branch }}</span>
     </button>
     <button id="btn-restart" class="btn btn-secondary">
       <div class="spinner"></div>
