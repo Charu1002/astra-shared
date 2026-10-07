@@ -11,6 +11,8 @@ from satellite_planner import (
     _CUSTOM_ANTENNA_CSRF_SESSION_KEY,
     APP,
     CUSTOM_ANTENNA_VIEWER_CACHE,
+    _hydrate_current_custom_antenna_params,
+    _prepared_run_fingerprint,
     _resolve_custom_antenna_viewer_params,
 )
 
@@ -279,6 +281,42 @@ def test_globe_prepare_resolves_custom_pattern_id_before_rf_parse(monkeypatch):
     assert "custom_pattern_id" not in captured
     assert captured["custom_antenna"]["filename"] == "large.csv"
     assert captured["custom_antenna"]["validation"]["is_valid"] is True
+
+
+def test_custom_antenna_prepare_and_ready_fingerprints_use_same_canonical_params():
+    """The handle form and the resolved form must not create different run keys."""
+    payload = {
+        "enabled": True,
+        "source_format": "csv",
+        "frequency_hz": 12_000_000_000,
+        "filename": "large.csv",
+        "psi_deg": [0, 30],
+        "phi_deg": [0, 90],
+        "gain_dbi": [[10, 9], [8, 7]],
+        "validation": {"is_valid": True, "errors": [], "warnings": []},
+    }
+
+    with APP.test_client() as client:
+        store = client.post("/api/custom_antenna/store_viewer_payload", json={"custom_antenna": payload})
+        handle = store.get_json()["custom_pattern_id"]
+
+    handle_params = {"antenna_model": "custom", "custom_pattern_id": handle, "run_id": "run-1"}
+    resolved_params = _hydrate_current_custom_antenna_params(
+        _resolve_custom_antenna_viewer_params(handle_params),
+        user_id=satellite_planner._current_user_id_or_none(),
+    )
+
+    assert _prepared_run_fingerprint(handle_params, "coverage") != _prepared_run_fingerprint(
+        resolved_params, "coverage"
+    )
+
+    canonical_handle_params = _hydrate_current_custom_antenna_params(
+        _resolve_custom_antenna_viewer_params(handle_params),
+        user_id=satellite_planner._current_user_id_or_none(),
+    )
+    assert _prepared_run_fingerprint(canonical_handle_params, "coverage") == _prepared_run_fingerprint(
+        resolved_params, "coverage"
+    )
 
 
 def test_upload_routes_enforce_login_and_csrf_in_production_mode(monkeypatch):

@@ -512,6 +512,14 @@ function populateForm(data) {
 
     // RF params
     const rf = data.rf || {};
+    // Digital Link is enabled only when the saved configuration contains a
+    // usable data rate. Older/new projects may omit the field entirely. Set
+    // the selector from the loaded project instead of inheriting the prior
+    // project's browser state.
+    const computeMcsInput = document.querySelector('[name="compute_mcs"]');
+    if (computeMcsInput) {
+        computeMcsInput.value = rf.data_rate_bps !== undefined && rf.data_rate_bps !== null ? 'true' : 'false';
+    }
     // Handle new TX Power + Max Gain format
     if (rf.tx_power_dbw !== undefined) {
         document.querySelector('[name="tx_power_dbw"]').value = rf.tx_power_dbw;
@@ -1364,6 +1372,10 @@ function resetFormToDefaults() {
 
     if (typeof updateSettingsVisibility === 'function') {
         updateSettingsVisibility();
+    }
+
+    if (typeof updateDigitalLinkVisibility === 'function') {
+        updateDigitalLinkVisibility();
     }
 
     // Update EIRP calculation

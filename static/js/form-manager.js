@@ -1757,6 +1757,10 @@ function updateDigitalLinkVisibility() {
     const show = (document.getElementById('compute_mcs')?.value || 'false') === 'true';
     const wasShown = document.querySelector('.digital-link-dependent')?.style.display !== 'none';
 
+    const dataRateInput = document.querySelector('[name="data_rate_bps"]');
+    const modulationInput = document.querySelector('[name="modulation"]');
+    const codeRateInput = document.querySelector('[name="code_rate"]');
+
     document.querySelectorAll('.digital-link-dependent').forEach(field => {
         field.style.display = show ? '' : 'none';
         field.querySelectorAll('input, select').forEach(input => {
@@ -1764,9 +1768,18 @@ function updateDigitalLinkVisibility() {
         });
     });
 
+    // A disabled Digital Link is not part of the run. Clear the previous
+    // project's values instead of leaving them visible or allowing them to
+    // leak into a later project state.
+    if (!show) {
+        if (dataRateInput) dataRateInput.value = '1000000';
+        if (modulationInput) modulationInput.value = 'QPSK';
+        if (codeRateInput) codeRateInput.value = '1';
+        if (dataRateInput) dataRateInput.setCustomValidity('');
+        if (codeRateInput) codeRateInput.setCustomValidity('');
+    }
+
     if (show && !wasShown) {
-        const dataRateInput = document.querySelector('[name="data_rate_bps"]');
-        const codeRateInput = document.querySelector('[name="code_rate"]');
         if (dataRateInput && !dataRateInput.value.trim()) {
             dataRateInput.value = '1000000';
         }

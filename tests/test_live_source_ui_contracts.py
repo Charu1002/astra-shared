@@ -258,6 +258,20 @@ def test_new_project_reset_refreshes_live_source_sections():
     assert "updateSettingsVisibility();" in reset_body
 
 
+def test_digital_link_state_is_reset_when_disabled_or_loading_a_new_project():
+    reset_body = PROJECT_MANAGER.split("function resetFormToDefaults()", 1)[1].split("function saveProject", 1)[0]
+    assert "updateDigitalLinkVisibility();" in reset_body
+    assert "rf.data_rate_bps !== undefined && rf.data_rate_bps !== null" in PROJECT_MANAGER
+
+    visibility_body = FORM_MANAGER.split("function updateDigitalLinkVisibility()", 1)[1].split(
+        "const PFD_LIMIT_PRESETS", 1
+    )[0]
+    assert "dataRateInput.value = '1000000';" in visibility_body
+    assert "modulationInput.value = 'QPSK';" in visibility_body
+    assert "codeRateInput.value = '1';" in visibility_body
+    assert "input.disabled = !show;" in visibility_body
+
+
 def test_n2yo_operator_geo_categories_are_blocked_in_live_ui():
     assert "N2YO_UNSUPPORTED_OPERATOR_GEO_CATEGORY_IDS = new Set(['101', '102', '103', '104'])" in FORM_MANAGER
     assert "N2YO_GEO_COMSAT_CATEGORY_IDS = new Set(['100', '101', '102', '103', '104'])" in FORM_MANAGER

@@ -6882,6 +6882,15 @@ def globe():
         query_string = "&".join(f"{k}={url_quote(str(v), safe='')}" for k, v in query_params.items())
         return redirect(f"/globe_loading?{query_string}")
 
+    # Canonicalize custom antenna parameters before either preparing or
+    # validating a run. The form carries a short-lived custom_pattern_id,
+    # while the computation and prepared-run fingerprint use the expanded
+    # custom_antenna payload. Both requests must fingerprint the same form.
+    params = _hydrate_current_custom_antenna_params(
+        _resolve_custom_antenna_viewer_params(params),
+        user_id=user_id,
+    )
+
     # Ready renders only the run identified by the URL.  The old single-slot
     # cache let a second tab replace the payload while the first tab still had
     # a valid ready URL.
@@ -6947,10 +6956,6 @@ def globe():
     else:
         # Full computation path
         const_mode = _get_str(params, "const_mode", "synthetic").lower()
-        params = _hydrate_current_custom_antenna_params(
-            _resolve_custom_antenna_viewer_params(params),
-            user_id=user_id,
-        )
 
         # Clear caches from previous runs to avoid resource exhaustion
         clear_tile_cache()
