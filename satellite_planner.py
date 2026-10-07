@@ -3845,6 +3845,54 @@ def _attach_footprint_cn_metrics(footprints: list[dict], rf_params: dict) -> Non
         fp["g_over_t_db_per_k"] = g_over_t
 
 
+def _median_satellite_altitude_km(satellites: list[dict]) -> float | None:
+    alts = []
+    for sat in satellites or []:
+        alt = _to_float_or_none(sat.get("alt_km"))
+        if alt is not None:
+            alts.append(alt)
+    if not alts:
+        return None
+    alts.sort()
+    mid = len(alts) // 2
+    if len(alts) % 2:
+        return alts[mid]
+    return (alts[mid - 1] + alts[mid]) / 2.0
+
+
+def _footprint_threshold_default_dbm(const_mode: str, satellites: list[dict] | None = None) -> float:
+    """Default GEO-like footprint threshold without treating fixed-GEO as GEO mode."""
+    if const_mode == "geo":
+        return -115.0
+    if const_mode == "live":
+        median_alt_km = _median_satellite_altitude_km(satellites or [])
+        if median_alt_km is not None and median_alt_km > 30000.0:
+            return -115.0
+    return -110.0
+
+
+def _footprint_no_coverage_warning(footprints: list[dict], threshold_dbm: float) -> str | None:
+    if not footprints or any(fp.get("has_footprint") for fp in footprints):
+        return None
+    powers = [
+        value
+        for value in (_to_float_or_none(fp.get("nadir_rx_power_dbm")) for fp in footprints)
+        if value is not None
+    ]
+    best = max(powers, default=None)
+    if best is None:
+        return f"No satellite reaches {threshold_dbm:.1f} dBm; lower the threshold or raise EIRP / Rx gain."
+    return (
+        f"No satellite reaches {threshold_dbm:.1f} dBm "
+        f"(best nadir {best:.2f} dBm); lower the threshold or raise EIRP / Rx gain."
+    )
+
+
+def _footprint_timesteps_no_coverage_warning(timesteps: list[dict], threshold_dbm: float) -> str | None:
+    footprints = [fp for ts in timesteps or [] for fp in ts.get("footprints", [])]
+    return _footprint_no_coverage_warning(footprints, threshold_dbm)
+
+
 def summarize_point_cn_metrics(columns: list[str] | None, rows: list[list] | None) -> dict:
     """Summarize point-analysis C/N columns for the viewer overlay."""
     if not columns or not rows:
@@ -12114,7 +12162,8 @@ def footprint():
     }
 
     # Footprint specific
-    default_rx_threshold_dbm = -115.0 if const_mode == "geo" else -110.0
+    rx_threshold_explicit = "rx_power_threshold_dbm" in params
+    default_rx_threshold_dbm = _footprint_threshold_default_dbm(const_mode)
     rx_power_threshold_dbm = _get_float(params, "rx_power_threshold_dbm", default_rx_threshold_dbm)
     us.footprint_rx_power_threshold = rx_power_threshold_dbm
     us.footprint_rf_params = rf_params
@@ -12262,6 +12311,10 @@ def footprint():
             us.progress.complete = True
             return redirect("/footprint?ready=1")
 
+        if not rx_threshold_explicit:
+            rx_power_threshold_dbm = _footprint_threshold_default_dbm(const_mode, satellites)
+            us.footprint_rx_power_threshold = rx_power_threshold_dbm
+
         # Compute initial footprints
         us.progress.add_message("[Footprint] Computing initial footprints...")
         timestamp_iso = now.isoformat()
@@ -12279,6 +12332,9 @@ def footprint():
         footprints = _fp_result["footprints"]
         if footprint_include_cn_columns:
             _attach_footprint_cn_metrics(footprints, rf_params)
+        warning = _footprint_no_coverage_warning(footprints, rx_power_threshold_dbm)
+        if warning:
+            us.progress.add_message(f"[Footprint] Warning: {warning}")
 
         # Store for initial display
         us.precomputed_footprints = [
@@ -12289,6 +12345,7 @@ def footprint():
                     {"id": s["id"], "name": s["name"], "lat": s["lat"], "lon": s["lon"], "alt_km": s["alt_km"]}
                     for s in satellites
                 ],
+                "footprint_warning": warning,
             }
         ]
 
@@ -12309,6 +12366,7 @@ def footprint():
             "duration_h": recording_duration_h,
             "tle_source": tle_source,
             "footprint_include_cn_columns": footprint_include_cn_columns,
+            "footprint_warning": warning,
         }
 
     else:
@@ -12780,10 +12838,13 @@ def footprint():
 
         us.sim_start_time = us.constellation_epoch
         us.constellation_sats = satellites
+        if not rx_threshold_explicit:
+            rx_power_threshold_dbm = _footprint_threshold_default_dbm(const_mode, satellites)
+            us.footprint_rx_power_threshold = rx_power_threshold_dbm
 
         # Pre-compute footprints for all timesteps
         us.precomputed_footprints = []
-        num_timesteps = int(duration_h * 3600 / step_s)
+        num_timesteps = max(1, int(duration_h * 3600 / step_s))
         num_sats = len(satellites)
         us.progress.add_message(f"[Footprint] Pre-computing {num_timesteps} timesteps for {num_sats} satellites...")
         if num_sats == 0:
@@ -12871,6 +12932,9 @@ def footprint():
             return redirect("/footprint?ready=1")
 
         us.precomputed_footprints = [ts for ts in timestep_results if ts is not None]
+        warning = _footprint_timesteps_no_coverage_warning(us.precomputed_footprints, rx_power_threshold_dbm)
+        if warning:
+            us.progress.add_message(f"[Footprint] Warning: {warning}")
 
         footprint_tally = ClutterTally()
         for timestep in us.precomputed_footprints:
@@ -12900,6 +12964,7 @@ def footprint():
             "tle_source": attribution_tle_source,
             "footprint_include_cn_columns": footprint_include_cn_columns,
             "clutter": footprint_clutter,
+            "footprint_warning": warning,
         }
 
     num_sats = len(us.constellation_sats) if us.constellation_sats else 0
@@ -13031,6 +13096,9 @@ def footprint_poll():
     include_cn_columns = bool(us.cached_rf_params.get("footprint_include_cn_columns")) if us.cached_rf_params else False
     if include_cn_columns:
         _attach_footprint_cn_metrics(footprints, us.footprint_rf_params)
+    warning = _footprint_no_coverage_warning(footprints, us.footprint_rx_power_threshold)
+    if warning:
+        us.progress.add_message(f"[Footprint] Warning: {warning}")
 
     poll_clutter = _fp_result.get("clutter")
     if poll_clutter is None:
@@ -13057,6 +13125,7 @@ def footprint_poll():
             "footprints": footprints,
             "satellites": satellites,
             "clutter": poll_clutter,
+            "footprint_warning": warning,
         }
     )
 
@@ -13088,6 +13157,7 @@ def footprint_poll():
             "footprints": response_footprints,
             "rx_power_threshold_dbm": us.footprint_rx_power_threshold,
             "clutter": poll_clutter,
+            "footprint_warning": warning,
         }
     )
 
@@ -13129,6 +13199,7 @@ def footprint_timestep(index: int):
             "multibeam": True,
             "rx_power_threshold_dbm": rx_power_threshold,
             "clutter": clutter,
+            "footprint_warning": ts.get("footprint_warning") or run_config.get("footprint_warning"),
         }
         if want_timing:
             result["_server_time_ms"] = round((time.perf_counter() - t0) * 1000, 2)
@@ -13156,6 +13227,7 @@ def footprint_timestep(index: int):
         "footprints": response_footprints,
         "rx_power_threshold_dbm": rx_power_threshold,
         "clutter": clutter,
+        "footprint_warning": ts.get("footprint_warning") or run_config.get("footprint_warning"),
     }
     if want_timing:
         result["_server_time_ms"] = round((time.perf_counter() - t0) * 1000, 2)

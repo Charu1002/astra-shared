@@ -22,6 +22,7 @@
 <div id="info">
     <div class="metrics">{{ constellation_name }} Footprints{% if multibeam %} - Multibeam{% endif %}</div>
     <div class="coords">Rx Threshold: {{ rx_power_threshold_dbm }} dBm</div>
+    <div id="footprint-warning" class="coords" style="display: none;"></div>
     <div id="clutter-notices"></div>
     {% if const_mode != 'live' %}
     <div class="coords">{{ num_timesteps }} timesteps pre-computed</div>

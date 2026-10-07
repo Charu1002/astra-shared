@@ -761,7 +761,10 @@ function populateForm(data) {
     const fp = data.analysis?.footprint || {};
     if (fp.rx_power_threshold_dbm !== undefined) {
         const thresholdEl = document.querySelector('[name="rx_power_threshold_dbm"]');
-        if (thresholdEl) thresholdEl.value = fp.rx_power_threshold_dbm;
+        if (thresholdEl) {
+            thresholdEl.value = fp.rx_power_threshold_dbm;
+            thresholdEl.dataset.userEdited = '1';
+        }
     }
     if (fp.duration_h !== undefined) {
         const durEl = document.querySelector('[name="footprint_duration_h"]');
@@ -1241,6 +1244,9 @@ async function newProject(skipConfirmation = false) {
  * Uses defaultValue/defaultChecked properties to avoid hardcoding defaults
  */
 function resetFormToDefaults() {
+    const footprintThreshold = document.querySelector('[name="rx_power_threshold_dbm"]');
+    if (footprintThreshold) delete footprintThreshold.dataset.userEdited;
+
     // Reset all inputs to their HTML default values
     document.querySelectorAll('input, select, textarea').forEach(el => {
         if (el.closest('#tab-user-settings')) return;

@@ -88,6 +88,7 @@ FOOTPRINT_CSV_COLUMNS = [
     "footprint_area_km2",
     "nadir_rx_power_dbm",
     "rx_power_threshold_dbm",
+    "has_footprint",
 ]
 
 FOOTPRINT_CN_COLUMNS = [
@@ -502,23 +503,23 @@ def write_footprint_csv(
 
     def _write_rows(writer: csv.writer) -> None:
         for fp in footprints:
-            if fp.get("has_footprint", False):
-                row = [
-                    timestamp_iso,
-                    fp["sat_id"],
-                    fp["sat_name"],
-                    f"{fp['sat_lat']:.6f}",
-                    f"{fp['sat_lon']:.6f}",
-                    f"{fp['sat_alt_km']:.2f}",
-                    f"{fp['nadir_lat']:.6f}",
-                    f"{fp['nadir_lon']:.6f}",
-                    f"{fp['footprint_area_km2']:.0f}",
-                    f"{fp['nadir_rx_power_dbm']:.2f}",
-                    f"{fp['rx_power_threshold_dbm']:.1f}",
-                ]
-                if include_cn_columns:
-                    _append_footprint_cn_cells(row, fp)
-                writer.writerow(row)
+            row = [
+                timestamp_iso,
+                fp["sat_id"],
+                fp["sat_name"],
+                f"{fp['sat_lat']:.6f}",
+                f"{fp['sat_lon']:.6f}",
+                f"{fp['sat_alt_km']:.2f}",
+                f"{fp['nadir_lat']:.6f}",
+                f"{fp['nadir_lon']:.6f}",
+                f"{fp['footprint_area_km2']:.0f}",
+                f"{fp['nadir_rx_power_dbm']:.2f}",
+                f"{fp['rx_power_threshold_dbm']:.1f}",
+                "true" if fp.get("has_footprint", False) else "false",
+            ]
+            if include_cn_columns:
+                _append_footprint_cn_cells(row, fp)
+            writer.writerow(row)
 
     if mode == "a":
         include_header = not final_path.exists()
@@ -736,22 +737,22 @@ def write_all_footprints_csv(
         for ts in timesteps:
             timestamp = ts.get("timestamp", "")
             for fp in ts.get("footprints", []):
-                if fp.get("has_footprint", False):
-                    row = [
-                        timestamp,
-                        fp["sat_id"],
-                        fp["sat_name"],
-                        f"{fp['sat_lat']:.6f}",
-                        f"{fp['sat_lon']:.6f}",
-                        f"{fp['sat_alt_km']:.2f}",
-                        f"{fp['nadir_lat']:.6f}",
-                        f"{fp['nadir_lon']:.6f}",
-                        f"{fp['footprint_area_km2']:.0f}",
-                        f"{fp['nadir_rx_power_dbm']:.2f}",
-                        f"{fp['rx_power_threshold_dbm']:.1f}",
-                    ]
-                    if include_cn_columns:
-                        _append_footprint_cn_cells(row, fp)
-                    writer.writerow(row)
+                row = [
+                    timestamp,
+                    fp["sat_id"],
+                    fp["sat_name"],
+                    f"{fp['sat_lat']:.6f}",
+                    f"{fp['sat_lon']:.6f}",
+                    f"{fp['sat_alt_km']:.2f}",
+                    f"{fp['nadir_lat']:.6f}",
+                    f"{fp['nadir_lon']:.6f}",
+                    f"{fp['footprint_area_km2']:.0f}",
+                    f"{fp['nadir_rx_power_dbm']:.2f}",
+                    f"{fp['rx_power_threshold_dbm']:.1f}",
+                    "true" if fp.get("has_footprint", False) else "false",
+                ]
+                if include_cn_columns:
+                    _append_footprint_cn_cells(row, fp)
+                writer.writerow(row)
 
     os.replace(str(tmp_path), str(final_path))

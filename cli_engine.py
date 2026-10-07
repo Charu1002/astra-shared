@@ -1018,7 +1018,9 @@ def run_footprint(
     log = progress_cb or _noop_progress
     out_path = output_dir / "satellite_footprint.csv"
 
-    threshold_dbm = float(analysis_params.get("rx_power_threshold_dbm", -110))
+    const_mode = (state.constellation_params or {}).get("mode")
+    default_threshold_dbm = -115.0 if const_mode == "geo" else -110.0
+    threshold_dbm = float(analysis_params.get("rx_power_threshold_dbm", default_threshold_dbm))
     duration_h = float(analysis_params.get("duration_h", 0.25))
     step_s = float(analysis_params.get("step_s", 30))
     n_steps = max(1, int(duration_h * 3600 / step_s))
@@ -1074,6 +1076,13 @@ def run_footprint(
         log(f"  Timestep {i + 1}/{n_steps} ({pct}%): {fp_count} footprints")
 
     write_all_footprints_csv(timesteps, out_path)
+    all_footprints = [fp for ts in timesteps for fp in ts.get("footprints", [])]
+    if all_footprints and not any(fp.get("has_footprint") for fp in all_footprints):
+        best = max(float(fp.get("nadir_rx_power_dbm", float("-inf"))) for fp in all_footprints)
+        log(
+            f"Warning: no satellite reaches {threshold_dbm:.1f} dBm "
+            f"(best nadir {best:.2f} dBm); lower the threshold or raise EIRP / Rx gain"
+        )
     _log_clutter_notices(aggregate_clutter_timesteps(rf_params, timesteps), log)
     log(f"Footprint written to {out_path}")
     return out_path

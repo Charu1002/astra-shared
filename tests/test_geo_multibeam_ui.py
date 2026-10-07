@@ -4,6 +4,8 @@ import html
 import json
 from urllib.parse import parse_qs, urlparse
 
+import pytest
+
 import satellite_planner
 from engine_client import GridResult
 from satellite_planner import APP
@@ -68,8 +70,140 @@ def test_geo_footprint_defaults_to_minus_115_for_manual_and_other_geo_sources():
     script = (Path(APP.root_path) / "static" / "js" / "form-manager.js").read_text(encoding="utf-8")
     source = (Path(APP.root_path) / "satellite_planner.py").read_text(encoding="utf-8")
 
-    assert "return analysisMode === 'footprint' && constMode === 'geo';" in script
-    assert 'default_rx_threshold_dbm = -115.0 if const_mode == "geo" else -110.0' in source
+    assert "function shouldUseGeoFootprintThresholdDefault()" in script
+    assert "LIVE_GEO_COMSAT_VALUES" in script
+    assert "constMode === 'geo'" in script
+    assert "constMode === 'live'" in script
+    assert "_footprint_threshold_default_dbm" in source
+
+
+def _footprint_route_params(**overrides):
+    params = {
+        "const_mode": "fixed",
+        "analysis_mode": "footprint",
+        "prepare": "1",
+        "eirp": "70",
+        "rx_gain": "0",
+        "frequency": "12",
+        "antenna_model": "gaussian",
+        "beamwidth": "4.5",
+        "additional_losses": "2",
+        "polarization_loss": "0",
+        "rf_schema_version": "1",
+        "clutter_mode": "disabled",
+        "footprint_duration_h": "0.1",
+        "footprint_step_s": "600",
+        "fixed_sat_lat": "0",
+        "fixed_sat_lon": "83",
+        "fixed_sat_alt_km": "35786",
+    }
+    params.update(overrides)
+    return params
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_threshold"),
+    [
+        (
+            _footprint_route_params(
+                const_mode="geo",
+                geo_source="manual",
+                geo_satellites_json=json.dumps([{"name": "GEO-1", "lon": 83.0, "inc": 0.0}]),
+            ),
+            -115.0,
+        ),
+        (_footprint_route_params(const_mode="geo", geo_source="preset", geo_preset="india_insat"), -115.0),
+        (_footprint_route_params(const_mode="geo", geo_source="live"), -115.0),
+        (_footprint_route_params(const_mode="synthetic", num_planes="1", sats_per_plane="1"), -110.0),
+        (_footprint_route_params(const_mode="fixed"), -110.0),
+        (
+            _footprint_route_params(
+                const_mode="geo",
+                geo_source="manual",
+                geo_satellites_json=json.dumps([{"name": "GEO-1", "lon": 83.0, "inc": 0.0}]),
+                rx_power_threshold_dbm="-100",
+            ),
+            -100.0,
+        ),
+    ],
+)
+def test_footprint_route_threshold_defaults_capture_engine_value(monkeypatch, params, expected_threshold):
+    client = _client()
+    captured_thresholds = []
+
+    def fake_footprint(satellites, rf_params, threshold_dbm, timestamp_iso, **kwargs):
+        captured_thresholds.append(float(threshold_dbm))
+        return {
+            "footprints": [
+                {
+                    "sat_id": sat.get("id", "SAT"),
+                    "sat_name": sat.get("name", "SAT"),
+                    "sat_lat": sat.get("lat", 0.0),
+                    "sat_lon": sat.get("lon", 0.0),
+                    "sat_alt_km": sat.get("alt_km", 35786.0),
+                    "nadir_lat": sat.get("lat", 0.0),
+                    "nadir_lon": sat.get("lon", 0.0),
+                    "footprint_area_km2": 1.0,
+                    "nadir_rx_power_dbm": -107.0,
+                    "rx_power_threshold_dbm": float(threshold_dbm),
+                    "boundary": [[0.0, 83.0], [1.0, 83.0], [0.0, 84.0]],
+                    "has_footprint": True,
+                }
+                for sat in satellites
+            ],
+            "clutter_counts": {"total": 0, "data_unavailable": 0},
+        }
+
+    def fake_constellation_build(**kwargs):
+        return {
+            "sat_payload": [
+                {"id": "SAT-1", "positions": ["2026-01-01T00:00:00Z", 42164000.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+            ],
+            "plane_meta": [],
+            "ring_series": [],
+        }
+
+    monkeypatch.setattr(satellite_planner, "USE_ENGINE_HTTP", True)
+    monkeypatch.setattr(satellite_planner, "resolve_output_dir", lambda: Path(APP.root_path))
+    monkeypatch.setattr(satellite_planner, "_radio_footprint_http", fake_footprint)
+    monkeypatch.setattr(satellite_planner, "_write_all_footprints_csv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(satellite_planner, "_constellation_build_http", lambda **kwargs: fake_constellation_build())
+    monkeypatch.setattr(satellite_planner, "_constellation_live_build_http", lambda **kwargs: fake_constellation_build())
+
+    response = client.get("/footprint", query_string=params)
+
+    assert response.status_code == 302
+    assert captured_thresholds
+    assert captured_thresholds[0] == expected_threshold
+
+
+def test_footprint_route_clamps_to_at_least_one_timestep(monkeypatch):
+    client = _client()
+    calls = []
+
+    monkeypatch.setattr(satellite_planner, "USE_ENGINE_HTTP", True)
+    monkeypatch.setattr(satellite_planner, "resolve_output_dir", lambda: Path(APP.root_path))
+    monkeypatch.setattr(satellite_planner, "_write_all_footprints_csv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        satellite_planner,
+        "_radio_footprint_http",
+        lambda satellites, rf_params, threshold_dbm, timestamp_iso, **kwargs: calls.append(timestamp_iso)
+        or {"footprints": [], "clutter_counts": {"total": 0, "data_unavailable": 0}},
+    )
+
+    response = client.get("/footprint", query_string=_footprint_route_params())
+
+    assert response.status_code == 302
+    assert len(calls) == 1
+
+
+def test_live_geo_altitude_default_uses_minus_115_without_treating_fixed_geo_as_geo():
+    assert satellite_planner._footprint_threshold_default_dbm(
+        "live", [{"alt_km": 35786.0}, {"alt_km": 36000.0}]
+    ) == -115.0
+    assert satellite_planner._footprint_threshold_default_dbm(
+        "fixed", [{"alt_km": 35786.0}]
+    ) == -110.0
 
 
 def test_multibeam_footprint_timestep_returns_requested_run_clutter():

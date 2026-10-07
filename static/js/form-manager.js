@@ -19,6 +19,7 @@ function getCurrentLiveCategoryId() {
 
 const N2YO_UNSUPPORTED_OPERATOR_GEO_CATEGORY_IDS = new Set(['101', '102', '103', '104']);
 const N2YO_GEO_COMSAT_CATEGORY_IDS = new Set(['100', '101', '102', '103', '104']);
+const LIVE_GEO_COMSAT_VALUES = new Set(['geo', 'ses', 'intelsat', 'eutelsat', 'telesat', '100', '101', '102', '103', '104']);
 const N2YO_UNSUPPORTED_OPERATOR_GEO_MESSAGE = 'N2YO supports GEO All Active, but not operator-specific GEO subcategories. Please use CelesTrak for Intelsat, SES, Eutelsat, and Telesat.';
 
 function setRunButtonDisabled(disabled, reason = '') {
@@ -1052,7 +1053,10 @@ document.getElementById('live_source_select')?.addEventListener('change', () => 
     updateN2yoCategoryAvailability();
 });
 document.querySelector('[name="tle_source"]')?.addEventListener('change', () => updateN2yoCategoryAvailability());
-document.querySelector('[name="live_constellation"]')?.addEventListener('change', () => updateN2yoCategoryAvailability());
+document.querySelector('[name="live_constellation"]')?.addEventListener('change', () => {
+    updateN2yoCategoryAvailability();
+    updateFootprintThresholdDefault();
+});
 document.getElementById('live_tle_file')?.addEventListener('change', async (event) => {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -1424,7 +1428,12 @@ function isPureFootprintMode() {
 function shouldUseGeoFootprintThresholdDefault() {
     const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
     const constMode = document.querySelector('input[name="const_mode"]:checked')?.value;
-    return analysisMode === 'footprint' && constMode === 'geo';
+    const liveSelect = document.querySelector('[name="live_constellation"]');
+    const liveValue = String(liveSelect?.value || '').toLowerCase();
+    const liveGroup = String(liveSelect?.selectedOptions?.[0]?.parentElement?.label || '').toLowerCase();
+    const liveGeoComsat = constMode === 'live'
+        && (LIVE_GEO_COMSAT_VALUES.has(liveValue) || liveGroup === 'geo comsat');
+    return analysisMode === 'footprint' && (constMode === 'geo' || liveGeoComsat);
 }
 
 function updateFootprintThresholdDefault() {
@@ -1439,8 +1448,7 @@ function updateFootprintThresholdDefault() {
 }
 
 document.querySelector('[name="rx_power_threshold_dbm"]')?.addEventListener('input', event => {
-    const value = String(event.target.value || '').trim();
-    event.target.dataset.userEdited = value !== '-110' && value !== '-115' ? '1' : '';
+    event.target.dataset.userEdited = '1';
 });
 
 function getRfLossLimits() {

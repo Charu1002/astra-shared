@@ -133,3 +133,29 @@ class TestModeToggles:
         page.click("label.mode-option:has-text('Point Analysis')")
         expect(page.locator("input[name='analysis_mode'][value='point']")).to_be_checked()
         expect(page.locator("#point-fields")).to_be_visible()
+
+    def test_manual_geo_footprint_preserves_explicit_minus_110_across_mode_switch(
+        self, page: Page, base_url: str
+    ):
+        """Manual GEO footprint keeps an explicitly typed threshold value."""
+        page.goto(base_url)
+
+        page.click("button[data-tab='constellation']")
+        page.click("label.mode-option:has-text('GEO/IGSO Satellites')")
+        expect(page.locator("input[name='const_mode'][value='geo']")).to_be_checked()
+        expect(page.locator("input[name='geo_source'][value='manual']")).to_be_checked()
+
+        page.click("button[data-tab='analysis']")
+        page.click("label.mode-option:has-text('Satellite Footprint')")
+        threshold = page.locator("input[name='rx_power_threshold_dbm']")
+        expect(threshold).to_have_value("-115")
+
+        threshold.fill("-110")
+        expect(threshold).to_have_value("-110")
+
+        page.click("label.mode-option:has-text('Coverage Prediction')")
+        expect(page.locator("input[name='analysis_mode'][value='coverage']")).to_be_checked()
+
+        page.click("label.mode-option:has-text('Satellite Footprint')")
+        expect(page.locator("input[name='analysis_mode'][value='footprint']")).to_be_checked()
+        expect(threshold).to_have_value("-110")
