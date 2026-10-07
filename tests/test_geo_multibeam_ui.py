@@ -64,6 +64,14 @@ def test_multibeam_footprint_payload_keeps_all_geo_satellites():
     assert '"satellites": viewer_satellites' in source
 
 
+def test_geo_footprint_defaults_to_minus_115_for_manual_and_other_geo_sources():
+    script = (Path(APP.root_path) / "static" / "js" / "form-manager.js").read_text(encoding="utf-8")
+    source = (Path(APP.root_path) / "satellite_planner.py").read_text(encoding="utf-8")
+
+    assert "return analysisMode === 'footprint' && constMode === 'geo';" in script
+    assert 'default_rx_threshold_dbm = -115.0 if const_mode == "geo" else -110.0' in source
+
+
 def test_multibeam_footprint_timestep_returns_requested_run_clutter():
     client = _client()
     us = satellite_planner.get_user_state(USER_ID)

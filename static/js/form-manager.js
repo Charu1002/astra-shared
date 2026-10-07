@@ -1424,8 +1424,7 @@ function isPureFootprintMode() {
 function shouldUseGeoFootprintThresholdDefault() {
     const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
     const constMode = document.querySelector('input[name="const_mode"]:checked')?.value;
-    const geoSource = document.querySelector('input[name="geo_source"]:checked')?.value || 'manual';
-    return analysisMode === 'footprint' && constMode === 'geo' && (geoSource === 'preset' || geoSource === 'live');
+    return analysisMode === 'footprint' && constMode === 'geo';
 }
 
 function updateFootprintThresholdDefault() {
