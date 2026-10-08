@@ -315,3 +315,113 @@ def test_cli_warning_survives_a_missing_nadir_power(monkeypatch, tmp_path):
                              progress_cb=logs.append)
 
     assert any("no satellite reaches -115.0 dBm; lower the threshold" in m for m in logs), logs
+
+
+# ---------------------------------------------------------------------------
+# Re-review follow-ups (908ca3d review)
+# ---------------------------------------------------------------------------
+
+
+def test_live_poll_does_not_relog_when_only_the_nadir_figure_drifts(engine, monkeypatch):
+    """The dedup key is which satellites and which threshold, not the text,
+    whose best-nadir figure changes a little on every poll."""
+    engine["covered"] = lambda sat: False
+    client = _client()
+    client.get("/footprint", query_string=_params(const_mode="live", live_constellation="100",
+                                                  live_source="category", rx_power_threshold_explicit="0"))
+    drift = {"dbm": -110.48}
+
+    def drifting(satellites, rf_params, threshold_dbm, timestamp_iso, **kwargs):
+        drift["dbm"] += 0.01
+        result = _footprint_result(satellites, threshold_dbm, lambda sat: False)
+        for fp in result["footprints"]:
+            fp["nadir_rx_power_dbm"] = drift["dbm"]
+        return result
+
+    monkeypatch.setattr(satellite_planner, "_radio_footprint_http", drifting)
+    texts = {client.get("/footprint_poll").get_json()["footprint_warning"] for _ in range(4)}
+
+    assert len(texts) == 4  # the figure really did change each poll
+    assert len(_warnings()) == 1  # but it was logged once
+
+
+def test_live_partial_warning_says_now_not_never(engine):
+    engine["tles"] = _tles("GEO", "LEO")
+    engine["covered"] = lambda sat: str(sat.get("id", "")).startswith("LEO")
+    client = _client()
+    client.get("/footprint", query_string=_params(const_mode="live", live_constellation="100",
+                                                  live_source="category", rx_power_threshold_explicit="1",
+                                                  rx_power_threshold_dbm="-110"))
+
+    body = client.get("/footprint_poll").get_json()
+
+    assert body["footprint_warning"].startswith("1 of 2 satellites are below -110.0 dBm")
+
+
+def test_best_nadir_is_taken_from_the_satellites_without_a_footprint():
+    footprints = [
+        {"sat_id": "LEO-1", "has_footprint": True, "nadir_rx_power_dbm": -90.0},
+        {"sat_id": "GEO-1", "has_footprint": False, "nadir_rx_power_dbm": -111.0},
+        {"sat_id": "GEO-2", "has_footprint": False, "nadir_rx_power_dbm": -112.5},
+    ]
+
+    warning = satellite_planner._footprint_no_coverage_warning(footprints, -110.0)
+
+    assert warning.startswith("2 of 3 satellites never reach -110.0 dBm (best nadir -111.00 dBm)")
+
+
+def test_api_blank_threshold_in_live_mode_uses_the_altitude_rule(engine):
+    """No flag and a blank value is not a choice (N11): the Live GEO rule applies."""
+    engine["tles"] = _tles("GEO", "GEO")
+    _client().get("/footprint", query_string=_params(const_mode="live", live_constellation="52",
+                                                     live_source="category", rx_power_threshold_dbm=""))
+
+    assert engine["thresholds"] == [-115.0]
+
+
+def test_replay_of_an_older_recording_shows_its_own_warning_not_the_last_runs(engine, monkeypatch, tmp_path):
+    client = _client()
+    us = satellite_planner.get_user_state(USER_ID)
+    us.cached_rf_params = {"footprint_warning": "No satellite reaches -110.0 dBm (from another run)"}
+    project = tmp_path / "proj"
+    project.mkdir()
+    covered = _footprint_result([{"id": "GEO-1", "name": "GEO-1"}], -115.0, lambda sat: True)["footprints"]
+    (project / "footprint_replay.json").write_text(json.dumps({
+        "timesteps": [{"timestamp": "2026-01-01T00:00:00Z", "footprints": covered, "satellites": []}],  # no warning key
+        "rx_power_threshold_dbm": -115.0,
+        "rf_settings": {"rf_schema_version": 1, "clutter_mode": "disabled"},
+        "step_s": 5,
+    }), encoding="utf-8")
+    monkeypatch.setattr(satellite_planner, "get_project_dir", lambda *a, **k: project)
+    monkeypatch.setattr(satellite_planner, "PROJECTS_DIR", tmp_path)
+
+    assert client.post("/load_footprint_replay/proj").status_code == 200
+    assert client.get("/footprint_timestep/0").get_json()["footprint_warning"] is None
+
+
+@pytest.mark.parametrize(
+    "analysis, want",
+    [
+        ({"rx_power_threshold_dbm": -110, "rx_power_threshold_user_set": False}, -115.0),  # saved default
+        ({"rx_power_threshold_dbm": -110, "rx_power_threshold_user_set": True}, -110.0),  # user chose it
+        ({"rx_power_threshold_dbm": -100}, -100.0),  # older project / hand-written config
+        ({}, -115.0),
+    ],
+)
+def test_cli_honours_the_saved_user_set_flag(monkeypatch, tmp_path, analysis, want):
+    import cli_engine
+
+    seen = []
+    monkeypatch.setattr(cli_engine, "write_all_footprints_csv", lambda *a, **k: None)
+    monkeypatch.setattr(cli_engine, "aggregate_clutter_timesteps", lambda *a, **k: None)
+    monkeypatch.setattr(cli_engine, "_log_clutter_notices", lambda *a, **k: None)
+    monkeypatch.setattr(cli_engine, "_constellation_geo_positions_http", lambda *a, **k: {}, raising=False)
+    monkeypatch.setattr(
+        cli_engine,
+        "compute_footprint_timestep",
+        lambda state, sim_time, rf, threshold: seen.append(threshold) or {"footprints": []},
+    )
+
+    cli_engine.run_footprint(_cli_state("geo"), {}, {}, {**analysis, "duration_h": 0.01, "step_s": 30}, tmp_path)
+
+    assert seen and set(seen) == {want}

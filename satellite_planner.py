@@ -3898,39 +3898,56 @@ def _footprint_threshold_is_explicit(params) -> bool:
     """
     flag = params.get("rx_power_threshold_explicit")
     if flag is not None:
+        # The form sends exactly "1" or "0"; anything else is "not chosen".
         return str(flag).strip() == "1"
     return str(params.get("rx_power_threshold_dbm", "")).strip() != ""
 
 
-def _footprint_no_coverage_warning(footprints: list[dict], threshold_dbm: float) -> str | None:
+def _footprint_missing_sats(footprints: list[dict]) -> tuple[set, set]:
+    """(all satellite ids, ids with no footprint at any of the given timesteps)."""
+    sats = {fp.get("sat_id") for fp in footprints or []}
+    covered = {fp.get("sat_id") for fp in footprints or [] if fp.get("has_footprint")}
+    return sats, sats - covered
+
+
+def _footprint_warning_key(footprints: list[dict], threshold_dbm: float):
+    """What a warning is about, without its drifting best-nadir figure.
+
+    The live poll logs a warning only when this changes, so a satellite whose
+    nadir power moves by a hundredth of a dB each poll does not re-log it.
+    """
+    sats, missing = _footprint_missing_sats(footprints)
+    if not missing:
+        return None
+    return (missing == sats, frozenset(missing), round(float(threshold_dbm), 1))
+
+
+def _footprint_no_coverage_warning(
+    footprints: list[dict], threshold_dbm: float, *, single_timestep: bool = False
+) -> str | None:
     """Explain an all- or partly-empty footprint result, or None.
 
     Satellites are counted by id across every timestep given, so a satellite
     that reaches the threshold at any time counts as covered. A partial
     result matters for mixed fleets (GEO with LEO under one threshold), where
-    the GEO satellites can silently have no footprint at all.
+    the GEO satellites can silently have no footprint at all. A live poll
+    passes one timestep, so its partial wording says "now", not "never".
     """
     if not footprints:
         return None
-    covered: set = set()
-    best_by_sat: dict = {}
-    for fp in footprints:
-        sat = fp.get("sat_id")
-        if fp.get("has_footprint"):
-            covered.add(sat)
-        power = _to_float_or_none(fp.get("nadir_rx_power_dbm"))
-        if power is not None and (sat not in best_by_sat or power > best_by_sat[sat]):
-            best_by_sat[sat] = power
-    sats = {fp.get("sat_id") for fp in footprints}
-    missing = sats - covered
+    sats, missing = _footprint_missing_sats(footprints)
     if not missing:
         return None
-    best = max((best_by_sat[s] for s in missing if s in best_by_sat), default=None)
+    powers = [
+        _to_float_or_none(fp.get("nadir_rx_power_dbm")) for fp in footprints if fp.get("sat_id") in missing
+    ]
+    best = max((p for p in powers if p is not None), default=None)
     best_text = f" (best nadir {best:.2f} dBm)" if best is not None else ""
     advice = "lower the threshold or raise EIRP / Rx gain."
     if missing == sats:
         return f"No satellite reaches {threshold_dbm:.1f} dBm{best_text}; {advice}"
-    return f"{len(missing)} of {len(sats)} satellites never reach {threshold_dbm:.1f} dBm{best_text}; {advice}"
+    verb = "are below" if single_timestep else "never reach"
+    return f"{len(missing)} of {len(sats)} satellites {verb} {threshold_dbm:.1f} dBm{best_text}; {advice}"
 
 
 def _footprint_timesteps_no_coverage_warning(timesteps: list[dict], threshold_dbm: float) -> str | None:
@@ -11990,6 +12007,12 @@ def load_footprint_replay(name: str):
 
     us.precomputed_footprints = data.get("timesteps", [])
     us.footprint_rx_power_threshold = data.get("rx_power_threshold_dbm", -110.0)
+    # Timesteps recorded before per-timestep warnings existed fall back to the
+    # run-level warning; that must be this recording's, not the last run's.
+    if isinstance(us.cached_rf_params, dict):
+        us.cached_rf_params["footprint_warning"] = _footprint_timesteps_no_coverage_warning(
+            us.precomputed_footprints, us.footprint_rx_power_threshold
+        )
     try:
         us.footprint_rf_params = _load_saved_rf_settings(
             data.get("rf_settings", {}) or {},
@@ -12386,10 +12409,10 @@ def footprint():
         footprints = _fp_result["footprints"]
         if footprint_include_cn_columns:
             _attach_footprint_cn_metrics(footprints, rf_params)
-        warning = _footprint_no_coverage_warning(footprints, rx_power_threshold_dbm)
+        warning = _footprint_no_coverage_warning(footprints, rx_power_threshold_dbm, single_timestep=True)
         if warning:
             us.progress.add_message(f"[Footprint] Warning: {warning}")
-        us.footprint_last_warning = warning
+        us.footprint_last_warning = _footprint_warning_key(footprints, rx_power_threshold_dbm)
 
         # Store for initial display
         us.precomputed_footprints = [
@@ -13151,12 +13174,14 @@ def footprint_poll():
     include_cn_columns = bool(us.cached_rf_params.get("footprint_include_cn_columns")) if us.cached_rf_params else False
     if include_cn_columns:
         _attach_footprint_cn_metrics(footprints, us.footprint_rf_params)
-    warning = _footprint_no_coverage_warning(footprints, us.footprint_rx_power_threshold)
-    # A live recording polls every few seconds; log the warning when it
-    # appears or changes, not on every poll. The JSON still carries it.
-    if warning and warning != us.footprint_last_warning:
+    warning = _footprint_no_coverage_warning(footprints, us.footprint_rx_power_threshold, single_timestep=True)
+    # A live recording polls every few seconds; log the warning when what it
+    # is about changes (which satellites, at which threshold), not on every
+    # poll. The JSON still carries it.
+    warning_key = _footprint_warning_key(footprints, us.footprint_rx_power_threshold)
+    if warning and warning_key != us.footprint_last_warning:
         us.progress.add_message(f"[Footprint] Warning: {warning}")
-    us.footprint_last_warning = warning
+    us.footprint_last_warning = warning_key
 
     poll_clutter = _fp_result.get("clutter")
     if poll_clutter is None:
@@ -13258,8 +13283,10 @@ def footprint_timestep(index: int):
             "rx_power_threshold_dbm": rx_power_threshold,
             "clutter": clutter,
             # A live timestep records its own warning (None when covered); only
-        # precomputed timesteps fall back to the run-level one.
-        "footprint_warning": ts["footprint_warning"] if "footprint_warning" in ts else run_config.get("footprint_warning"),
+            # precomputed timesteps fall back to the run-level one.
+            "footprint_warning": (
+                ts["footprint_warning"] if "footprint_warning" in ts else run_config.get("footprint_warning")
+            ),
         }
         if want_timing:
             result["_server_time_ms"] = round((time.perf_counter() - t0) * 1000, 2)

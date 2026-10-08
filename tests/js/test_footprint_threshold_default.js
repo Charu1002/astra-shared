@@ -32,6 +32,9 @@ const inputListener = between(fm, `document.querySelector('[name="rx_power_thres
 const fpLoad = between(extractFn(pm, 'populateForm'), '    const fp = data.analysis?.footprint || {};', '\n    if (fp.duration_h');
 const populateFootprint = `function populateFootprint(data) {\n${fpLoad.replace(/\n    if \(fp\.duration_h$/, '')}\n}`;
 const reset = extractFn(pm, 'resetFormToDefaults');
+// The app's own change listeners for the live source and category selects.
+const sourceListener = between(fm, "document.getElementById('live_source_select')?.addEventListener('change'", '\n});\n');
+const categoryListener = between(fm, `document.querySelector('[name="live_constellation"]')?.addEventListener('change'`, '\n});\n');
 // The exact expressions the app uses to save the flag and send it with a run.
 const saveExpr = pm.match(/rx_power_threshold_user_set: (.*),\n/)[1];
 const sendExpr = fm.match(/params\.set\('rx_power_threshold_explicit', (.*)\);\n/)[1];
@@ -61,7 +64,7 @@ function setup({ liveCategory = '52', liveSource = 'category' } = {}) {
     const select = new El({ name: 'live_constellation', tagName: 'SELECT', options, _v: liveCategory, querySelector: () => null });
     Object.defineProperty(select, 'value', { get() { return this._v; }, set(v) { this._v = String(v); } });
     Object.defineProperty(select, 'selectedOptions', { get() { return options.filter(o => o.value === this._v); } });
-    const sourceSelect = new El({ id: 'live_source_select', tagName: 'SELECT', value: liveSource });
+    const sourceSelect = new El({ id: 'live_source_select', tagName: 'SELECT', value: liveSource, querySelector: () => null });
     const all = [...radios, threshold, select];
     const document = {
         getElementById: id => (id === 'live_source_select' ? sourceSelect : null),
@@ -80,25 +83,26 @@ function setup({ liveCategory = '52', liveSource = 'category' } = {}) {
         extractFn(fm, 'shouldUseGeoFootprintThresholdDefault'),
         extractFn(fm, 'updateFootprintThresholdDefault'),
         inputListener,
+        sourceListener,
+        categoryListener,
         populateFootprint,
         reset,
         `function savedFlag() { return ${saveExpr}; }`,
         `function sentFlag() { const thresholdInput = document.querySelector('[name="rx_power_threshold_dbm"]'); return ${sendExpr}; }`,
         'return { updateFootprintThresholdDefault, populateFootprint, resetFormToDefaults, savedFlag, sentFlag };',
     ].join('\n');
-    const stubs = 'function setEpochInputToCurrent(){}\nfunction updateLiveSourceUi(){}\nfunction hideTleStatusDisplay(){}\n';
+    const stubs = 'function setEpochInputToCurrent(){}\nfunction updateLiveSourceUi(){}\nfunction hideTleStatusDisplay(){}\nfunction updateN2yoCategoryAvailability(){}\n';
     const quiet = { log() {}, warn() {}, error: console.error };
     const api = new Function('document', 'window', 'Event', 'console', stubs + code)(document, {}, Ev, quiet);
     // As in form-manager.js: every mode change re-applies the default.
     radios.forEach(r => r.addEventListener('change', () => api.updateFootprintThresholdDefault()));
-    select.addEventListener('change', () => api.updateFootprintThresholdDefault());
     api.resetFormToDefaults();
     const click = (name, value) => {
         radios.filter(r => r.name === name).forEach(r => { r.checked = r.value === value; });
         radios.find(r => r.name === name && r.value === value).dispatchEvent(new Ev('change'));
     };
     const type = v => { threshold.value = v; threshold.dispatchEvent(new Ev('input')); };
-    return { api, threshold, select, click, type };
+    return { api, threshold, select, sourceSelect, click, type };
 }
 
 let n = 0;
@@ -194,5 +198,12 @@ t = setup({ liveCategory: '100', liveSource: 'tle_list' });
 t.click('const_mode', 'live'); t.click('analysis_mode', 'footprint');
 check('TLE-list source: the hidden category is ignored (server decides by altitude)', t.threshold.value, '-110');
 check('...and the value is not sent as explicit', t.api.sentFlag(), '0');
+t.sourceSelect.value = 'category'; t.sourceSelect.dispatchEvent(new Ev('change'));
+check('switching the live source back to category re-applies the GEO default', t.threshold.value, '-115');
+
+t = setup({ liveCategory: '100' });
+t.click('const_mode', 'live'); t.click('analysis_mode', 'footprint');
+t.select.value = '52'; t.select.dispatchEvent(new Ev('change'));
+check('live category change 100 -> 52 reverts to -110', t.threshold.value, '-110');
 
 console.log(`footprint threshold default: ${n} checks passed`);

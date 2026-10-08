@@ -1046,7 +1046,14 @@ def run_footprint(
     log = progress_cb or _noop_progress
     out_path = output_dir / "satellite_footprint.csv"
 
-    threshold_dbm = float(analysis_params.get("rx_power_threshold_dbm", _cli_footprint_default_dbm(state)))
+    # A UI-saved project always carries a threshold; it records separately
+    # whether the user chose it (rx_power_threshold_user_set). Honour that, as
+    # the UI server does, so a re-run of a GEO project does not pin -110.
+    saved_threshold = analysis_params.get("rx_power_threshold_dbm")
+    if saved_threshold is None or analysis_params.get("rx_power_threshold_user_set") is False:
+        threshold_dbm = _cli_footprint_default_dbm(state)
+    else:
+        threshold_dbm = float(saved_threshold)
     duration_h = float(analysis_params.get("duration_h", 0.25))
     step_s = float(analysis_params.get("step_s", 30))
     n_steps = max(1, int(duration_h * 3600 / step_s))
