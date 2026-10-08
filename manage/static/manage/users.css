@@ -1,0 +1,11 @@
+.users-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.users-table th, .users-table td { padding: 8px 10px; text-align: left; border-bottom: 1px solid rgba(255,255,255,.08); }
+.users-table th { font-weight: 600; white-space: nowrap; cursor: pointer; }
+.users-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.sub { font-family: ui-monospace, Consolas, monospace; font-size: 11px; opacity: .65; }
+.dormant-warn { color: #ffb454; font-weight: 600; }
+.dormant-bad  { color: #ff6b6b; font-weight: 600; }
+.orphan-tag { font-size: 10px; padding: 1px 6px; border-radius: 8px; background: rgba(255,107,107,.18); color: #ff6b6b; margin-left: 6px; }
+.row-actions { display: flex; gap: 6px; }
+.totals { margin: 10px 0 16px; opacity: .8; font-size: 13px; }
+.notice { border-left: 3px solid #26c6da; padding: 10px 14px; margin-bottom: 16px; background: rgba(38,198,218,.07); font-size: 13px; line-height: 1.55; }
