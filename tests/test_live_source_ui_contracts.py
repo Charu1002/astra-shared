@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import shutil
 import uuid
 from pathlib import Path
@@ -258,18 +259,30 @@ def test_new_project_reset_refreshes_live_source_sections():
     assert "updateSettingsVisibility();" in reset_body
 
 
-def test_digital_link_state_is_reset_when_disabled_or_loading_a_new_project():
+def test_digital_link_state_refreshes_on_reset_and_load_without_erasing_values():
     reset_body = PROJECT_MANAGER.split("function resetFormToDefaults()", 1)[1].split("function saveProject", 1)[0]
-    assert "updateDigitalLinkVisibility();" in reset_body
-    assert "rf.data_rate_bps !== undefined && rf.data_rate_bps !== null" in PROJECT_MANAGER
+    assert "updateDigitalLinkVisibility({resetValues: true});" in reset_body
+    assert "Number.isFinite(savedDataRate)" in PROJECT_MANAGER
+    assert "savedDataRate > 0" in PROJECT_MANAGER
+    assert "updateDigitalLinkVisibility({resetValues: false});" in PROJECT_MANAGER
+    populate_body = PROJECT_MANAGER.split("function populateForm(data)", 1)[1].split(
+        "function resetFormToDefaults()", 1
+    )[0]
+    assert populate_body.count("computeMcsInput.value =") == 1
+    assert "Number.isFinite(savedDataRate)" in populate_body
+    assert "savedDataRate > 0" in populate_body
 
-    visibility_body = FORM_MANAGER.split("function updateDigitalLinkVisibility()", 1)[1].split(
+    visibility_body = FORM_MANAGER.split("function updateDigitalLinkVisibility({resetValues = false} = {})", 1)[1].split(
         "const PFD_LIMIT_PRESETS", 1
     )[0]
-    assert "dataRateInput.value = '1000000';" in visibility_body
-    assert "modulationInput.value = 'QPSK';" in visibility_body
-    assert "codeRateInput.value = '1';" in visibility_body
+    assert "function updateDigitalLinkVisibility({resetValues = false} = {})" in FORM_MANAGER
+    assert "if (!show && resetValues)" in visibility_body
     assert "input.disabled = !show;" in visibility_body
+
+
+def test_digital_link_visibility_behavior_preserves_values_when_toggled():
+    script = ROOT / "tests" / "js" / "test_digital_link_visibility.js"
+    subprocess.run(["node", str(script)], cwd=ROOT, check=True, capture_output=True, text=True)
 
 
 def test_n2yo_operator_geo_categories_are_blocked_in_live_ui():

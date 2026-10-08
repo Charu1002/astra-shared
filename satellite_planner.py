@@ -27,6 +27,7 @@ import copy
 import csv
 import datetime as _dt
 import html
+import hashlib
 import io
 import json
 import logging
@@ -1515,6 +1516,9 @@ def _hydrate_current_custom_antenna_params(params: dict, *, user_id: str | None 
     except (OSError, json.JSONDecodeError):
         return hydrated
 
+    if not isinstance(config, dict):
+        return hydrated
+
     _normalize_project_custom_antenna_payload(config, hydrate=True, project_dir=current_dir)
     payload = config.get("rf", {}).get("custom_antenna")
     if _custom_antenna_payload_is_valid(payload):
@@ -2843,6 +2847,17 @@ def _prepared_run_fingerprint(params: dict, analysis_mode: str) -> str:
         for key, value in params.items()
         if key not in {"prepare", "ready"}
     }
+    custom_antenna = relevant_params.get("custom_antenna")
+    if custom_antenna is not None:
+        canonical_pattern = json.dumps(
+            custom_antenna,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+        relevant_params["custom_antenna"] = {
+            "sha256": hashlib.sha256(canonical_pattern).hexdigest(),
+        }
     return json.dumps(
         {"analysis_mode": analysis_mode, "params": relevant_params},
         sort_keys=True,

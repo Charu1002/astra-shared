@@ -1753,7 +1753,7 @@ function parseDigitalLinkParams() {
     };
 }
 
-function updateDigitalLinkVisibility() {
+function updateDigitalLinkVisibility({resetValues = false} = {}) {
     const show = (document.getElementById('compute_mcs')?.value || 'false') === 'true';
     const wasShown = document.querySelector('.digital-link-dependent')?.style.display !== 'none';
 
@@ -1768,13 +1768,15 @@ function updateDigitalLinkVisibility() {
         });
     });
 
-    // A disabled Digital Link is not part of the run. Clear the previous
-    // project's values instead of leaving them visible or allowing them to
-    // leak into a later project state.
-    if (!show) {
+    // Hiding Digital Link must not destroy values entered by the user. Reset
+    // them only when a caller is restoring a new/default project state.
+    if (!show && resetValues) {
         if (dataRateInput) dataRateInput.value = '1000000';
         if (modulationInput) modulationInput.value = 'QPSK';
         if (codeRateInput) codeRateInput.value = '1';
+    }
+
+    if (!show) {
         if (dataRateInput) dataRateInput.setCustomValidity('');
         if (codeRateInput) codeRateInput.setCustomValidity('');
     }
