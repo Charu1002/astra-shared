@@ -187,6 +187,26 @@ class TestFootprintCsvCnColumns:
         assert rows[0]["nadir_rx_power_dbm"] == "-107.11"
         assert rows[0]["has_footprint"] == "false"
 
+    def test_all_footprints_csv_keeps_no_footprint_rows(self, tmp_path):
+        """The precompute writer is the main footprint CSV path; a run where a
+        satellite never reaches the threshold must show it, not drop it."""
+        out_path = tmp_path / "satellite_footprint.csv"
+        below = {**SAMPLE_FOOTPRINT, "sat_id": "GEO-2", "footprint_area_km2": 0, "has_footprint": False}
+        write_all_footprints_csv(
+            [
+                {"timestamp": "2026-05-25T00:00:00Z", "footprints": [SAMPLE_FOOTPRINT, below]},
+                {"timestamp": "2026-05-25T00:05:00Z", "footprints": [below]},
+            ],
+            out_path,
+        )
+        rows = list(csv.DictReader(out_path.open(newline="", encoding="utf-8")))
+        assert [(r["sat_id"], r["has_footprint"]) for r in rows] == [
+            (SAMPLE_FOOTPRINT["sat_id"], "true"),
+            ("GEO-2", "false"),
+            ("GEO-2", "false"),
+        ]
+        assert list(rows[0].keys())[-1] == "has_footprint"
+
     def test_footprint_csv_writes_cn_columns_when_enabled(self, tmp_path):
         out_path = tmp_path / "satellite_footprint.csv"
         write_footprint_csv(
@@ -196,8 +216,8 @@ class TestFootprintCsvCnColumns:
             include_cn_columns=True,
         )
         lines = out_path.read_text(encoding="utf-8").strip().split("\n")
-        assert lines[0].strip().endswith("rx_power_threshold_dbm,has_footprint,cn0_db_hz,cn_db,g_over_t_db_per_k")
-        assert lines[1].strip().endswith("-110.0,true,80.123,23.456,-10.789")
+        assert lines[0].strip().endswith("rx_power_threshold_dbm,cn0_db_hz,cn_db,g_over_t_db_per_k,has_footprint")
+        assert lines[1].strip().endswith("-110.0,80.123,23.456,-10.789,true")
 
     def test_all_footprints_csv_writes_cn_columns_when_enabled(self, tmp_path):
         out_path = tmp_path / "satellite_footprint.csv"
@@ -207,8 +227,8 @@ class TestFootprintCsvCnColumns:
             include_cn_columns=True,
         )
         lines = out_path.read_text(encoding="utf-8").strip().split("\n")
-        assert lines[0].strip().endswith("rx_power_threshold_dbm,has_footprint,cn0_db_hz,cn_db,g_over_t_db_per_k")
-        assert lines[1].strip().endswith("-110.0,true,80.123,23.456,-10.789")
+        assert lines[0].strip().endswith("rx_power_threshold_dbm,cn0_db_hz,cn_db,g_over_t_db_per_k,has_footprint")
+        assert lines[1].strip().endswith("-110.0,80.123,23.456,-10.789,true")
 
 
 class TestCoverageGridCsv:

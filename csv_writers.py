@@ -88,8 +88,13 @@ FOOTPRINT_CSV_COLUMNS = [
     "footprint_area_km2",
     "nadir_rx_power_dbm",
     "rx_power_threshold_dbm",
-    "has_footprint",
 ]
+
+# Appended after every optional group, so adding it never shifts an existing
+# column: a reader indexing C/N by position keeps working. Rows for satellites
+# below the threshold are kept with has_footprint=false and area 0, so a run
+# where nothing reaches the threshold is visibly that, not an empty file.
+FOOTPRINT_STATUS_COLUMNS = ["has_footprint"]
 
 FOOTPRINT_CN_COLUMNS = [
     "cn0_db_hz",
@@ -258,6 +263,7 @@ def _footprint_headers(include_cn_columns: bool = False) -> list[str]:
     headers = list(FOOTPRINT_CSV_COLUMNS)
     if include_cn_columns:
         headers.extend(FOOTPRINT_CN_COLUMNS)
+    headers.extend(FOOTPRINT_STATUS_COLUMNS)
     return headers
 
 
@@ -515,10 +521,10 @@ def write_footprint_csv(
                 f"{fp['footprint_area_km2']:.0f}",
                 f"{fp['nadir_rx_power_dbm']:.2f}",
                 f"{fp['rx_power_threshold_dbm']:.1f}",
-                "true" if fp.get("has_footprint", False) else "false",
             ]
             if include_cn_columns:
                 _append_footprint_cn_cells(row, fp)
+            row.append("true" if fp.get("has_footprint", False) else "false")
             writer.writerow(row)
 
     if mode == "a":
@@ -749,10 +755,10 @@ def write_all_footprints_csv(
                     f"{fp['footprint_area_km2']:.0f}",
                     f"{fp['nadir_rx_power_dbm']:.2f}",
                     f"{fp['rx_power_threshold_dbm']:.1f}",
-                    "true" if fp.get("has_footprint", False) else "false",
                 ]
                 if include_cn_columns:
                     _append_footprint_cn_cells(row, fp)
+                row.append("true" if fp.get("has_footprint", False) else "false")
                 writer.writerow(row)
 
     os.replace(str(tmp_path), str(final_path))

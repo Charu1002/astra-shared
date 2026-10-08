@@ -3886,21 +3886,51 @@ def _footprint_threshold_default_dbm(const_mode: str, satellites: list[dict] | N
     return -110.0
 
 
+def _footprint_threshold_is_explicit(params) -> bool:
+    """Whether the request's footprint threshold was chosen by the user.
+
+    The form field is required, so its mere presence says nothing: the browser
+    sends rx_power_threshold_explicit=1 only when the user typed the value or a
+    saved project recorded it as user-set. Otherwise the server's default
+    applies -- including the Live GEO altitude rule, which needs the
+    satellites and so can only run here. API callers that predate the flag
+    keep the old meaning: a non-blank value is explicit.
+    """
+    flag = params.get("rx_power_threshold_explicit")
+    if flag is not None:
+        return str(flag).strip() == "1"
+    return str(params.get("rx_power_threshold_dbm", "")).strip() != ""
+
+
 def _footprint_no_coverage_warning(footprints: list[dict], threshold_dbm: float) -> str | None:
-    if not footprints or any(fp.get("has_footprint") for fp in footprints):
+    """Explain an all- or partly-empty footprint result, or None.
+
+    Satellites are counted by id across every timestep given, so a satellite
+    that reaches the threshold at any time counts as covered. A partial
+    result matters for mixed fleets (GEO with LEO under one threshold), where
+    the GEO satellites can silently have no footprint at all.
+    """
+    if not footprints:
         return None
-    powers = [
-        value
-        for value in (_to_float_or_none(fp.get("nadir_rx_power_dbm")) for fp in footprints)
-        if value is not None
-    ]
-    best = max(powers, default=None)
-    if best is None:
-        return f"No satellite reaches {threshold_dbm:.1f} dBm; lower the threshold or raise EIRP / Rx gain."
-    return (
-        f"No satellite reaches {threshold_dbm:.1f} dBm "
-        f"(best nadir {best:.2f} dBm); lower the threshold or raise EIRP / Rx gain."
-    )
+    covered: set = set()
+    best_by_sat: dict = {}
+    for fp in footprints:
+        sat = fp.get("sat_id")
+        if fp.get("has_footprint"):
+            covered.add(sat)
+        power = _to_float_or_none(fp.get("nadir_rx_power_dbm"))
+        if power is not None and (sat not in best_by_sat or power > best_by_sat[sat]):
+            best_by_sat[sat] = power
+    sats = {fp.get("sat_id") for fp in footprints}
+    missing = sats - covered
+    if not missing:
+        return None
+    best = max((best_by_sat[s] for s in missing if s in best_by_sat), default=None)
+    best_text = f" (best nadir {best:.2f} dBm)" if best is not None else ""
+    advice = "lower the threshold or raise EIRP / Rx gain."
+    if missing == sats:
+        return f"No satellite reaches {threshold_dbm:.1f} dBm{best_text}; {advice}"
+    return f"{len(missing)} of {len(sats)} satellites never reach {threshold_dbm:.1f} dBm{best_text}; {advice}"
 
 
 def _footprint_timesteps_no_coverage_warning(timesteps: list[dict], threshold_dbm: float) -> str | None:
@@ -12182,9 +12212,13 @@ def footprint():
     }
 
     # Footprint specific
-    rx_threshold_explicit = "rx_power_threshold_dbm" in params
+    rx_threshold_explicit = _footprint_threshold_is_explicit(params)
     default_rx_threshold_dbm = _footprint_threshold_default_dbm(const_mode)
-    rx_power_threshold_dbm = _get_float(params, "rx_power_threshold_dbm", default_rx_threshold_dbm)
+    rx_power_threshold_dbm = (
+        _get_float(params, "rx_power_threshold_dbm", default_rx_threshold_dbm)
+        if rx_threshold_explicit
+        else default_rx_threshold_dbm
+    )
     us.footprint_rx_power_threshold = rx_power_threshold_dbm
     us.footprint_rf_params = rf_params
     footprint_include_cn_columns = const_mode == "geo" and _get_str(params, "multibeam_enabled", "0") == "1"
@@ -12355,6 +12389,7 @@ def footprint():
         warning = _footprint_no_coverage_warning(footprints, rx_power_threshold_dbm)
         if warning:
             us.progress.add_message(f"[Footprint] Warning: {warning}")
+        us.footprint_last_warning = warning
 
         # Store for initial display
         us.precomputed_footprints = [
@@ -13117,8 +13152,11 @@ def footprint_poll():
     if include_cn_columns:
         _attach_footprint_cn_metrics(footprints, us.footprint_rf_params)
     warning = _footprint_no_coverage_warning(footprints, us.footprint_rx_power_threshold)
-    if warning:
+    # A live recording polls every few seconds; log the warning when it
+    # appears or changes, not on every poll. The JSON still carries it.
+    if warning and warning != us.footprint_last_warning:
         us.progress.add_message(f"[Footprint] Warning: {warning}")
+    us.footprint_last_warning = warning
 
     poll_clutter = _fp_result.get("clutter")
     if poll_clutter is None:
@@ -13219,7 +13257,9 @@ def footprint_timestep(index: int):
             "multibeam": True,
             "rx_power_threshold_dbm": rx_power_threshold,
             "clutter": clutter,
-            "footprint_warning": ts.get("footprint_warning") or run_config.get("footprint_warning"),
+            # A live timestep records its own warning (None when covered); only
+        # precomputed timesteps fall back to the run-level one.
+        "footprint_warning": ts["footprint_warning"] if "footprint_warning" in ts else run_config.get("footprint_warning"),
         }
         if want_timing:
             result["_server_time_ms"] = round((time.perf_counter() - t0) * 1000, 2)
@@ -13247,7 +13287,9 @@ def footprint_timestep(index: int):
         "footprints": response_footprints,
         "rx_power_threshold_dbm": rx_power_threshold,
         "clutter": clutter,
-        "footprint_warning": ts.get("footprint_warning") or run_config.get("footprint_warning"),
+        # A live timestep records its own warning (None when covered); only
+        # precomputed timesteps fall back to the run-level one.
+        "footprint_warning": ts["footprint_warning"] if "footprint_warning" in ts else run_config.get("footprint_warning"),
     }
     if want_timing:
         result["_server_time_ms"] = round((time.perf_counter() - t0) * 1000, 2)

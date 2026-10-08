@@ -137,6 +137,9 @@ class UserState:
     footprint_session_start: _dt.datetime | None = None
     footprint_session_duration: float = 0.0
     footprint_rx_power_threshold: float = -110.0
+    # Last no-footprint warning logged for the live footprint session, so a
+    # poll every few seconds logs it once, not every time.
+    footprint_last_warning: str | None = None
     footprint_rf_params: dict = field(default_factory=dict)
     precomputed_footprints: list = field(default_factory=list)
     live_footprint_timesteps: list = field(default_factory=list)

@@ -323,6 +323,9 @@ function collectFormData() {
             },
             footprint: {
                 rx_power_threshold_dbm: parseFloat(document.querySelector('[name="rx_power_threshold_dbm"]')?.value || -110),
+                // Save always writes a threshold, so whether the user chose it has
+                // to be recorded separately; load relies on this flag.
+                rx_power_threshold_user_set: document.querySelector('[name="rx_power_threshold_dbm"]')?.dataset.userEdited === '1',
                 duration_h: parseFloat(document.querySelector('[name="footprint_duration_h"]')?.value || 0.25),
                 step_s: parseFloat(document.querySelector('[name="footprint_step_s"]')?.value || 30),
                 recording_duration_h: parseFloat(document.querySelector('[name="footprint_recording_duration_h"]')?.value || 0.5)
@@ -768,7 +771,21 @@ function populateForm(data) {
         const thresholdEl = document.querySelector('[name="rx_power_threshold_dbm"]');
         if (thresholdEl) {
             thresholdEl.value = fp.rx_power_threshold_dbm;
-            thresholdEl.dataset.userEdited = '1';
+            // Explicit only if the user chose it. Projects saved before the flag
+            // existed: the two automatic defaults (-110, -115) are treated as
+            // defaults so they follow the mode; any other value was typed.
+            const savedValue = Number(fp.rx_power_threshold_dbm);
+            const userSet = fp.rx_power_threshold_user_set !== undefined
+                ? fp.rx_power_threshold_user_set === true
+                : !(savedValue === -110 || savedValue === -115);
+            if (userSet) {
+                thresholdEl.dataset.userEdited = '1';
+            } else {
+                delete thresholdEl.dataset.userEdited;
+                if (typeof updateFootprintThresholdDefault === 'function') {
+                    updateFootprintThresholdDefault();
+                }
+            }
         }
     }
     if (fp.duration_h !== undefined) {

@@ -1051,6 +1051,7 @@ function updateLiveSourceUi({resetState = true} = {}) {
 document.getElementById('live_source_select')?.addEventListener('change', () => {
     updateLiveSourceUi({resetState: true});
     updateN2yoCategoryAvailability();
+    updateFootprintThresholdDefault();
 });
 document.querySelector('[name="tle_source"]')?.addEventListener('change', () => updateN2yoCategoryAvailability());
 document.querySelector('[name="live_constellation"]')?.addEventListener('change', () => {
@@ -1431,7 +1432,10 @@ function shouldUseGeoFootprintThresholdDefault() {
     const liveSelect = document.querySelector('[name="live_constellation"]');
     const liveValue = String(liveSelect?.value || '').toLowerCase();
     const liveGroup = String(liveSelect?.selectedOptions?.[0]?.parentElement?.label || '').toLowerCase();
+    // Only the category source names a GEO group up front. For TLE lists and
+    // ID/name sources the server decides from the satellites' altitude.
     const liveGeoComsat = constMode === 'live'
+        && getLiveSourceMode() === 'category'
         && (LIVE_GEO_COMSAT_VALUES.has(liveValue) || liveGroup === 'geo comsat');
     return analysisMode === 'footprint' && (constMode === 'geo' || liveGeoComsat);
 }
@@ -3083,7 +3087,12 @@ if (runBtn) {
             }
         } else if (analysisMode === 'footprint') {
         // Footprint mode parameters
-            params.set('rx_power_threshold_dbm', document.querySelector('[name="rx_power_threshold_dbm"]').value);
+            const thresholdInput = document.querySelector('[name="rx_power_threshold_dbm"]');
+            params.set('rx_power_threshold_dbm', thresholdInput.value);
+            // The field is required, so its presence says nothing. Tell the server
+            // whether the user chose it; if not, the server applies its own
+            // default, including the Live GEO rule that needs the satellites.
+            params.set('rx_power_threshold_explicit', thresholdInput.dataset.userEdited === '1' ? '1' : '0');
             // Temporal/recording parameters depend on constellation mode
             if (constMode === 'synthetic' || constMode === 'geo' || constMode === 'fixed') {
                 params.set('footprint_duration_h', document.querySelector('[name="footprint_duration_h"]').value);

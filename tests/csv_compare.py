@@ -83,7 +83,7 @@ FOOTPRINT_TOLERANCES: dict[str, float] = {
     "rx_power_threshold_dbm": 0.1,
 }
 
-FOOTPRINT_STRING_COLUMNS: tuple[str, ...] = ("sat_id", "sat_name")
+FOOTPRINT_STRING_COLUMNS: tuple[str, ...] = ("sat_id", "sat_name", "has_footprint")
 
 # ---------------------------------------------------------------------------
 # Generic comparison

@@ -66,33 +66,24 @@ def test_multibeam_footprint_payload_keeps_all_geo_satellites():
     assert '"satellites": viewer_satellites' in source
 
 
-def test_geo_footprint_defaults_to_minus_115_for_manual_and_other_geo_sources():
-    script = (Path(APP.root_path) / "static" / "js" / "form-manager.js").read_text(encoding="utf-8")
-    source = (Path(APP.root_path) / "satellite_planner.py").read_text(encoding="utf-8")
-
-    assert "function shouldUseGeoFootprintThresholdDefault()" in script
-    assert "LIVE_GEO_COMSAT_VALUES" in script
-    assert "constMode === 'geo'" in script
-    assert "constMode === 'live'" in script
-    assert "_footprint_threshold_default_dbm" in source
-
-
 def _footprint_route_params(**overrides):
     params = {
         "const_mode": "fixed",
         "analysis_mode": "footprint",
         "prepare": "1",
-        "eirp": "70",
-        "rx_gain": "0",
-        "frequency": "12",
+        "eirp_dbw": "70",
+        "rx_gain_dbi": "0",
+        "frequency_ghz": "12",
         "antenna_model": "gaussian",
-        "beamwidth": "4.5",
-        "additional_losses": "2",
-        "polarization_loss": "0",
+        "beamwidth_deg": "4.5",
+        "additional_losses_db": "2",
+        "polarization_loss_db": "0",
         "rf_schema_version": "1",
         "clutter_mode": "disabled",
-        "footprint_duration_h": "0.1",
-        "footprint_step_s": "600",
+        # Several timesteps, so the threshold matrix doesn't also depend on the
+        # at-least-one-timestep clamp (tested on its own below).
+        "footprint_duration_h": "0.25",
+        "footprint_step_s": "300",
         "fixed_sat_lat": "0",
         "fixed_sat_lon": "83",
         "fixed_sat_alt_km": "35786",
@@ -191,7 +182,9 @@ def test_footprint_route_clamps_to_at_least_one_timestep(monkeypatch):
         or {"footprints": [], "clutter_counts": {"total": 0, "data_unavailable": 0}},
     )
 
-    response = client.get("/footprint", query_string=_footprint_route_params())
+    response = client.get(
+        "/footprint", query_string=_footprint_route_params(footprint_duration_h="0.1", footprint_step_s="600")
+    )
 
     assert response.status_code == 302
     assert len(calls) == 1
