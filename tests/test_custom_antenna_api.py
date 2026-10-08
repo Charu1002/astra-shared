@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 
 import time
+import json
+import shutil
+import tempfile
 from collections import deque
+from pathlib import Path
 from io import BytesIO
 
 import pytest
+import csv_writers
 
 import satellite_planner
 from satellite_planner import (
@@ -16,6 +21,79 @@ from satellite_planner import (
 
 # The test bypass is enabled by the autouse flask_testing_mode fixture in
 # conftest.py, via APP.config["TESTING"] -- not via the process environment.
+
+
+def _custom_pattern_payload():
+    return {
+        "enabled": True,
+        "source_format": "csv",
+        "frequency_hz": 12_000_000_000,
+        "filename": "pattern.csv",
+        "psi_deg": [0, 30],
+        "phi_deg": [0, 90],
+        "gain_dbi": [[10, 9], [8, 7]],
+        "validation": {"is_valid": True, "errors": [], "warnings": []},
+    }
+
+
+def _fixed_coverage_params():
+    return {
+        "const_mode": "fixed",
+        "analysis_mode": "coverage",
+        "antenna_model": "custom",
+        "fixed_sat_lat": "0",
+        "fixed_sat_lon": "77",
+        "fixed_sat_alt_km": "500",
+        "cov_lat": "12",
+        "cov_lon": "77",
+        "cov_side": "10",
+        "step_km": "10",
+        "min_el_deg": "0",
+        "frequency": "12",
+        "eirp": "70",
+        "rx_gain": "0",
+        "beamwidth": "3",
+        "duration_h": "1",
+        "step_s": "60",
+        "rf_schema_version": "1",
+        "clutter_mode": "disabled",
+        "clutter_percentile": "50",
+    }
+
+
+def _patch_fixed_coverage_route(monkeypatch, captured):
+    isolated_projects = tempfile.mkdtemp(prefix="astra-custom-antenna-")
+    monkeypatch.setattr(satellite_planner, "PROJECTS_DIR", Path(isolated_projects))
+    monkeypatch.setattr(satellite_planner, "_cleanup_custom_antenna_viewer_cache", lambda: None)
+    monkeypatch.setattr(satellite_planner, "resolve_output_dir", lambda: Path(isolated_projects))
+
+    def capture_coverage_grid(*args, **kwargs):
+        captured["custom_antenna"] = kwargs.get("custom_antenna")
+        return ([{"grid_lat": 12.0, "grid_lon": 77.0, "rx": -90.0}], {
+            "south": 11.0,
+            "north": 13.0,
+            "west": 76.0,
+            "east": 78.0,
+        })
+
+    monkeypatch.setattr(satellite_planner, "build_coverage_grid", capture_coverage_grid)
+    monkeypatch.setattr(satellite_planner, "write_coverage_grid_csv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(satellite_planner, "_publish_prepared_exports_to_run", lambda *args: None)
+    return isolated_projects
+
+
+def _prepare_and_ready(client, params, handle=None):
+    prepare_params = {**params, "prepare": "1"}
+    if handle is not None:
+        prepare_params["custom_pattern_id"] = handle
+    prepared = client.get("/globe", query_string=prepare_params)
+    assert prepared.status_code == 200, prepared.get_json()
+    run_id = prepared.get_json()["run_id"]
+
+    ready_params = {**params, "ready": "1", "run_id": run_id}
+    if handle is not None:
+        ready_params["custom_pattern_id"] = handle
+    return prepared, client.get("/globe", query_string=ready_params)
 
 
 def _upload_csv(client, content: bytes, filename: str = "pattern.csv"):
@@ -279,6 +357,311 @@ def test_globe_prepare_resolves_custom_pattern_id_before_rf_parse(monkeypatch):
     assert "custom_pattern_id" not in captured
     assert captured["custom_antenna"]["filename"] == "large.csv"
     assert captured["custom_antenna"]["validation"]["is_valid"] is True
+
+
+def test_custom_antenna_prepare_ready_route_uses_one_canonical_payload(monkeypatch):
+    """Coverage prepare and ready must accept the same stored custom pattern."""
+    payload = {
+        "enabled": True,
+        "source_format": "csv",
+        "frequency_hz": 12_000_000_000,
+        "filename": "large.csv",
+        "psi_deg": [0, 30],
+        "phi_deg": [0, 90],
+        "gain_dbi": [[10, 9], [8, 7]],
+        "validation": {"is_valid": True, "errors": [], "warnings": []},
+    }
+    captured = {}
+
+    isolated_projects = tempfile.mkdtemp(prefix="astra-custom-antenna-")
+    monkeypatch.setattr(satellite_planner, "PROJECTS_DIR", Path(isolated_projects))
+    monkeypatch.setattr(satellite_planner, "_cleanup_custom_antenna_viewer_cache", lambda: None)
+    monkeypatch.setattr(satellite_planner, "resolve_output_dir", lambda: Path(isolated_projects))
+
+    def capture_coverage_grid(*args, **kwargs):
+        captured["custom_antenna"] = kwargs.get("custom_antenna")
+        return ([{"grid_lat": 12.0, "grid_lon": 77.0, "rx": -90.0}], {
+            "south": 11.0,
+            "north": 13.0,
+            "west": 76.0,
+            "east": 78.0,
+        })
+
+    monkeypatch.setattr(satellite_planner, "build_coverage_grid", capture_coverage_grid)
+    monkeypatch.setattr(satellite_planner, "write_coverage_grid_csv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(satellite_planner, "_publish_prepared_exports_to_run", lambda *args: None)
+
+    params = {
+        "const_mode": "fixed",
+        "analysis_mode": "coverage",
+        "antenna_model": "custom",
+        "fixed_sat_lat": "0",
+        "fixed_sat_lon": "77",
+        "fixed_sat_alt_km": "500",
+        "cov_lat": "12",
+        "cov_lon": "77",
+        "cov_side": "10",
+        "step_km": "10",
+        "min_el_deg": "0",
+        "frequency": "12",
+        "eirp": "70",
+        "rx_gain": "0",
+        "beamwidth": "3",
+        "duration_h": "1",
+        "step_s": "60",
+        "rf_schema_version": "1",
+        "clutter_mode": "disabled",
+        "clutter_percentile": "50",
+    }
+
+    try:
+        with APP.test_client() as client:
+            with client.session_transaction() as session:
+                session["user"] = {"sub": "custom-antenna-route-test"}
+            store = client.post("/api/custom_antenna/store_viewer_payload", json={"custom_antenna": payload})
+            handle = store.get_json()["custom_pattern_id"]
+            assert store.status_code == 200
+
+            prepared = client.get("/globe", query_string={**params, "prepare": "1", "custom_pattern_id": handle})
+            assert prepared.status_code == 200, prepared.get_json()
+            run_id = prepared.get_json()["run_id"]
+
+            ready = client.get("/globe", query_string={
+                **params,
+                "ready": "1",
+                "run_id": run_id,
+                "custom_pattern_id": handle,
+            })
+            changed = client.get("/globe", query_string={
+                **params,
+                "ready": "1",
+                "run_id": run_id,
+                "custom_pattern_id": handle,
+                "cov_side": "20",
+            })
+    finally:
+        shutil.rmtree(isolated_projects, ignore_errors=True)
+
+    assert ready.status_code == 200
+    assert changed.status_code == 409
+    assert captured["custom_antenna"]["filename"] == "large.csv"
+    assert captured["custom_antenna"]["gain_dbi"] == [[10, 9], [8, 7]]
+
+
+def test_custom_antenna_persisted_pattern_only_prepare_ready(monkeypatch):
+    """Coverage works when the Current pattern is used without a handle."""
+    payload = _custom_pattern_payload()
+    captured = {}
+    isolated_projects = _patch_fixed_coverage_route(monkeypatch, captured)
+    monkeypatch.setattr(satellite_planner, "_load_current_custom_antenna_payload", lambda user_id: payload)
+
+    try:
+        with APP.test_client() as client:
+            with client.session_transaction() as session:
+                session["user"] = {"sub": "persisted-pattern-test"}
+            _, ready = _prepare_and_ready(client, _fixed_coverage_params())
+    finally:
+        shutil.rmtree(isolated_projects, ignore_errors=True)
+
+    assert ready.status_code == 200
+    assert captured["custom_antenna"]["filename"] == "pattern.csv"
+
+
+def test_custom_antenna_expired_handle_falls_back_to_current_pattern(monkeypatch):
+    """An expired handle can use the same persisted Current pattern."""
+    payload = _custom_pattern_payload()
+    captured = {}
+    isolated_projects = _patch_fixed_coverage_route(monkeypatch, captured)
+    monkeypatch.setattr(satellite_planner, "_load_current_custom_antenna_payload", lambda user_id: payload)
+
+    try:
+        with APP.test_client() as client:
+            with client.session_transaction() as session:
+                session["user"] = {"sub": "expired-handle-test"}
+            store = client.post("/api/custom_antenna/store_viewer_payload", json={"custom_antenna": payload})
+            stored_payload = store.get_json()["custom_antenna"]
+            handle = store.get_json()["custom_pattern_id"]
+            params = _fixed_coverage_params()
+            prepared = client.get(
+                "/globe",
+                query_string={**params, "prepare": "1", "custom_pattern_id": handle},
+            )
+            assert prepared.status_code == 200, prepared.get_json()
+            run_id = prepared.get_json()["run_id"]
+
+            # Simulate the 30-minute viewer handle expiring after preparation.
+            monkeypatch.setattr(satellite_planner, "_get_custom_antenna_viewer_payload", lambda value: None)
+            monkeypatch.setattr(
+                satellite_planner,
+                "_load_current_custom_antenna_payload",
+                lambda user_id: stored_payload,
+            )
+            ready = client.get(
+                "/globe",
+                query_string={**params, "ready": "1", "run_id": run_id, "custom_pattern_id": handle},
+            )
+    finally:
+        shutil.rmtree(isolated_projects, ignore_errors=True)
+
+    assert ready.status_code == 200
+    assert captured["custom_antenna"]["filename"] == "pattern.csv"
+
+
+def test_custom_antenna_general_coverage_compute_path_prepare_ready(monkeypatch):
+    """The normal synthetic temporal path receives the hydrated pattern."""
+    payload = _custom_pattern_payload()
+    captured = {}
+    isolated_projects = tempfile.mkdtemp(prefix="astra-custom-antenna-")
+    monkeypatch.setattr(satellite_planner, "PROJECTS_DIR", Path(isolated_projects))
+    monkeypatch.setattr(satellite_planner, "_cleanup_custom_antenna_viewer_cache", lambda: None)
+    monkeypatch.setattr(satellite_planner, "resolve_output_dir", lambda: Path(isolated_projects))
+    def capture_temporal(**kwargs):
+        captured["custom_antenna"] = kwargs["custom_antenna"]
+        return [{"time_iso": "2026-01-01T00:00:00Z", "grid": [], "bounds": {}}]
+
+    monkeypatch.setattr(satellite_planner, "compute_temporal_coverage_grid", capture_temporal)
+    monkeypatch.setattr(
+        satellite_planner,
+        "propagate_satellite_positions",
+        lambda *args, **kwargs: [{"id": "SYN-1", "lat": 0.0, "lon": 0.0, "alt_km": 550.0}],
+    )
+    monkeypatch.setattr(satellite_planner, "write_coverage_grid_csv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(satellite_planner, "_publish_prepared_exports_to_run", lambda *args: None)
+
+    params = {
+        "const_mode": "synthetic",
+        "analysis_mode": "coverage",
+        "antenna_model": "custom",
+        "num_planes": "1",
+        "sats_per_plane": "1",
+        "altitude_km": "550",
+        "inclination_deg": "53",
+        "cov_lat": "12",
+        "cov_lon": "77",
+        "cov_side": "100",
+        "grid_granularity": "10",
+        "min_el_deg": "0",
+        "coverage_duration_h": "0.1",
+        "coverage_step_s": "60",
+        "frequency": "12",
+        "eirp": "70",
+        "rx_gain": "0",
+        "beamwidth": "3",
+        "rf_schema_version": "1",
+        "clutter_mode": "disabled",
+        "clutter_percentile": "50",
+    }
+    try:
+        with APP.test_client() as client:
+            with client.session_transaction() as session:
+                session["user"] = {"sub": "general-custom-pattern-test"}
+            store = client.post("/api/custom_antenna/store_viewer_payload", json={"custom_antenna": payload})
+            handle = store.get_json()["custom_pattern_id"]
+            _, ready = _prepare_and_ready(client, params, handle)
+    finally:
+        shutil.rmtree(isolated_projects, ignore_errors=True)
+
+    assert ready.status_code == 200
+    assert captured["custom_antenna"]["filename"] == "pattern.csv"
+
+
+def test_custom_antenna_geo_multibeam_prepare_ready(monkeypatch):
+    """The GEO multibeam path receives the hydrated pattern before its engine call."""
+    payload = _custom_pattern_payload()
+    captured = {}
+    isolated_projects = tempfile.mkdtemp(prefix="astra-custom-antenna-")
+    monkeypatch.setattr(satellite_planner, "PROJECTS_DIR", Path(isolated_projects))
+    monkeypatch.setattr(satellite_planner, "_cleanup_custom_antenna_viewer_cache", lambda: None)
+    monkeypatch.setattr(satellite_planner, "resolve_output_dir", lambda: Path(isolated_projects))
+    monkeypatch.setattr(
+        satellite_planner,
+        "propagate_satellite_positions",
+        lambda *args, **kwargs: [{"id": "GEO-1", "name": "GEO-1", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}],
+    )
+
+    def capture_cinr(**kwargs):
+        captured["custom_antenna"] = kwargs["custom_antenna"]
+        return ([{"lat": 12.0, "lon": 77.0, "sat_id": "GEO-1", "beam_id": "B1", "cinr_db": 12.0}], {
+            "min_lat": 11.0,
+            "max_lat": 13.0,
+            "min_lon": 76.0,
+            "max_lon": 78.0,
+        })
+
+    monkeypatch.setattr(satellite_planner, "_radio_multibeam_cinr_http", capture_cinr)
+    monkeypatch.setattr(csv_writers, "write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(satellite_planner, "_publish_prepared_exports_to_run", lambda *args: None)
+
+    params = {
+        "const_mode": "geo",
+        "analysis_mode": "coverage",
+        "geo_source": "manual",
+        "geo_satellites_json": json.dumps([{
+            "id": "GEO-1", "name": "GEO-1", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0,
+        }]),
+        "multibeam_enabled": "1",
+        "multibeam_json": json.dumps([{
+            "label": "B1", "target_lat": 12.0, "target_lon": 77.0, "freq_group": 1,
+        }]),
+        "freq_reuse_factor": "1",
+        "rf_schema_version": "1",
+        "clutter_mode": "disabled",
+        "clutter_percentile": "50",
+        "antenna_model": "custom",
+        "cov_lat": "12",
+        "cov_lon": "77",
+        "cov_side": "10",
+        "grid_granularity": "10",
+        "min_el_deg": "0",
+        "step_s": "60",
+        "duration_h": "1",
+        "frequency": "12",
+        "eirp": "70",
+        "rx_gain": "0",
+        "beamwidth": "3",
+    }
+    try:
+        with APP.test_client() as client:
+            with client.session_transaction() as session:
+                session["user"] = {"sub": "geo-custom-pattern-test"}
+            store = client.post("/api/custom_antenna/store_viewer_payload", json={"custom_antenna": payload})
+            handle = store.get_json()["custom_pattern_id"]
+            _, ready = _prepare_and_ready(client, params, handle)
+    finally:
+        shutil.rmtree(isolated_projects, ignore_errors=True)
+
+    assert ready.status_code == 200
+    assert captured["custom_antenna"]["filename"] == "pattern.csv"
+
+
+def test_custom_antenna_hydration_ignores_non_object_current_config(monkeypatch):
+    """A malformed list config must not turn the ready path into HTTP 500."""
+    from unittest.mock import mock_open
+
+    hydrated = {"antenna_model": "custom", "run_id": "run-1"}
+    monkeypatch.setattr(satellite_planner, "_load_current_custom_antenna_payload", lambda user_id: None)
+    monkeypatch.setattr(satellite_planner, "_current_custom_antenna_dir", lambda user_id=None: Path("unused"))
+    monkeypatch.setattr("builtins.open", mock_open(read_data="[]"))
+    monkeypatch.setattr(
+        satellite_planner,
+        "_normalize_project_custom_antenna_payload",
+        lambda *args, **kwargs: pytest.fail("non-object config must not be normalized"),
+    )
+
+    assert satellite_planner._hydrate_current_custom_antenna_params(hydrated, user_id="user-1") == hydrated
+
+
+def test_prepared_run_fingerprint_hashes_custom_antenna_payload():
+    payload = _custom_pattern_payload()
+    params = {"antenna_model": "custom", "custom_antenna": payload, "num_sats": "1"}
+
+    fingerprint = satellite_planner._prepared_run_fingerprint(params, "coverage")
+    changed = dict(params, custom_antenna={**payload, "gain_dbi": [[11, 9], [8, 7]]})
+    changed_fingerprint = satellite_planner._prepared_run_fingerprint(changed, "coverage")
+
+    assert len(fingerprint) < len(str(params))
+    assert payload["filename"] not in fingerprint
+    assert fingerprint != changed_fingerprint
 
 
 def test_upload_routes_enforce_login_and_csrf_in_production_mode(monkeypatch):

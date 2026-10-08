@@ -27,6 +27,7 @@ import copy
 import csv
 import datetime as _dt
 import html
+import hashlib
 import io
 import json
 import logging
@@ -1515,6 +1516,9 @@ def _hydrate_current_custom_antenna_params(params: dict, *, user_id: str | None 
     except (OSError, json.JSONDecodeError):
         return hydrated
 
+    if not isinstance(config, dict):
+        return hydrated
+
     _normalize_project_custom_antenna_payload(config, hydrate=True, project_dir=current_dir)
     payload = config.get("rf", {}).get("custom_antenna")
     if _custom_antenna_payload_is_valid(payload):
@@ -2843,6 +2847,17 @@ def _prepared_run_fingerprint(params: dict, analysis_mode: str) -> str:
         for key, value in params.items()
         if key not in {"prepare", "ready"}
     }
+    custom_antenna = relevant_params.get("custom_antenna")
+    if custom_antenna is not None:
+        canonical_pattern = json.dumps(
+            custom_antenna,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+        relevant_params["custom_antenna"] = {
+            "sha256": hashlib.sha256(canonical_pattern).hexdigest(),
+        }
     return json.dumps(
         {"analysis_mode": analysis_mode, "params": relevant_params},
         sort_keys=True,
@@ -6930,6 +6945,15 @@ def globe():
         query_string = "&".join(f"{k}={url_quote(str(v), safe='')}" for k, v in query_params.items())
         return redirect(f"/globe_loading?{query_string}")
 
+    # Canonicalize custom antenna parameters before either preparing or
+    # validating a run. The form carries a short-lived custom_pattern_id,
+    # while the computation and prepared-run fingerprint use the expanded
+    # custom_antenna payload. Both requests must fingerprint the same form.
+    params = _hydrate_current_custom_antenna_params(
+        _resolve_custom_antenna_viewer_params(params),
+        user_id=user_id,
+    )
+
     # Ready renders only the run identified by the URL.  The old single-slot
     # cache let a second tab replace the payload while the first tab still had
     # a valid ready URL.
@@ -6995,10 +7019,6 @@ def globe():
     else:
         # Full computation path
         const_mode = _get_str(params, "const_mode", "synthetic").lower()
-        params = _hydrate_current_custom_antenna_params(
-            _resolve_custom_antenna_viewer_params(params),
-            user_id=user_id,
-        )
 
         # Clear caches from previous runs to avoid resource exhaustion
         clear_tile_cache()
