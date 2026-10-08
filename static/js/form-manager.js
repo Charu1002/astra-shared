@@ -1753,9 +1753,13 @@ function parseDigitalLinkParams() {
     };
 }
 
-function updateDigitalLinkVisibility() {
+function updateDigitalLinkVisibility({resetValues = false} = {}) {
     const show = (document.getElementById('compute_mcs')?.value || 'false') === 'true';
     const wasShown = document.querySelector('.digital-link-dependent')?.style.display !== 'none';
+
+    const dataRateInput = document.querySelector('[name="data_rate_bps"]');
+    const modulationInput = document.querySelector('[name="modulation"]');
+    const codeRateInput = document.querySelector('[name="code_rate"]');
 
     document.querySelectorAll('.digital-link-dependent').forEach(field => {
         field.style.display = show ? '' : 'none';
@@ -1764,9 +1768,20 @@ function updateDigitalLinkVisibility() {
         });
     });
 
+    // Hiding Digital Link must not destroy values entered by the user. Reset
+    // them only when a caller is restoring a new/default project state.
+    if (!show && resetValues) {
+        if (dataRateInput) dataRateInput.value = '1000000';
+        if (modulationInput) modulationInput.value = 'QPSK';
+        if (codeRateInput) codeRateInput.value = '1';
+    }
+
+    if (!show) {
+        if (dataRateInput) dataRateInput.setCustomValidity('');
+        if (codeRateInput) codeRateInput.setCustomValidity('');
+    }
+
     if (show && !wasShown) {
-        const dataRateInput = document.querySelector('[name="data_rate_bps"]');
-        const codeRateInput = document.querySelector('[name="code_rate"]');
         if (dataRateInput && !dataRateInput.value.trim()) {
             dataRateInput.value = '1000000';
         }

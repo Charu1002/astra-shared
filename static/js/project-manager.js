@@ -512,6 +512,17 @@ function populateForm(data) {
 
     // RF params
     const rf = data.rf || {};
+    // Digital Link is enabled only when the saved configuration contains a
+    // usable data rate. Older/new projects may omit the field entirely. Set
+    // the selector from the loaded project instead of inheriting the prior
+    // project's browser state.
+    const computeMcsInput = document.querySelector('[name="compute_mcs"]');
+    const savedDataRate = Number(rf.data_rate_bps);
+    const hasUsableDataRate = rf.data_rate_bps !== undefined
+        && rf.data_rate_bps !== null
+        && Number.isFinite(savedDataRate)
+        && savedDataRate > 0;
+    if (computeMcsInput) computeMcsInput.value = hasUsableDataRate ? 'true' : 'false';
     // Handle new TX Power + Max Gain format
     if (rf.tx_power_dbw !== undefined) {
         document.querySelector('[name="tx_power_dbw"]').value = rf.tx_power_dbw;
@@ -520,31 +531,25 @@ function populateForm(data) {
         document.querySelector('[name="max_gain_dbi"]').value = rf.max_gain_dbi;
     }
 
-    if (rf.modulation !== undefined) {
     const modulationInput = document.querySelector('[name="modulation"]');
     if (modulationInput) modulationInput.value = rf.modulation || 'QPSK';
-    }
 
-    if (rf.data_rate_bps !== undefined) {
-        const computeMcsInput = document.querySelector('[name="compute_mcs"]');
-        if (computeMcsInput) computeMcsInput.value = rf.data_rate_bps == null ? 'false' : 'true';
-        const dataRateInput = document.querySelector('[name="data_rate_bps"]');
-        if (dataRateInput) dataRateInput.value = rf.data_rate_bps == null ? '1000000' : rf.data_rate_bps;
-    }
+    const dataRateInput = document.querySelector('[name="data_rate_bps"]');
+    if (dataRateInput) dataRateInput.value = hasUsableDataRate ? String(rf.data_rate_bps) : '1000000';
 
-    if (rf.code_rate !== undefined) {
-        const codeRateInput = document.querySelector('[name="code_rate"]');
-        if (codeRateInput) {
-            const savedRate = rf.code_rate == null ? 1.0 : Number(rf.code_rate);
-            const matchingOption = Array.from(codeRateInput.options).find(option => (
+    const codeRateInput = document.querySelector('[name="code_rate"]');
+    if (codeRateInput) {
+        const savedRate = Number(rf.code_rate);
+        const matchingOption = Number.isFinite(savedRate)
+            ? Array.from(codeRateInput.options).find(option => (
                 Math.abs(Number(option.value) - savedRate) < 1.0e-9
-            ));
-            codeRateInput.value = matchingOption ? matchingOption.value : '1';
-        }
+            ))
+            : null;
+        codeRateInput.value = matchingOption ? matchingOption.value : '1';
     }
 
     if (typeof updateDigitalLinkVisibility === 'function') {
-        updateDigitalLinkVisibility();
+        updateDigitalLinkVisibility({resetValues: false});
     }
 
     if (rf.compute_pfd !== undefined) {
@@ -1364,6 +1369,10 @@ function resetFormToDefaults() {
 
     if (typeof updateSettingsVisibility === 'function') {
         updateSettingsVisibility();
+    }
+
+    if (typeof updateDigitalLinkVisibility === 'function') {
+        updateDigitalLinkVisibility({resetValues: true});
     }
 
     // Update EIRP calculation
