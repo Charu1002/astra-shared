@@ -2113,15 +2113,16 @@ def _usage_names_by_sub() -> dict:
         try:
             with open(path, encoding="utf-8", newline="") as fh:
                 reader = csv.reader(fh)
-                header = next(reader, None)
-                if not header:
-                    continue
-                idx = {name: i for i, name in enumerate(header)}
-                if "user_sub" not in idx:
+                # A v1-headed file can still hold v2 rows (see _usage_row_schemas);
+                # resolve each row by its width rather than by the header alone.
+                schemas = _usage_row_schemas(next(reader, None))
+                if not schemas:
                     continue
                 for row in reader:
-                    if len(row) <= idx["user_sub"]:
+                    schema = schemas.get(len(row))
+                    if schema is None or "user_sub" not in schema[1]:
                         continue
+                    idx = schema[1]
                     sub = row[idx["user_sub"]].strip()
                     if not sub:
                         continue
@@ -2534,13 +2535,25 @@ def _usage_snapshot():
     return tmp, files
 
 
-def _usage_resolve_header(header_row):
-    """Return (version, header_list, index_map) or (None, None, None) if unknown."""
-    entry = USAGE_KNOWN_HEADERS.get(tuple(header_row) if header_row else ())
-    if not entry:
-        return None, None, None
-    version, header = entry
-    return version, header, {name: i for i, name in enumerate(header)}
+def _usage_row_schemas(header_row) -> dict:
+    """Map row width -> (header_list, index_map) for rows a file may contain.
+
+    The writer only writes a header when it creates a file, so a log begun
+    under v1 keeps its 12-column header while every row appended after the
+    v2 bump carries 14 columns. Schemas only ever append columns, so any
+    known schema that extends the file's header describes such a row; width
+    tells them apart. Without this every post-bump row in a pre-bump file was
+    dropped as malformed and the usage page stopped at the upgrade date.
+    """
+    file_header = tuple(header_row) if header_row else ()
+    if file_header not in USAGE_KNOWN_HEADERS:
+        return {}
+    schemas = {}
+    for known in USAGE_KNOWN_HEADERS:
+        if known[: len(file_header)] == file_header:
+            header = list(known)
+            schemas[len(header)] = (header, {name: i for i, name in enumerate(header)})
+    return schemas
 
 
 def _usage_iter_inrange(files, cutoff):
@@ -2551,25 +2564,26 @@ def _usage_iter_inrange(files, cutoff):
         try:
             with open(path, "r", encoding="utf-8", newline="") as f:
                 reader = csv.reader(f)
-                version, hdr, idx = _usage_resolve_header(next(reader, None))
-                if version is None:
+                schemas = _usage_row_schemas(next(reader, None))
+                if not schemas:
                     log.warning("unsupported usage-log schema in %s; skipping file", path.name)
                     continue
-                ncols, ti = len(hdr), idx["time"]
                 pending, have = None, False
                 for cur in reader:
                     if have:
-                        yield from _usage_row_if_inrange(pending, ncols, ti, idx, cutoff, False, path.name)
+                        yield from _usage_row_if_inrange(pending, schemas, cutoff, False, path.name)
                     pending, have = cur, True
                 if have:  # last physical row of the ACTIVE file may be a mid-write torn row
-                    yield from _usage_row_if_inrange(pending, ncols, ti, idx, cutoff, is_active, path.name)
+                    yield from _usage_row_if_inrange(pending, schemas, cutoff, is_active, path.name)
         except OSError as exc:
             log.warning("usage scan failed for %s: %s", path, exc)
 
 
-def _usage_row_if_inrange(row, ncols, ti, idx, cutoff, is_last, fname):
-    t = _usage_parse_time(row[ti]) if len(row) > ti else None
-    if len(row) != ncols or t is None:
+def _usage_row_if_inrange(row, schemas, cutoff, is_last, fname):
+    schema = schemas.get(len(row))
+    idx = schema[1] if schema else None
+    t = _usage_parse_time(row[idx["time"]]) if idx else None
+    if t is None:
         if not is_last:
             log.warning("dropping malformed usage row in %s", fname)
         return
