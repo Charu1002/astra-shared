@@ -7,8 +7,9 @@
 const fs = require('fs');
 const assert = require('assert');
 
-const page = fs.readFileSync('manage/templates/manage/users.html', 'utf8');
-const script = page.slice(page.indexOf('<script>') + '<script>'.length, page.indexOf('</script>'));
+// The page loads it as a static file: the /manage CSP (script-src 'self')
+// blocks inline script.
+const script = fs.readFileSync('manage/static/manage/users.js', 'utf8');
 
 class Text {
     constructor(text) { this.nodeType = 3; this.textContent = String(text); }

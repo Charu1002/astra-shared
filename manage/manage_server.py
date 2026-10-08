@@ -1681,12 +1681,26 @@ def nginx_page_state() -> dict:
 # ── Manage self-update ─────────────────────────────────────────────────────────
 
 
+def _templates_differ(src: Path, dst: Path) -> bool:
+    """True when copying src over dst would add or change a template file."""
+    if not src.is_dir():
+        return False
+    for f in src.rglob("*"):
+        if f.is_file():
+            target = dst / f.relative_to(src)
+            if not target.is_file() or f.read_bytes() != target.read_bytes():
+                return True
+    return False
+
+
 def _self_update_manage() -> tuple[bool, str, bool]:
     """Copy manage_server.py + templates/static from UI repo to BASE_DIR.
 
     Returns (ok, message, needs_restart). needs_restart is True when
-    manage_server.py itself changed — caller should restart the service so the
-    new code takes effect.
+    manage_server.py or a template changed — caller should restart the service
+    so the change takes effect. Templates need it too: outside debug mode Jinja
+    caches a rendered template and never re-reads the file. Static files are
+    read on every request and need no restart.
     """
     src_dir = REPO_PATH / "manage"
     if not (src_dir / "manage_server.py").exists():
@@ -1700,6 +1714,9 @@ def _self_update_manage() -> tuple[bool, str, bool]:
         if not dst_py.exists() or src_py.read_bytes() != dst_py.read_bytes():
             shutil.copy2(src_py, dst_py)
             copied.append("manage_server.py")
+            needs_restart = True
+
+        if _templates_differ(src_dir / "templates", BASE_DIR / "templates"):
             needs_restart = True
 
         for sub in ("templates", "static"):
