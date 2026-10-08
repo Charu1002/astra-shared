@@ -86,10 +86,56 @@ function fmtBytes(n) {
 
 function fmtDate(iso) { return iso ? iso.replace('T', ' ').replace('Z', '') : '—'; }
 
+// Every value on this page comes from user accounts -- usernames and emails
+// are IdP claims a user may be able to edit -- so rows are built with DOM
+// nodes and textContent only, never by concatenating HTML. That includes the
+// buttons: their handlers are closures, not onclick attributes (an attribute
+// is HTML-decoded before it runs, so escaping quotes inside it is not enough).
+function node(tag, className, text) {
+  const e = document.createElement(tag);
+  if (className) e.className = className;
+  if (text !== undefined && text !== null) e.textContent = String(text);
+  return e;
+}
+
 function idleCell(d) {
-  if (d === null || d === undefined) return '<span class="sub">unknown</span>';
-  const cls = d >= 180 ? 'dormant-bad' : d >= 90 ? 'dormant-warn' : '';
-  return '<span class="' + cls + '">' + d + '</span>';
+  if (d === null || d === undefined) return node('span', 'sub', 'unknown');
+  const days = Number(d);
+  return node('span', days >= 180 ? 'dormant-bad' : days >= 90 ? 'dormant-warn' : '', days);
+}
+
+function td(className, ...children) {
+  const cell = node('td', className);
+  children.forEach(c => cell.appendChild(typeof c === 'string' ? document.createTextNode(c) : c));
+  return cell;
+}
+
+function userRow(r) {
+  const who = td('');
+  who.appendChild(r.username ? document.createTextNode(String(r.username)) : node('em', '', 'unknown'));
+  if (r.orphaned) who.appendChild(node('span', 'orphan-tag', 'no record'));
+  if (r.email) who.appendChild(node('div', 'sub', r.email));
+  who.appendChild(node('div', 'sub', r.sub));
+
+  const exportBtn = node('button', 'btn btn-secondary btn-sm', 'Export');
+  exportBtn.addEventListener('click', () => exportUser(r.sub));
+  const deleteBtn = node('button', 'btn btn-danger btn-sm', 'Delete');
+  deleteBtn.addEventListener('click', () => deleteUser(r.sub, r.username || ''));
+  const actions = node('div', 'row-actions');
+  actions.appendChild(exportBtn);
+  actions.appendChild(deleteBtn);
+
+  const tr = node('tr');
+  [
+    who,
+    td('', fmtDate(r.last_activity)),
+    td('num', idleCell(r.days_since)),
+    td('num', String(Number(r.login_count) || 0)),
+    td('num', String(Number(r.projects) || 0)),
+    td('num', fmtBytes(r.bytes)),
+    td('', actions),
+  ].forEach(cell => tr.appendChild(cell));
+  return tr;
 }
 
 function render() {
@@ -105,23 +151,15 @@ function render() {
     return sortDesc ? y - x : x - y;
   });
 
-  document.getElementById('users-body').innerHTML = view.map(r => {
-    const label = r.username ? r.username : '<em>unknown</em>';
-    const orphan = r.orphaned ? '<span class="orphan-tag">no record</span>' : '';
-    const email = r.email ? '<div class="sub">' + r.email + '</div>' : '';
-    return '<tr>' +
-      '<td>' + label + orphan + email + '<div class="sub">' + r.sub + '</div></td>' +
-      '<td>' + fmtDate(r.last_activity) + '</td>' +
-      '<td class="num">' + idleCell(r.days_since) + '</td>' +
-      '<td class="num">' + (r.login_count || 0) + '</td>' +
-      '<td class="num">' + r.projects + '</td>' +
-      '<td class="num">' + fmtBytes(r.bytes) + '</td>' +
-      '<td><div class="row-actions">' +
-        '<button class="btn btn-secondary btn-sm" onclick="exportUser(' + JSON.stringify(r.sub).replace(/"/g, '&quot;') + ')">Export</button>' +
-        '<button class="btn btn-danger btn-sm" onclick="deleteUser(' + JSON.stringify(r.sub).replace(/"/g, '&quot;') + ',' + JSON.stringify(r.username || '').replace(/"/g, '&quot;') + ')">Delete</button>' +
-      '</div></td>' +
-    '</tr>';
-  }).join('') || '<tr><td colspan="7">No user data folders found.</td></tr>';
+  const body = document.getElementById('users-body');
+  body.replaceChildren(...view.map(userRow));
+  if (!view.length) {
+    const empty = node('td', '', 'No user data folders found.');
+    empty.colSpan = 7;
+    const tr = node('tr');
+    tr.appendChild(empty);
+    body.appendChild(tr);
+  }
 
   const bytes = view.reduce((s, r) => s + r.bytes, 0);
   document.getElementById('totals').textContent =
