@@ -19,6 +19,7 @@ function getCurrentLiveCategoryId() {
 
 const N2YO_UNSUPPORTED_OPERATOR_GEO_CATEGORY_IDS = new Set(['101', '102', '103', '104']);
 const N2YO_GEO_COMSAT_CATEGORY_IDS = new Set(['100', '101', '102', '103', '104']);
+const LIVE_GEO_COMSAT_VALUES = new Set(['geo', 'ses', 'intelsat', 'eutelsat', 'telesat', '100', '101', '102', '103', '104']);
 const N2YO_UNSUPPORTED_OPERATOR_GEO_MESSAGE = 'N2YO supports GEO All Active, but not operator-specific GEO subcategories. Please use CelesTrak for Intelsat, SES, Eutelsat, and Telesat.';
 
 function setRunButtonDisabled(disabled, reason = '') {
@@ -1050,9 +1051,13 @@ function updateLiveSourceUi({resetState = true} = {}) {
 document.getElementById('live_source_select')?.addEventListener('change', () => {
     updateLiveSourceUi({resetState: true});
     updateN2yoCategoryAvailability();
+    updateFootprintThresholdDefault();
 });
 document.querySelector('[name="tle_source"]')?.addEventListener('change', () => updateN2yoCategoryAvailability());
-document.querySelector('[name="live_constellation"]')?.addEventListener('change', () => updateN2yoCategoryAvailability());
+document.querySelector('[name="live_constellation"]')?.addEventListener('change', () => {
+    updateN2yoCategoryAvailability();
+    updateFootprintThresholdDefault();
+});
 document.getElementById('live_tle_file')?.addEventListener('change', async (event) => {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -1424,8 +1429,15 @@ function isPureFootprintMode() {
 function shouldUseGeoFootprintThresholdDefault() {
     const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
     const constMode = document.querySelector('input[name="const_mode"]:checked')?.value;
-    const geoSource = document.querySelector('input[name="geo_source"]:checked')?.value || 'manual';
-    return analysisMode === 'footprint' && constMode === 'geo' && (geoSource === 'preset' || geoSource === 'live');
+    const liveSelect = document.querySelector('[name="live_constellation"]');
+    const liveValue = String(liveSelect?.value || '').toLowerCase();
+    const liveGroup = String(liveSelect?.selectedOptions?.[0]?.parentElement?.label || '').toLowerCase();
+    // Only the category source names a GEO group up front. For TLE lists and
+    // ID/name sources the server decides from the satellites' altitude.
+    const liveGeoComsat = constMode === 'live'
+        && getLiveSourceMode() === 'category'
+        && (LIVE_GEO_COMSAT_VALUES.has(liveValue) || liveGroup === 'geo comsat');
+    return analysisMode === 'footprint' && (constMode === 'geo' || liveGeoComsat);
 }
 
 function updateFootprintThresholdDefault() {
@@ -1440,8 +1452,7 @@ function updateFootprintThresholdDefault() {
 }
 
 document.querySelector('[name="rx_power_threshold_dbm"]')?.addEventListener('input', event => {
-    const value = String(event.target.value || '').trim();
-    event.target.dataset.userEdited = value !== '-110' && value !== '-115' ? '1' : '';
+    event.target.dataset.userEdited = '1';
 });
 
 function getRfLossLimits() {
@@ -3076,7 +3087,12 @@ if (runBtn) {
             }
         } else if (analysisMode === 'footprint') {
         // Footprint mode parameters
-            params.set('rx_power_threshold_dbm', document.querySelector('[name="rx_power_threshold_dbm"]').value);
+            const thresholdInput = document.querySelector('[name="rx_power_threshold_dbm"]');
+            params.set('rx_power_threshold_dbm', thresholdInput.value);
+            // The field is required, so its presence says nothing. Tell the server
+            // whether the user chose it; if not, the server applies its own
+            // default, including the Live GEO rule that needs the satellites.
+            params.set('rx_power_threshold_explicit', thresholdInput.dataset.userEdited === '1' ? '1' : '0');
             // Temporal/recording parameters depend on constellation mode
             if (constMode === 'synthetic' || constMode === 'geo' || constMode === 'fixed') {
                 params.set('footprint_duration_h', document.querySelector('[name="footprint_duration_h"]').value);

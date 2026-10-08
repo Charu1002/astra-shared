@@ -191,6 +191,15 @@ function updateClutterNotices(envelope) {
     window.ClutterNotices?.updateContainer(container, envelope, 'coords');
 }
 
+function updateFootprintWarning(message) {
+    const container = document.getElementById('footprint-warning');
+    if (!container) return;
+    container.textContent = message || '';
+    container.style.display = message ? '' : 'none';
+}
+
+updateFootprintWarning(config.footprint_warning);
+
 updateClutterNotices(config.clutter);
 
 // Frequency group colors (matching coverage-viewer.js)
@@ -725,6 +734,7 @@ function loadTimestep(index) {
             }
 
             updateClutterNotices(data.clutter);
+            updateFootprintWarning(data.footprint_warning);
 
             const renderT0 = ANIM_DEBUG ? performance.now() : 0;
             renderFootprints(data.footprints || [], data.satellites || []);
@@ -817,6 +827,7 @@ function pollFootprints() {
             // Update recording timer
             updateRecordingTimer(data.elapsed_seconds || 0);
             updateClutterNotices(data.clutter);
+            updateFootprintWarning(data.footprint_warning);
 
             // Render footprints
             const renderT0 = ANIM_DEBUG ? performance.now() : 0;

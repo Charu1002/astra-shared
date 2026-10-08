@@ -73,6 +73,7 @@ jobs:
           node tests/js/test_project_bulk_delete_reset.js
           node tests/js/test_manage_confirm_modal.js
           node tests/js/test_loading_progress_run_id.js
+          node tests/js/test_footprint_threshold_default.js
 
       - name: Run integration tests
         run: python -m pytest tests/integration/ -v 2>/dev/null || echo "No integration tests yet"

@@ -994,6 +994,34 @@ def run_polygon_coverage(
     return out_path
 
 
+# GEO comsat live categories (CelesTrak ids, as in the UI's form-manager.js and
+# engine_client.py). Their satellites sit at GEO distance, where the -110 dBm
+# LEO default leaves no footprint at Ku/Ka with typical defaults.
+_GEO_COMSAT_CATEGORY_IDS = {100, 101, 102, 103, 104}
+
+
+def _cli_footprint_default_dbm(state: ConstellationState) -> float:
+    """Default footprint threshold when the config does not set one."""
+    if state.source == "geo":
+        return -115.0
+    if state.source == "live":
+        try:
+            category = int((state.constellation_params or {}).get("category_id"))
+        except (TypeError, ValueError):
+            category = None
+        if category in _GEO_COMSAT_CATEGORY_IDS:
+            return -115.0
+    return -110.0
+
+
+def _finite_or_none(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def run_footprint(
     state: ConstellationState,
     config: dict,
@@ -1018,7 +1046,14 @@ def run_footprint(
     log = progress_cb or _noop_progress
     out_path = output_dir / "satellite_footprint.csv"
 
-    threshold_dbm = float(analysis_params.get("rx_power_threshold_dbm", -110))
+    # A UI-saved project always carries a threshold; it records separately
+    # whether the user chose it (rx_power_threshold_user_set). Honour that, as
+    # the UI server does, so a re-run of a GEO project does not pin -110.
+    saved_threshold = analysis_params.get("rx_power_threshold_dbm")
+    if saved_threshold is None or analysis_params.get("rx_power_threshold_user_set") is False:
+        threshold_dbm = _cli_footprint_default_dbm(state)
+    else:
+        threshold_dbm = float(saved_threshold)
     duration_h = float(analysis_params.get("duration_h", 0.25))
     step_s = float(analysis_params.get("step_s", 30))
     n_steps = max(1, int(duration_h * 3600 / step_s))
@@ -1074,6 +1109,12 @@ def run_footprint(
         log(f"  Timestep {i + 1}/{n_steps} ({pct}%): {fp_count} footprints")
 
     write_all_footprints_csv(timesteps, out_path)
+    all_footprints = [fp for ts in timesteps for fp in ts.get("footprints", [])]
+    if all_footprints and not any(fp.get("has_footprint") for fp in all_footprints):
+        powers = [_finite_or_none(fp.get("nadir_rx_power_dbm")) for fp in all_footprints]
+        best = max((p for p in powers if p is not None), default=None)
+        best_text = f" (best nadir {best:.2f} dBm)" if best is not None else ""
+        log(f"Warning: no satellite reaches {threshold_dbm:.1f} dBm{best_text}; lower the threshold or raise EIRP / Rx gain")
     _log_clutter_notices(aggregate_clutter_timesteps(rf_params, timesteps), log)
     log(f"Footprint written to {out_path}")
     return out_path
