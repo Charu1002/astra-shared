@@ -187,3 +187,78 @@ def test_users_page_backfill_reads_v2_rows_under_a_v1_header(console):
 
     assert names["sub-carol"][0] == "carol"
     assert "" not in names
+
+
+# ---------------------------------------------------------------------------
+# Writer -> reader round trip: what usage_log.py writes is what the page shows.
+# This pairing is what was missing when the v2 bump shipped.
+# ---------------------------------------------------------------------------
+
+
+def _writer_into(monkeypatch, usage_dir: Path):
+    import usage_log
+
+    monkeypatch.setattr(usage_log, "USAGE_DIR", usage_dir)
+    monkeypatch.setattr(usage_log, "ACTIVE", usage_dir / "usage_log.csv")
+    monkeypatch.setattr(usage_log, "PREV", usage_dir / "usage_log.1.csv")
+    monkeypatch.setattr(usage_log, "_counter", None)
+    monkeypatch.setattr(usage_log, "ENABLED", True)
+    return usage_log
+
+
+_RUN_CONFIG = {
+    "constellation": {"mode": "synthetic", "synthetic": {"num_planes": 2, "sats_per_plane": 3}},
+    "analysis": {"mode": "point", "point": {"lat": 1, "lon": 2, "min_el": 10}},
+    "rf": {"frequency_ghz": 12},
+}
+
+
+def test_round_trip_into_a_pre_bump_v1_file(console, monkeypatch):
+    """Exactly the field situation: an old v1-headed log, then the current writer."""
+    _module, client, usage = console
+    _write(usage / "usage_log.csv", V1, [_v1_row(_iso(20), "old1")])
+    writer = _writer_into(monkeypatch, usage)
+
+    writer.log_run("dana", _RUN_CONFIG, source_ip="10.1.1.1", user_sub="sub-dana")
+
+    body = _api(client)
+    assert body["total"] == 2
+    newest = body["rows"][0]
+    assert (newest["user_name"], newest["user_sub"], newest["source_ip"]) == ("dana", "sub-dana", "10.1.1.1")
+    assert (newest["analysis_mode"], newest["num_satellites_configured"]) == ("point", "6")
+    assert body["rows"][1]["run_id"] == "old1"
+
+
+def test_round_trip_into_a_new_file(console, monkeypatch):
+    _module, client, usage = console
+    writer = _writer_into(monkeypatch, usage)
+
+    for name in ("erin", "finn"):
+        writer.log_run(name, _RUN_CONFIG, user_sub=f"sub-{name}")
+
+    body = _api(client, "today")
+    assert [r["user_name"] for r in body["rows"]] == ["finn", "erin"]
+
+
+def test_round_trip_across_rotation(console, monkeypatch):
+    _module, client, usage = console
+    writer = _writer_into(monkeypatch, usage)
+    monkeypatch.setattr(writer, "MAX_DATA_ROWS", 2)
+
+    for i in range(5):
+        writer.log_run(f"u{i}", _RUN_CONFIG)
+
+    body = _api(client, "today")
+    # u0-u1 left with the oldest rotated file; prev holds u2-u3, active u4
+    assert [r["user_name"] for r in body["rows"]] == ["u4", "u3", "u2"]
+
+
+def test_reader_and_writer_agree_on_every_schema(console):
+    """A schema bump must land in both registries at once."""
+    module, _client, _usage = console
+    import usage_log
+
+    writer_headers = {tuple(h) for h in usage_log.KNOWN_HEADERS}
+    reader_headers = set(module.USAGE_KNOWN_HEADERS)
+    assert writer_headers == reader_headers
+    assert tuple(usage_log.HEADER) == tuple(module.USAGE_NEWEST_HEADER)
