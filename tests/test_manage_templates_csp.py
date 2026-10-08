@@ -16,12 +16,31 @@ TEMPLATES = sorted((ROOT / "manage" / "templates" / "manage").glob("*.html"))
 STATIC = ROOT / "manage" / "static"
 
 INLINE = {
-    "inline <script>": re.compile(r"<script(?![^>]*\bsrc=)[^>]*>", re.I),
+    "inline <script>": re.compile(r"<script(?![^>]*\ssrc\s*=)[^>]*>", re.I),
     "<style> block": re.compile(r"<style\b", re.I),
     "style= attribute": re.compile(r"<[^>]*\sstyle\s*=", re.I),
     "on*= handler": re.compile(r"<[^>]*\son[a-z]+\s*=", re.I),
-    "javascript: URL": re.compile(r"javascript:", re.I),
+    "javascript: URL": re.compile(r"=\s*[\"']?\s*javascript:", re.I),
 }
+
+
+@pytest.mark.parametrize(
+    "html, blocked",
+    [
+        ("<script>go()</script>", True),
+        ('<SCRIPT type="module">go()</SCRIPT>', True),
+        ('<script data-src="x">go()</script>', True),
+        ('<script src="/static/manage/x.js"></script>', False),
+        ("<style>p{}</style>", True),
+        ('<p\n  style = "color:red">', True),
+        ('<button\tonclick="go()">', True),
+        ('<div data-onload="x">', False),
+        ('<a href="javascript:go()">', True),
+        ("<p>the javascript: scheme</p>", False),
+    ],
+)
+def test_guard_patterns(html, blocked):
+    assert any(rx.search(html) for rx in INLINE.values()) is blocked
 
 
 def test_templates_found():
