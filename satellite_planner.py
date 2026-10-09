@@ -12182,6 +12182,11 @@ def footprint():
         # Redirect to loading page
         return redirect("/footprint_loading?" + request.query_string.decode())
 
+    def _footprint_prepare_error_response(message: str, status: int = 500):
+        if request.headers.get("X-Astra-Loading-Prepare") == "1":
+            return jsonify({"error": message}), status
+        return redirect("/footprint?ready=1")
+
     # Parse parameters
     const_mode = params.get("const_mode", "synthetic")
     if const_mode == "fixed":
@@ -12275,7 +12280,7 @@ def footprint():
             except Exception as e:
                 us.progress.error = str(e)
                 us.progress.complete = True
-                return redirect("/footprint?ready=1")
+                return _footprint_prepare_error_response(us.progress.error, 400)
 
         # Check for saved TLEs
         use_saved_tles = params.get("use_saved_tles") == "1" and us.saved_project_tles and new_live_payload is None
@@ -12323,7 +12328,7 @@ def footprint():
                         "CelesTrak/provider may be temporarily unavailable"
                     )
                 us.progress.complete = True
-                return redirect("/footprint?ready=1")
+                return _footprint_prepare_error_response(us.progress.error, 503)
 
             us.constellation_epoch = _dt.datetime.now(_dt.timezone.utc)
             constellation_name = f"Live ({len(tles)} sats)"
@@ -12386,7 +12391,7 @@ def footprint():
                 "The TLE set may be empty/invalid or outside the requested epoch."
             )
             us.progress.complete = True
-            return redirect("/footprint?ready=1")
+            return _footprint_prepare_error_response(us.progress.error, 400)
 
         if not rx_threshold_explicit:
             rx_power_threshold_dbm = _footprint_threshold_default_dbm(const_mode, satellites)
@@ -12519,7 +12524,7 @@ def footprint():
                 except Exception as e:
                     us.progress.error = f"Failed to fetch GEO TLEs: {e}"
                     us.progress.complete = True
-                    return redirect("/footprint?ready=1")
+                    return _footprint_prepare_error_response(us.progress.error, 503)
             else:
                 geo_sats = []
 
@@ -12818,7 +12823,12 @@ def footprint():
                         "rx_power_threshold_dbm": rx_power_threshold_dbm,
                     },
                 )
-                return redirect("/footprint?" + urlencode({key: value for key, value in {**params, "ready": "1"}.items() if key != "prepare"}))
+                ready_url = "/footprint?" + urlencode(
+                    {key: value for key, value in {**params, "ready": "1"}.items() if key != "prepare"}
+                )
+                if request.headers.get("X-Astra-Loading-Prepare") == "1":
+                    return jsonify({"ready": True, "run_id": footprint_run_id})
+                return redirect(ready_url)
 
         else:
             # Synthetic constellation
@@ -12930,7 +12940,7 @@ def footprint():
                 f"No satellites available for {constellation_name}; cannot compute satellite footprints."
             )
             us.progress.complete = True
-            return redirect("/footprint?ready=1")
+            return _footprint_prepare_error_response(us.progress.error, 400)
 
         try:
             default_workers = min(16, max(4, (os.cpu_count() or 4)))
@@ -13007,7 +13017,7 @@ def footprint():
         except Exception as e:
             us.progress.error = f"Failed to compute footprints: {e}"
             us.progress.complete = True
-            return redirect("/footprint?ready=1")
+            return _footprint_prepare_error_response(us.progress.error, 500)
 
         us.precomputed_footprints = [ts for ts in timestep_results if ts is not None]
         warning = _footprint_timesteps_no_coverage_warning(us.precomputed_footprints, rx_power_threshold_dbm)
@@ -13064,6 +13074,8 @@ def footprint():
         },
     )
     ready_url = "/footprint?" + urlencode({key: value for key, value in {**params, "ready": "1"}.items() if key != "prepare"})
+    if request.headers.get("X-Astra-Loading-Prepare") == "1":
+        return jsonify({"ready": True, "run_id": footprint_run_id})
     return redirect(ready_url)
 
 
