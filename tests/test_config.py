@@ -155,6 +155,10 @@ class TestCityPresets(unittest.TestCase):
         self.assertIn("Singapore", labels)
         self.assertNotIn("Asia - Singapore", labels)
 
+    def test_asia_options_include_riyadh(self):
+        asia = next(group for group in CITY_PRESET_GROUPS if group["key"] == "asia")
+        self.assertIn({"value": "asia/riyadh", "label": "Riyadh"}, asia["options"])
+
     def test_city_geojson_loader_uses_curated_ids(self):
         self._require_city_boundaries()
         boundary = load_city_boundary("india/bengaluru", BOUNDARIES_DIR)
