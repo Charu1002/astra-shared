@@ -240,6 +240,7 @@ CITY_PRESET_GROUPS: list[dict] = [
             {"value": "asia/Singapore", "label": "Singapore"},
             {"value": "asia/seoul", "label": "Seoul"},
             {"value": "asia/dubai", "label": "Dubai"},
+            {"value": "asia/riyadh", "label": "Riyadh"},
             {"value": "asia/jakarta", "label": "Jakarta"},
             {"value": "asia/bangkok", "label": "Bangkok"},
             {"value": "asia/kuala_lumpur", "label": "Kuala Lumpur"},
