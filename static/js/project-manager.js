@@ -220,6 +220,14 @@ function collectFormData() {
             frequency_band: document.querySelector('[name="frequency_band"]')?.value || 'ku',
             frequency_ghz: parseFloat(document.querySelector('[name="frequency_ghz"]')?.value || 17.7),
             antenna_model: antennaModel,
+            pointing_mode: document.querySelector('[name="pointing_mode"]')?.value || 'nadir',
+            assignment_rule: document.querySelector('[name="assignment_rule"]')?.value || 'highest_elevation',
+            max_steer_deg: parseFloat(document.querySelector('[name="max_steer_deg"]')?.value || 60),
+            min_elevation_deg: parseFloat(document.querySelector('[name="min_elevation_deg"]')?.value || 5),
+            // True only if the user typed the earth-fixed min elevation; otherwise
+            // it follows the Point/Coverage min elevation after loading.
+            min_elevation_user_set: document.querySelector('[name="min_elevation_deg"]')?.dataset.userEdited === 'true',
+            targets: typeof window.readEarthFixedTargets === 'function' ? window.readEarthFixedTargets() : [],
             beamwidth_deg: parseFloat(document.querySelector('[name="beamwidth_deg"]')?.value || 3),
             aperture_radius_wl: parseFloat(document.querySelector('[name="aperture_radius_wl"]')?.value || 10),
             // ITU-R S.672 parameters (ln_db and ellipticity_ratio)
@@ -626,6 +634,47 @@ function populateForm(data) {
         }
     }
     if (rf.beamwidth_deg !== undefined) document.querySelector('[name="beamwidth_deg"]').value = rf.beamwidth_deg;
+    let pointingMode = rf.pointing_mode;
+    if (pointingMode === undefined && rf.antenna_pointing !== undefined) {
+        const legacyPointing = String(rf.antenna_pointing).trim().toLowerCase();
+        pointingMode = ['targeted', 'earth-fixed', 'earth_fixed'].includes(legacyPointing) ? 'earth_fixed' : 'nadir';
+    }
+    document.querySelector('[name="pointing_mode"]').value = pointingMode || 'nadir';
+    if (rf.assignment_rule !== undefined) document.querySelector('[name="assignment_rule"]').value = rf.assignment_rule;
+    if (rf.max_steer_deg !== undefined) document.querySelector('[name="max_steer_deg"]').value = rf.max_steer_deg;
+    if (rf.min_elevation_deg !== undefined) document.querySelector('[name="min_elevation_deg"]').value = rf.min_elevation_deg;
+    if (typeof window.setEarthFixedTargets === 'function') {
+        let targets = rf.targets;
+        if (!Array.isArray(targets) && rf.targets_json) {
+            try { targets = JSON.parse(rf.targets_json); } catch (error) { targets = []; }
+        }
+        window.setEarthFixedTargets(targets || []);
+    }
+    const minElevationInput = document.querySelector('[name="min_elevation_deg"]');
+    if (minElevationInput) {
+        // User-set only if the user typed it. Projects saved before the flag
+        // existed: a value equal to the saved Point/Coverage min elevation was
+        // the automatic copy, so it keeps following; any other value was typed.
+        let minElevationUserSet;
+        if (rf.min_elevation_user_set !== undefined) {
+            minElevationUserSet = rf.min_elevation_user_set === true;
+        } else if (rf.min_elevation_deg === undefined) {
+            minElevationUserSet = false;
+        } else {
+            const savedMode = data.analysis?.mode || 'point';
+            const savedAnalysisMinEl = savedMode === 'point'
+                ? data.analysis?.point?.min_el
+                : data.analysis?.coverage?.min_el;
+            minElevationUserSet = savedAnalysisMinEl === undefined
+                || Number(rf.min_elevation_deg) !== Number(savedAnalysisMinEl);
+        }
+        if (minElevationUserSet) {
+            minElevationInput.dataset.userEdited = 'true';
+        } else {
+            delete minElevationInput.dataset.userEdited;
+        }
+    }
+    window.updateEarthFixedControls?.();
     if (rf.aperture_radius_wl !== undefined) document.querySelector('[name="aperture_radius_wl"]').value = rf.aperture_radius_wl;
     // ITU-R S.672 parameters
     if (rf.ln_db !== undefined) document.querySelector('[name="ln_db"]').value = rf.ln_db;
@@ -800,6 +849,10 @@ function populateForm(data) {
         const recDurEl = document.querySelector('[name="footprint_recording_duration_h"]');
         if (recDurEl) recDurEl.value = fp.recording_duration_h;
     }
+
+    // Re-sync the earth-fixed min elevation now that the analysis mode and the
+    // Point/Coverage min elevation are restored (a no-op when the user set it).
+    window.updateEarthFixedControls?.();
 
     updateModeSummary();
     // Update footprint warnings if function exists

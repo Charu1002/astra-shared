@@ -799,9 +799,46 @@
                     <input type="hidden" name="num_beams" value="1">
                 </div>
                 <div class="field">
-                    <label>Antenna Pointing</label>
-                    <div class="readonly-value">Nadir</div>
-                    <input type="hidden" name="antenna_pointing" value="Nadir">
+                    <label>Antenna pointing</label>
+                    <select name="pointing_mode" id="pointing_mode">
+                        <option value="nadir" selected>Earth-moving (nadir)</option>
+                        <option value="earth_fixed">Earth-fixed (targeted)</option>
+                    </select>
+                </div>
+                <div class="field" id="assignment-rule-field" style="display:none;">
+                    <label>Assignment rule</label>
+                    <select name="assignment_rule" id="assignment_rule">
+                        <option value="highest_elevation" selected>Highest elevation</option>
+                        <option value="highest_cn">Highest C/N</option>
+                    </select>
+                </div>
+                <div class="field" id="max-steer-field" style="display:none;">
+                    <label>Max steering angle (deg)</label>
+                    <input type="number" name="max_steer_deg" value="60" min="0" max="90" step="0.1">
+                </div>
+                <div class="field" id="min-elevation-field" style="display:none;">
+                    <label>Min elevation angle (deg)</label>
+                    <input type="number" name="min_elevation_deg" id="min_elevation_deg" value="5" min="0" max="90" step="0.1">
+                </div>
+                <div class="field" id="earth-fixed-targets-field" style="display:none; grid-column: 1 / -1;">
+                    <label>Targets</label>
+                    <div class="earth-fixed-target-actions">
+                        <button type="button" id="add-earth-fixed-target" class="add-geo-sat-btn">Add target</button>
+                    </div>
+                    <table class="earth-fixed-target-table" id="earth-fixed-targets-table">
+                        <thead>
+                            <tr>
+                                <th>Target ID</th>
+                                <th>Label</th>
+                                <th>Latitude</th>
+                                <th>Longitude</th>
+                                <th aria-label="Remove"></th>
+                            </tr>
+                        </thead>
+                        <tbody id="earth-fixed-targets-body"></tbody>
+                    </table>
+                    <div class="field-hint" id="earth-fixed-targets-empty">Add at least one target for earth-fixed pointing.</div>
+                    <textarea name="targets_json" id="targets_json" hidden></textarea>
                 </div>
                 <div class="field" id="beamwidth-field">
                     <label>3 dB Beamwidth (deg)</label>

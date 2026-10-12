@@ -1653,6 +1653,55 @@ function validateAnalysisParameterInputs(analysisMode) {
     return true;
 }
 
+function validateEarthFixedControls(analysisMode) {
+    const pointingMode = document.querySelector('[name="pointing_mode"]')?.value || 'nadir';
+    if (pointingMode !== 'earth_fixed') return true;
+
+    const antennaModel = document.querySelector('[name="antenna_model"]')?.value;
+    if (antennaModel === 'phased_array') {
+        alert('Earth-fixed pointing is not available with the phased-array antenna model.');
+        return false;
+    }
+    if (analysisMode !== 'point' && analysisMode !== 'coverage') {
+        alert('Earth-fixed pointing is available only for Point and Coverage analysis.');
+        return false;
+    }
+    if (document.getElementById('multibeam_enabled')?.checked) {
+        alert('Earth-fixed pointing is not available with multibeam analysis.');
+        return false;
+    }
+    const maxSteer = parseFloat(document.querySelector('[name="max_steer_deg"]')?.value || '');
+    if (!Number.isFinite(maxSteer) || maxSteer < 0 || maxSteer > 90) {
+        alert('Max steering angle must be between 0 and 90 degrees.');
+        return false;
+    }
+    const minElevation = parseFloat(document.querySelector('[name="min_elevation_deg"]')?.value || '');
+    if (!Number.isFinite(minElevation) || minElevation < 0 || minElevation > 90) {
+        alert('Minimum elevation angle must be between 0 and 90 degrees.');
+        return false;
+    }
+    const targets = readEarthFixedTargets();
+    if (!targets.length) {
+        alert('Add at least one earth-fixed target before running the analysis.');
+        return false;
+    }
+    const ids = new Set();
+    for (const target of targets) {
+        if (!target.target_id || ids.has(target.target_id)) {
+            alert('Earth-fixed target IDs must be unique.');
+            return false;
+        }
+        ids.add(target.target_id);
+        const lat = Number(target.target_lat);
+        const lon = Number(target.target_lon);
+        if (target.target_lat === '' || target.target_lon === '' || !Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+            alert(`Target ${target.target_id} must have latitude/longitude within valid bounds.`);
+            return false;
+        }
+    }
+    return true;
+}
+
 function validateRfLossInputs() {
     const limits = getRfLossLimits();
 
@@ -2475,6 +2524,157 @@ document.getElementById('antenna_model').addEventListener('change', (e) => {
     updateAntennaModelFields(e.target.value);
 });
 
+let earthFixedTargets = [];
+const retiredEarthFixedTargetIds = new Set();
+let nextEarthFixedTargetNumber = 1;
+
+function allocateEarthFixedTargetId() {
+    while (retiredEarthFixedTargetIds.has(`target-${nextEarthFixedTargetNumber}`)) {
+        nextEarthFixedTargetNumber += 1;
+    }
+    const id = `target-${nextEarthFixedTargetNumber}`;
+    retiredEarthFixedTargetIds.add(id);
+    nextEarthFixedTargetNumber += 1;
+    return id;
+}
+
+function rememberEarthFixedTargetId(targetId) {
+    const id = String(targetId || '').trim();
+    if (!id) return;
+    retiredEarthFixedTargetIds.add(id);
+    const match = /^target-(\d+)$/.exec(id);
+    if (match) nextEarthFixedTargetNumber = Math.max(nextEarthFixedTargetNumber, Number(match[1]) + 1);
+}
+
+function escapeEarthFixedTargetHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, char => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[char]));
+}
+
+function syncEarthFixedTargetsJson() {
+    const jsonEl = document.getElementById('targets_json');
+    if (jsonEl) jsonEl.value = JSON.stringify(earthFixedTargets);
+}
+
+function renderEarthFixedTargets() {
+    const body = document.getElementById('earth-fixed-targets-body');
+    const empty = document.getElementById('earth-fixed-targets-empty');
+    if (!body) return;
+    body.innerHTML = earthFixedTargets.map(target => `
+        <tr data-target-id="${escapeEarthFixedTargetHtml(target.target_id)}">
+            <td><code>${escapeEarthFixedTargetHtml(target.target_id)}</code></td>
+            <td><input type="text" data-target-field="label" value="${escapeEarthFixedTargetHtml(target.label)}" aria-label="Target label"></td>
+            <td><input type="number" data-target-field="target_lat" value="${escapeEarthFixedTargetHtml(target.target_lat)}" min="-90" max="90" step="any" aria-label="Target latitude"></td>
+            <td><input type="number" data-target-field="target_lon" value="${escapeEarthFixedTargetHtml(target.target_lon)}" min="-180" max="180" step="any" aria-label="Target longitude"></td>
+            <td><button type="button" class="geo-sat-remove" data-remove-target title="Remove target" aria-label="Remove target">&times;</button></td>
+        </tr>
+    `).join('');
+    if (empty) empty.style.display = earthFixedTargets.length ? 'none' : '';
+    syncEarthFixedTargetsJson();
+}
+
+function readEarthFixedTargets() {
+    return earthFixedTargets.map(target => ({
+        ...target,
+        target_lat: target.target_lat === '' ? '' : Number(target.target_lat),
+        target_lon: target.target_lon === '' ? '' : Number(target.target_lon),
+        target_alt_km: 0,
+    }));
+}
+
+function setEarthFixedTargets(targets) {
+    earthFixedTargets = [];
+    const explicitIds = new Set((Array.isArray(targets) ? targets : []).map(target => String(target?.target_id || '').trim()).filter(Boolean));
+    (Array.isArray(targets) ? targets : []).forEach((source, index) => {
+        const target = source && typeof source === 'object' ? source : {};
+        let targetId = String(target.target_id || '').trim();
+        if (!targetId || earthFixedTargets.some(item => item.target_id === targetId)) {
+            do { targetId = `target-${index + 1}`; } while (explicitIds.has(targetId) || earthFixedTargets.some(item => item.target_id === targetId));
+        }
+        rememberEarthFixedTargetId(targetId);
+        earthFixedTargets.push({
+            target_id: targetId,
+            label: String(target.label || targetId),
+            target_lat: target.target_lat ?? 0,
+            target_lon: target.target_lon ?? 0,
+            target_alt_km: target.target_alt_km ?? 0,
+        });
+    });
+    renderEarthFixedTargets();
+}
+
+function addEarthFixedTarget() {
+    const targetId = allocateEarthFixedTargetId();
+    earthFixedTargets.push({target_id: targetId, label: `Target ${targetId.slice(7)}`, target_lat: 0, target_lon: 0, target_alt_km: 0});
+    renderEarthFixedTargets();
+}
+
+document.getElementById('add-earth-fixed-target')?.addEventListener('click', addEarthFixedTarget);
+document.getElementById('earth-fixed-targets-body')?.addEventListener('input', event => {
+    const row = event.target.closest('tr[data-target-id]');
+    const field = event.target.dataset.targetField;
+    if (!row || !field) return;
+    const target = earthFixedTargets.find(item => item.target_id === row.dataset.targetId);
+    if (!target) return;
+    target[field] = field === 'label' ? event.target.value : event.target.value;
+    syncEarthFixedTargetsJson();
+});
+document.getElementById('earth-fixed-targets-body')?.addEventListener('click', event => {
+    const button = event.target.closest('[data-remove-target]');
+    const row = button?.closest('tr[data-target-id]');
+    if (!row) return;
+    retiredEarthFixedTargetIds.add(row.dataset.targetId);
+    earthFixedTargets = earthFixedTargets.filter(item => item.target_id !== row.dataset.targetId);
+    renderEarthFixedTargets();
+});
+
+function syncEarthFixedMinElevationDefault() {
+    const input = document.getElementById('min_elevation_deg');
+    if (!input || input.dataset.userEdited === 'true') return;
+    const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
+    const source = analysisMode === 'point' ? '[name="point_min_el"]' : '[name="coverage_min_el"]';
+    const value = document.querySelector(source)?.value;
+    if (value !== undefined) input.value = value;
+}
+
+document.getElementById('min_elevation_deg')?.addEventListener('input', event => {
+    event.target.dataset.userEdited = 'true';
+});
+
+function updateEarthFixedControls() {
+    const mode = document.getElementById('pointing_mode')?.value || 'nadir';
+    const earthFixed = mode === 'earth_fixed';
+    const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value || 'coverage';
+    const multibeam = document.getElementById('multibeam_enabled')?.checked || false;
+    const supportsEarthFixed = (analysisMode === 'point' || analysisMode === 'coverage') && !multibeam;
+    const showEarthFixed = earthFixed && supportsEarthFixed;
+    ['assignment-rule-field', 'max-steer-field', 'min-elevation-field'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.style.display = showEarthFixed ? '' : 'none';
+    });
+    const targetsField = document.getElementById('earth-fixed-targets-field');
+    if (targetsField) targetsField.style.display = showEarthFixed ? '' : 'none';
+    syncEarthFixedMinElevationDefault();
+    const phased = document.querySelector('#antenna_model option[value="phased_array"]');
+    if (phased) {
+        phased.disabled = earthFixed;
+        if (earthFixed && document.getElementById('antenna_model').value === 'phased_array') {
+            document.getElementById('antenna_model').value = 'gaussian';
+            document.getElementById('antenna_model').dispatchEvent(new Event('change'));
+        }
+    }
+}
+
+document.getElementById('pointing_mode')?.addEventListener('change', updateEarthFixedControls);
+document.querySelectorAll('input[name="analysis_mode"]').forEach(input => input.addEventListener('change', updateEarthFixedControls));
+document.getElementById('multibeam_enabled')?.addEventListener('change', updateEarthFixedControls);
+window.readEarthFixedTargets = readEarthFixedTargets;
+window.setEarthFixedTargets = setEarthFixedTargets;
+window.renderEarthFixedTargets = renderEarthFixedTargets;
+window.updateEarthFixedControls = updateEarthFixedControls;
+updateEarthFixedControls();
+
 document.getElementById('custom_pattern_upload_btn')?.addEventListener('click', () => {
     uploadCustomAntennaPattern().catch(err => renderCustomAntennaUploadStatus(String(err), true));
 });
@@ -2753,7 +2953,7 @@ if (runBtn) {
         const analysisMode = analysisModeEl.value;
         console.log('[Form Manager] Mode:', constMode, '+', analysisMode);
 
-        if (!validateAntennaParameterInputs() || !validateAnalysisParameterInputs(analysisMode)) {
+        if (!validateAntennaParameterInputs() || !validateAnalysisParameterInputs(analysisMode) || !validateEarthFixedControls(analysisMode)) {
             return;
         }
 
@@ -2981,7 +3181,19 @@ if (runBtn) {
             }
         }
         params.set('num_beams', document.querySelector('[name="num_beams"]').value);
-        params.set('antenna_pointing', document.querySelector('[name="antenna_pointing"]').value);
+        const pointingMode = document.querySelector('[name="pointing_mode"]')?.value || 'nadir';
+        params.set('pointing_mode', pointingMode);
+        if (pointingMode === 'earth_fixed') {
+            params.set('assignment_rule', document.querySelector('[name="assignment_rule"]')?.value || 'highest_elevation');
+            params.set('max_steer_deg', document.querySelector('[name="max_steer_deg"]')?.value || '60');
+            params.set('min_elevation_deg', document.querySelector('[name="min_elevation_deg"]')?.value || '');
+            params.set('targets_json', JSON.stringify(readEarthFixedTargets()));
+        } else {
+            params.delete('assignment_rule');
+            params.delete('max_steer_deg');
+            params.delete('min_elevation_deg');
+            params.delete('targets_json');
+        }
         params.set('beamwidth_deg', document.querySelector('[name="beamwidth_deg"]').value);
         params.set('aperture_radius_wl', document.querySelector('[name="aperture_radius_wl"]').value);
         // ITU-R S.672 parameters

@@ -591,6 +591,8 @@ class TestPointAnalysisViewPollCnMetrics:
             run_ids[label] = live_source_store.store_run(
                 {
                     "kind": "live_source_selection_v2",
+                    # Ownership is required exactly (Earth-fixed run binding).
+                    "user_id": USER_ID,
                     "analysis_mode": "point",
                     "live_source": "tle_list",
                     "provider": "user_tle",
@@ -1186,6 +1188,7 @@ class TestNewLiveRunState:
         run = {
             "kind": "live_source_selection_v2",
             "analysis_mode": "point",
+            "user_id": USER_ID,
             "live_source": "tle_list",
             "payload_id": "payload-1",
             "provider": "user_tle",
@@ -1209,6 +1212,7 @@ class TestNewLiveRunState:
         us.constellation_epoch = None
 
         with sp.APP.test_request_context(f"/view_poll?run_id={run_id}"):
+            session["user"] = {"sub": USER_ID}
             restored_id, restored = sp._restore_new_live_run_from_request(us, "point")
 
         assert restored_id == run_id
@@ -1228,6 +1232,9 @@ class TestNewLiveRunState:
         us.session_tles = {"source": "current-session", "satellites": [{"norad_id": 1}]}
         run = {
             "kind": "live_source_selection_v2",
+            # Ownership is required exactly (Earth-fixed run binding); the run
+            # must be owned by the authenticated caller.
+            "user_id": USER_ID,
             "analysis_mode": "point",
             "live_source": "tle_list",
             "payload_id": "payload-1",
@@ -1468,6 +1475,9 @@ class TestNewLiveRunState:
         run = {
             "kind": "live_source_selection_v2",
             "analysis_mode": analysis_mode,
+            # Ownership is now required exactly (a missing user_id is not a
+            # wildcard); the run must be owned by the authenticated caller.
+            "user_id": USER_ID,
             "live_source": "tle_list",
             "payload_id": "payload-1",
             "provider": "user_tle",
@@ -1504,6 +1514,27 @@ class TestNewLiveRunState:
         assert response.status_code == 200
         updated = live_source_store.retrieve_run(run_id)
         assert updated[state_key]["session_active"] is False
+
+    @pytest.mark.parametrize("stored_user_id", ["another-user", None])
+    def test_foreign_or_unowned_run_is_rejected(self, client, stored_user_id):
+        # Ownership requires EXACT user-id equality; a run owned by another user
+        # OR carrying no user_id must NOT be bindable by the authenticated caller
+        # (a missing user_id is not a legacy wildcard).
+        run = {
+            "kind": "live_source_selection_v2",
+            "analysis_mode": "point",
+            "live_source": "tle_list",
+            "payload_id": "payload-x",
+            "point_analysis": {"session_active": True, "session_start": "2026-07-09T05:42:31Z", "session_duration": 1800},
+            "coverage": {},
+            "footprint": {},
+        }
+        if stored_user_id is not None:
+            run["user_id"] = stored_user_id
+        run_id = live_source_store.store_run(run)
+        sp._USER_STATES.pop(USER_ID, None)
+        response = client.post(f"/stop_point_analysis?run_id={run_id}")
+        assert response.status_code == 404
 
     def test_resolve_run_output_dir_scopes_new_live_logs(self, client, tmp_path, monkeypatch):
         monkeypatch.setattr(sp, "resolve_output_dir", lambda: tmp_path)

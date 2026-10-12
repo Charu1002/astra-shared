@@ -379,6 +379,38 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         viewer.scene.requestRender();
     }
 
+    // Show the aggregate-stats readout inside #polygon-panel (see
+    // coverage_viewer.html). Informational only — every region already
+    // renders on the globe via renderAllPolygonHeatmaps(), there is nothing to
+    // switch between. Used to also list every region's name, but a multi-part
+    // import (one polygon entry per part, all sharing the same generated
+    // fallback name) could flood that list with dozens of duplicate entries —
+    // removed 2026-08-26 at Veeresh's request.
+    function showPolygonPanel(aggregate) {
+        const panel = document.getElementById('polygon-panel');
+        const statsEl = document.getElementById('polygon-aggregate-stats');
+        if (!panel) return;
+        panel.style.display = '';
+
+        if (statsEl && aggregate) {
+            const meanRx = aggregate.mean_rx_dbm !== null && aggregate.mean_rx_dbm !== undefined
+                ? `${aggregate.mean_rx_dbm.toFixed(1)} dBm` : 'n/a';
+            const covPct = aggregate.coverage_percent !== undefined
+                ? `${aggregate.coverage_percent.toFixed(0)}%` : 'n/a';
+            statsEl.textContent =
+                `${aggregate.polygon_count} polygon(s), ${aggregate.total_points.toLocaleString()} points | `
+                + `Mean Rx: ${meanRx} | Coverage: ${covPct}`;
+        }
+    }
+    const assignmentTable = data.coverage?.assignment_table || data.assignment_table || [];
+    // The initial coverage render payload sends satellite positions under
+    // `points` (with canonical_sat_id stamped), while /timestep responses use
+    // `satellites`. Fall back to `points` so a single-timestep earth-fixed run
+    // still resolves the serving satellite name on first load.
+    const canonicalSatellites = Array.isArray(data.satellites)
+        ? data.satellites
+        : (Array.isArray(data.points) ? data.points : []);
+
     const epochIso = data.epoch_iso || null;
     const stepS = data.step_s || 60;
     const numTimesteps = data.num_timesteps || 0;
@@ -413,6 +445,19 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const lonSpanKm = (east - west) * 111 * Math.cos(lat * Math.PI / 180);
             sideLengthKm = Math.max(latSpanKm, lonSpanKm, 50);
         }
+    }
+    function resolveAssignment(point) {
+        if (!point) return null;
+        const index = Number(point.assignment_index);
+        return Number.isInteger(index) && index >= 0 ? (assignmentTable[index] || null) : null;
+    }
+
+    function resolveSatellite(point, assignment) {
+        const satId = String(assignment?.sat_id || point?.sat_id || '').trim();
+        if (!satId) return null;
+        const byCanonicalId = canonicalSatellites.find(sat => String(sat?.canonical_sat_id || '').trim() === satId);
+        if (byCanonicalId) return byCanonicalId;
+        return canonicalSatellites.find(sat => !sat?.canonical_sat_id && String(sat?.id || '').trim() === satId) || null;
     }
     // Calculate viewing altitude based on satellite altitude and coverage size
     const altKm = data.altKm || 550;  // Default to 550km if not set
@@ -977,9 +1022,23 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const satLabel = isSingleSat ? 'Satellite' : 'Best Sat';
             lines.push(clickInfoHeader(title));
             lines.push(`<div class="coords">Lat: ${nearest.lat.toFixed(4)}, Lon: ${nearest.lon.toFixed(4)}</div>`);
-            if (nearest.sat_id) {
-                lines.push(`<div class="coords">${satLabel}: ${nearest.sat_id}</div>`);
+            // Earth-fixed: resolve the serving assignment/satellite by canonical id and
+            // show the pointing/serving-target metadata. Nadir points lack these fields,
+            // so addTextMetric/addNumberMetric skip them.
+            const assignment = resolveAssignment(nearest) || nearest;
+            const satellite = resolveSatellite(nearest, assignment);
+            const displayedSatId = assignment.sat_id || nearest.sat_id || satellite?.id;
+            if (displayedSatId) {
+                lines.push(`<div class="coords">${satLabel}: ${escapeHtml(String(displayedSatId))}${satellite?.name ? ` (${escapeHtml(String(satellite.name))})` : ''}</div>`);
             }
+            addTextMetric(lines, 'Pointing mode', assignment.pointing_mode);
+            addTextMetric(lines, 'Serving target ID', assignment.serving_target_id);
+            addTextMetric(lines, 'Serving target', assignment.serving_target);
+            addNumberMetric(lines, 'Steering angle', assignment.steering_deg ?? assignment.steering_angle_deg, 2, ' deg');
+            addNumberMetric(lines, 'Target elevation', assignment.target_elevation_deg, 2, ' deg');
+            if (assignment.in_field_of_regard !== undefined) addTextMetric(lines, 'In Field of Regard', assignment.in_field_of_regard ? 'Yes' : 'No');
+            if (assignment.beam_idle !== undefined) addTextMetric(lines, 'Beam idle', assignment.beam_idle ? 'Yes' : 'No');
+            addTextMetric(lines, 'No coverage reason', assignment.no_coverage_reason || assignment.beam_idle_reason);
             lines.push(`<div class="coords">Rx Power: ${formatRxPower(rxPowerVal)}</div>`);
             const cnVal = nearest.cn_db;
             const hasCn = cnVal !== null && cnVal !== undefined && !isNaN(cnVal);

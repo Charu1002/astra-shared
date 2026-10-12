@@ -26,8 +26,8 @@ import concurrent.futures as _cf
 import copy
 import csv
 import datetime as _dt
-import html
 import hashlib
+import html
 import io
 import json
 import logging
@@ -65,6 +65,8 @@ from flask import (
     Response,
     abort,
     after_this_request,
+    g,
+    has_app_context,
     has_request_context,
     jsonify,
     redirect,
@@ -144,6 +146,16 @@ from astra_shared.clutter_config import (
     build_clutter_envelope,
     normalize_clutter_rf,
 )
+from astra_shared.coverage_identity import (
+    build_earth_fixed_rf_identity_v1,
+    build_fixed_manifest,
+    build_geo_manifest,
+    build_tle_manifest,
+    build_walker_manifest,
+    canonical_coverage_cell_key,
+    canonical_coverage_sat_id,
+    canonical_orbit_hash,
+)
 from astra_shared.custom_antenna_csv_parser import CustomAntennaCsvError, parse_custom_antenna_csv_text
 from astra_shared.custom_antenna_errors import CustomAntennaErrorCode, build_error_payload
 from astra_shared.custom_antenna_ffd_parser import CustomAntennaFfdError, parse_custom_antenna_ffd_text
@@ -155,6 +167,13 @@ from astra_shared.defaults import (
     CLUTTER_PERCENTILE_INPUT_MAX,
     POLARIZATION_LOSS_DB_MAX,
     POLARIZATION_LOSS_DB_MIN,
+)
+from astra_shared.earth_fixed_time import normalize_simulation_time, parse_simulation_time_instant
+from astra_shared.earth_fixed_validation import (
+    EarthFixedRuntimeError,
+    earth_fixed_runtime_error_envelope,
+    earth_fixed_validation_error_envelope,
+    validation_error_detail,
 )
 from astra_shared.geo_math import (
     compute_elevation,
@@ -301,7 +320,7 @@ from engine_client import (
 from engine_client import (
     radio_multibeam_cinr as _radio_multibeam_cinr_http,
 )
-from progress_state import UserState
+from progress_state import RunExecution, UserState
 
 _USER_STATES: dict[str, UserState] = {}
 _USER_STATES_LOCK = _threading.Lock()
@@ -335,6 +354,48 @@ def _evict_user_states_locked(now: float | None = None) -> None:
 # =============================================================================
 
 APP = Flask(__name__, template_folder="templates", static_folder="static")
+
+
+class RunBindingError(LookupError):
+    """Raised when a run id is absent, foreign, expired, or mode-mismatched."""
+
+
+class LiveRunConflict(RuntimeError):
+    """A benign, retryable CAS conflict on a live run (a concurrent poll won).
+
+    Subclasses RuntimeError so existing ``except RuntimeError`` sites keep their
+    old behaviour, while the compute guard and error handler can single it out
+    to avoid marking the run failed or returning a spurious 500 on what is only
+    a lost race that self-heals on the next poll.
+    """
+
+
+@APP.errorhandler(RunBindingError)
+def handle_run_binding_error(exc):
+    return jsonify({"error": "run_not_found", "detail": str(exc)}), 404
+
+
+@APP.errorhandler(LiveRunConflict)
+def handle_live_run_conflict(exc):
+    return jsonify({"conflict": True, "retryable": True, "detail": str(exc)}), 409
+
+
+@APP.errorhandler(EarthFixedRuntimeError)
+def handle_earth_fixed_runtime_error(exc):
+    # UI-owned propagation-completeness and other Earth-fixed runtime failures
+    # must reach clients as the exact typed JSON envelope with HTTP 500, the same
+    # shape /trajectories and the assignment path already build by hand.
+    return jsonify(earth_fixed_runtime_error_envelope(exc)), 500
+
+
+def _earth_fixed_failed_response(run_failure, run_id):
+    """Failed-run replay returns the EXACT stored error_envelope with HTTP 500
+    (plan §6.5), falling back to the legacy wrapper only if no envelope was
+    stored (older records)."""
+    envelope = run_failure.get("error_envelope") if isinstance(run_failure, dict) else None
+    if envelope:
+        return jsonify(envelope), 500
+    return jsonify({"error": "earth_fixed_run_failed", "run_id": run_id, "run_failure": run_failure}), 500
 
 APP.config["COMPRESS_MIN_SIZE"] = 500  # Don't compress tiny responses
 Compress(APP)
@@ -912,6 +973,9 @@ def get_user_state(user_id: str | None = None) -> UserState:
     """Return (creating if needed) the UserState for the current or given user."""
     if user_id is None:
         user_id = get_user_id()  # raises RuntimeError if unauthenticated
+    execution = getattr(g, "run_execution", None) if has_app_context() else None
+    if execution is not None and execution.user_id == str(user_id) and execution.state is not None:
+        return execution.state
     now = time.time()
     with _USER_STATES_LOCK:
         _evict_user_states_locked(now)
@@ -921,6 +985,334 @@ def get_user_state(user_id: str | None = None) -> UserState:
         user_state.last_access = now
     bind_engine_cancel_event(user_state.engine_cancel_event)
     return user_state
+
+
+def _new_run_state(base: UserState) -> UserState:
+    """Copy user configuration into an isolated run working set."""
+    state = UserState()
+    # User-scoped objects that legitimately span every run of one user; share
+    # them by reference. The run_registry and its lock in particular MUST be the
+    # same objects so the commit path (_update_new_live_run) finds the
+    # RunExecution and its captured snapshot version (a fresh default here left
+    # the CAS inert and let concurrent live commits silently overwrite).
+    user_wide_fields = {
+        "run_registry", "run_registry_lock", "current_run_id", "save_lock", "point_live_session_lock", "last_access",
+    }
+    # Run-local operational objects that must be OWNED by the reserving
+    # RunExecution, never sourced from the user-wide base (that aliases
+    # interleaved runs: progress on the wrong tab, cross-run cancel/job cleanup).
+    # Leave them as the fresh per-run defaults here; _activate_execution_run
+    # rebinds them to the owning RunExecution's authoritative objects.
+    run_local_fields = {"progress", "engine_cancel_event", "radio_engine_jobs"}
+    for name in UserState.__dataclass_fields__:
+        if name in user_wide_fields:
+            setattr(state, name, getattr(base, name))
+            continue
+        if name in run_local_fields:
+            continue
+        value = getattr(base, name)
+        try:
+            setattr(state, name, copy.deepcopy(value))
+        except (TypeError, ValueError):
+            setattr(state, name, copy.copy(value))
+    return state
+
+
+def _activate_execution_run(execution: RunExecution) -> UserState:
+    if execution.state is None:
+        execution.state = UserState()
+    # The activated run-local state must reference the RunExecution's OWN
+    # operational objects so route code reached via get_user_state()->
+    # execution.state and the RunExecution share one authoritative progress /
+    # cancel-event / owned-job set. Binding these here (rather than sourcing them
+    # from the user-wide base in _new_run_state) is what keeps interleaved runs
+    # from aliasing each other's progress, cancellation, and job cleanup.
+    execution.state.progress = execution.progress
+    execution.state.engine_cancel_event = execution.cancel_event
+    execution.state.radio_engine_jobs = execution.radio_engine_jobs
+    g.run_execution = execution
+    return execution.state
+
+
+def _reap_reserved_runs(us: UserState, *, max_idle_s: float = 1800.0) -> None:
+    now = time.monotonic()
+    with us.run_registry_lock:
+        for run_id, execution in list(us.run_registry.items()):
+            if execution.persisted or execution.compute_in_flight:
+                continue
+            if now - execution.last_touched >= max_idle_s:
+                us.run_registry.pop(run_id, None)
+
+
+_USER_WIDE_PROGRESS_REGISTRIES = (
+    "point_preparations_by_run",
+    "coverage_preparations_by_run",
+    "footprint_preparations_by_run",
+    "point_preparations_lock",
+)
+
+
+def _share_user_progress_registries(progress, base_progress) -> None:
+    """Point a run's own progress at the user's preparation-status registries.
+
+    Each Earth-fixed run owns its progress messages, but main's per-run
+    preparation statuses are looked up by run id across requests, so every
+    progress object of one user shares the same registry dicts (and lock).
+    """
+    if progress is base_progress:
+        return
+    for name in _USER_WIDE_PROGRESS_REGISTRIES:
+        setattr(progress, name, getattr(base_progress, name))
+
+
+def _reserve_execution_run(us: UserState, analysis_mode: str) -> RunExecution:
+    """Reserve process-local state before a preparation route mutates UserState."""
+    _reap_reserved_runs(us)
+    execution = RunExecution(
+        run_id=uuid.uuid4().hex,
+        user_id=get_user_id(),
+        analysis_mode=analysis_mode,
+        state=_new_run_state(us),
+        durable_failure=request.args.get("const_mode") == "live",
+    )
+    _share_user_progress_registries(execution.progress, us.progress)
+    with us.run_registry_lock:
+        us.run_registry[execution.run_id] = execution
+        us.current_run_id = execution.run_id
+    us.progress = execution.progress
+    us.engine_cancel_event = execution.cancel_event
+    us.radio_engine_jobs = execution.radio_engine_jobs
+    bind_engine_cancel_event(execution.cancel_event)
+    _activate_execution_run(execution)
+    return execution
+
+
+def _bind_execution_run(us: UserState, run_id: str | None, analysis_mode: str) -> RunExecution | None:
+    if not run_id:
+        return None
+    current = getattr(g, "run_execution", None) if has_app_context() else None
+    if current is not None and current.run_id == str(run_id):
+        if current.user_id != get_user_id() or current.analysis_mode != analysis_mode:
+            raise RunBindingError("missing, foreign, or mismatched run id")
+        return current
+    with us.run_registry_lock:
+        execution = us.run_registry.get(str(run_id))
+    if execution is None:
+        stored = live_source_store.retrieve_run(str(run_id))
+        if not stored or stored.get("kind") != "live_source_selection_v2":
+            # Not a persisted live run: a run id from main's per-user
+            # preparation/live-session bookkeeping (or an unknown id). Bind it to
+            # the caller's OWN user-wide state, exactly as main does; the route
+            # then answers an unknown id with its own 404/410 message.
+            return _bind_user_state_run(us, str(run_id), analysis_mode)
+        # Ownership requires EXACT user-id equality; a missing user_id is NOT a
+        # legacy wildcard (a migrated/malformed row must not attach to whoever
+        # supplies its run id).
+        if (
+            not stored
+            or stored.get("user_id") != get_user_id()
+            or stored.get("analysis_mode") != analysis_mode
+        ):
+            raise RunBindingError("missing, foreign, or mismatched run id")
+        candidate = RunExecution(
+            run_id=str(run_id),
+            user_id=get_user_id(),
+            analysis_mode=analysis_mode,
+            state_version=int(stored.get("_state_version", 0)),
+            lifecycle_generation=int(stored.get("_lifecycle_generation", 0)),
+            lifecycle_state=str(stored.get("_lifecycle_state", "active")),
+            failure=stored.get("run_failure"),
+            persisted=True,
+            state=_new_run_state(us),
+        )
+        _share_user_progress_registries(candidate.progress, us.progress)
+        with us.run_registry_lock:
+            execution = us.run_registry.setdefault(str(run_id), candidate)
+        if execution.user_id != get_user_id() or execution.analysis_mode != analysis_mode:
+            raise RunBindingError("missing, foreign, or mismatched run id")
+        execution.last_touched = time.monotonic()
+    us.current_run_id = execution.run_id
+    us.progress = execution.progress
+    us.engine_cancel_event = execution.cancel_event
+    us.radio_engine_jobs = execution.radio_engine_jobs
+    bind_engine_cancel_event(execution.cancel_event)
+    _activate_execution_run(execution)
+    return execution
+
+
+def _user_wide_state(us: UserState) -> UserState:
+    """The caller's user-wide UserState (not an isolated run copy)."""
+    with _USER_STATES_LOCK:
+        return _USER_STATES.get(get_user_id(), us)
+
+
+def _bind_user_state_run(us: UserState, run_id: str, analysis_mode: str) -> RunExecution:
+    """Bind a non-persisted run id to the caller's user-wide state (main semantics).
+
+    Main keys preparations, prepared views, clutter tallies and in-memory live
+    sessions by run id inside the user's own UserState/progress. Such ids are
+    not Earth-fixed reserved runs, so they share the user-wide objects instead of
+    an isolated copy. The execution is transient (not registered): ownership is
+    inherent because it only ever reaches the caller's own state.
+    """
+    base = _user_wide_state(us)
+    execution = RunExecution(
+        run_id=run_id,
+        user_id=get_user_id(),
+        analysis_mode=analysis_mode,
+        state=base,
+        progress=base.progress,
+        cancel_event=base.engine_cancel_event,
+        radio_engine_jobs=base.radio_engine_jobs,
+    )
+    # Marks a main-style run: its state lives in the store/user state, not in
+    # an isolated Earth-fixed reservation.
+    execution.user_state_run = True
+    base.current_run_id = run_id
+    bind_engine_cancel_event(execution.cancel_event)
+    _activate_execution_run(execution)
+    return execution
+
+
+def _run_compute_guard(analysis_mode: str):
+    """Serialize one run's compute phase while allowing stop/cancel requests through."""
+    def decorator(handler):
+        @wraps(handler)
+        def guarded(*args, **kwargs):
+            run_id = request.args.get("run_id")
+            us = get_user_state()
+            if run_id:
+                execution = _bind_execution_run(us, run_id, analysis_mode)
+            else:
+                # No run id: main's per-user semantics on the user-wide state;
+                # a prepare request mints its run id from this execution.
+                execution = _bind_user_state_run(us, uuid.uuid4().hex, analysis_mode)
+            while True:
+                with execution.lock:
+                    stored = live_source_store.retrieve_run(execution.run_id) if execution.persisted else None
+                    if execution.persisted and stored is None:
+                        return jsonify({"error": "run_not_found", "run_id": execution.run_id}), 404
+                    if stored is not None:
+                        execution.state_version = int(stored.get("_state_version", execution.state_version))
+                        execution.lifecycle_generation = int(
+                            stored.get("_lifecycle_generation", execution.lifecycle_generation)
+                        )
+                        execution.lifecycle_state = str(stored.get("_lifecycle_state", execution.lifecycle_state))
+                        execution.failure = stored.get("run_failure") or execution.failure
+                    if execution.lifecycle_state == "failed":
+                        return _earth_fixed_failed_response(execution.failure, execution.run_id)
+                    if execution.lifecycle_state != "active":
+                        return jsonify({"error": "run_not_available", "run_id": execution.run_id}), 409
+                    if not execution.compute_in_flight:
+                        execution.snapshot_version = int(stored.get("_state_version", 0)) if stored else 0
+                        execution.snapshot_generation = int(stored.get("_lifecycle_generation", 0)) if stored else 0
+                        execution.compute_in_flight = True
+                        execution.last_touched = time.monotonic()
+                        break
+                    execution.last_touched = time.monotonic()
+                time.sleep(0.05)
+            try:
+                return handler(*args, **kwargs)
+            except LiveRunConflict:
+                # A benign, retryable CAS conflict (a concurrent poll won the
+                # race). Do NOT mark the run failed or 500 it; the errorhandler
+                # returns a 409 and the client re-polls. The finally block below
+                # still clears the in-flight snapshot state.
+                raise
+            except Exception as exc:
+                with execution.lock:
+                    lifecycle_state = execution.lifecycle_state
+                if lifecycle_state != "active":
+                    raise
+                error_codes = getattr(exc, "codes", None)
+                failure_code = getattr(exc, "code", None)
+                if not failure_code and isinstance(error_codes, (list, tuple)) and error_codes:
+                    failure_code = error_codes[0]
+                # Capture the EXACT original error envelope so failed routes can
+                # replay it deterministically rather than only a reduced summary.
+                error_envelope = None
+                exc_payload = exc.args[0] if getattr(exc, "args", None) else None
+                if isinstance(exc_payload, dict) and exc_payload.get("error"):
+                    error_envelope = exc_payload
+                elif getattr(exc, "code", None) is not None:
+                    try:
+                        error_envelope = earth_fixed_runtime_error_envelope(exc)
+                    except Exception:
+                        error_envelope = None
+                elif isinstance(error_codes, (list, tuple)) and error_codes:
+                    try:
+                        error_envelope = earth_fixed_validation_error_envelope(list(error_codes))
+                    except Exception:
+                        error_envelope = None
+                if error_envelope is None:
+                    # Always materialize a non-null envelope, even for a generic
+                    # exception, so the stored failure can be replayed exactly.
+                    try:
+                        error_envelope = earth_fixed_runtime_error_envelope(
+                            EarthFixedRuntimeError(failure_code or "run_compute_failed", detail=str(exc))
+                        )
+                    except Exception:
+                        error_envelope = {
+                            "error": "earth_fixed_runtime_failed",
+                            "errors": [{
+                                "code": failure_code or "run_compute_failed",
+                                "message": str(exc),
+                                "field": getattr(exc, "field", None),
+                                "category": "runtime",
+                            }],
+                        }
+                failure = {
+                    "schema": "earth_fixed_run_failure_v1",
+                    "code": failure_code or "run_compute_failed",
+                    "message": str(exc),
+                    "field": getattr(exc, "field", None),
+                    "error_envelope": error_envelope,
+                    # Fine-grained operation (live_point / live_coverage /
+                    # temporal_coverage / ...), not just the coarse analysis mode.
+                    "failed_operation": (f"live_{analysis_mode}" if execution.durable_failure else f"temporal_{analysis_mode}"),
+                    "failed_at": normalize_simulation_time(_dt.datetime.now(_dt.timezone.utc))[0],
+                    "failed_timestep_index": getattr(execution, "failed_timestep_index", None),
+                }
+                if execution.durable_failure and not execution.persisted:
+                    # First failure before any persistence: a SINGLE atomic INSERT
+                    # already in the failed terminal state (no active-then-fail
+                    # window that a crash could leave as an empty active run).
+                    live_source_store.store_run(
+                        {
+                            "kind": "live_source_selection_v2",
+                            "analysis_mode": analysis_mode,
+                            "user_id": execution.user_id,
+                            "_lifecycle_state": "failed",
+                            "_lifecycle_generation": 1,
+                            "run_failure": failure,
+                        },
+                        run_id=execution.run_id,
+                    )
+                    execution.persisted = True
+                    failed = True
+                else:
+                    failed = (
+                        live_source_store.fail_run(execution.run_id, failure)
+                        if execution.durable_failure
+                        else True
+                    )
+                with execution.lock:
+                    if failed:
+                        execution.failure = failure
+                        execution.lifecycle_state = "failed"
+                    else:
+                        current = live_source_store.retrieve_run(execution.run_id) or {}
+                        execution.failure = current.get("run_failure")
+                        execution.lifecycle_state = current.get("_lifecycle_state", execution.lifecycle_state)
+                raise
+            finally:
+                with execution.lock:
+                    execution.compute_in_flight = False
+                    execution.snapshot_version = None
+                    execution.snapshot_generation = None
+                    execution.last_touched = time.monotonic()
+        return guarded
+    return decorator
 
 
 def get_user_id() -> str:
@@ -2152,6 +2544,13 @@ def _capture_point_live_session(us: UserState, run_id: str) -> None:
         "live_point_analysis_timesteps": copy.deepcopy(us.live_point_analysis_timesteps),
         "precomputed_point_analysis_timesteps": copy.deepcopy(us.precomputed_point_analysis_timesteps),
         "point_analysis_run_window": copy.deepcopy(us.point_analysis_run_window),
+        # Earth-fixed run-local continuity: handover context, accepted instant,
+        # semantic hash and the CSV projection belong to THIS run only.
+        "live_point_analysis_csv_rows": copy.deepcopy(us.live_point_analysis_csv_rows),
+        "live_point_analysis_projection_keys": set(us.live_point_analysis_projection_keys),
+        "point_handover_state": copy.deepcopy(us.point_handover_state),
+        "last_point_analysis_instant_ms": us.last_point_analysis_instant_ms,
+        "last_point_analysis_semantic_hash": us.last_point_analysis_semantic_hash,
     }
     while len(us.point_live_sessions_by_run) > 5:
         us.point_live_sessions_by_run.pop(next(iter(us.point_live_sessions_by_run)))
@@ -2178,6 +2577,11 @@ def _restore_point_live_session(us: UserState, run_id: str) -> bool:
         snapshot.get("precomputed_point_analysis_timesteps", [])
     )
     us.point_analysis_run_window = copy.deepcopy(snapshot.get("point_analysis_run_window"))
+    us.live_point_analysis_csv_rows = copy.deepcopy(snapshot.get("live_point_analysis_csv_rows", []))
+    us.live_point_analysis_projection_keys = set(snapshot.get("live_point_analysis_projection_keys", set()))
+    us.point_handover_state = copy.deepcopy(snapshot.get("point_handover_state", {}))
+    us.last_point_analysis_instant_ms = snapshot.get("last_point_analysis_instant_ms")
+    us.last_point_analysis_semantic_hash = snapshot.get("last_point_analysis_semantic_hash")
     return True
 
 
@@ -2547,9 +2951,14 @@ def build_live_coverage_constellation(
         except Exception:
             continue  # Skip satellites with invalid TLEs
 
+        canonical_id = canonical_coverage_sat_id(
+            {"norad_id": norad_id, "name": satname}, source="tle", order_index=len(satellites)
+        )
         satellites.append(
             {
-                "id": satname,
+                "id": canonical_id,
+                "canonical_sat_id": canonical_id,
+                "name": satname,
                 "satnum": norad_id,
                 "satrec": satrec,
                 "base_raan_deg": 0.0,  # Not used for live satellites
@@ -2613,9 +3022,13 @@ def build_geo_coverage_constellation(
         except (TypeError, ValueError):
             continue
         sat_name = sat_def.get("name", f"GEO-{i + 1}")
+        canonical_id = canonical_coverage_sat_id(
+            sat_def, source="geo", slot_index=i, order_index=i
+        )
         static_sats.append(
             {
-                "id": sat_name,
+                "id": canonical_id,
+                "canonical_sat_id": canonical_id,
                 "name": sat_name,
                 "lat": 0.0,
                 "lon": sat_lon,
@@ -2624,6 +3037,7 @@ def build_geo_coverage_constellation(
                 "vel_y": 0.0,
                 "vel_z": 0.0,
                 "inc_deg": sat_inc,
+                "motion": "static_geo" if abs(sat_inc) < 1.0e-12 else "propagated",
             }
         )
 
@@ -3254,6 +3668,10 @@ def propagate_satellite_positions(
                 satellites=p["satellites"],
                 epoch_iso=p["epoch_iso"],
                 timesteps=[ts_iso],
+                client_sat_ids=[
+                    canonical_coverage_sat_id(sat, source="geo", slot_index=index, order_index=index)
+                    for index, sat in enumerate(p["satellites"])
+                ],
             )
         elif p.get("mode") == "live":
             result = _constellation_live_positions_http(
@@ -3273,11 +3691,33 @@ def propagate_satellite_positions(
                 pattern=p["pattern"],
                 epoch_iso=p["epoch_iso"],
                 timesteps=[ts_iso],
+                client_sat_ids=[
+                    canonical_coverage_sat_id({"plane_index": plane, "sat_index": slot}, source="walker", order_index=plane * p["sats_per_plane"] + slot)
+                    for plane in range(p["planes"])
+                    for slot in range(p["sats_per_plane"])
+                ],
             )
         if result is not None:
-            return result.get(ts_iso, [])
+            rows = result.get(ts_iso, [])
+            if p.get("mode") == "geo":
+                expected = [
+                    canonical_coverage_sat_id(sat, source="geo", slot_index=i, order_index=i)
+                    for i, sat in enumerate(p.get("satellites", []))
+                ]
+            elif p.get("mode") not in {"live"}:
+                expected = [
+                    canonical_coverage_sat_id({"plane_index": plane, "sat_index": slot}, source="walker", order_index=plane * p["sats_per_plane"] + slot)
+                    for plane in range(p["planes"])
+                    for slot in range(p["sats_per_plane"])
+                ]
+            else:
+                expected = None
+            return _validate_coverage_propagation_rows(rows, expected_ids=expected, moving_source=p.get("mode") != "geo")
         if p.get("mode") == "geo" and us.constellation_sats:
-            return list(us.constellation_sats)
+            rows = list(us.constellation_sats)
+            if any(row.get("motion") != "static_geo" for row in rows):
+                raise EarthFixedRuntimeError("coverage_propagation_failed", detail="Static fallback is not valid for inclined GEO/IGSO satellites.")
+            return _validate_coverage_propagation_rows(rows, expected_ids=[row.get("canonical_sat_id") for row in rows], moving_source=False)
         # Fall through to local propagation if engine unavailable
 
     sats = satellites if satellites is not None else us.constellation_sats
@@ -3311,8 +3751,10 @@ def propagate_satellite_positions(
 
         results.append(
             {
-                "name": sat_info["id"],
-                "id": sat_info.get("satnum", sat_info["id"]),
+                "name": sat_info.get("name", sat_info["id"]),
+                "id": sat_info.get("canonical_sat_id", sat_info["id"]),
+                "canonical_sat_id": sat_info.get("canonical_sat_id", sat_info["id"]),
+                "source_sat_id": sat_info.get("satnum"),
                 "lat": lat,
                 "lon": lon,
                 "alt_km": alt_m / 1000.0,
@@ -3322,10 +3764,73 @@ def propagate_satellite_positions(
                 "vel_x": vxe * 1000.0,
                 "vel_y": vye * 1000.0,
                 "vel_z": vze * 1000.0,
+                "motion": "propagated",
             }
         )
 
-    return results
+    expected_ids = [
+        str(sat.get("canonical_sat_id") or sat.get("id") or sat.get("satnum"))
+        for sat in sats
+    ]
+    return _validate_coverage_propagation_rows(results, expected_ids=expected_ids, moving_source=True)
+
+
+def _validate_coverage_propagation_rows(
+    rows: list[dict],
+    *,
+    expected_ids: list[str] | None,
+    moving_source: bool,
+) -> list[dict]:
+    """Validate one propagated timestep before it reaches Coverage visibility/RF code."""
+    if not isinstance(rows, list):
+        raise EarthFixedRuntimeError("coverage_propagation_failed", detail="Propagation returned a non-list result.")
+    expected = set(expected_ids or [])
+    seen = set()
+    validated = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise EarthFixedRuntimeError("coverage_propagation_failed", detail="Propagation returned a malformed satellite row.")
+        raw_sat_id = row.get("canonical_sat_id") or row.get("client_sat_id") or row.get("id")
+        if not isinstance(raw_sat_id, str) or not raw_sat_id.strip():
+            raise EarthFixedRuntimeError("coverage_propagation_failed", detail="Propagation returned a missing or duplicate satellite identity.")
+        sat_id = raw_sat_id.strip()
+        if sat_id in seen:
+            raise EarthFixedRuntimeError("coverage_propagation_failed", detail="Propagation returned a missing or duplicate satellite identity.")
+        if expected and sat_id not in expected:
+            raise EarthFixedRuntimeError("coverage_propagation_failed", detail=f"Propagation returned foreign satellite {sat_id!r}.")
+        seen.add(sat_id)
+        try:
+            lat, lon, alt = float(row["lat"]), float(row["lon"]), float(row["alt_km"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise EarthFixedRuntimeError("coverage_propagation_failed", detail="Propagation returned invalid coordinates.") from exc
+        if not all(math.isfinite(value) for value in (lat, lon, alt)) or not (-90.0 <= lat <= 90.0) or not (-180.0 <= lon <= 180.0) or not (0.0 < alt <= 40000.0):
+            raise EarthFixedRuntimeError("coverage_propagation_failed", detail="Propagation returned coordinates outside physical ranges.")
+        velocity_keys = ("vel_x", "vel_y", "vel_z")
+        present = [key in row and row[key] is not None for key in velocity_keys]
+        if any(present) and not all(present):
+            raise EarthFixedRuntimeError("coverage_propagation_failed", detail="Propagation returned a partial velocity vector.")
+        motion = row.get("motion", "propagated" if moving_source else "static_geo")
+        if motion not in {"propagated", "static_geo"}:
+            raise EarthFixedRuntimeError("coverage_propagation_failed", detail="Propagation returned an unknown motion classification.")
+        if all(present):
+            velocity = tuple(float(row[key]) for key in velocity_keys)
+            if not all(math.isfinite(value) for value in velocity):
+                raise EarthFixedRuntimeError("coverage_propagation_failed", detail="Propagation returned a non-finite velocity vector.")
+            if motion == "static_geo" and any(abs(value) > 1.0e-9 for value in velocity):
+                raise EarthFixedRuntimeError("coverage_propagation_failed", detail="Static GEO fallback cannot carry motion.")
+            if motion == "propagated" and moving_source and all(abs(value) <= 1.0e-9 for value in velocity):
+                raise EarthFixedRuntimeError("coverage_propagation_failed", detail="Moving propagation returned zero velocity.")
+        elif moving_source or motion == "propagated":
+            raise EarthFixedRuntimeError("coverage_propagation_failed", detail="Moving propagation omitted velocity.")
+        prepared = dict(row)
+        prepared["canonical_sat_id"] = sat_id
+        prepared["id"] = sat_id
+        prepared["motion"] = motion
+        validated.append(prepared)
+    if expected and seen != expected:
+        missing = sorted(expected - seen)
+        raise EarthFixedRuntimeError("coverage_propagation_failed", detail=f"Propagation omitted configured satellites: {missing}")
+    return validated
 
 
 def _propagate_satellite_positions_batch(
@@ -3350,11 +3855,28 @@ def _propagate_satellite_positions_batch(
                 epoch_iso=p["epoch_iso"],
                 timesteps=ts_isos,
                 progress_cb=progress_cb,
+                client_sat_ids=[
+                    canonical_coverage_sat_id(sat, source="geo", slot_index=index, order_index=index)
+                    for index, sat in enumerate(p["satellites"])
+                ],
             )
             if result is not None:
-                return [result.get(ts_iso, []) for ts_iso in ts_isos]
+                expected = [
+                    canonical_coverage_sat_id(sat, source="geo", slot_index=index, order_index=index)
+                    for index, sat in enumerate(p["satellites"])
+                ]
+                return [
+                    _validate_coverage_propagation_rows(result.get(ts_iso, []), expected_ids=expected, moving_source=False)
+                    for ts_iso in ts_isos
+                ]
             if us.constellation_sats:
-                return [list(us.constellation_sats) for _ in ts_isos]
+                if any(row.get("motion") != "static_geo" for row in us.constellation_sats):
+                    raise EarthFixedRuntimeError("coverage_propagation_failed", detail="Static fallback is not valid for inclined GEO/IGSO satellites.")
+                expected = [row.get("canonical_sat_id") for row in us.constellation_sats]
+                return [
+                    _validate_coverage_propagation_rows(list(us.constellation_sats), expected_ids=expected, moving_source=False)
+                    for _ in ts_isos
+                ]
         elif p.get("mode") == "live":
             result = _constellation_live_positions_http(
                 category_id=p["category_id"],
@@ -3375,9 +3897,24 @@ def _propagate_satellite_positions_batch(
                 epoch_iso=p["epoch_iso"],
                 timesteps=ts_isos,
                 progress_cb=progress_cb,
+                client_sat_ids=[
+                    canonical_coverage_sat_id({"plane_index": plane, "sat_index": slot}, source="walker", order_index=plane * p["sats_per_plane"] + slot)
+                    for plane in range(p["planes"])
+                    for slot in range(p["sats_per_plane"])
+                ],
             )
         if result is not None:
-            return [result.get(ts_iso, []) for ts_iso in ts_isos]
+            expected = None
+            if p.get("mode") not in {"live", "geo"}:
+                expected = [
+                    canonical_coverage_sat_id({"plane_index": plane, "sat_index": slot}, source="walker", order_index=plane * p["sats_per_plane"] + slot)
+                    for plane in range(p["planes"])
+                    for slot in range(p["sats_per_plane"])
+                ]
+            return [
+                _validate_coverage_propagation_rows(result.get(ts_iso, []), expected_ids=expected, moving_source=True)
+                for ts_iso in ts_isos
+            ]
 
     return [propagate_satellite_positions(t, satellites=satellites, user_id=user_id) for t in sim_times]
 
@@ -3499,8 +4036,16 @@ def build_coverage_grid(
     custom_antenna: dict | None = None,
     user_id: str | None = None,
     requested_step_km: float | None = None,
+    coverage_time: str | None = None,
+    coverage_result_id: str | None = None,
+    configured_satellite_manifest: list[dict] | None = None,
+    return_envelope: bool = False,
+    pointing_mode: str = "nadir",
+    targets: list[dict] | None = None,
+    assignment_rule: str = "highest_elevation",
+    max_steer_deg: float = 60.0,
     coverage_run_id: str | None = None,
-) -> tuple[list[dict], dict]:
+) -> tuple[list[dict], dict] | dict:
     """Build coverage grid with per-point satellite selection.
 
     Selects the best satellite (highest RSSI) independently for each grid point.
@@ -3531,7 +4076,9 @@ def build_coverage_grid(
         bounds: Dict with grid metadata (west, south, east, north, latSteps, lonSteps)
     """
     us = get_user_state(user_id)
-    if not satellites:
+    # Legacy tuple callers keep the old empty result. New v2 callers must let
+    # the radio engine build the requested grid with explicit no-coverage rows.
+    if not satellites and not return_envelope:
         return [], {}
 
     if not silent:
@@ -3553,6 +4100,7 @@ def build_coverage_grid(
         "ln_db": ln_db,
         "ellipticity_ratio": ellipticity_ratio,
         "aperture_radius_m": aperture_radius_m,
+        "aperture_radius_wl": aperture_radius_wl,
         "num_elements_x": num_elements_x,
         "num_elements_y": num_elements_y,
         "spacing_wl": spacing_wl,
@@ -3569,6 +4117,13 @@ def build_coverage_grid(
         "pfd_ref_bw_hz": pfd_ref_bw_hz,
         "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
         "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
+        "pointing_mode": pointing_mode,
+        "min_elevation_deg": min_el_deg,
+        "atmospheric_mode": atmospheric_mode,
+        "availability_percent": availability_percent,
+        "targets": targets or [],
+        "assignment_rule": assignment_rule,
+        "max_steer_deg": max_steer_deg,
         **normalize_clutter_rf(
             {
                 "rf_schema_version": rf_schema_version,
@@ -3602,23 +4157,89 @@ def build_coverage_grid(
         progress_cb=_progress_cb,
         cancel_event=us.engine_cancel_event,
         owned_job_ids=us.radio_engine_jobs,
+        coverage_time=coverage_time,
+        coverage_result_id=coverage_result_id,
+        configured_satellite_manifest=configured_satellite_manifest,
+        return_envelope=return_envelope,
     )
     if result is None:
         raise RuntimeError("Coverage grid requires the radio engine (USE_ENGINE_HTTP=1 with engine running)")
-    points, bounds = result
+    # Record this run's clutter counts for both result shapes: the legacy
+    # GridResult tuple carries them as attributes, the v2 Earth-fixed envelope
+    # as keys.
+    clutter_source = (
+        GridResult([], {}, result.get("clutter"), result.get("clutter_counts")) if isinstance(result, dict) else result
+    )
     if coverage_run_id:
-        _record_coverage_run_clutter_result(us.progress, coverage_run_id, result)
+        _record_coverage_run_clutter_result(us.progress, coverage_run_id, clutter_source)
     else:
-        _record_clutter_grid_result(us.progress, result)
+        _record_clutter_grid_result(us.progress, clutter_source)
     # The engine does not coarsen, so the effective step is the one sent. With no explicit
     # request, the step this caller asked for is the request.
     requested = step_km if requested_step_km is None else requested_step_km
+    if return_envelope:
+        # v2 Earth-fixed envelope: preserve the full dictionary (assignment_table,
+        # serving order, propagation metadata, point rows) so merge/persist/display
+        # receive it intact. Only enrich the bounds sub-dict with requested-vs-effective
+        # spacing, exactly as the legacy tuple path does — without restructuring the
+        # envelope or collapsing it to a tuple (which would ValueError on unpack).
+        if isinstance(result, dict) and isinstance(result.get("bounds"), dict):
+            result["bounds"] = _annotate_requested_spacing(result["bounds"], step_km, requested)
+        return result
+    points, bounds = result
     return GridResult(
         points,
         _annotate_requested_spacing(bounds, step_km, requested),
         getattr(result, "clutter", None),
         getattr(result, "clutter_counts", None),
     )
+
+
+def _coverage_result_parts(result: tuple[list[dict], dict] | dict, pointing_mode: str) -> tuple[list[dict], dict, dict]:
+    """Normalize legacy tuple and Earth-fixed envelope results for UI routes."""
+    if pointing_mode == "earth_fixed":
+        metadata = {
+            "result_schema_version": result.get("result_schema_version", 2),
+            "coverage_config_hash": result.get("coverage_config_hash"),
+            "coverage_result_id": result.get("coverage_result_id"),
+            "coverage_time": result.get("coverage_time"),
+            "pointing_mode": result.get("pointing_mode", pointing_mode),
+            "satellite_order": result.get("satellite_order", []),
+            "assignment_table": result.get("coverage", {}).get("assignment_table", []),
+        }
+        return result.get("points", []), result.get("bounds", {}), metadata
+    points, bounds = result
+    return points, bounds, {}
+
+
+def _configured_coverage_manifest(us: UserState, epoch: _dt.datetime, snapshots: list[dict] | None = None) -> list[dict]:
+    """Build the source-specific manifest used by Earth-fixed Coverage requests."""
+    params = us.constellation_params or {}
+    if params.get("mode") == "geo":
+        return build_geo_manifest(params.get("satellites", []), epoch)
+    if all(
+        key in params
+        for key in ("planes", "sats_per_plane", "alt_km", "inc_deg", "raan_spacing_deg", "phase_offset_deg", "pattern")
+    ):
+        return build_walker_manifest(
+            params["planes"], params["sats_per_plane"], params["alt_km"], params["inc_deg"],
+            params["raan_spacing_deg"], params["phase_offset_deg"], params["pattern"], epoch,
+        )
+    first_snapshot = snapshots[0] if snapshots else []
+    return [
+        {
+            "id": canonical_coverage_sat_id(sat, source="runtime_snapshot", order_index=index),
+            "order_index": index,
+            "orbit_hash": canonical_orbit_hash(
+                {
+                    "id": canonical_coverage_sat_id(sat, source="runtime_snapshot", order_index=index),
+                    "name": sat.get("name"),
+                    "alt_km": sat.get("alt_km"),
+                }
+            ),
+        }
+        for index, sat in enumerate(first_snapshot)
+    ]
 
 
 def build_na_grid(
@@ -3730,6 +4351,11 @@ def write_point_analysis_live_csv(
     out_path: Path,
     rf_params: dict,
     append: bool = True,
+    projection_keys: set[str] | None = None,
+    projection_key_prefix: str | None = None,
+    write: bool = True,
+    result: dict | None = None,
+    handover_context_by_sat_id: dict | None = None,
     clutter_tally: ClutterTally | None = None,
 ) -> dict | None:
     """
@@ -3747,20 +4373,60 @@ def write_point_analysis_live_csv(
         rf_params: Dict of RF parameters
         append: If True, append to existing file
     """
-    _result = _radio_point_analysis_bulk(satellites, ground_lat, ground_lon, rf_params)
+    _result = result if result is not None else _radio_point_analysis_bulk(
+        satellites, ground_lat, ground_lon, rf_params,
+        handover_context_by_sat_id=handover_context_by_sat_id,
+    )
     if "error" in _result:
         return  # silently skip — error already logged by engine_client
 
+    if not write:
+        return _result
+
+    return _write_point_analysis_csv_rows(
+        _result,
+        time_iso,
+        out_path,
+        rf_params,
+        append=append,
+        projection_keys=projection_keys,
+        projection_key_prefix=projection_key_prefix,
+        clutter_tally=clutter_tally,
+    )
+
+
+def _write_point_analysis_csv_rows(
+    _result: dict,
+    time_iso: str,
+    out_path: Path,
+    rf_params: dict,
+    append: bool = True,
+    projection_keys: set[str] | None = None,
+    projection_key_prefix: str | None = None,
+    clutter_tally: ClutterTally | None = None,
+) -> dict:
+    """Append one point-analysis result to the run CSV and its export manifest.
+
+    Split out so a live poll computes its sample once (write=False) and writes
+    the rows only after the run commit succeeds, without recomputing.
+    """
     import csv as _csv
 
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     mode = "a" if append else "w"
     include_header = not append or not out_path.exists()
     with out_path.open(mode, newline="", encoding="utf-8") as f:
         writer = _csv.writer(f)
         if include_header:
             writer.writerow(["timestamp"] + _result["columns"])
+        sat_id_index = _result["columns"].index("sat_id") if "sat_id" in _result["columns"] else None
         for row in _result["rows"]:
-            writer.writerow([time_iso] + row)
+            if projection_keys is not None and projection_key_prefix is not None and sat_id_index is not None:
+                key = f"{projection_key_prefix}:{str(row[sat_id_index]).strip()}:{_pointing_config_hash(rf_params)}"
+                if key in projection_keys:
+                    continue
+                projection_keys.add(key)
+            writer.writerow([normalize_simulation_time(time_iso)[0] or time_iso] + row)
     manifest_tally = ClutterTally.from_dict(clutter_tally.to_dict() if clutter_tally else None)
     manifest_tally.merge(ClutterTally.from_dict(_result.get("clutter_counts")))
     write_export_manifest(
@@ -3773,6 +4439,204 @@ def write_point_analysis_live_csv(
         ),
     )
     return _result
+
+
+def _pointing_config_hash(rf_params: dict) -> str:
+    # Structured point/rf/targets payload (plan §6.5): the `rf` block is the ONE
+    # shared canonical earth_fixed_rf_identity_v1 (same builder as Coverage's
+    # coverage_config_hash), so arbitrary transport fields cannot affect identity
+    # and the three config identities cannot drift. A point-location or target
+    # edit still resets the handover key.
+    rf_params = rf_params or {}
+    payload = {
+        "schema": "earth_fixed_pointing_config_hash_v1",
+        "point": {"lat": rf_params.get("point_lat"), "lon": rf_params.get("point_lon")},
+        "rf": build_earth_fixed_rf_identity_v1(rf_params),
+        "targets": rf_params.get("targets", []),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str, separators=(",", ":")).encode()).hexdigest()
+
+
+def _point_projection_rows(run_id: str, time_iso: str, rf_params: dict, result: dict) -> list[dict]:
+    """Build durable per-satellite Point projection records before CSV output."""
+    columns = result.get("columns") or []
+    sat_id_index = columns.index("sat_id") if "sat_id" in columns else None
+    if sat_id_index is None:
+        return []
+    config_hash = _pointing_config_hash(rf_params)
+    # Key on the millisecond-normalized instant so two samples that are the same
+    # instant but differ in sub-millisecond spelling/format resolve to one key
+    # (idempotency/collision correctness), not two.
+    key_time = normalize_simulation_time(time_iso)[0] or time_iso
+    records = []
+    for row in result.get("rows") or []:
+        if sat_id_index >= len(row):
+            continue
+        sat_id = str(row[sat_id_index]).strip()
+        if not sat_id:
+            continue
+        records.append({
+            "key": f"{run_id}:{key_time}:{sat_id}:{config_hash}",
+            "time_iso": time_iso,
+            "columns": columns,
+            "row": row,
+        })
+    return records
+
+
+def _point_semantic_content_hash(result: dict) -> str | None:
+    """Hash the semantic content of a Point sample (per-satellite serving state +
+    key RF), independent of transport/timestamp, so an exact same-millisecond
+    retry can be told from a genuine collision carrying different content."""
+    columns = (result or {}).get("columns") or []
+    rows = (result or {}).get("rows") or []
+    if not columns or not rows:
+        return None
+    idx = {name: i for i, name in enumerate(columns)}
+    # Include the physically-distinguishing state (geometry, target, gates) and
+    # the link outputs, not just serving id / power — otherwise two physically
+    # different same-millisecond samples hash equal and a real collision is
+    # silently accepted as an exact retry.
+    _round3 = {
+        "sat_lat", "sat_lon", "sat_alt_km", "elevation_deg", "azimuth_deg",
+        "distance_km", "off_axis_deg", "target_lat", "target_lon", "target_alt_km",
+        "steering_deg", "target_elevation_deg", "received_power_dbm", "cn0_db_hz",
+        "cn_db", "doppler_hz", "eb_n0_db",
+    }
+    candidate_fields = (
+        "sat_id", "serving_target_id", "serving_target_index", "beam_idle",
+        "in_field_of_regard", "beam_idle_reason",
+        "sat_lat", "sat_lon", "sat_alt_km", "elevation_deg", "azimuth_deg",
+        "distance_km", "off_axis_deg", "target_lat", "target_lon", "target_alt_km",
+        "steering_deg", "target_elevation_deg", "received_power_dbm", "cn0_db_hz",
+        "cn_db", "doppler_hz", "eb_n0_db",
+    )
+    fields = [f for f in candidate_fields if f in idx]
+    if "sat_id" not in idx:
+        return None
+    items = []
+    for row in rows:
+        rec = []
+        for f in fields:
+            j = idx[f]
+            v = row[j] if j < len(row) else None
+            if f in _round3 and isinstance(v, (int, float)) and not isinstance(v, bool):
+                v = round(float(v), 3)
+            rec.append((f, v))
+        items.append(rec)
+    items.sort(key=lambda rec: str(rec[0][1]))  # by sat_id
+    return hashlib.sha256(
+        json.dumps(items, sort_keys=True, default=str, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _build_point_handover_context(result: dict) -> dict:
+    """Map each satellite's CURRENT accepted serving target into the prior-serving
+    context to hand back on the NEXT live Point poll, so the engine evaluates
+    stay/switch/idle transitions instead of independent initial selections."""
+    columns = (result or {}).get("columns") or []
+    try:
+        sat_idx = columns.index("sat_id")
+    except ValueError:
+        return {}
+    tgt_id_idx = columns.index("serving_target_id") if "serving_target_id" in columns else None
+    tgt_label_idx = columns.index("serving_target") if "serving_target" in columns else None
+    idle_idx = columns.index("beam_idle") if "beam_idle" in columns else None
+    if tgt_id_idx is None:
+        return {}
+    context = {}
+    for row in result.get("rows") or []:
+        if sat_idx >= len(row) or tgt_id_idx >= len(row):
+            continue
+        sat_id = str(row[sat_idx]).strip()
+        if not sat_id:
+            continue
+        # Record EVERY accepted satellite's current state, including idle beams —
+        # dropping idle rows loses the fact that the prior state was idle, so the
+        # next idle->assigned transition would wrongly read as "initial" instead
+        # of "became_assigned" (and assigned->idle could never be "became_idle").
+        context[sat_id] = {
+            "previous_serving_target_id": row[tgt_id_idx] or None,
+            "previous_serving_target": (
+                row[tgt_label_idx] if tgt_label_idx is not None and tgt_label_idx < len(row) else None
+            ),
+            "previous_beam_idle": bool(row[idle_idx]) if idle_idx is not None and idle_idx < len(row) else False,
+        }
+    return context
+
+
+def _repair_point_csv_projection(run_id: str, stored_rows: list[dict]) -> None:
+    """Rebuild a missing Point CSV projection from persisted RF rows."""
+    durable_rows = live_source_store.retrieve_point_projection_rows(run_id)
+    if durable_rows:
+        stored_rows = stored_rows or []
+        by_time = {str(item.get("time_iso")): dict(item) for item in stored_rows}
+        for item in durable_rows:
+            timestamp = str(item.get("time_iso"))
+            bucket = by_time.setdefault(
+                timestamp,
+                {
+                    "time_iso": item.get("time_iso"),
+                    "columns": item.get("columns", []),
+                    "rows": [],
+                },
+            )
+            columns = bucket.get("columns") or item.get("columns", [])
+            sat_id_index = list(columns).index("sat_id") if "sat_id" in columns else None
+            row = item.get("row", [])
+            if sat_id_index is not None:
+                sat_id = str(row[sat_id_index]).strip() if sat_id_index < len(row) else ""
+                existing_ids = {
+                    str(existing[sat_id_index]).strip()
+                    for existing in bucket.get("rows", [])
+                    if sat_id_index < len(existing)
+                }
+                if sat_id in existing_ids:
+                    continue
+            bucket.setdefault("rows", []).append(row)
+        stored_rows = list(by_time.values())
+    if not stored_rows:
+        return
+    out_dir = resolve_run_output_dir(run_id)
+    if out_dir is None:
+        return
+    out_path = out_dir / "point_analysis.csv"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    first = stored_rows[0]
+
+    def _norm_ts(value):
+        # Normalize to the canonical millisecond instant for DEDUP IDENTITY only,
+        # so alternate spellings of one instant match the durable projection key
+        # (keyed on the normalized instant); the written timestamp column keeps
+        # its original value, and pointing_config_hash is constant within a run.
+        return normalize_simulation_time(value)[0] or str(value or "")
+
+    if not out_path.exists():
+        with out_path.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["timestamp"] + list(first.get("columns", [])))
+            for item in stored_rows:
+                timestamp = item.get("time_iso", "")
+                for row in item.get("rows", []):
+                    writer.writerow([timestamp] + row)
+        return
+
+    with out_path.open("r", newline="", encoding="utf-8") as stream:
+        reader = csv.DictReader(stream)
+        existing = {(_norm_ts(row.get("timestamp", "")), str(row.get("sat_id", "")).strip()) for row in reader}
+    sat_id_index = list(first.get("columns", [])).index("sat_id") if "sat_id" in first.get("columns", []) else None
+    if sat_id_index is None:
+        return
+    with out_path.open("a", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        for item in stored_rows:
+            timestamp = str(item.get("time_iso", ""))
+            for row in item.get("rows", []):
+                identity = (_norm_ts(timestamp), str(row[sat_id_index]).strip() if sat_id_index < len(row) else "")
+                if identity in existing:
+                    continue
+                writer.writerow([timestamp] + row)
+                existing.add(identity)
 
 
 def _to_float_or_none(value) -> float | None:
@@ -4009,6 +4873,27 @@ def summarize_point_cn_metrics(columns: list[str] | None, rows: list[list] | Non
     return metrics
 
 
+def summarize_point_assignments(columns: list[str] | None, rows: list[list] | None) -> dict:
+    """Return the first earth-fixed assignment metadata row for each satellite."""
+    if not columns or not rows or "sat_id" not in columns or "serving_target_id" not in columns:
+        return {}
+    indices = {name: columns.index(name) for name in (
+        "sat_id", "serving_target_id", "serving_target", "steering_deg",
+        "in_field_of_regard", "beam_idle", "assignment_changed", "previous_serving_target",
+        "assignment_reason",
+    ) if name in columns}
+    assignments = {}
+    for row in rows:
+        sat_id = str(row[indices["sat_id"]]).strip() if indices["sat_id"] < len(row) else ""
+        if not sat_id or sat_id in assignments:
+            continue
+        assignments[sat_id] = {
+            key: row[index] if index < len(row) else None
+            for key, index in indices.items() if key != "sat_id"
+        }
+    return assignments
+
+
 def _build_rx_power_series(columns: list[str] | None, rows: list[list] | None) -> dict[str, list[list]]:
     """Build per-satellite [timestamp, rx_dbm] series from point-analysis CSV rows."""
     if not columns or not rows:
@@ -4179,6 +5064,335 @@ def _preset_csv_timesteps(
     )
 
 
+def _valid_coverage_assignment_record(record: dict, pointing_mode: str) -> bool:
+    """Validate assignment-table semantics before replay or merge dereference."""
+    if record.get("pointing_mode") != pointing_mode:
+        return False
+    if not isinstance(record.get("beam_idle"), bool):
+        return False
+    if pointing_mode == "nadir":
+        return (
+            record["beam_idle"] is False
+            and record.get("beam_idle_reason") in (None, "")
+            and record.get("serving_target_id") is None
+            and record.get("serving_target") is None
+            and record.get("serving_target_index") is None
+            and record.get("target_lat") is None
+            and record.get("target_lon") is None
+            and record.get("target_alt_km") is None
+            and record.get("steering_deg") == 0.0
+            and record.get("target_elevation_deg") is None
+            and record.get("in_field_of_regard") is None
+        )
+    if record["beam_idle"]:
+        return (
+            record.get("beam_idle_reason") in {
+                "no_targets_configured",
+                "no_reachable_target",
+                "outside_steering_limit",
+                "below_elevation_mask",
+                "no_finite_cn_score",
+            }
+            and record.get("serving_target_id") is None
+            and record.get("serving_target") is None
+            and record.get("serving_target_index") is None
+            and record.get("target_lat") is None
+            and record.get("target_lon") is None
+            and record.get("target_alt_km") is None
+            and record.get("steering_deg") is None
+            and record.get("target_elevation_deg") is None
+            and record.get("in_field_of_regard") is False
+        )
+    numeric_fields = (
+        "target_lat", "target_lon", "target_alt_km",
+        "target_x_km", "target_y_km", "target_z_km",
+        "steering_deg", "target_elevation_deg",
+    )
+    return (
+        isinstance(record.get("serving_target_id"), str)
+        and bool(record["serving_target_id"].strip())
+        # Require the display label too (part of the v2 serving row schema).
+        and isinstance(record.get("serving_target"), str)
+        and bool(record["serving_target"].strip())
+        # Exclude bool for the index (isinstance(True, int) is True in Python),
+        # mirroring the assignment_index guard in the merge loop.
+        and not isinstance(record.get("serving_target_index"), bool)
+        and isinstance(record.get("serving_target_index"), int)
+        and record.get("serving_target_index") >= 0
+        and record.get("beam_idle_reason") in (None, "")
+        and record.get("in_field_of_regard") is True
+        # Finite geodetic AND ECEF coordinates plus steering/elevation.
+        and all(isinstance(record.get(field), (int, float)) and not isinstance(record.get(field), bool) and math.isfinite(float(record[field])) for field in numeric_fields)
+    )
+
+
+def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, list[str]]:
+    """Normalize and merge v2 Coverage chunks by time, assignment, and grid cell."""
+    if not isinstance(chunks, list) or not chunks:
+        return None, ["conflicting_coverage_assignment_chunk"]
+    normalized = []
+    identity = None
+    for chunk_index, raw in enumerate(chunks):
+        if not isinstance(raw, dict):
+            return None, ["conflicting_coverage_assignment_chunk"]
+        # A chunk carrying BOTH a top-level `points` and a top-level `grid` is
+        # ambiguous — in a UI browser payload `points` is SATELLITE POSITIONS,
+        # not Coverage cells (plan §7.5) — so reject rather than guess which is
+        # the grid. (Engine results carry `points` only; stored timesteps carry
+        # `grid` only.)
+        if "points" in raw and "grid" in raw:
+            return None, ["conflicting_coverage_assignment_chunk"]
+        points = raw.get("points", raw.get("grid", raw.get("coverage", {}).get("grid_points", [])))
+        nested_points = raw.get("coverage", {}).get("grid_points") if isinstance(raw.get("coverage"), dict) else None
+        if nested_points is not None and points != nested_points:
+            return None, ["conflicting_coverage_assignment_chunk"]
+        assignments = raw.get("assignment_table")
+        if assignments is None and isinstance(raw.get("coverage"), dict):
+            assignments = raw["coverage"].get("assignment_table", [])
+        assignments = assignments or []
+        time_value = raw.get("coverage_time") or raw.get("time_iso") or raw.get("timestamp")
+        instant, time_error = parse_simulation_time_instant(time_value)
+        if time_error or instant is None:
+            return None, ["coverage_time_invalid"]
+        canonical_time = normalize_simulation_time(time_value)[0]
+        config_hash = raw.get("coverage_config_hash")
+        result_id = raw.get("coverage_result_id")
+        mode = raw.get("pointing_mode")
+        order = raw.get("satellite_order")
+        # Require explicit v2 schema on every merge input (plan §5.4): a v1 /
+        # missing-schema chunk is not a merge input and must not be upgraded.
+        schema_version = raw.get("result_schema_version")
+        if schema_version is None and isinstance(raw.get("coverage"), dict):
+            schema_version = raw["coverage"].get("result_schema_version")
+        if schema_version != 2:
+            return None, ["conflicting_coverage_assignment_chunk"]
+        if not config_hash or not result_id or mode not in {"nadir", "earth_fixed"} or not isinstance(order, list):
+            return None, ["conflicting_coverage_assignment_chunk"]
+        current_identity = (config_hash, result_id, mode)
+        if identity is None:
+            identity = current_identity
+        elif identity != current_identity:
+            return None, ["conflicting_coverage_assignment_chunk"]
+        local_assignments = {}
+        seen_sat_ids: set[str] = set()
+        for record in assignments:
+            if not isinstance(record, dict) or isinstance(record.get("assignment_index"), bool) or not isinstance(record.get("assignment_index"), int) or record["assignment_index"] < 0:
+                return None, ["conflicting_coverage_assignment_chunk"]
+            sat_id = record.get("sat_id")
+            # local_assignments is keyed by integer assignment_index, so the real
+            # duplicate-satellite check must use a sat_id set (comparing a str to
+            # int keys never matched).
+            if not isinstance(sat_id, str) or not sat_id.strip() or record["assignment_index"] in local_assignments or sat_id.strip() in seen_sat_ids:
+                return None, ["conflicting_coverage_assignment_chunk"]
+            seen_sat_ids.add(sat_id.strip())
+            if record.get("pointing_mode") != mode:
+                return None, ["conflicting_coverage_assignment_chunk"]
+            if not _valid_coverage_assignment_record(record, mode):
+                return None, ["conflicting_coverage_assignment_chunk"]
+            assignment_instant, assignment_error = parse_simulation_time_instant(record.get("time"))
+            if assignment_error or assignment_instant != instant:
+                return None, ["coverage_time_invalid" if assignment_error else "conflicting_coverage_assignment_chunk"]
+            local_assignments[record["assignment_index"]] = dict(record, sat_id=sat_id.strip(), time=canonical_time)
+        if (
+            any(not isinstance(value, str) or not value.strip() for value in order)
+            or len(order) != len(set(order))
+            or set(order) != {record["sat_id"] for record in local_assignments.values()}
+        ):
+            return None, ["conflicting_coverage_assignment_chunk"]
+        cell_rows = []
+        bounds = raw.get("bounds") or {}
+        # Validate bounds shape BEFORE any grid row is inspected: a non-dict
+        # truthy bounds would otherwise raise AttributeError outside the
+        # (None, error_codes) contract, and lat/lon steps must be non-bool
+        # non-negative ints (int(True) must not be accepted as a dimension).
+        if not isinstance(bounds, dict):
+            return None, ["conflicting_coverage_assignment_chunk"]
+        _lat_steps = bounds.get("lat_steps", bounds.get("latSteps"))
+        _lon_steps = bounds.get("lon_steps", bounds.get("lonSteps"))
+        if (
+            isinstance(_lat_steps, bool) or isinstance(_lon_steps, bool)
+            or not isinstance(_lat_steps, int) or not isinstance(_lon_steps, int)
+            or _lat_steps < 0 or _lon_steps < 0
+        ):
+            return None, ["conflicting_coverage_assignment_chunk"]
+        # The geographic extents must be present finite numbers (a NaN/inf or a
+        # missing edge would silently corrupt the declared coverage area).
+        for _edge in ("west", "south", "east", "north"):
+            _v = bounds.get(_edge)
+            if not isinstance(_v, (int, float)) or isinstance(_v, bool) or not math.isfinite(float(_v)):
+                return None, ["conflicting_coverage_assignment_chunk"]
+        for point in points or []:
+            if not isinstance(point, dict):
+                return None, ["conflicting_coverage_assignment_chunk"]
+            # A grid point carrying its own time must agree with the chunk's
+            # canonical instant before it is overwritten (plan §2.8 rule 6).
+            if point.get("time") not in (None, ""):
+                point_instant, point_time_error = parse_simulation_time_instant(point.get("time"))
+                if point_time_error or point_instant != instant:
+                    return None, ["coverage_time_invalid" if point_time_error else "conflicting_coverage_assignment_chunk"]
+            try:
+                cell = canonical_coverage_cell_key(point, bounds)
+            except (KeyError, TypeError, ValueError):
+                return None, ["conflicting_coverage_assignment_chunk"]
+            assignment_index = point.get("assignment_index", -1)
+            if isinstance(assignment_index, bool) or not isinstance(assignment_index, int) or assignment_index < -1 or (assignment_index >= 0 and assignment_index not in local_assignments):
+                return None, ["conflicting_coverage_assignment_chunk"]
+            if assignment_index >= 0:
+                assignment = local_assignments[assignment_index]
+                if assignment.get("beam_idle") or point.get("serving_satellite_present") is not True or point.get("serving_beam_idle") is not False:
+                    return None, ["conflicting_coverage_assignment_chunk"]
+                if point.get("no_coverage_reason") not in (None, ""):
+                    return None, ["conflicting_coverage_assignment_chunk"]
+                for key in ("sat_id", "serving_target_id", "serving_target", "serving_target_index", "target_lat", "target_lon", "target_alt_km", "steering_deg", "target_elevation_deg"):
+                    if key in point and point.get(key) != assignment.get(key):
+                        return None, ["conflicting_coverage_assignment_chunk"]
+            else:
+                if point.get("serving_satellite_present") is not False or point.get("serving_beam_idle") is not False:
+                    return None, ["conflicting_coverage_assignment_chunk"]
+                if point.get("no_coverage_reason") not in {"no_visible_satellite", "beam_idle", "no_finite_link"}:
+                    return None, ["conflicting_coverage_assignment_chunk"]
+                if any(point.get(key) not in (None, "") for key in (
+                    "sat_id", "sat_lat", "sat_lon", "sat_alt", "serving_target_id", "serving_target",
+                    "serving_target_index", "target_lat", "target_lon", "target_alt_km", "steering_deg",
+                    "target_elevation_deg",
+                )):
+                    return None, ["conflicting_coverage_assignment_chunk"]
+            row = dict(point)
+            row["time"] = canonical_time
+            cell_rows.append((cell, assignment_index, row))
+        # Dense-grid enforcement: a v2 chunk must be a complete, unique grid.
+        # Require resolvable step counts, reject duplicate cells within the chunk,
+        # and require exactly lat_steps*lon_steps distinct cells. This rejects an
+        # incomplete single chunk and disjoint spatial partitions (each partial),
+        # which the plain (time, cell) union below would otherwise accept silently.
+        lat_steps = bounds.get("lat_steps", bounds.get("latSteps"))
+        lon_steps = bounds.get("lon_steps", bounds.get("lonSteps"))
+        if lat_steps is None or lon_steps is None:
+            return None, ["conflicting_coverage_assignment_chunk"]
+        try:
+            expected_cells = int(lat_steps) * int(lon_steps)
+        except (TypeError, ValueError):
+            return None, ["conflicting_coverage_assignment_chunk"]
+        chunk_cells = [cell for cell, _idx, _row in cell_rows]
+        unique_cells = set(chunk_cells)
+        if (
+            expected_cells <= 0
+            or len(chunk_cells) != len(unique_cells)
+            or len(unique_cells) != expected_cells
+        ):
+            return None, ["conflicting_coverage_assignment_chunk"]
+        # A chunk that carries an engine summary.num_points must agree with the
+        # grid length (compared only when present; not synthesized).
+        _summary = raw.get("summary")
+        _summary_np = _summary.get("num_points") if isinstance(_summary, dict) else raw.get("num_points")
+        if _summary_np is not None:
+            if isinstance(_summary_np, bool) or not isinstance(_summary_np, int) or _summary_np != len(cell_rows):
+                return None, ["conflicting_coverage_assignment_chunk"]
+        normalized.append({"chunk": chunk_index, "time": canonical_time, "instant": instant, "mode": mode, "order": order, "assignments": local_assignments, "cells": cell_rows, "bounds": bounds})
+
+    # Every chunk sharing one canonical time must present the identical complete
+    # cell set, so a same-time partition cannot merge as a union of subsets.
+    cells_by_time: dict[str, set] = {}
+    order_by_time: dict[str, list] = {}
+    for item in normalized:
+        chunk_cell_set = {cell for cell, _idx, _row in item["cells"]}
+        existing_cells = cells_by_time.get(item["time"])
+        if existing_cells is None:
+            cells_by_time[item["time"]] = chunk_cell_set
+            order_by_time[item["time"]] = item["order"]
+        else:
+            if existing_cells != chunk_cell_set:
+                return None, ["conflicting_coverage_assignment_chunk"]
+            # Same-time duplicate chunks must ALSO present the identical
+            # normalized satellite_order, not silently let the first win.
+            if order_by_time.get(item["time"]) != item["order"]:
+                return None, ["conflicting_coverage_assignment_chunk"]
+
+    assignment_by_key = {}
+    assignment_remap = {}
+    for item in normalized:
+        for old_index, record in item["assignments"].items():
+            key = (item["time"], record["sat_id"])
+            content = {key: value for key, value in record.items() if key != "assignment_index"}
+            existing = assignment_by_key.get(key)
+            if existing is not None and existing["content"] != content:
+                return None, ["conflicting_coverage_assignment_chunk"]
+            if existing is None:
+                existing = {"record": dict(record), "content": content, "index": len(assignment_by_key)}
+                assignment_by_key[key] = existing
+            assignment_remap[(item["chunk"], old_index)] = existing["index"]
+
+    merged_points = {}
+    for item in normalized:
+        for cell, old_index, point in item["cells"]:
+            key = (item["time"], cell)
+            row = dict(point)
+            row["assignment_index"] = -1 if old_index == -1 else assignment_remap[(item["chunk"], old_index)]
+            existing = merged_points.get(key)
+            if existing is not None and existing != row:
+                return None, ["conflicting_coverage_assignment_chunk"]
+            merged_points.setdefault(key, row)
+
+    # Assignment-table order is ascending time, then the per-time satellite
+    # computation order (rank), then sat_id (plan §5.4 rule 4) — not plain sat_id.
+    # order_by_time was built (with same-time conflict checking) above.
+    def _assignment_sort_key(value):
+        rec_time = value["record"]["time"]
+        sat = value["record"]["sat_id"]
+        order = order_by_time.get(rec_time, [])
+        rank = order.index(sat) if sat in order else len(order)
+        return (rec_time, rank, sat)
+
+    assignments_out = []
+    ordered_assignments = sorted(assignment_by_key.values(), key=_assignment_sort_key)
+    remap = {value["index"]: index for index, value in enumerate(ordered_assignments)}
+    for index, value in enumerate(ordered_assignments):
+        record = dict(value["record"])
+        record["assignment_index"] = index
+        assignments_out.append(record)
+    for point in merged_points.values():
+        if point["assignment_index"] >= 0:
+            point["assignment_index"] = remap[point["assignment_index"]]
+    points_out = [merged_points[key] for key in sorted(merged_points, key=lambda key: (key[0], key[1]))]
+    first = normalized[0]
+    bounds_by_time = {}
+    for item in normalized:
+        existing_bounds = bounds_by_time.get(item["time"])
+        if existing_bounds is not None and existing_bounds != item["bounds"]:
+            return None, ["conflicting_coverage_assignment_chunk"]
+        bounds_by_time[item["time"]] = item["bounds"]
+    # Recompute the merged summaries over finite received-power values (plan §5.4
+    # CoverageMergedEnvelopeV2); all three are None when no finite value exists.
+    # Use rx_dbm; fall back to legacy rx ONLY for a row with no rx_dbm key
+    # (never mix both for one row).
+    def _row_rx(p):
+        v = p.get("rx_dbm") if "rx_dbm" in p else p.get("rx")
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) else None
+    rx_values = [float(v) for v in (_row_rx(p) for p in points_out) if v is not None]
+    merged = {
+        "result_schema_version": 2,
+        "result_kind": "coverage_merged_timeseries_v2",
+        "coverage_config_hash": identity[0],
+        "coverage_result_id": identity[1],
+        # coverage_times replaces the ambiguous scalar coverage_time, and
+        # bounds_by_time replaces the scalar bounds (plan §7.5 / §2.8 rule 7);
+        # the scalar fields are intentionally omitted from the merged envelope.
+        # The exact schema has NO top-level satellite_order (meaningless for a
+        # multi-time series) and NO top-level assignment_table (rows live only
+        # under coverage.assignment_table).
+        "coverage_times": sorted({item["time"] for item in normalized}),
+        "pointing_mode": first["mode"],
+        "points": points_out,
+        "num_points": len(points_out),
+        "rx_power_min_dbm": min(rx_values) if rx_values else None,
+        "rx_power_max_dbm": max(rx_values) if rx_values else None,
+        "rx_power_mean_dbm": (sum(rx_values) / len(rx_values)) if rx_values else None,
+        "bounds_by_time": bounds_by_time,
+        "coverage": {"assignment_table": assignments_out, "grid_points": points_out},
+    }
+    return merged, []
+
+
 def compute_temporal_coverage_grid(
     start_time: _dt.datetime,
     duration_h: float,
@@ -4226,6 +5440,12 @@ def compute_temporal_coverage_grid(
     user_id: str | None = None,
     precomputed_sat_snapshots: list[list[dict]] | None = None,
     requested_step_km: float | None = None,
+    coverage_result_id: str | None = None,
+    configured_satellite_manifest: list[dict] | None = None,
+    pointing_mode: str = "nadir",
+    targets: list[dict] | None = None,
+    assignment_rule: str = "highest_elevation",
+    max_steer_deg: float = 60.0,
 ) -> list[dict]:
     """
     Pre-compute coverage grid across multiple timesteps (synthetic mode).
@@ -4323,6 +5543,12 @@ def compute_temporal_coverage_grid(
             user_id=user_id,
         )
 
+    temporal_result_id = coverage_result_id or str(uuid.uuid4())
+    if configured_satellite_manifest is None and pointing_mode == "earth_fixed":
+        configured_satellite_manifest = _configured_coverage_manifest(
+            get_user_state(user_id), start_time, sat_snapshots
+        )
+
     # 4. Compute RF coverage for each timestep in parallel. Each timestep is
     # independent and the radio engine already runs the heavy RF work out of process.
     try:
@@ -4338,10 +5564,14 @@ def compute_temporal_coverage_grid(
     def _compute_one_timestep(i: int) -> tuple[int, dict]:
         sim_time = sim_times[i]
         time_iso = sim_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if pointing_mode == "earth_fixed":
+            time_iso = normalize_simulation_time(time_iso)[0] or time_iso
         all_sats = sat_snapshots[i] if i < len(sat_snapshots) else []
 
-        if not all_sats:
-            # No satellites available - write N/A grid to preserve time series
+        if not all_sats and pointing_mode != "earth_fixed":
+            # No satellites available (nadir): write N/A grid to preserve time series.
+            # Earth-fixed falls through to build_coverage_grid, which emits the v2
+            # empty-satellite grid (assignment_index=-1) instead of legacy N/A sentinels.
             grid, bounds = build_na_grid(
                 center_lat,
                 center_lon,
@@ -4358,9 +5588,10 @@ def compute_temporal_coverage_grid(
                 "satellites": [],
             }
 
+
         # Build coverage grid for this timestep
         # Pass all satellites - each grid point will select best satellite independently
-        grid, bounds = build_coverage_grid(
+        coverage = build_coverage_grid(
             center_lat,
             center_lon,
             step_km,
@@ -4403,7 +5634,21 @@ def compute_temporal_coverage_grid(
             pfd_l25_dbw_m2=pfd_l25_dbw_m2,
             custom_antenna=custom_antenna,
             user_id=user_id,
+            coverage_time=time_iso,
+            coverage_result_id=temporal_result_id if pointing_mode == "earth_fixed" else None,
+            configured_satellite_manifest=configured_satellite_manifest,
+            return_envelope=pointing_mode == "earth_fixed",
+            pointing_mode=pointing_mode,
+            targets=targets,
+            assignment_rule=assignment_rule,
+            max_steer_deg=max_steer_deg,
         )
+
+        if pointing_mode == "earth_fixed":
+            grid = coverage.get("points", [])
+            bounds = coverage.get("bounds", {})
+        else:
+            grid, bounds = coverage
 
         # Check if any grid point has a visible satellite
         has_visible = any(pt.get("sat_id") != "NO_VISIBLE_SAT" for pt in grid) if grid else False
@@ -4411,12 +5656,27 @@ def compute_temporal_coverage_grid(
             _progress(f"No satellite visible at t={i} ({time_iso}), all points N/A")
 
         # Store timestep (satellite info is per-grid-point in the grid data)
-        return i, {
+        timestep = {
             "time_iso": time_iso,
             "grid": grid,
             "bounds": bounds,
             "satellites": all_sats,
+            # Carry the mode so the payload's coverage_metadata (which pulls
+            # "pointing_mode" from the first timestep) can reach the viewer.
+            "pointing_mode": pointing_mode,
         }
+        if pointing_mode == "earth_fixed":
+            timestep.update(
+                {
+                    "result_schema_version": coverage.get("result_schema_version", 2),
+                    "coverage_config_hash": coverage.get("coverage_config_hash"),
+                    "coverage_result_id": coverage.get("coverage_result_id", temporal_result_id),
+                    "coverage_time": coverage.get("coverage_time", time_iso),
+                    "satellite_order": coverage.get("satellite_order", []),
+                    "assignment_table": coverage.get("coverage", {}).get("assignment_table", []),
+                }
+            )
+        return i, timestep
 
     timesteps: list[dict | None] = [None] * total_steps
     with _cf.ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -4883,7 +6143,13 @@ def _new_live_run_enabled(params: dict) -> bool:
 
 
 def _new_live_run_record(
-    params: dict, payload: dict, us: UserState, analysis_mode: str, run_id: str | None = None
+    params: dict,
+    payload: dict,
+    us: UserState,
+    analysis_mode: str,
+    run_id: str | None = None,
+    *,
+    point_projection_keys: set[str] | None = None,
 ) -> dict:
     with us.progress.clutter_tally_lock:
         if run_id and run_id in us.progress.point_clutter_tally_by_run:
@@ -4909,6 +6175,14 @@ def _new_live_run_record(
             "ground": _jsonable(us.point_analysis_ground),
             "rf_params": _jsonable(us.point_analysis_rf_params),
             "timesteps": _jsonable(us.live_point_analysis_timesteps),
+            "csv_rows": _jsonable(us.live_point_analysis_csv_rows),
+            "projection_keys": sorted(point_projection_keys if point_projection_keys is not None else us.live_point_analysis_projection_keys),
+            # Persist the run-local handover state so a restart / reconstructed
+            # UserState continues the transition + collision logic instead of
+            # treating the first post-restore poll as a brand-new run.
+            "handover_state": _jsonable(us.point_handover_state),
+            "last_instant_ms": us.last_point_analysis_instant_ms,
+            "last_semantic_hash": us.last_point_analysis_semantic_hash,
             "replay_timesteps": _jsonable(us.precomputed_point_analysis_timesteps),
             "clutter_tally": point_clutter_tally,
             "run_window": _jsonable(us.point_analysis_run_window),
@@ -4917,6 +6191,8 @@ def _new_live_run_record(
             "session_active": us.live_session_active,
             "session_start": _dt_to_z(us.live_session_start),
             "session_duration": us.live_session_duration,
+            "coverage_result_id": us.live_coverage_result_id,
+            "configured_satellite_manifest": _jsonable(us.live_configured_satellite_manifest),
             "timesteps": _jsonable(us.live_session_timesteps),
         },
         "footprint": {
@@ -4944,8 +6220,22 @@ def _store_new_live_run(
 ) -> str | None:
     if not payload or not _new_live_run_enabled(params):
         return None
+    if run_id is None:
+        reserved = getattr(g, "run_execution", None) if has_app_context() else None
+        run_id = (
+            reserved.run_id
+            if reserved
+            and reserved.user_id == get_user_id()
+            and reserved.analysis_mode == analysis_mode
+            else None
+        )
     run = _new_live_run_record(params, payload, us, analysis_mode, run_id)
     run_id = live_source_store.store_run(run, run_id=run_id)
+    with us.run_registry_lock:
+        execution = us.run_registry.get(run_id)
+        if execution:
+            execution.persisted = True
+            execution.last_touched = time.monotonic()
     payload_id = run.get("payload_id")
     if payload_id:
         live_source_store.mark_payload_consumed(payload_id, run_id)
@@ -4953,14 +6243,96 @@ def _store_new_live_run(
 
 
 def _update_new_live_run(
+    run_id: str | None,
+    params: dict,
+    payload: dict | None,
+    us: UserState,
+    analysis_mode: str,
+    *,
+    point_projection_rows: list[dict] | None = None,
+) -> str:
+    if not run_id or not payload:
+        return "skipped"
+    current = live_source_store.retrieve_run(run_id)
+    if not current:
+        # Best effort, as on main: an expired/missing record must not fail the
+        # poll. (A persisted run that vanished is already refused with 404 by
+        # _run_compute_guard before the route runs.)
+        APP.logger.warning("live run update skipped for %s: run is missing or expired", run_id)
+        return "skipped"
+    with us.run_registry_lock:
+        execution = us.run_registry.get(run_id)
+    lock = execution.lock if execution else threading.RLock()
+    with lock:
+        expected_version = (
+            execution.snapshot_version
+            if execution is not None and execution.snapshot_version is not None
+            else int(current.get("_state_version", 0))
+        )
+        expected_generation = (
+            execution.snapshot_generation
+            if execution is not None and execution.snapshot_generation is not None
+            else int(current.get("_lifecycle_generation", 0))
+        )
+        if analysis_mode == "point":
+            projected_keys = set(us.live_point_analysis_projection_keys)
+            projected_keys.update(str(row["key"]) for row in (point_projection_rows or []))
+            status = live_source_store.commit_point_run_cas(
+                run_id,
+                _new_live_run_record(
+                    params,
+                    payload,
+                    us,
+                    analysis_mode,
+                    run_id,
+                    point_projection_keys=projected_keys,
+                ),
+                expected_version=int(expected_version),
+                expected_generation=int(expected_generation),
+                projection_rows=point_projection_rows,
+            )
+        else:
+            committed = live_source_store.update_run_cas(
+                run_id,
+                _new_live_run_record(params, payload, us, analysis_mode, run_id),
+                expected_version=expected_version,
+                expected_generation=expected_generation,
+            )
+            status = "committed" if committed else "conflict"
+    if status == "conflict":
+        raise LiveRunConflict("live run changed or was closed while updating")
+    if status == "committed" and execution:
+        execution.state_version = int(expected_version) + 1
+    return status
+
+
+def _close_new_live_run(
     run_id: str | None, params: dict, payload: dict | None, us: UserState, analysis_mode: str
 ) -> None:
+    """Close a persisted run without version-gating against a concurrent poll."""
     if not run_id or not payload:
         return
-    try:
-        live_source_store.update_run(run_id, _new_live_run_record(params, payload, us, analysis_mode, run_id))
-    except Exception as exc:
-        APP.logger.warning("live run update skipped for %s: %s", run_id, exc)
+    current = live_source_store.retrieve_run(run_id)
+    if not current:
+        raise RuntimeError("live run is missing or expired")
+    with us.run_registry_lock:
+        execution = us.run_registry.get(run_id)
+    lock = execution.lock if execution else threading.RLock()
+    with lock:
+        committed = live_source_store.update_run_cas(
+            run_id,
+            _new_live_run_record(params, payload, us, analysis_mode, run_id),
+            expected_version=None,
+            expected_generation=int(current.get("_lifecycle_generation", 0)),
+            new_lifecycle_state="closed",
+            new_lifecycle_generation=int(current.get("_lifecycle_generation", 0)) + 1,
+        )
+    if not committed:
+        raise LiveRunConflict("live run changed or was already closed")
+    if execution:
+        execution.state_version = int(current.get("_state_version", 0)) + 1
+        execution.lifecycle_generation = int(current.get("_lifecycle_generation", 0)) + 1
+        execution.lifecycle_state = "closed"
 
 
 def _run_params_payload(run: dict | None) -> tuple[dict, dict] | tuple[None, None]:
@@ -4999,12 +6371,44 @@ def _restore_new_live_run_from_request(
     run_id = str(request.args.get("run_id") or "")
     if not run_id:
         return None, None
+    reserved_execution = getattr(g, "run_execution", None) if has_app_context() else None
+    if reserved_execution is not None and reserved_execution.run_id != run_id:
+        reserved_execution = None
+    if reserved_execution is None:
+        with us.run_registry_lock:
+            reserved_execution = us.run_registry.get(run_id)
+    if (
+        reserved_execution is not None
+        and not reserved_execution.persisted
+        and not getattr(reserved_execution, "user_state_run", False)
+    ):
+        if expected_analysis and reserved_execution.analysis_mode != expected_analysis:
+            raise RunBindingError("run analysis mode mismatch")
+        if reserved_execution.lifecycle_state == "failed":
+            return run_id, {
+                "analysis_mode": reserved_execution.analysis_mode,
+                "_lifecycle_state": "failed",
+                "run_failure": reserved_execution.failure,
+            }
+        if reserved_execution.lifecycle_state == "closed":
+            raise RunBindingError("run is closed")
+        return run_id, None
     run = _retrieve_live_run(run_id)
     if not run:
+        # Unknown/expired: the route reports it (main's per-route messages).
         return run_id, None
+    # Ownership: a run stamped with another user's id is never restored. The
+    # strict binding (_bind_execution_run / _run_compute_guard) also rejects a
+    # stored run that carries no user id before any route reaches this point.
+    if run.get("user_id") not in (None, get_user_id()):
+        raise RunBindingError("foreign live run")
     if expected_analysis and run.get("analysis_mode") != expected_analysis:
-        return run_id, None
+        raise RunBindingError("run analysis mode mismatch")
+    if run.get("_lifecycle_state") == "closed":
+        raise RunBindingError("run is closed")
+    _bind_execution_run(us, run_id, expected_analysis or str(run.get("analysis_mode") or "point"))
 
+    # Shared run context (main): satellites, epoch, AOI, cached RF, TLEs.
     us.constellation_sats = _build_satrecs_from_tles(run.get("satellites") or [])
     us.constellation_epoch = _parse_run_dt(run.get("scenario_epoch"))
     us.using_saved_epoch = bool(run.get("using_saved_epoch"))
@@ -5019,84 +6423,98 @@ def _restore_new_live_run_from_request(
     )
     us.session_tles = run.get("session_tles")
 
-    point = run.get("point_analysis") or {}
-    us.point_analysis_session_active = bool(point.get("session_active"))
-    us.point_analysis_session_start = _parse_run_dt(point.get("session_start"))
-    us.point_analysis_session_duration = float(point.get("session_duration") or 0.0)
-    ground = point.get("ground")
-    us.point_analysis_ground = tuple(ground) if isinstance(ground, list) else ground
-    point_rf = point.get("rf_params")
-    us.point_analysis_rf_params = (
-        _load_saved_rf_settings(point_rf, label="point_analysis.rf_params")
-        if point_rf else {}
-    )
-    us.live_point_analysis_timesteps = point.get("timesteps") or []
-    us.precomputed_point_analysis_timesteps = point.get("replay_timesteps") or []
-    # A record minted before run windows existed has none: clear rather than
-    # keep whatever another tab's run left in the shared UserState.
-    run_window = point.get("run_window")
-    us.point_analysis_run_window = run_window if isinstance(run_window, dict) else None
-    with us.progress.clutter_tally_lock:
-        us.progress.point_clutter_tally_by_run.setdefault(
-            run_id, ClutterTally.from_dict(point.get("clutter_tally"))
+    if expected_analysis in {None, "point"}:
+        point = run.get("point_analysis") or {}
+        us.point_analysis_session_active = bool(point.get("session_active"))
+        us.point_analysis_session_start = _parse_run_dt(point.get("session_start"))
+        us.point_analysis_session_duration = float(point.get("session_duration") or 0.0)
+        ground = point.get("ground")
+        us.point_analysis_ground = tuple(ground) if isinstance(ground, list) else ground
+        point_rf = point.get("rf_params")
+        us.point_analysis_rf_params = (
+            _load_saved_rf_settings(point_rf, label="point_analysis.rf_params")
+            if point_rf else {}
         )
-        _trim_point_run_clutter_tallies(us.progress, run_id)
+        us.live_point_analysis_timesteps = point.get("timesteps") or []
+        us.precomputed_point_analysis_timesteps = point.get("replay_timesteps") or []
+        # A record minted before run windows existed has none: clear rather than
+        # keep whatever another tab's run left in the shared UserState.
+        run_window = point.get("run_window")
+        us.point_analysis_run_window = run_window if isinstance(run_window, dict) else None
+        with us.progress.clutter_tally_lock:
+            us.progress.point_clutter_tally_by_run.setdefault(
+                run_id, ClutterTally.from_dict(point.get("clutter_tally"))
+            )
+            _trim_point_run_clutter_tallies(us.progress, run_id)
+        # Earth-fixed run-local state: CSV projection and handover continuity.
+        us.live_point_analysis_csv_rows = point.get("csv_rows") or []
+        us.live_point_analysis_projection_keys = set(point.get("projection_keys") or [])
+        # Restore the handover state so transition/collision logic survives a
+        # restart (see the matching persist block in _new_live_run_record).
+        us.point_handover_state = point.get("handover_state") or {}
+        us.last_point_analysis_instant_ms = point.get("last_instant_ms")
+        us.last_point_analysis_semantic_hash = point.get("last_semantic_hash")
+        _repair_point_csv_projection(run_id, us.live_point_analysis_csv_rows)
 
-    coverage = run.get("coverage") or {}
-    us.live_session_active = bool(coverage.get("session_active"))
-    us.live_session_start = _parse_run_dt(coverage.get("session_start"))
-    us.live_session_duration = float(coverage.get("session_duration") or 0.0)
-    us.live_session_timesteps = coverage.get("timesteps") or []
+    if expected_analysis in {None, "coverage"}:
+        coverage = run.get("coverage") or {}
+        us.live_session_active = bool(coverage.get("session_active"))
+        us.live_session_start = _parse_run_dt(coverage.get("session_start"))
+        us.live_session_duration = float(coverage.get("session_duration") or 0.0)
+        us.live_coverage_result_id = coverage.get("coverage_result_id")
+        us.live_configured_satellite_manifest = coverage.get("configured_satellite_manifest") or []
+        us.live_session_timesteps = coverage.get("timesteps") or []
 
-    footprint = run.get("footprint") or {}
-    us.footprint_session_active = bool(footprint.get("session_active"))
-    us.footprint_session_start = _parse_run_dt(footprint.get("session_start"))
-    us.footprint_session_duration = _clamp_restored_session_duration(
-        footprint.get("session_duration")
-    )
-    us.live_footprint_timesteps = footprint.get("timesteps") or []
-    us.precomputed_footprints = footprint.get("precomputed_footprints") or []
-    footprint_rf = footprint.get("rf_params")
-    us.footprint_rf_params = (
-        _load_saved_rf_settings(footprint_rf, label="footprint.rf_params")
-        if footprint_rf else {}
-    )
-    us.footprint_rx_power_threshold = float(footprint.get("rx_power_threshold") or us.footprint_rx_power_threshold)
-    us.cached_footprint_polling_interval = _get_int(
-        footprint,
-        "polling_interval",
-        LIVE_POLL_INTERVAL_DEFAULT_S,
-        min_val=LIVE_POLL_INTERVAL_MIN_S,
-        max_val=LIVE_POLL_INTERVAL_MAX_S,
-    )
-    # A record minted before these bounds existed can carry an out-of-range cadence,
-    # and refresh_sec -- not cached_footprint_polling_interval -- is what
-    # /footprint?ready=1 renders into data-refresh-sec and the viewer polls at. If
-    # the gap between two appends outlasts RUN_OUTPUT_IDLE_GRACE_SECONDS the prune
-    # deletes the folder mid-recording, which is PH3-50. Clamp it here; for a live
-    # footprint run the prepare path sets the two to the same value anyway.
-    if "refresh_sec" in us.cached_rf_params:
-        us.cached_rf_params["refresh_sec"] = _get_int(
-            us.cached_rf_params,
-            "refresh_sec",
+    if expected_analysis in {None, "footprint"}:
+        footprint = run.get("footprint") or {}
+        us.footprint_session_active = bool(footprint.get("session_active"))
+        us.footprint_session_start = _parse_run_dt(footprint.get("session_start"))
+        us.footprint_session_duration = _clamp_restored_session_duration(
+            footprint.get("session_duration")
+        )
+        us.live_footprint_timesteps = footprint.get("timesteps") or []
+        us.precomputed_footprints = footprint.get("precomputed_footprints") or []
+        footprint_rf = footprint.get("rf_params")
+        us.footprint_rf_params = (
+            _load_saved_rf_settings(footprint_rf, label="footprint.rf_params")
+            if footprint_rf else {}
+        )
+        us.footprint_rx_power_threshold = float(footprint.get("rx_power_threshold") or us.footprint_rx_power_threshold)
+        us.cached_footprint_polling_interval = _get_int(
+            footprint,
+            "polling_interval",
             LIVE_POLL_INTERVAL_DEFAULT_S,
             min_val=LIVE_POLL_INTERVAL_MIN_S,
             max_val=LIVE_POLL_INTERVAL_MAX_S,
         )
-    # The duration half of the same pair: it is what /footprint?ready=1 renders and
-    # what bounds the window the grace's docstring appeals to. Floored, unlike
-    # footprint_session_duration above, because this one is a duration *setting*
-    # rendered to the viewer rather than a remaining-time budget where zero has to
-    # keep meaning "no session". Session end stays server-authoritative either way.
-    if "duration_h" in us.cached_rf_params:
-        us.cached_rf_params["duration_h"] = _get_float(
-            us.cached_rf_params,
-            "duration_h",
-            LIVE_RECORDING_DURATION_DEFAULT_H,
-            min_val=LIVE_RECORDING_DURATION_MIN_H,
-            max_val=LIVE_RECORDING_DURATION_MAX_H,
-        )
-    us.footprint_replay_epoch = _parse_run_dt(footprint.get("replay_epoch"))
+        # A record minted before these bounds existed can carry an out-of-range cadence,
+        # and refresh_sec -- not cached_footprint_polling_interval -- is what
+        # /footprint?ready=1 renders into data-refresh-sec and the viewer polls at. If
+        # the gap between two appends outlasts RUN_OUTPUT_IDLE_GRACE_SECONDS the prune
+        # deletes the folder mid-recording, which is PH3-50. Clamp it here; for a live
+        # footprint run the prepare path sets the two to the same value anyway.
+        if "refresh_sec" in us.cached_rf_params:
+            us.cached_rf_params["refresh_sec"] = _get_int(
+                us.cached_rf_params,
+                "refresh_sec",
+                LIVE_POLL_INTERVAL_DEFAULT_S,
+                min_val=LIVE_POLL_INTERVAL_MIN_S,
+                max_val=LIVE_POLL_INTERVAL_MAX_S,
+            )
+        # The duration half of the same pair: it is what /footprint?ready=1 renders and
+        # what bounds the window the grace's docstring appeals to. Floored, unlike
+        # footprint_session_duration above, because this one is a duration *setting*
+        # rendered to the viewer rather than a remaining-time budget where zero has to
+        # keep meaning "no session". Session end stays server-authoritative either way.
+        if "duration_h" in us.cached_rf_params:
+            us.cached_rf_params["duration_h"] = _get_float(
+                us.cached_rf_params,
+                "duration_h",
+                LIVE_RECORDING_DURATION_DEFAULT_H,
+                min_val=LIVE_RECORDING_DURATION_MIN_H,
+                max_val=LIVE_RECORDING_DURATION_MAX_H,
+            )
+        us.footprint_replay_epoch = _parse_run_dt(footprint.get("replay_epoch"))
     return run_id, run
 
 
@@ -5208,11 +6626,16 @@ def upload_custom_antenna_ffd():
 
 @APP.route("/view")
 @login_required
+@_run_compute_guard("point")
 @_serialize_point_live_state
 def view():
     """Point analysis viewer (Cesium + RSSI plot)."""
     user_id = get_user_id()
     us = get_user_state(user_id)
+    execution = _bind_execution_run(us, request.args.get("run_id"), "point")
+    execution = execution or getattr(g, "run_execution", None)
+    if execution and execution.lifecycle_state == "failed":
+        return _earth_fixed_failed_response(execution.failure, execution.run_id)
 
     params = _upgrade_legacy_rf_settings_for_read(request.args.to_dict())
     _restore_new_live_run_from_request(us, "point")
@@ -5323,7 +6746,7 @@ def view():
 
     preparation_run_id = ""
     if prepare_mode:
-        preparation_run_id = str(params.get("run_id") or uuid.uuid4().hex)
+        preparation_run_id = str(params.get("run_id") or (execution.run_id if execution else uuid.uuid4().hex))
         params["run_id"] = preparation_run_id
         _register_point_preparation(us, preparation_run_id)
 
@@ -5637,13 +7060,26 @@ def view():
             us.point_analysis_session_start = _dt.datetime.now(_dt.timezone.utc)
             us.point_analysis_ground = (point_lat, point_lon)
             us.live_point_analysis_timesteps = []
+            us.live_point_analysis_csv_rows = []
+            us.live_point_analysis_projection_keys = set()
+            # Fresh run: no prior serving context or accepted instant to inherit.
+            us.point_handover_state = {}
+            us.last_point_analysis_instant_ms = None
             us.cached_polling_interval = step_s
             us.point_analysis_rf_params = {
                 "min_el_deg": min_el_deg,
+                "min_elevation_deg": rf.get("min_elevation_deg", min_el_deg),
                 "freq_hz": freq_hz,
                 "eirp_dbw": eirp_dbw,
                 "rx_gain_dbi": rx_gain_dbi,
                 "beamwidth_deg": tx_bw_deg,
+                # Carry the FULL canonical RF identity so enabled atmosphere is
+                # not silently downgraded to the engine default and per-target
+                # highest-C/N gets the versioned clutter mode/percentile below —
+                # and so an edit to any of these changes the pointing-config
+                # hash / handover key.
+                "atmospheric_mode": rf.get("atmospheric_mode", "disable"),
+                "availability_percent": rf.get("availability_percent", 99.0),
                 **_clutter_fields(point_clutter_mode, point_clutter_percentile),
                 "additional_losses_db": additional_losses_db,
                 "polarization_loss_db": polarization_loss_db,
@@ -5660,6 +7096,10 @@ def view():
                 "antenna_model": antenna_model,
                 "custom_antenna": rf.get("custom_antenna"),
                 "aperture_radius_m": aperture_radius_m,
+                # Carry the wavelength-domain aperture too: it is an antenna-pattern
+                # computation input and part of the shared earth_fixed_rf_identity_v1,
+                # so an aperture change must change the pointing-config hash.
+                "aperture_radius_wl": rf.get("aperture_radius_wl"),
                 "max_gain_dbi": max_gain_dbi,
                 "ln_db": ln_db,
                 "ellipticity_ratio": ellipticity_ratio,
@@ -5667,12 +7107,30 @@ def view():
                 "num_elements_y": rf["num_elements_y"],
                 "spacing_wl": rf["spacing_wl"],
                 "element_exponent": rf["element_exponent"],
+                "pointing_mode": rf.get("pointing_mode", "nadir"),
+                "targets": rf.get("targets", []),
+                "assignment_rule": rf.get("assignment_rule", "highest_elevation"),
+                "max_steer_deg": rf.get("max_steer_deg", 60.0),
+                # Point location is part of the pointing-config identity (§6.5), so
+                # it is hashed via _pointing_config_hash(rf_params); a location edit
+                # then resets the handover key.
+                "point_lat": point_lat,
+                "point_lon": point_lon,
             }
             us.cached_rf_params = dict(us.point_analysis_rf_params)
             us.cached_rf_params["frequency_hz"] = freq_hz
 
-            # Write initial CSV with header (new file)
-            out_dir = resolve_output_dir()
+            # Write the initial CSV to the RESERVED run's directory (the same
+            # run-scoped path later polls use), not the user-wide Current — two
+            # concurrent starts would clobber Current and a no-poll run would
+            # leave its only copy there. Fall back to Current only when unreserved.
+            _reserved_exec = getattr(g, "run_execution", None) if has_app_context() else None
+            _reserved_run_id = (
+                _reserved_exec.run_id
+                if _reserved_exec is not None and not getattr(_reserved_exec, "user_state_run", False)
+                else None
+            )
+            out_dir = resolve_run_output_dir(_reserved_run_id) if _reserved_run_id else resolve_output_dir()
             out_path = (out_dir / "point_analysis.csv") if out_dir is not None else (BASE_DIR / "point_analysis.csv")
             write_run_window(out_path, None)
             initial_point_tally = _get_point_run_clutter_tally(us.progress, preparation_run_id)
@@ -5694,6 +7152,24 @@ def view():
                     "satellites": initial_positions,
                 }
             )
+            if initial_point_result:
+                # Seed the run-local handover state from the initial sample so the
+                # FIRST poll continues transitions (same_target / became_idle)
+                # instead of re-reporting transition_type="initial", and record the
+                # initial sample in the durable csv_rows + handover/instant/hash
+                # baseline (persisted in the point_analysis block, restart-safe).
+                us.live_point_analysis_csv_rows.append(
+                    {
+                        "time_iso": start_iso,
+                        "columns": initial_point_result.get("columns", []),
+                        "rows": initial_point_result.get("rows", []),
+                    }
+                )
+                us.point_handover_state = _build_point_handover_context(initial_point_result)
+                us.last_point_analysis_semantic_hash = _point_semantic_content_hash(initial_point_result)
+                _initial_instant, _ = parse_simulation_time_instant(start_iso)
+                if _initial_instant is not None:
+                    us.last_point_analysis_instant_ms = int(_initial_instant.timestamp() * 1000)
             # Open window: a live run has no end until it is stopped, and the
             # report treats a window without one as the data span. Its start is
             # the simulated instant of the first row (initial_sim_time) -- not
@@ -6159,12 +7635,18 @@ def view():
 
     rx_power_series = {}
     satellite_rx_map = {}
+    point_assignments = {}
     if restored_view is not None:
         rx_power_series = restored_view.get("rx_power_series") or {}
     elif const_mode != "live":
         rx_power_series = _rx_power_series_from_result(_http_result)
+        if isinstance(_http_result, dict) and "columns" in _http_result:
+            point_assignments = summarize_point_assignments(_http_result.get("columns"), _http_result.get("rows"))
     elif initial_point_result:
         satellite_rx_map = _extract_satellite_rx_map(
+            initial_point_result.get("columns"), initial_point_result.get("rows")
+        )
+        point_assignments = summarize_point_assignments(
             initial_point_result.get("columns"), initial_point_result.get("rows")
         )
 
@@ -6223,6 +7705,7 @@ def view():
         "gOverTDbPerK": g_over_t_db_per_k,
         "rxPowerSeries": rx_power_series,
         "satelliteRx": satellite_rx_map,
+        "pointAssignments": point_assignments,
         "clutter": point_clutter_envelope,
     }
 
@@ -6256,9 +7739,16 @@ def view():
 def view_progress() -> str:
     """Return current progress messages for point analysis loading page."""
     us = get_user_state()
+    run_id = request.args.get("run_id")
+    if not run_id:
+        raise RunBindingError("run id is required")
+    execution = _bind_execution_run(us, run_id, "point")
+    us = get_user_state()
+    if execution and execution.lifecycle_state == "failed":
+        return _earth_fixed_failed_response(execution.failure, execution.run_id)
     payload = us.progress.to_dict(retry_status=get_retry_status())
-    run_id = str(request.args.get("run_id") or "")
-    status = _get_point_preparation_status(us, run_id) if run_id else None
+    run_id = str(run_id)
+    status = _get_point_preparation_status(us, run_id)
     if run_id and status is not None:
         payload["complete"] = bool(status["complete"])
         payload["error"] = status["error"]
@@ -6270,7 +7760,20 @@ def view_progress() -> str:
 @login_required
 def cancel_retry() -> str:
     """Cancel in-progress HTTP engine retries and fall back to in-process."""
-    get_user_state().engine_cancel_event.set()
+    us = get_user_state()
+    run_id = request.args.get("run_id")
+    if not run_id:
+        raise RunBindingError("run id is required")
+    analysis = request.args.get("analysis")
+    if run_id and not analysis:
+        with us.run_registry_lock:
+            execution = us.run_registry.get(run_id)
+            analysis = execution.analysis_mode if execution else "point"
+    execution = _bind_execution_run(us, run_id, analysis or "point")
+    us = get_user_state()
+    if execution and execution.lifecycle_state == "failed":
+        return _earth_fixed_failed_response(execution.failure, execution.run_id)
+    us.engine_cancel_event.set()
     return jsonify({"cancelled": True})
 
 
@@ -6281,12 +7784,17 @@ def view_loading():
     """Show loading page for point analysis (all non-replay modes)."""
     user_id = get_user_id()
     us = get_user_state(user_id)
+    execution = _reserve_execution_run(us, "point")
+    us = _activate_execution_run(execution)
     # Reset progress to prevent stale 'complete' from previous run
     us.progress.reset()
     us.engine_cancel_event.clear()
 
     params = _slim_loading_query_params(_upgrade_legacy_rf_settings_for_read(request.args.to_dict()))
-    run_id = uuid.uuid4().hex
+    execution.prepared_config = dict(params)
+    # One run id for both the Earth-fixed run registry and the per-run
+    # preparation status, so progress and prepare refer to the same run.
+    run_id = execution.run_id
     params["run_id"] = run_id
     _register_point_preparation(us, run_id)
     # URL-encode parameter values to prevent XSS attacks
@@ -6675,6 +8183,13 @@ def _compute_polygon_snapshot(
     grid_kwargs: dict,
     min_el_deg: float,
     user_id: str | None = None,
+    pointing_mode: str = "nadir",
+    targets: list[dict] | None = None,
+    assignment_rule: str = "highest_elevation",
+    max_steer_deg: float = 60.0,
+    coverage_time: str | None = None,
+    coverage_result_id: str | None = None,
+    configured_satellite_manifest: list[dict] | None = None,
 ) -> tuple[list[dict], list[dict], dict]:
     """Single-snapshot (one point in time) per-region grid computation — the
     Fixed/Live/poll() counterpart to _compute_polygon_coverage()'s temporal
@@ -6727,8 +8242,8 @@ def _compute_polygon_snapshot(
         merged_region_grid = []
         for comp in region["components"]:
             comp_bbox = comp["bbox"]
-            if satellites:
-                grid, bounds = build_coverage_grid(
+            if satellites or pointing_mode == "earth_fixed":
+                coverage_result = build_coverage_grid(
                     comp["center_lat"],
                     comp["center_lon"],
                     comp["step_km"],
@@ -6737,8 +8252,17 @@ def _compute_polygon_snapshot(
                     bbox=comp_bbox,
                     min_el_deg=min_el_deg,
                     user_id=user_id,
+                    coverage_time=coverage_time,
+                    coverage_result_id=coverage_result_id,
+                    configured_satellite_manifest=configured_satellite_manifest,
+                    return_envelope=pointing_mode == "earth_fixed",
+                    pointing_mode=pointing_mode,
+                    targets=targets,
+                    assignment_rule=assignment_rule,
+                    max_steer_deg=max_steer_deg,
                     **grid_kwargs,
                 )
+                grid, bounds, _ = _coverage_result_parts(coverage_result, pointing_mode)
             else:
                 grid, bounds = build_na_grid(
                     comp["center_lat"],
@@ -6992,19 +8516,25 @@ def _compute_polygon_coverage(
 
 @APP.route("/globe")
 @login_required
+@_run_compute_guard("coverage")
 @_serialize_point_live_state
 def globe():
     """Coverage viewer (Cesium + heatmap)."""
 
     user_id = get_user_id()
     us = get_user_state(user_id)
+    execution = _bind_execution_run(us, request.args.get("run_id"), "coverage")
+    # Without a run id the compute guard has already reserved this request's run.
+    execution = execution or (getattr(g, "run_execution", None) if has_app_context() else None)
+    if execution and execution.lifecycle_state == "failed":
+        return _earth_fixed_failed_response(execution.failure, execution.run_id)
     params = _slim_loading_query_params(request.args)
     _restore_new_live_run_from_request(us, "coverage")
     prepare_mode = params.get("prepare") == "1"
     ready_mode = params.get("ready") == "1"
     coverage_run_id = str(params.get("run_id") or "")
     if prepare_mode:
-        coverage_run_id = coverage_run_id or uuid.uuid4().hex
+        coverage_run_id = coverage_run_id or (execution.run_id if execution else uuid.uuid4().hex)
         params["run_id"] = coverage_run_id
         _register_coverage_preparation(us, coverage_run_id)
 
@@ -7325,6 +8855,13 @@ def globe():
         if invalid_rf_response is not None:
             return invalid_rf_response
         rf = parse_rf_params(params)
+        if rf.get("pointing_mode", "nadir") == "earth_fixed":
+            # Plan §1 item 8 / §6.4: for Earth-fixed the canonical parsed mask
+            # (min_elevation_deg, which wins over the Coverage form's min_el_deg
+            # and falls back to it when blank) is the one Coverage elevation
+            # mask: cell visibility and target reachability. Nadir keeps the
+            # Coverage form value unchanged.
+            min_el_deg = float(rf["min_elevation_deg"])
         eirp_dbw = rf["eirp_dbw"]
         rx_gain_dbi = rf["rx_gain_dbi"]
         beamwidth_deg = rf["beamwidth_deg"]
@@ -7384,6 +8921,7 @@ def globe():
             # Create fixed satellite dict (no constellation building needed)
             fixed_sat = {
                 "id": "FIXED_SAT",
+                "canonical_sat_id": "fixed-0",
                 "name": "FIXED_SAT",
                 "lat": fixed_sat_lat,
                 "lon": fixed_sat_lon,
@@ -7659,6 +9197,10 @@ def globe():
             "pfd_ref_bw_hz": pfd_ref_bw_hz,
             "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
             "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
+            "pointing_mode": rf.get("pointing_mode", "nadir"),
+            "targets": rf.get("targets", []),
+            "assignment_rule": rf.get("assignment_rule", "highest_elevation"),
+            "max_steer_deg": rf.get("max_steer_deg", 60.0),
         }
         us.sim_start_time = _dt.datetime.now(_dt.timezone.utc)
 
@@ -7667,6 +9209,8 @@ def globe():
             us.live_session_active = True
             us.live_session_start = _dt.datetime.now(_dt.timezone.utc)
             us.live_session_duration = duration_h * 3600.0  # Convert hours to seconds
+            us.live_coverage_result_id = str(uuid.uuid4())
+            us.live_configured_satellite_manifest = []
             # Clear previous session data and cache settings for replay
             us.live_session_timesteps = []
             us.live_session_boundary_warning_sent = False
@@ -7952,8 +9496,10 @@ def globe():
         aggregate_stats: dict = {}
 
         # Initial satellite positions and grid
+        coverage_metadata = {}
         if const_mode == "fixed":
             # Fixed satellite mode: single satellite at specified position (deterministic testing)
+            now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             all_sats = [fixed_sat]
             us.progress.add_message(
                 f"Using fixed satellite at ({fixed_sat['lat']:.4f}, {fixed_sat['lon']:.4f}, {fixed_sat['alt_km']:.0f} km)"
@@ -7969,8 +9515,28 @@ def globe():
                 # is written until every polygon's compute succeeds.
                 try:
                     polygons_bucket, grid, aggregate_stats = _compute_polygon_snapshot(
-                        polygon_regions, all_sats, _snapshot_grid_kwargs, min_el_deg, user_id=user_id
+                        polygon_regions,
+                        all_sats,
+                        _snapshot_grid_kwargs,
+                        min_el_deg,
+                        user_id=user_id,
+                        pointing_mode=rf.get("pointing_mode", "nadir"),
+                        targets=rf.get("targets", []),
+                        assignment_rule=rf.get("assignment_rule", "highest_elevation"),
+                        max_steer_deg=rf.get("max_steer_deg", 60.0),
+                        coverage_time=now_iso,
+                        coverage_result_id=(
+                            str(uuid.uuid4()) if rf.get("pointing_mode", "nadir") == "earth_fixed" else None
+                        ),
+                        configured_satellite_manifest=(
+                            _configured_coverage_manifest(us, us.constellation_epoch)
+                            if rf.get("pointing_mode", "nadir") == "earth_fixed" else None
+                        ),
                     )
+                except EarthFixedRuntimeError:
+                    # Typed Earth-fixed runtime/propagation failures reach the
+                    # dedicated 500 error handler as the exact envelope.
+                    raise
                 except Exception as e:
                     us.progress.error = str(e)
                     return jsonify({"ready": False, "error": str(e)})
@@ -7979,7 +9545,37 @@ def globe():
                 us.progress.add_message(
                     f"Building coverage grid ({side_length_km:.0f} km side, {step_km:.0f} km step)..."
                 )
-                grid, bounds = build_coverage_grid(
+                pointing_mode = rf.get("pointing_mode", "nadir")
+                if pointing_mode == "earth_fixed":
+                    fixed_result_id = str(uuid.uuid4())
+                    fixed_manifest = build_fixed_manifest(
+                        fixed_sat["lat"], fixed_sat["lon"], fixed_sat["alt_km"], us.constellation_epoch
+                    )
+                    coverage_result = build_coverage_grid(
+                        center_lat,
+                        center_lon,
+                        step_km,
+                        requested_step_km=requested_step_km,
+                        satellites=all_sats,
+                        radius_km=span_km if not coverage_bbox else None,
+                        bbox=coverage_bbox,
+                        min_el_deg=min_el_deg,
+                        user_id=user_id,
+                        coverage_time=now_iso,
+                        coverage_result_id=fixed_result_id,
+                        configured_satellite_manifest=fixed_manifest,
+                        return_envelope=True,
+                        pointing_mode=pointing_mode,
+                        targets=rf.get("targets", []),
+                        assignment_rule=rf.get("assignment_rule", "highest_elevation"),
+                        max_steer_deg=rf.get("max_steer_deg", 60.0),
+                        **_snapshot_grid_kwargs,
+                    )
+                    grid, bounds, coverage_metadata = _coverage_result_parts(coverage_result, pointing_mode)
+                    us.coverage_aoi["coverage_result_id"] = fixed_result_id
+                    us.coverage_aoi["configured_satellite_manifest"] = fixed_manifest
+                else:
+                    grid, bounds = build_coverage_grid(
                     center_lat,
                     center_lon,
                     step_km,
@@ -7990,7 +9586,7 @@ def globe():
                     min_el_deg=min_el_deg,
                     user_id=user_id,
                     **_snapshot_grid_kwargs,
-                )
+                    )
 
             us.progress.add_message(f"Grid complete: {len(grid)} points calculated")
             # Debug logging
@@ -8000,8 +9596,7 @@ def globe():
                 print(f"[DEBUG] Last point: grid_lat={grid[-1].get('grid_lat')}, grid_lon={grid[-1].get('grid_lon')}")
 
             # Write single timestep to CSV
-            now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            timesteps = [{"time_iso": now_iso, "grid": grid}]
+            timesteps = [{"time_iso": now_iso, "grid": grid, "bounds": bounds, **coverage_metadata}]
             csv_timesteps, csv_rows = _preset_csv_timesteps(
                 timesteps,
                 boundary,
@@ -8036,6 +9631,17 @@ def globe():
             else:
                 sim_time = _dt.datetime.now(_dt.timezone.utc)
             all_sats = propagate_satellite_positions(sim_time, user_id=user_id)
+            # The configured TLE manifest identifies Earth-fixed coverage results
+            # only (every consumer is earth_fixed-gated, as in /poll).
+            if rf.get("pointing_mode", "nadir") == "earth_fixed":
+                tle_rows = (us.session_tles or {}).get("satellites") if isinstance(us.session_tles, dict) else None
+                if not tle_rows:
+                    tle_rows = locals().get("preloaded_tles")
+                if tle_rows:
+                    us.live_configured_satellite_manifest = build_tle_manifest(tle_rows)
+            if rf.get("pointing_mode", "nadir") == "earth_fixed":
+                us.coverage_aoi["coverage_result_id"] = us.live_coverage_result_id
+                us.coverage_aoi["configured_satellite_manifest"] = us.live_configured_satellite_manifest
             us.progress.add_message(f"Propagated {len(all_sats)} satellites for coverage...")
 
             if coverage_bbox:
@@ -8054,14 +9660,39 @@ def globe():
                 # V2-06: see the matching comment on the Fixed-mode branch above.
                 try:
                     polygons_bucket, grid, aggregate_stats = _compute_polygon_snapshot(
-                        polygon_regions, all_sats, _snapshot_grid_kwargs, min_el_deg, user_id=user_id
+                        polygon_regions,
+                        all_sats,
+                        _snapshot_grid_kwargs,
+                        min_el_deg,
+                        user_id=user_id,
+                        pointing_mode=rf.get("pointing_mode", "nadir"),
+                        targets=rf.get("targets", []),
+                        assignment_rule=rf.get("assignment_rule", "highest_elevation"),
+                        max_steer_deg=rf.get("max_steer_deg", 60.0),
+                        coverage_time=(
+                            normalize_simulation_time(sim_time.strftime("%Y-%m-%dT%H:%M:%SZ"))[0]
+                            or sim_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+                        ),
+                        coverage_result_id=(
+                            us.live_coverage_result_id
+                            if rf.get("pointing_mode", "nadir") == "earth_fixed" else None
+                        ),
+                        configured_satellite_manifest=(
+                            us.live_configured_satellite_manifest
+                            if rf.get("pointing_mode", "nadir") == "earth_fixed" else None
+                        ),
                     )
+                except EarthFixedRuntimeError:
+                    # Typed Earth-fixed runtime/propagation failures reach the
+                    # dedicated 500 error handler as the exact envelope.
+                    raise
                 except Exception as e:
                     us.progress.error = str(e)
                     return jsonify({"ready": False, "error": str(e)})
                 bounds = polygons_bucket[0]["bounds"] if polygons_bucket else {}
-            elif not all_sats:
-                # No visible satellites - write N/A grid
+            elif not all_sats and rf.get("pointing_mode", "nadir") != "earth_fixed":
+                # No visible satellites (nadir) - write N/A grid. Earth-fixed falls
+                # through to build_coverage_grid for the v2 empty-satellite grid.
                 us.progress.add_message("WARNING: No satellites visible above minimum elevation, writing N/A values")
                 grid, bounds = build_na_grid(
                     center_lat,
@@ -8074,7 +9705,7 @@ def globe():
                 )
             else:
                 # Build coverage grid with per-point satellite selection
-                grid, bounds = build_coverage_grid(
+                coverage_result = build_coverage_grid(
                     center_lat,
                     center_lon,
                     step_km,
@@ -8085,6 +9716,23 @@ def globe():
                     min_el_deg=min_el_deg,
                     user_id=user_id,
                     **_snapshot_grid_kwargs,
+                    coverage_time=(
+                        normalize_simulation_time(sim_time.strftime("%Y-%m-%dT%H:%M:%SZ"))[0]
+                        or sim_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    )
+                    if rf.get("pointing_mode", "nadir") == "earth_fixed" else None,
+                    coverage_result_id=us.live_coverage_result_id
+                    if rf.get("pointing_mode", "nadir") == "earth_fixed" else None,
+                    configured_satellite_manifest=us.live_configured_satellite_manifest
+                    if rf.get("pointing_mode", "nadir") == "earth_fixed" else None,
+                    return_envelope=rf.get("pointing_mode", "nadir") == "earth_fixed",
+                    pointing_mode=rf.get("pointing_mode", "nadir"),
+                    targets=rf.get("targets", []),
+                    assignment_rule=rf.get("assignment_rule", "highest_elevation"),
+                    max_steer_deg=rf.get("max_steer_deg", 60.0),
+                )
+                grid, bounds, coverage_metadata = _coverage_result_parts(
+                    coverage_result, rf.get("pointing_mode", "nadir")
                 )
 
             us.progress.add_message(f"Grid complete: {len(grid)} points calculated")
@@ -8098,7 +9746,9 @@ def globe():
             # Now using TLE-based propagation which provides velocity data for doppler
             # Use sim_time for CSV timestamp (matches propagation time for reproducibility)
             sim_time_iso = sim_time.strftime("%Y-%m-%dT%H:%M:%SZ")
-            timesteps = [{"time_iso": sim_time_iso, "grid": grid}]
+            if rf.get("pointing_mode", "nadir") == "earth_fixed":
+                sim_time_iso = normalize_simulation_time(sim_time_iso)[0] or sim_time_iso
+            timesteps = [{"time_iso": sim_time_iso, "grid": grid, "bounds": bounds, **coverage_metadata}]
             csv_timesteps, csv_rows = _preset_csv_timesteps(
                 timesteps,
                 boundary,
@@ -8161,6 +9811,19 @@ def globe():
                 "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
                 "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
                 "custom_antenna": rf.get("custom_antenna"),
+                # Earth-fixed pointing (nadir runs carry the defaults).
+                "pointing_mode": rf.get("pointing_mode", "nadir"),
+                "targets": rf.get("targets", []),
+                "assignment_rule": rf.get("assignment_rule", "highest_elevation"),
+                "max_steer_deg": rf.get("max_steer_deg", 60.0),
+                "coverage_result_id": (
+                    str(uuid.uuid4()) if rf.get("pointing_mode", "nadir") == "earth_fixed" else None
+                ),
+                "configured_satellite_manifest": (
+                    _configured_coverage_manifest(us, us.constellation_epoch)
+                    if rf.get("pointing_mode", "nadir") == "earth_fixed"
+                    else None
+                ),
             }
             # V2-06: broadened from except ValueError — a per-polygon compute
             # failure isn't guaranteed to be a ValueError (e.g. the radio
@@ -8178,6 +9841,10 @@ def globe():
                     grid_kwargs=grid_kwargs,
                     user_id=user_id,
                 )
+            except EarthFixedRuntimeError:
+                # Typed Earth-fixed runtime/propagation failures reach the
+                # dedicated 500 error handler as the exact envelope.
+                raise
             except Exception as e:
                 us.progress.error = str(e)
                 return jsonify({"ready": False, "error": str(e)})
@@ -8224,6 +9891,12 @@ def globe():
         else:
             # Synthetic mode: Pre-compute temporal coverage grid
             us.progress.add_message("Computing temporal coverage grid (synthetic mode)...")
+            temporal_result_id = str(uuid.uuid4()) if rf.get("pointing_mode", "nadir") == "earth_fixed" else None
+            temporal_manifest = (
+                _configured_coverage_manifest(us, us.constellation_epoch)
+                if temporal_result_id
+                else None
+            )
 
             try:
                 timesteps = compute_temporal_coverage_grid(
@@ -8269,6 +9942,12 @@ def globe():
                     pfd_l25_dbw_m2=pfd_l25_dbw_m2,
                     custom_antenna=rf.get("custom_antenna"),
                     user_id=user_id,
+                    coverage_result_id=temporal_result_id,
+                    configured_satellite_manifest=temporal_manifest,
+                    pointing_mode=rf.get("pointing_mode", "nadir"),
+                    targets=rf.get("targets", []),
+                    assignment_rule=rf.get("assignment_rule", "highest_elevation"),
+                    max_steer_deg=rf.get("max_steer_deg", 60.0),
                 )
             except ValueError as e:
                 us.progress.error = str(e)
@@ -8277,6 +9956,10 @@ def globe():
             if not timesteps:
                 us.progress.error = "No visible satellites during specified time range"
                 return jsonify({"ready": False, "error": us.progress.error})
+
+            if temporal_result_id:
+                us.coverage_aoi["coverage_result_id"] = temporal_result_id
+                us.coverage_aoi["configured_satellite_manifest"] = temporal_manifest or []
 
             # Write full temporal CSV
             us.progress.add_message("Writing coverage data to CSV...")
@@ -8306,6 +9989,19 @@ def globe():
             first_ts = timesteps[0]
             grid = first_ts.get("grid", [])
             bounds = first_ts.get("bounds", {})
+            coverage_metadata = {
+                key: first_ts[key]
+                for key in (
+                    "result_schema_version",
+                    "coverage_config_hash",
+                    "coverage_result_id",
+                    "coverage_time",
+                    "pointing_mode",
+                    "satellite_order",
+                    "assignment_table",
+                )
+                if key in first_ts
+            }
 
             # Get all satellite positions from first timestep for display
             us.progress.add_message("Preparing satellite positions...")
@@ -8329,6 +10025,9 @@ def globe():
                 _get_coverage_run_clutter_tally(us.progress, coverage_run_id),
             ),
         }
+        if coverage_metadata:
+            payload.update(coverage_metadata)
+            payload["time_iso"] = timesteps[0].get("time_iso") if timesteps else None
 
         if area_mode == "polygon" and polygons_bucket:
             payload["areaOfInterestMode"] = "polygon"
@@ -8427,6 +10126,7 @@ def globe():
 
 @APP.route("/poll")
 @login_required
+@_run_compute_guard("coverage")
 @_serialize_point_live_state
 def poll():
     """Real-time coverage updates (AJAX) - uses accelerated simulation time for synthetic, real-time for live."""
@@ -8475,6 +10175,14 @@ def poll():
         beamwidth_deg = float(us.coverage_aoi.get("beamwidth_deg", 4.5))
         frequency_hz = float(us.coverage_aoi.get("frequency_hz", 12e9))
         antenna_model = us.coverage_aoi.get("antenna_model", "gaussian")
+        pointing_mode = us.coverage_aoi.get("pointing_mode", "nadir")
+        targets = us.coverage_aoi.get("targets", [])
+        assignment_rule = us.coverage_aoi.get("assignment_rule", "highest_elevation")
+        max_steer_deg = float(us.coverage_aoi.get("max_steer_deg", 60.0))
+        coverage_result_id = us.live_coverage_result_id or us.coverage_aoi.get("coverage_result_id")
+        configured_satellite_manifest = us.live_configured_satellite_manifest or us.coverage_aoi.get(
+            "configured_satellite_manifest", []
+        )
         aperture_radius_m = us.coverage_aoi.get("aperture_radius_m")
         if aperture_radius_m is not None:
             aperture_radius_m = float(aperture_radius_m)
@@ -8564,7 +10272,18 @@ def poll():
         print(
             f"[Poll] WARNING: No satellites returned! CONSTELLATION_SATS has {len(us.constellation_sats)} entries, CONSTELLATION_EPOCH={us.constellation_epoch}"
         )
-        return jsonify({"points": [], "grid": [], "bounds": {}})
+
+    sim_time_iso = sim_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if pointing_mode == "earth_fixed":
+        sim_time_iso = normalize_simulation_time(sim_time_iso)[0] or sim_time_iso
+
+    if pointing_mode == "earth_fixed" and const_mode == "live":
+        if not us.live_configured_satellite_manifest:
+            tle_rows = (us.session_tles or {}).get("satellites") if isinstance(us.session_tles, dict) else None
+            if tle_rows:
+                us.live_configured_satellite_manifest = build_tle_manifest(tle_rows)
+        if not us.live_coverage_result_id or not us.live_configured_satellite_manifest:
+            us.live_coverage_result_id = str(uuid.uuid4())
 
     # Debug: log satellite positions for GEO
     if const_mode == "geo":
@@ -8575,6 +10294,9 @@ def poll():
 
     polygons_bucket: list[dict] = []
     aggregate_stats: dict = {}
+    # Polygon snapshots carry no per-run coverage metadata (same as the initial
+    # Fixed/Live polygon payload); the non-polygon branch below overwrites this.
+    coverage_metadata: dict = {}
 
     if area_of_interest_mode == "polygon":
         # Polygon-Based Coverage Prediction: rebuild the region list fresh on
@@ -8624,15 +10346,36 @@ def poll():
         # existing "error" field handling in coverage-viewer.js, which stops
         # the session cleanly when it's present).
         try:
+            # Forward the Earth-fixed pointing exactly as the non-polygon
+            # build_coverage_grid() call below does; without it the snapshot
+            # silently fell back to its pointing_mode="nadir" default.
             polygons_bucket, grid, aggregate_stats = _compute_polygon_snapshot(
-                polygon_regions, all_sats, grid_kwargs, min_el_deg, user_id=user_id
+                polygon_regions,
+                all_sats,
+                grid_kwargs,
+                min_el_deg,
+                user_id=user_id,
+                pointing_mode=pointing_mode,
+                targets=targets,
+                assignment_rule=assignment_rule,
+                max_steer_deg=max_steer_deg,
+                coverage_time=sim_time_iso if pointing_mode == "earth_fixed" else None,
+                coverage_result_id=coverage_result_id if pointing_mode == "earth_fixed" else None,
+                configured_satellite_manifest=(
+                    configured_satellite_manifest if pointing_mode == "earth_fixed" else None
+                ),
             )
+        except EarthFixedRuntimeError:
+            # A typed Earth-fixed runtime/propagation failure must reach the
+            # dedicated 500 error handler as the exact envelope, not be
+            # downgraded to a 200 with an ad-hoc error string.
+            raise
         except Exception as e:
             return jsonify({"points": [], "grid": [], "bounds": {}, "error": str(e)})
         bounds = polygons_bucket[0]["bounds"] if polygons_bucket else {}
     else:
         # Build coverage grid with per-point satellite selection
-        grid, bounds = build_coverage_grid(
+        coverage_result = build_coverage_grid(
             lat,
             lon,
             step_km,
@@ -8673,13 +10416,26 @@ def poll():
             pfd_l25_dbw_m2=pfd_l25_dbw_m2,
             custom_antenna=us.coverage_aoi.get("custom_antenna"),
             user_id=user_id,
+            coverage_time=sim_time_iso if pointing_mode == "earth_fixed" else None,
+            coverage_result_id=coverage_result_id if pointing_mode == "earth_fixed" else None,
+            configured_satellite_manifest=(
+                configured_satellite_manifest if pointing_mode == "earth_fixed" else None
+            ),
+            return_envelope=pointing_mode == "earth_fixed",
+            pointing_mode=pointing_mode,
+            targets=targets,
+            assignment_rule=assignment_rule,
+            max_steer_deg=max_steer_deg,
             coverage_run_id=run_id,
         )
+        grid, bounds, coverage_metadata = _coverage_result_parts(coverage_result, pointing_mode)
 
     # Append to CSV if live session is active (now includes doppler since we use TLE propagation)
     # Use sim_time for CSV timestamp (matches propagation time for reproducibility)
     write_error = None
+    live_poll_committed = False
     if const_mode == "live" and us.live_session_active:
+        timestep = {"time_iso": sim_time_iso, "grid": grid, "bounds": bounds, **coverage_metadata}
         sim_time_iso = sim_time.strftime("%Y-%m-%dT%H:%M:%SZ")
         timestep = {"time_iso": sim_time_iso, "grid": grid}
         if preset is not None and _preset_key(*preset) is not None:
@@ -8739,6 +10495,7 @@ def poll():
             "grid": grid,
             "bounds": _forward_live_bounds(bounds),
             "satellites": all_sats,  # Use 'satellites' to match /timestep format
+            **coverage_metadata,
         }
         if area_of_interest_mode == "polygon" and polygons_bucket:
             # So a replayed live session still renders every region — /timestep/<idx>
@@ -8760,10 +10517,43 @@ def poll():
                 }
                 for p in polygons_bucket
             ]
+        previous_timestep_count = len(us.live_session_timesteps)
         us.live_session_timesteps.append(live_timestep)
+        try:
+            params_payload = _run_params_payload(run)
+            if params_payload[0] is not None:
+                _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "coverage")
+                live_poll_committed = True
+        except Exception:
+            del us.live_session_timesteps[previous_timestep_count:]
+            raise
+
+        try:
+            out_dir = resolve_run_output_dir(run_id)
+            write_coverage_grid_csv(
+                [timestep],
+                BASE_DIR / "coverage_grid.csv",
+                append=True,
+                include_doppler=True,
+                output_dir=out_dir,
+                clutter=_run_clutter_envelope_from_tally(
+                    us.coverage_aoi.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                    us.coverage_aoi.get("clutter_percentile"),
+                    us.coverage_aoi.get("frequency_hz", 0.0),
+                    _get_coverage_run_clutter_tally(us.progress, run_id),
+                ),
+            )
+        except (OSError, PermissionError) as e:
+            # File locked (e.g., opened in Excel) - stop session
+            us.live_session_active = False
+            write_error = f"Cannot write to CSV (file may be open in another application): {e}"
+            print(f"[Poll] Write error, session stopped: {e}")
+        else:
+            if area_of_interest_mode == "polygon":
+                _mark_polygons_clean(us, polygon_regions)
 
     params_payload = _run_params_payload(run)
-    if params_payload[0] is not None:
+    if params_payload[0] is not None and not live_poll_committed:
         _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "coverage")
 
     response = {
@@ -8781,6 +10571,7 @@ def poll():
         "elapsed_seconds": elapsed_seconds if const_mode == "live" else None,
         "duration_seconds": us.live_session_duration if const_mode == "live" else None,
         "error": write_error,
+        **coverage_metadata,
     }
     if area_of_interest_mode == "polygon" and polygons_bucket:
         response["polygons"] = [
@@ -8819,18 +10610,43 @@ def get_timestep(index: int):
     See optimization-merge-plan.md section 9 (added by PR #47).
     """
     us = get_user_state()
-    _restore_new_live_run_from_request(us, "coverage")
+    run_id = request.args.get("run_id")
+    if run_id:
+        us = _activate_execution_run(_bind_execution_run(us, run_id, "coverage"))
+    run_id, run = _restore_new_live_run_from_request(us, "coverage")
+    us = get_user_state()
+    # Failure precedence applies only to MISSING or later work, not to output
+    # already committed before the failure: a failed run must still serve an
+    # index that was committed, and only fall through to the failure envelope
+    # (which now carries the exact error_envelope in run_failure) for a missing
+    # or out-of-range index.
+    run_failed = bool(run and run.get("_lifecycle_state") == "failed")
+
+    def _run_failed_timestep_response():
+        return _earth_fixed_failed_response(run.get("run_failure") if run else None, run_id)
 
     want_timing = request.args.get("timing") == "1"
     t0 = time.perf_counter() if want_timing else None
 
     if not us.precomputed_timesteps:
+        if run_failed:
+            return _run_failed_timestep_response()
         return jsonify({"error": "No pre-computed timesteps available"}), 404
 
     if index < 0 or index >= len(us.precomputed_timesteps):
+        if run_failed:
+            return _run_failed_timestep_response()
         return jsonify({"error": f"Index {index} out of range (0-{len(us.precomputed_timesteps) - 1})"}), 400
 
     ts = us.precomputed_timesteps[index]
+    if ts.get("result_schema_version") == 2 or ts.get("assignment_table") is not None:
+        _merged, assignment_errors = merge_coverage_assignment_chunks([ts])
+        if assignment_errors:
+            return jsonify(
+                earth_fixed_runtime_error_envelope(
+                    EarthFixedRuntimeError(assignment_errors[0])
+                )
+            ), 500
     grid = _slim_grid(ts.get("grid", []))
     result = {
         "index": index,
@@ -8855,6 +10671,17 @@ def get_timestep(index: int):
             }
             for p in ts["polygons"]
         ]
+    for key in (
+        "result_schema_version",
+        "coverage_config_hash",
+        "coverage_result_id",
+        "coverage_time",
+        "pointing_mode",
+        "assignment_table",
+        "satellite_order",
+    ):
+        if key in ts:
+            result[key] = ts[key]
     if want_timing:
         result["_server_time_ms"] = round((time.perf_counter() - t0) * 1000, 2)
         result["_grid_points"] = len(grid)
@@ -8870,48 +10697,132 @@ def get_trajectories():
     Returns position samples that Cesium's SampledPositionProperty can interpolate.
     """
     us = get_user_state()
-
-    if not us.precomputed_timesteps:
+    run_id = request.args.get("run_id")
+    if run_id:
+        _bind_execution_run(us, run_id, "coverage")
+        us = get_user_state()
+    source_timesteps = us.live_session_timesteps if us.live_session_active else us.precomputed_timesteps
+    if not source_timesteps:
         return jsonify({"error": "No pre-computed timesteps available"}), 404
 
-    # Get step_s from first timestep metadata or default
-    step_s = 60
-    if us.precomputed_timesteps:
-        first_ts = us.precomputed_timesteps[0]
-        step_s = first_ts.get("step_s", 60)
+    def trajectory_error(code, message, status):
+        return jsonify(earth_fixed_runtime_error_envelope(EarthFixedRuntimeError(code, detail=message))), status
 
-    trajectories = {}  # {sat_id: {name, positions: [{t, lat, lon, alt}, ...]}}
+    def sample_time(ts):
+        value = ts.get("coverage_time")
+        if value is None:
+            value = ts.get("time_iso") or ts.get("timestamp")
+        if value is None or value == "":
+            return None, False
+        instant, error = parse_simulation_time_instant(value)
+        return instant, error is not None
 
-    for idx, ts in enumerate(us.precomputed_timesteps):
-        time_offset_s = idx * step_s
+    def _row_is_v2(ts: dict) -> bool:
+        return ts.get("result_schema_version", 1) >= 2 or ts.get("coverage_time") is not None
+
+    parsed_times = []
+    any_v2 = False
+    for ts in source_timesteps:
+        instant, invalid = sample_time(ts)
+        parsed_times.append((instant, invalid))
+        if _row_is_v2(ts):
+            any_v2 = True
+
+    # Legacy vs v2 is a schema/provenance decision, INDEPENDENT of whether any
+    # timestamp happened to parse. Deriving it from parse success let an all-v2
+    # series whose timestamps are all missing OR all invalid fall through to
+    # legacy index spacing instead of raising the typed 422.
+    all_legacy = not any_v2
+    step_s = float(source_timesteps[0].get("step_s", 60) or 60)
+    name_counts = {}
+    for ts in source_timesteps:
+        timestep_names = {}
         for sat in ts.get("satellites", []):
-            sat_id = str(sat.get("name") or sat.get("id") or f"sat_{idx}")
-            if sat_id not in trajectories:
-                trajectories[sat_id] = {"name": sat.get("name", sat_id), "positions": []}
+            if not sat.get("canonical_sat_id") and not sat.get("id") and str(sat.get("name") or "").strip():
+                name = str(sat.get("name")).strip()
+                timestep_names[name] = timestep_names.get(name, 0) + 1
+        for name, count in timestep_names.items():
+            name_counts[name] = max(name_counts.get(name, 0), count)
 
-            lat = sat.get("lat")
-            lon = sat.get("lon")
-            alt = sat.get("alt_km")
+    records = []
+    dropped_legacy_samples = 0
+    for idx, (ts, (instant, invalid_time)) in enumerate(zip(source_timesteps, parsed_times)):
+        row_is_v2 = _row_is_v2(ts)
+        if invalid_time:
+            # A v2 row with an unparseable timestamp is a typed 422, regardless of
+            # whether any OTHER row parsed (the old has_canonical_timestamp gate
+            # let an all-invalid v2 series slip through to legacy index spacing).
+            if row_is_v2:
+                return trajectory_error("trajectory_sample_invalid", "A timestep has an invalid canonical timestamp.", 422)
+            if not all_legacy:
+                dropped_legacy_samples += len(ts.get("satellites", []))
+                continue
+        if not all_legacy and instant is None:
+            if row_is_v2:
+                return trajectory_error("trajectory_sample_invalid", "A v2 timestep is missing its canonical timestamp.", 422)
+            dropped_legacy_samples += len(ts.get("satellites", []))
+            continue
 
-            if lat is not None and lon is not None and alt is not None:
-                trajectories[sat_id]["positions"].append(
-                    {
-                        "t": time_offset_s,
-                        "lat": lat,
-                        "lon": lon,
-                        "alt": alt,
-                    }
-                )
+        for sat in ts.get("satellites", []):
+            sat_id = str(sat.get("canonical_sat_id") or sat.get("id") or "").strip()
+            name = str(sat.get("name") or "").strip()
+            if not sat_id:
+                if not all_legacy or not name or name_counts.get(name) != 1:
+                    dropped_legacy_samples += 1
+                    continue
+                sat_id = name
+            lat, lon, alt = sat.get("lat"), sat.get("lon"), sat.get("alt_km")
+            if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in (lat, lon, alt)):
+                return trajectory_error("trajectory_sample_invalid", "A trajectory sample contains a non-finite position.", 422)
+            records.append((instant, idx, sat_id, name or sat_id, float(lat), float(lon), float(alt)))
 
-    return jsonify(
-        {
+    trajectories = {}
+    if all_legacy:
+        for _instant, idx, sat_id, name, lat, lon, alt in records:
+            trajectory = trajectories.setdefault(sat_id, {"id": sat_id, "name": name, "positions": []})
+            trajectory["positions"].append({"t": idx * step_s, "lat": lat, "lon": lon, "alt": alt})
+        duration_s = max(0, len(source_timesteps) - 1) * step_s
+        epoch_iso = _dt_to_z(us.constellation_epoch) if us.constellation_epoch else None
+        return jsonify({
             "trajectories": trajectories,
-            "num_timesteps": len(us.precomputed_timesteps),
+            "num_timesteps": len(source_timesteps),
             "step_s": step_s,
-            "epoch_iso": us.constellation_epoch.isoformat() if us.constellation_epoch else None,
-            "duration_s": len(us.precomputed_timesteps) * step_s,
-        }
-    )
+            "epoch_iso": epoch_iso,
+            "duration_s": duration_s,
+            "dropped_legacy_samples": dropped_legacy_samples,
+        })
+
+    by_satellite = {}
+    for instant, _idx, sat_id, name, lat, lon, alt in records:
+        by_satellite.setdefault(sat_id, {}).setdefault(
+            instant, (name, round(lat, 9), round(lon, 9), round(alt, 9))
+        )
+        existing = by_satellite[sat_id][instant]
+        candidate = (name, round(lat, 9), round(lon, 9), round(alt, 9))
+        if existing[1:] != candidate[1:]:
+            return trajectory_error("trajectory_time_collision", "Two trajectory samples conflict at the same instant.", 409)
+
+    instants = sorted({instant for instant, *_ in records})
+    epoch = instants[0] if instants else None
+    for sat_id, samples in by_satellite.items():
+        first_name = next(iter(samples.values()))[0]
+        trajectory = {"id": sat_id, "name": first_name, "positions": []}
+        for instant in sorted(samples):
+            _, lat, lon, alt = samples[instant]
+            trajectory["positions"].append({"t": (instant - epoch).total_seconds(), "lat": lat, "lon": lon, "alt": alt})
+        trajectories[sat_id] = trajectory
+
+    offsets = [(current - epoch).total_seconds() for current in instants] if epoch else []
+    intervals = [round(offsets[i] - offsets[i - 1], 9) for i in range(1, len(offsets))]
+    uniform_step = intervals[0] if intervals and all(interval == intervals[0] for interval in intervals) else None
+    return jsonify({
+        "trajectories": trajectories,
+        "num_timesteps": len(instants),
+        "step_s": uniform_step,
+        "epoch_iso": normalize_simulation_time(epoch)[0] if epoch else None,
+        "duration_s": offsets[-1] if offsets else 0,
+        "dropped_legacy_samples": dropped_legacy_samples,
+    })
 
 
 @APP.route("/reset_timesteps", methods=["POST"])
@@ -8922,6 +10833,8 @@ def reset_timesteps():
     us = get_user_state()
     us.precomputed_timesteps = []
     us.live_session_timesteps = []
+    us.live_coverage_result_id = None
+    us.live_configured_satellite_manifest = []
     us.live_footprint_timesteps = []
     us.precomputed_footprints = []
     us.footprint_replay_epoch = None
@@ -8935,7 +10848,13 @@ def reset_timesteps():
 def stop_recording():
     """Stop live coverage recording session."""
     us = get_user_state()
+    run_id_arg = request.args.get("run_id")
+    if run_id_arg:
+        us = _activate_execution_run(_bind_execution_run(us, run_id_arg, "coverage"))
     run_id, run = _restore_new_live_run_from_request(us, "coverage")
+    us = get_user_state()
+    if run and run.get("_lifecycle_state") == "failed":
+        return _earth_fixed_failed_response(run.get("run_failure"), run_id)
 
     elapsed_seconds = 0.0
     if us.live_session_start:
@@ -8944,8 +10863,17 @@ def stop_recording():
     was_active = us.live_session_active
     us.live_session_active = False
 
-    # Transfer accumulated timesteps to precomputed format for immediate replay
     num_timesteps = len(us.live_session_timesteps)
+
+    # Persist the closed run record from the still-populated buffers BEFORE
+    # clearing them; _new_live_run_record reads us.live_session_timesteps, so
+    # closing after the clear below would write an empty timesteps=[] snapshot
+    # that later _restore_new_live_run_from_request replay reads back as blank.
+    params_payload = _run_params_payload(run)
+    if params_payload[0] is not None:
+        _close_new_live_run(run_id, params_payload[0], params_payload[1], us, "coverage")
+
+    # Transfer accumulated timesteps to precomputed format for immediate replay
     if num_timesteps > 0:
         us.precomputed_timesteps = us.live_session_timesteps.copy()
         us.live_session_timesteps = []
@@ -8953,10 +10881,6 @@ def stop_recording():
 
     if was_active:
         print(f"[Stop] Live session stopped manually after {elapsed_seconds:.1f}s")
-
-    params_payload = _run_params_payload(run)
-    if params_payload[0] is not None:
-        _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "coverage")
 
     return jsonify(
         {
@@ -8971,6 +10895,7 @@ def stop_recording():
 
 @APP.route("/view_poll")
 @login_required
+@_run_compute_guard("point")
 @_serialize_point_live_state
 def view_poll():
     """Real-time satellite position updates for point analysis (live mode).
@@ -9020,12 +10945,68 @@ def view_poll():
             # This poll writes no row, so the run ended at the previous poll.
             _close_live_point_run_window(us, run_id)
 
-    # Log to CSV if session is active
-    if us.point_analysis_session_active and us.point_analysis_ground and us.point_analysis_rf_params:
+    # Out-of-order guard: derive this sample's millisecond instant and reject a
+    # sample strictly older than the last accepted one (clock skew / replayed
+    # poll) instead of persisting a backwards-in-time Point timestep.
+    sample_instant_ms = None
+    _point_active = us.point_analysis_session_active and us.point_analysis_ground and us.point_analysis_rf_params
+    if _point_active:
+        _si, _ = parse_simulation_time_instant(now.isoformat().replace("+00:00", "Z"))
+        sample_instant_ms = int(_si.timestamp() * 1000) if _si is not None else None
+    _last_ms = us.last_point_analysis_instant_ms
+    _same_instant = sample_instant_ms is not None and _last_ms is not None and sample_instant_ms == _last_ms
+    _older = sample_instant_ms is not None and _last_ms is not None and sample_instant_ms < _last_ms
+
+    # Same-millisecond poll (plan §6.5 rule 3): an exact retry (identical semantic
+    # content) is rendered but commits nothing; a DIFFERENT sample at the same
+    # instant is a collision — return 409 and mutate no stored state.
+    if _point_active and _same_instant:
+        _hc = dict(us.point_handover_state) if us.point_handover_state else None
+        retry_result = write_point_analysis_live_csv(
+            satellites=positions,
+            ground_lat=us.point_analysis_ground[0],
+            ground_lon=us.point_analysis_ground[1],
+            time_iso=now.isoformat().replace("+00:00", "Z"),
+            out_path=(resolve_run_output_dir(run_id) / "point_analysis.csv") if resolve_run_output_dir(run_id) is not None else (BASE_DIR / "point_analysis.csv"),
+            rf_params=us.point_analysis_rf_params,
+            write=False,
+            handover_context_by_sat_id=_hc,
+        )
+        _current_hash = _point_semantic_content_hash(retry_result) if retry_result else None
+        # An exact retry is proven-identical content at the same millisecond: the
+        # two semantic hashes are EQUAL. A deterministically-empty result hashes
+        # to None on both sides (None == None) and is a legitimate idempotent
+        # retry, NOT a collision; only genuinely different content (or empty-vs-
+        # nonempty) differs and is the point_time_collision case below. This
+        # mutates no stored state.
+        _is_exact_retry = _current_hash == us.last_point_analysis_semantic_hash
+        if not _is_exact_retry:
+            return jsonify({
+                "error": "point_time_collision",
+                "errors": [validation_error_detail("point_time_collision")],
+            }), 409
+        if retry_result:
+            cn_metrics = summarize_point_cn_metrics(retry_result.get("columns"), retry_result.get("rows"))
+            satellite_rx = _extract_satellite_rx_map(retry_result.get("columns"), retry_result.get("rows"))
+
+    # Log to CSV if session is active (newer sample or first sample only; an older
+    # out-of-order sample is rendered read-only below and commits nothing).
+    if _point_active and not _same_instant and not _older:
         try:
             time_iso = now.isoformat().replace("+00:00", "Z")
+            key_time_iso = normalize_simulation_time(time_iso)[0] or time_iso
             out_dir = resolve_run_output_dir(run_id)
             out_path = (out_dir / "point_analysis.csv") if out_dir is not None else (BASE_DIR / "point_analysis.csv")
+            previous_timestep_count = len(us.live_point_analysis_timesteps)
+            previous_csv_count = len(us.live_point_analysis_csv_rows)
+            previous_projection_keys = set(us.live_point_analysis_projection_keys)
+            # Hand the prior accepted serving context back to the engine so the
+            # live series is handover-aware (stay/switch/idle), not a sequence of
+            # independent initial selections.
+            handover_context = dict(us.point_handover_state) if us.point_handover_state else None
+            # The run's tally BEFORE this sample; the manifest adds the sample's
+            # own counts on write (main's export-manifest semantics).
+            manifest_tally = point_clutter_tally
             point_result = write_point_analysis_live_csv(
                 satellites=positions,
                 ground_lat=us.point_analysis_ground[0],
@@ -9033,6 +11014,8 @@ def view_poll():
                 time_iso=time_iso,
                 out_path=out_path,
                 rf_params=us.point_analysis_rf_params,
+                write=False,
+                handover_context_by_sat_id=handover_context,
                 clutter_tally=point_clutter_tally,
             )
             point_clutter_tally = _record_point_run_clutter_result(us.progress, run_id, point_result)
@@ -9044,17 +11027,129 @@ def view_poll():
                 }
             )
             if point_result:
+                us.live_point_analysis_csv_rows.append(
+                    {
+                        "time_iso": time_iso,
+                        "columns": point_result.get("columns", []),
+                        "rows": point_result.get("rows", []),
+                    }
+                )
                 cn_metrics = summarize_point_cn_metrics(point_result.get("columns"), point_result.get("rows"))
                 satellite_rx = _extract_satellite_rx_map(point_result.get("columns"), point_result.get("rows"))
+
+            params_payload = _run_params_payload(run)
+            if params_payload[0] is not None:
+                projection_rows = _point_projection_rows(run_id, time_iso, us.point_analysis_rf_params, point_result or {})
+                # Install the NEW handover snapshot BEFORE building the SQLite
+                # record, so the durable state is committed in the SAME generation
+                # as its durable timestep/rows (previously the record captured the
+                # PREVIOUS snapshot, leaving durable state one sample behind).
+                # Roll it back if the commit does not win.
+                _old_handover = us.point_handover_state
+                _old_hash = us.last_point_analysis_semantic_hash
+                _old_instant = us.last_point_analysis_instant_ms
+                if point_result:
+                    us.point_handover_state = _build_point_handover_context(point_result)
+                    us.last_point_analysis_semantic_hash = _point_semantic_content_hash(point_result)
+                else:
+                    # A falsy (empty/engine-error) result advances the instant too,
+                    # so the semantic hash MUST move with it to None; leaving a
+                    # stale non-None hash would make an identical empty same-ms
+                    # retry compare None != stale -> a spurious 409 during an
+                    # engine outage.
+                    us.last_point_analysis_semantic_hash = None
+                if sample_instant_ms is not None:
+                    us.last_point_analysis_instant_ms = sample_instant_ms
+
+                def _restore_prev_handover_state():
+                    us.point_handover_state = _old_handover
+                    us.last_point_analysis_semantic_hash = _old_hash
+                    us.last_point_analysis_instant_ms = _old_instant
+
+                try:
+                    commit_status = _update_new_live_run(
+                        run_id,
+                        params_payload[0],
+                        params_payload[1],
+                        us,
+                        "point",
+                        point_projection_rows=projection_rows,
+                    )
+                except Exception:
+                    del us.live_point_analysis_timesteps[previous_timestep_count:]
+                    del us.live_point_analysis_csv_rows[previous_csv_count:]
+                    us.live_point_analysis_projection_keys = previous_projection_keys
+                    _restore_prev_handover_state()
+                    raise
+                if commit_status == "already_committed":
+                    del us.live_point_analysis_timesteps[previous_timestep_count:]
+                    del us.live_point_analysis_csv_rows[previous_csv_count:]
+                    us.live_point_analysis_projection_keys = previous_projection_keys
+                    _restore_prev_handover_state()
+                if commit_status == "committed":
+                    us.live_point_analysis_projection_keys.update(row["key"] for row in projection_rows)
+                _repair_point_csv_projection(run_id, us.live_point_analysis_csv_rows)
+                if point_result:
+                    _write_point_analysis_csv_rows(
+                        point_result,
+                        time_iso,
+                        out_path,
+                        us.point_analysis_rf_params,
+                        append=True,
+                        projection_keys=us.live_point_analysis_projection_keys,
+                        projection_key_prefix=f"{run_id or 'unscoped'}:{key_time_iso}",
+                        clutter_tally=manifest_tally,
+                    )
+            elif point_result:
+                _write_point_analysis_csv_rows(
+                    point_result,
+                    time_iso,
+                    out_path,
+                    us.point_analysis_rf_params,
+                    append=True,
+                    projection_keys=us.live_point_analysis_projection_keys,
+                    projection_key_prefix=f"{run_id or 'unscoped'}:{key_time_iso}",
+                    clutter_tally=manifest_tally,
+                )
         except (OSError, PermissionError) as e:
             # File locked (e.g., opened in Excel) - stop session
             us.point_analysis_session_active = False
             write_error = f"Cannot write to CSV (file may be open in another application): {e}"
             _close_live_point_run_window(us, run_id)
             print(f"[ViewPoll] Write error, session stopped: {e}")
+    elif _point_active and _older:
+        # A backwards-in-time (out-of-order) sample is rendered READ-ONLY as
+        # transition_type="initial" (plan §6.5 rule 4): compute WITHOUT handover
+        # context so the engine yields initial selections (never a history-based
+        # same_target/target_changed), persist nothing, and leave stored state
+        # unchanged.
+        older_result = write_point_analysis_live_csv(
+            satellites=positions,
+            ground_lat=us.point_analysis_ground[0],
+            ground_lon=us.point_analysis_ground[1],
+            time_iso=now.isoformat().replace("+00:00", "Z"),
+            out_path=(resolve_run_output_dir(run_id) / "point_analysis.csv") if resolve_run_output_dir(run_id) is not None else (BASE_DIR / "point_analysis.csv"),
+            rf_params=us.point_analysis_rf_params,
+            write=False,
+            handover_context_by_sat_id=None,
+        )
+        if older_result:
+            # Force the read-only initial semantics on every rendered row.
+            _cols = older_result.get("columns") or []
+            _ti = _cols.index("transition_type") if "transition_type" in _cols else None
+            _ci = _cols.index("assignment_changed") if "assignment_changed" in _cols else None
+            for _row in older_result.get("rows") or []:
+                if _ti is not None and _ti < len(_row):
+                    _row[_ti] = "initial"
+                if _ci is not None and _ci < len(_row):
+                    _row[_ci] = False
+            cn_metrics = summarize_point_cn_metrics(older_result.get("columns"), older_result.get("rows"))
+            satellite_rx = _extract_satellite_rx_map(older_result.get("columns"), older_result.get("rows"))
 
     params_payload = _run_params_payload(run)
-    if params_payload[0] is not None:
+    if params_payload[0] is not None and not (
+        us.point_analysis_session_active and us.point_analysis_ground and us.point_analysis_rf_params
+    ):
         _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "point")
     if run_id:
         _capture_point_live_session(us, run_id)
@@ -9086,7 +11181,13 @@ def view_poll():
 def stop_point_analysis():
     """Stop live point analysis recording session."""
     us = get_user_state()
+    run_id_arg = request.args.get("run_id")
+    if run_id_arg:
+        us = _activate_execution_run(_bind_execution_run(us, run_id_arg, "point"))
     run_id, run = _restore_new_live_run_from_request(us, "point")
+    us = get_user_state()
+    if run and run.get("_lifecycle_state") == "failed":
+        return _earth_fixed_failed_response(run.get("run_failure"), run_id)
     if run_id and run is None and not _restore_point_live_session(us, run_id):
         return jsonify({"error": "Unknown or expired point-analysis run_id"}), 404
 
@@ -9101,9 +11202,21 @@ def stop_point_analysis():
         _close_live_point_run_window(us, run_id)
 
     num_timesteps = len(us.live_point_analysis_timesteps)
+
+    # Persist the closed run from the still-populated buffers BEFORE clearing
+    # them; _new_live_run_record reads us.live_point_analysis_timesteps/csv_rows,
+    # so closing after the clear below would persist an empty point track.
+    params_payload = _run_params_payload(run)
+    if params_payload[0] is not None:
+        _close_new_live_run(run_id, params_payload[0], params_payload[1], us, "point")
+
     if num_timesteps > 0:
         us.precomputed_point_analysis_timesteps = us.live_point_analysis_timesteps.copy()
         us.live_point_analysis_timesteps = []
+        us.live_point_analysis_csv_rows = []
+        us.live_point_analysis_projection_keys = set()
+        us.point_handover_state = {}
+        us.last_point_analysis_instant_ms = None
         print(f"[StopPointAnalysis] Transferred {num_timesteps} timesteps to point-analysis replay")
     elif us.precomputed_point_analysis_timesteps:
         num_timesteps = len(us.precomputed_point_analysis_timesteps)
@@ -9111,9 +11224,8 @@ def stop_point_analysis():
     if was_active:
         print(f"[StopPointAnalysis] Session stopped manually after {elapsed_seconds:.1f}s")
 
-    params_payload = _run_params_payload(run)
-    if params_payload[0] is not None:
-        _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "point")
+    # The persisted run was already closed above (one CAS write); keep main's
+    # in-memory per-run snapshot for replay.
     if run_id:
         _capture_point_live_session(us, run_id)
 
@@ -9208,8 +11320,21 @@ def get_session_tles():
     """
     us = get_user_state()
     run_id = str(request.args.get("run_id") or "")
-    run = _retrieve_live_run(run_id) if run_id else None
-    session_tles = (run or {}).get("session_tles") if run_id else us.session_tles
+    if run_id:
+        # Strict binding first (ownership / analysis mode), then read the run's
+        # own TLEs without restoring its point state into the user (main).
+        execution = _bind_execution_run(us, run_id, request.args.get("analysis", "point"))
+        run = _retrieve_live_run(run_id)
+        if run is not None:
+            session_tles = run.get("session_tles")
+        elif execution is not None and not getattr(execution, "user_state_run", False) and execution.state:
+            # A reserved run that has not been persisted yet keeps its TLEs in
+            # its isolated run state.
+            session_tles = execution.state.session_tles
+        else:
+            session_tles = None
+    else:
+        session_tles = us.session_tles
     if session_tles is None:
         return jsonify({"success": False, "error": "No session TLEs available"}), 404
 
@@ -9231,8 +11356,14 @@ def get_session_tles():
 def globe_progress() -> str:
     """Return current progress messages for loading page."""
     us = get_user_state()
-    data = us.progress.to_dict()
     run_id = request.args.get("run_id")
+    if not run_id:
+        raise RunBindingError("run id is required")
+    execution = _bind_execution_run(us, run_id, "coverage")
+    us = get_user_state()
+    if execution and execution.lifecycle_state == "failed":
+        return _earth_fixed_failed_response(execution.failure, execution.run_id)
+    data = us.progress.to_dict()
     if run_id:
         status = _get_coverage_preparation_status(us, str(run_id))
         if status is not None:
@@ -9250,13 +11381,17 @@ def globe_progress() -> str:
 def globe_loading():
     """Show loading page for coverage prediction with progress updates."""
     us = get_user_state()
+    execution = _reserve_execution_run(us, "coverage")
+    us = _activate_execution_run(execution)
     # Reset progress to prevent stale 'complete' from previous run
     us.progress.reset()
     us.engine_cancel_event.clear()
 
     # Store params in query string for the actual globe request
     params = _slim_loading_query_params(request.args)
-    params["run_id"] = uuid.uuid4().hex
+    execution.prepared_config = dict(params)
+    # One run id for the run registry and the per-run preparation status.
+    params["run_id"] = execution.run_id
     _register_coverage_preparation(us, params["run_id"])
     # URL-encode parameter values to prevent XSS attacks
     query_string = "&".join(f"{k}={url_quote(str(v), safe='')}" for k, v in params.items())
@@ -9288,6 +11423,13 @@ def rf_log():
     # Highest priority: Current output folder
     if out_dir is not None:
         candidates.append(out_dir)
+
+    try:
+        current_dir = resolve_output_dir()
+        if current_dir is not None and all(Path(current_dir) != Path(folder) for folder in candidates):
+            candidates.append(current_dir)
+    except Exception:
+        pass
 
     # Then active project folder
     if us.active_project_name:
@@ -12078,6 +14220,12 @@ def serve_credits():
 def load_replay(name):
     """Load replay timesteps from folder/replay.json into PRECOMPUTED_TIMESTEPS."""
     us = get_user_state()
+    run_id = request.args.get("run_id")
+    if run_id:
+        execution = _bind_execution_run(us, run_id, request.args.get("analysis", "coverage"))
+        us = _activate_execution_run(execution)
+        if execution.lifecycle_state == "failed":
+            return _earth_fixed_failed_response(execution.failure, run_id)
 
     safe_name = sanitize_project_name(name)
     if not safe_name:
@@ -12200,6 +14348,12 @@ def load_replay(name):
 def load_footprint_replay(name: str):
     """Load footprint replay timesteps into PRECOMPUTED_FOOTPRINTS."""
     us = get_user_state()
+    run_id = request.args.get("run_id")
+    if run_id:
+        execution = _bind_execution_run(us, run_id, "footprint")
+        us = _activate_execution_run(execution)
+        if execution.lifecycle_state == "failed":
+            return _earth_fixed_failed_response(execution.failure, run_id)
 
     safe_name = sanitize_project_name(name)
     if not safe_name:
@@ -12269,13 +14423,17 @@ def load_footprint_replay(name: str):
 def footprint_loading():
     """Loading screen for footprint computation."""
     us = get_user_state()
+    execution = _reserve_execution_run(us, "footprint")
+    us = _activate_execution_run(execution)
     # Reset progress to prevent stale 'complete' from previous run
     us.progress.reset()
     us.engine_cancel_event.clear()
 
     # Store params in query string for the actual footprint request
     params = _slim_loading_query_params(request.args)
-    params["run_id"] = uuid.uuid4().hex
+    execution.prepared_config = dict(params)
+    # One run id for the run registry and the per-run preparation status.
+    params["run_id"] = execution.run_id
     params["prepare"] = "1"  # Add prepare flag
     _register_footprint_preparation(us, params["run_id"])
     # URL-encode parameter values to prevent XSS attacks
@@ -12296,8 +14454,14 @@ def footprint_loading():
 def footprint_progress():
     """Return progress of footprint computation."""
     us = get_user_state()
-    data = us.progress.to_dict()
     run_id = request.args.get("run_id")
+    if not run_id:
+        raise RunBindingError("run id is required")
+    execution = _bind_execution_run(us, run_id, "footprint")
+    us = get_user_state()
+    if execution and execution.lifecycle_state == "failed":
+        return _earth_fixed_failed_response(execution.failure, execution.run_id)
+    data = us.progress.to_dict()
     if run_id:
         status = _get_footprint_preparation_status(us, str(run_id))
         if status is not None:
@@ -12311,11 +14475,17 @@ def footprint_progress():
 
 @APP.route("/footprint")
 @login_required
+@_run_compute_guard("footprint")
 @_serialize_point_live_state
 def footprint():
     """Satellite footprint viewer - shows coverage polygons for each satellite."""
     user_id = get_user_id()
     us = get_user_state(user_id)
+    execution = _bind_execution_run(us, request.args.get("run_id"), "footprint")
+    # Without a run id the compute guard has already reserved this request's run.
+    execution = execution or (getattr(g, "run_execution", None) if has_app_context() else None)
+    if execution and execution.lifecycle_state == "failed":
+        return _earth_fixed_failed_response(execution.failure, execution.run_id)
     params = _hydrate_current_custom_antenna_params(
         _resolve_custom_antenna_viewer_params(request.args),
         user_id=user_id,
@@ -12324,7 +14494,7 @@ def footprint():
     prepare_mode = params.get("prepare") == "1"
     footprint_run_id = str(params.get("run_id") or "")
     if prepare_mode:
-        footprint_run_id = footprint_run_id or uuid.uuid4().hex
+        footprint_run_id = footprint_run_id or (execution.run_id if execution else uuid.uuid4().hex)
         params["run_id"] = footprint_run_id
         _register_footprint_preparation(us, footprint_run_id)
 
@@ -13293,11 +15463,14 @@ def footprint():
 
 @APP.route("/footprint_poll")
 @login_required
+@_run_compute_guard("footprint")
 @_serialize_point_live_state
 def footprint_poll():
     """Poll endpoint for live footprint updates."""
     us = get_user_state()
     run_id, run = _restore_new_live_run_from_request(us, "footprint")
+    if run and run.get("_lifecycle_state") == "failed":
+        return _earth_fixed_failed_response(run.get("run_failure"), run_id)
 
     if not USE_ENGINE_HTTP:
         return jsonify({"error": "Radio engine HTTP routing is disabled", "detail": "Set USE_ENGINE_HTTP=1"}), 503
@@ -13416,16 +15589,8 @@ def footprint_poll():
             ClutterTally.from_dict(_fp_result.get("clutter_counts")),
         )
 
-    # Write to CSV
-    _write_footprint_csv(
-        footprints,
-        timestamp_iso,
-        mode="a",
-        output_dir=resolve_run_output_dir(run_id),
-        include_cn_columns=include_cn_columns,
-    )
-
     # Accumulate timestep for replay
+    previous_timestep_count = len(us.live_footprint_timesteps)
     us.live_footprint_timesteps.append(
         {
             "timestamp": timestamp_iso,
@@ -13434,6 +15599,22 @@ def footprint_poll():
             "clutter": poll_clutter,
             "footprint_warning": warning,
         }
+    )
+    try:
+        params_payload = _run_params_payload(run)
+        if params_payload[0] is not None:
+            _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "footprint")
+    except Exception:
+        del us.live_footprint_timesteps[previous_timestep_count:]
+        raise
+
+    # Write to CSV after SQLite accepts the snapshot.
+    _write_footprint_csv(
+        footprints,
+        timestamp_iso,
+        mode="a",
+        output_dir=resolve_run_output_dir(run_id),
+        include_cn_columns=include_cn_columns,
     )
 
     # Format response
@@ -13450,10 +15631,6 @@ def footprint_poll():
                 "has_footprint": fp["has_footprint"],
             }
         )
-
-    params_payload = _run_params_payload(run)
-    if params_payload[0] is not None:
-        _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "footprint")
 
     return jsonify(
         {
@@ -13475,6 +15652,22 @@ def footprint_poll():
 def footprint_timestep(index: int):
     """Return pre-computed footprint data for a specific timestep."""
     us = get_user_state()
+    run_id = request.args.get("run_id")
+    if run_id:
+        us = _activate_execution_run(_bind_execution_run(us, run_id, "footprint"))
+    run_id, run = _restore_new_live_run_from_request(us, "footprint")
+    us = get_user_state()
+    # Failure precedence applies only to MISSING/out-of-range work: a committed
+    # earlier footprint timestep stays readable even after the run fails (same
+    # rule as get_timestep); the stored failure envelope is returned only when
+    # the requested index was never committed.
+    run_failed = bool(run and run.get("_lifecycle_state") == "failed")
+    want_timing = request.args.get("timing") == "1"
+    t0 = time.perf_counter() if want_timing else None
+
+    if not us.precomputed_footprints or index < 0 or index >= len(us.precomputed_footprints):
+        if run_failed:
+            return _earth_fixed_failed_response(run.get("run_failure"), run_id)
     requested_run_id = str(request.args.get("run_id") or "")
     _, live_run = _restore_new_live_run_from_request(us, "footprint")
     prepared = us.progress.prepared_footprint_by_run.get(requested_run_id) if requested_run_id else None
@@ -13554,7 +15747,13 @@ def footprint_timestep(index: int):
 def stop_footprint_recording():
     """Stop live footprint recording session."""
     us = get_user_state()
+    run_id_arg = request.args.get("run_id")
+    if run_id_arg:
+        us = _activate_execution_run(_bind_execution_run(us, run_id_arg, "footprint"))
     run_id, run = _restore_new_live_run_from_request(us, "footprint")
+    us = get_user_state()
+    if run and run.get("_lifecycle_state") == "failed":
+        return _earth_fixed_failed_response(run.get("run_failure"), run_id)
 
     elapsed_seconds = 0.0
     if us.footprint_session_start:
@@ -13563,8 +15762,16 @@ def stop_footprint_recording():
     was_active = us.footprint_session_active
     us.footprint_session_active = False
 
-    # Transfer accumulated timesteps for immediate replay
     num_timesteps = len(us.live_footprint_timesteps)
+
+    # Persist the closed run from the still-populated buffer BEFORE clearing it;
+    # _new_live_run_record reads us.live_footprint_timesteps, so closing after
+    # the clear below would write an empty footprint timesteps=[] snapshot.
+    params_payload = _run_params_payload(run)
+    if params_payload[0] is not None:
+        _close_new_live_run(run_id, params_payload[0], params_payload[1], us, "footprint")
+
+    # Transfer accumulated timesteps for immediate replay
     if num_timesteps > 0:
         us.precomputed_footprints = us.live_footprint_timesteps.copy()
         us.live_footprint_timesteps = []
@@ -13572,10 +15779,6 @@ def stop_footprint_recording():
 
     if was_active:
         print(f"[StopFootprint] Live footprint session stopped after {elapsed_seconds:.1f}s")
-
-    params_payload = _run_params_payload(run)
-    if params_payload[0] is not None:
-        _update_new_live_run(run_id, params_payload[0], params_payload[1], us, "footprint")
 
     return jsonify(
         {

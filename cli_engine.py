@@ -1212,7 +1212,12 @@ def run_multibeam_cinr(
         "availability_percent",
         "aperture_radius_wl",
         "bandwidth_hz",
+        "pointing_mode",
+        "assignment_rule",
+        "max_steer_deg",
+        "min_elevation_deg",
         "min_el_deg",
+        "targets",
         # PFD checks are parser metadata; the multibeam wrapper receives the
         # individual PFD settings above, not this aggregate helper field.
         "pfd_checks",

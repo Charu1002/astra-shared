@@ -1762,6 +1762,39 @@ a:hover {
     color: #f44336;
 }
 
+.earth-fixed-target-actions {
+    display: flex;
+    justify-content: flex-end;
+    margin: 4px 0 8px;
+}
+
+.earth-fixed-target-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+}
+
+.earth-fixed-target-table th,
+.earth-fixed-target-table td {
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--color-border-subtle, #101827);
+    text-align: left;
+}
+
+.earth-fixed-target-table th {
+    color: var(--color-text-muted, #8b9ab4);
+    font-weight: 600;
+}
+
+.earth-fixed-target-table input {
+    width: 100%;
+    min-width: 0;
+}
+
+.earth-fixed-target-table code {
+    color: var(--color-text-muted, #8b9ab4);
+}
+
 /* Add GEO Satellite Button */
 .add-geo-sat-btn {
     display: inline-block;

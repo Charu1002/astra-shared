@@ -8,6 +8,7 @@ const LoadingProgress = {
     progressEndpoint: null,
     lastMsgCount: 0,
     _retryCancelling: false,
+    _redirecting: false,
     completedRunId: '',
 
     /**
@@ -21,6 +22,8 @@ const LoadingProgress = {
         this.progressEndpoint = config.progressEndpoint;
         this.lastMsgCount = 0;
         this._retryCancelling = false;
+        this._redirecting = false;
+        this.completedRunId = '';
         this.completedRunId = config.runId || '';
 
         // Wire up the cancel button
@@ -119,6 +122,8 @@ const LoadingProgress = {
                     return;
                 }
                 if (data.ready) {
+                    if (data.run_id) this.completedRunId = data.run_id;
+                    this.redirectToReady();
                     if (this.completedRunId && data.run_id && data.run_id !== this.completedRunId) {
                         this.showError('Preparation returned a different run ID. Please reload the form.');
                         return;
@@ -186,6 +191,11 @@ const LoadingProgress = {
         return this.joinUrlParts({ base: parts.base, params, hash: parts.hash });
     },
 
+    redirectToReady() {
+        if (this._redirecting) return;
+        this._redirecting = true;
+        window.location.href = this.readyUrl();
+    },
     showError(message) {
         const error = document.getElementById('error');
         if (error) {
@@ -215,6 +225,7 @@ const LoadingProgress = {
                     document.getElementById('error').style.display = 'block';
                     document.getElementById('spinner').style.display = 'none';
                 } else if (data.complete) {
+                    this.redirectToReady();
                     if (this.completedRunId && data.run_id !== this.completedRunId) {
                         this.showError('Preparation completed without a matching run ID. Please reload the form.');
                     } else {

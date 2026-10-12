@@ -9,7 +9,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from astra_shared.clutter_config import (
+    CLUTTER_MODE_DISABLED,
+    OLD_CLUTTER_FIELDS,
+    RF_SCHEMA_VERSION,
+    ClutterConfigError,
+)
 from astra_shared.custom_antenna_schema import default_custom_antenna, normalize_custom_antenna
+from astra_shared.earth_fixed_validation import validate_earth_fixed_request
 from astra_shared.param_parsing import parse_rf_params
 from astra_shared.worldcover import get_geojson_bounding_box, load_city_boundary, load_country_boundary
 from config_ui import MAX_GRID_POINTS
@@ -534,6 +541,24 @@ def _auto_cast(value: str) -> Any:
     return value
 
 
+def _parse_rf_for_pointing_validation(rf: dict) -> dict:
+    """Parse RF settings for the Earth-fixed pointing checks only.
+
+    Clutter versioning (rf_schema_version / clutter_mode) is validated by the
+    clutter path itself and reported as a config error when the run starts, so
+    an unversioned or invalid clutter block must not abort config validation
+    here. Fall back to a clutter-neutral copy so the pointing fields are still
+    checked.
+    """
+    try:
+        return parse_rf_params(rf, path_default_min_elevation_deg=10.0, collect_errors=True)
+    except ClutterConfigError:
+        neutral = {key: value for key, value in rf.items() if key not in OLD_CLUTTER_FIELDS}
+        neutral.update({"rf_schema_version": RF_SCHEMA_VERSION, "clutter_mode": CLUTTER_MODE_DISABLED})
+        neutral.pop("clutter_percentile", None)
+        return parse_rf_params(neutral, path_default_min_elevation_deg=10.0, collect_errors=True)
+
+
 def validate_config(config: dict) -> list[str]:
     """Check required fields, return list of error messages (empty = valid).
 
@@ -654,6 +679,9 @@ def validate_config(config: dict) -> list[str]:
                 errors.append(f"cinr_floor_db must be between -60 and 0 (got {cinr_floor!r})")
 
     rf = config.get("rf", {})
+    parsed_rf = _parse_rf_for_pointing_validation(rf)
+    validation_mode = config.get("analysis", {}).get("mode", "point")
+    errors.extend(validate_earth_fixed_request(parsed_rf, analysis_mode=validation_mode, entry_point="ui_cli"))
     system_noise_temp_k = rf.get("system_noise_temp_k")
     if system_noise_temp_k is not None:
         if not isinstance(system_noise_temp_k, (int, float)):
@@ -783,7 +811,11 @@ def extract_rf_params(config: dict) -> dict:
     Returns:
         Canonical RF params dict from parse_rf_params().
     """
-    return parse_rf_params(config.get("rf", {}))
+    analysis_mode = config.get("analysis", {}).get("mode", "point")
+    return parse_rf_params(
+        config.get("rf", {}),
+        path_default_min_elevation_deg=10.0 if analysis_mode == "coverage" else 5.0,
+    )
 
 
 def extract_constellation_params(config: dict) -> tuple[str, dict]:
