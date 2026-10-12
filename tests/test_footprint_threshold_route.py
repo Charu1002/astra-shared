@@ -168,6 +168,29 @@ def test_threshold_sent_to_the_engine(engine, monkeypatch, case, overrides, want
     assert engine["thresholds"] and set(engine["thresholds"]) == {want}, (case, engine["thresholds"])
 
 
+def test_loading_prepare_returns_json_without_consuming_ready_route(engine):
+    client = _client()
+    resp = client.get(
+        "/footprint",
+        query_string=_params(
+            const_mode="fixed",
+            fixed_sat_lat="0",
+            fixed_sat_lon="83",
+            fixed_sat_alt_km="550",
+            rx_power_threshold_dbm="-110",
+            rx_power_threshold_explicit="0",
+            run_id="footprint-run-json",
+        ),
+        headers={"X-Astra-Loading-Prepare": "1"},
+    )
+
+    assert resp.status_code == 200
+    payload = resp.get_json()
+    assert payload == {"ready": True, "run_id": "footprint-run-json"}
+    prepared = satellite_planner.get_user_state(USER_ID).progress.prepared_footprint_by_run
+    assert "footprint-run-json" in prepared
+
+
 @pytest.mark.parametrize(
     "kinds, explicit, value, want",
     [

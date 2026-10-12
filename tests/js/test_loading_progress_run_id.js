@@ -6,6 +6,10 @@ function response(data) {
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
 }
 
+function redirectResponse() {
+    return Promise.resolve({ ok: false, status: 302, type: 'basic', json: () => Promise.reject(new Error('redirect')) });
+}
+
 async function tick() {
     await new Promise(resolve => setImmediate(resolve));
     await new Promise(resolve => setImmediate(resolve));
@@ -21,6 +25,7 @@ function setup(fetchImpl) {
         fetch: fetchImpl,
         setTimeout: () => 0,
         console: { error() {} },
+        URLSearchParams,
         window: { location: { href: '' } },
         document: { getElementById: id => elements[id] || null, createElement: () => ({}) },
     };
@@ -143,6 +148,45 @@ async function testProgressCompleteWithoutRunIdKeepsLegacyRedirect() {
     if (context.window.location.href !== '/footprint?x=1&ready=1') throw new Error('legacy progress-complete path did not redirect');
 }
 
+async function testReadyRedirectDropsPrepareFlag() {
+    const { loading, context, elements } = setup(url => url.includes('prepare=1')
+        ? new Promise(() => {})
+        : response({ messages: [], complete: true, error: null, run_id: 'footprint-run-1' }));
+    loading.init({
+        targetUrl: '/footprint?x=1&run_id=footprint-run-1&prepare=1',
+        progressEndpoint: '/footprint_progress?run_id=footprint-run-1',
+        runId: 'footprint-run-1',
+    });
+    await tick();
+    if (elements.error.textContent) throw new Error('prepare cleanup path showed a run-id error');
+    if (context.window.location.href !== '/footprint?x=1&run_id=footprint-run-1&ready=1') {
+        throw new Error(`ready redirect kept prepare flag: ${context.window.location.href}`);
+    }
+}
+
+async function testPrepareRedirectIsNotFollowedBeforeProgressCompletes() {
+    const calls = [];
+    const { loading, context, elements } = setup((url, options) => {
+        calls.push({ url, options });
+        if (url.includes('prepare=1')) return redirectResponse();
+        return response({ messages: [], complete: true, error: null, run_id: 'footprint-run-2' });
+    });
+    loading.init({
+        targetUrl: '/footprint?x=1&run_id=footprint-run-2&prepare=1',
+        progressEndpoint: '/footprint_progress?run_id=footprint-run-2',
+        runId: 'footprint-run-2',
+    });
+    await tick();
+    if (elements.error.textContent) throw new Error('manual redirect prepare path showed an error');
+    if (calls[0].options.redirect !== 'manual') throw new Error('prepare fetch did not disable redirect following');
+    if (calls[0].options.headers['X-Astra-Loading-Prepare'] !== '1') {
+        throw new Error('prepare fetch did not identify itself as a loading request');
+    }
+    if (context.window.location.href !== '/footprint?x=1&run_id=footprint-run-2&ready=1') {
+        throw new Error(`progress redirect failed after prepare redirect: ${context.window.location.href}`);
+    }
+}
+
 (async () => {
     await testProgressFirstRecoversWithItsOwnId();
     await testPrepareFirstRedirectsWithItsOwnId();
@@ -152,6 +196,8 @@ async function testProgressCompleteWithoutRunIdKeepsLegacyRedirect() {
     await testPrepareReadyWithoutRunIdKeepsLegacyRedirect();
     await testPrepareReadyWithoutPreallocatedRunIdAdoptsResponseRunId();
     await testProgressCompleteWithoutRunIdKeepsLegacyRedirect();
+    await testReadyRedirectDropsPrepareFlag();
+    await testPrepareRedirectIsNotFollowedBeforeProgressCompletes();
     console.log('loading progress run-id checks passed');
 })().catch(error => {
     console.error(error);

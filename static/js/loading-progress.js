@@ -94,9 +94,19 @@ const LoadingProgress = {
      * Start the data preparation by fetching the target URL with prepare=1
      */
     startPreparation() {
-        fetch(this.targetUrl + '&prepare=1')
-            .then(r => r.json().then(data => ({ ok: r.ok, status: r.status, data })))
-            .then(({ ok, status, data }) => {
+        fetch(this.prepareUrl(), {
+            redirect: 'manual',
+            headers: { 'X-Astra-Loading-Prepare': '1' },
+        })
+            .then(r => {
+                if (r.type === 'opaqueredirect' || (r.status >= 300 && r.status < 400)) {
+                    return null;
+                }
+                return r.json().then(data => ({ ok: r.ok, status: r.status, data }));
+            })
+            .then(result => {
+                if (!result) return;
+                const { ok, status, data } = result;
                 if (!ok || data.error) {
                     const detail = data.detail || data.error || `Request failed with status ${status}`;
                     const errorEl = document.getElementById('error');
@@ -120,12 +130,24 @@ const LoadingProgress = {
             .catch((err) => console.error('[Loading] startPreparation error:', err));
     },
 
+    prepareUrl() {
+        const [path, query = ''] = this.targetUrl.split('?');
+        const params = new URLSearchParams(query);
+        params.set('prepare', '1');
+        const prepareQuery = params.toString();
+        return prepareQuery ? `${path}?${prepareQuery}` : `${path}?prepare=1`;
+    },
+
     readyUrl() {
-        let url = this.targetUrl + '&ready=1';
-        if (this.completedRunId && !url.includes('run_id=')) {
-            url += '&run_id=' + encodeURIComponent(this.completedRunId);
+        const [path, query = ''] = this.targetUrl.split('?');
+        const params = new URLSearchParams(query);
+        params.delete('prepare');
+        params.set('ready', '1');
+        if (this.completedRunId && !params.has('run_id')) {
+            params.set('run_id', this.completedRunId);
         }
-        return url;
+        const readyQuery = params.toString();
+        return readyQuery ? `${path}?${readyQuery}` : `${path}?ready=1`;
     },
 
     showError(message) {
