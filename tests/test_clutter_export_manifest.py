@@ -226,14 +226,20 @@ def test_multibeam_writer_publishes_matching_manifest(tmp_path):
     assert _read_manifest(csv_path)["clutter"] == envelope
 
 
-def test_live_coverage_stopped_panel_exposes_manifest_download():
-    template = (Path(__file__).resolve().parents[1] / "templates" / "coverage_viewer.html").read_text(
-        encoding="utf-8"
-    )
+def test_viewer_templates_hide_manifest_download_links():
+    template_dir = Path(__file__).resolve().parents[1] / "templates"
+    templates = {
+        name: (template_dir / name).read_text(encoding="utf-8")
+        for name in ("point_analysis.html", "coverage_viewer.html", "footprint_viewer.html")
+    }
 
-    stopped_panel = template.split('<div id="stopped-panel">', 1)[1].split("{% endif %}", 1)[0]
-    assert 'id="open-coverage-manifest-btn"' in stopped_panel
-    assert "openCoverageManifest()" in stopped_panel
+    for name, template in templates.items():
+        assert "Clutter Manifest" not in template, name
+        assert "download=manifest" not in template, name
+        assert "openMultibeamLog(true)" not in template, name
+
+    assert "pointManifestLink" not in templates["point_analysis.html"]
+    assert "openCoverageManifest()" not in templates["coverage_viewer.html"]
 
 
 def test_publish_prepared_exports_copies_csv_and_sidecar(tmp_path, monkeypatch):

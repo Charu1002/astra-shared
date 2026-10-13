@@ -34,10 +34,8 @@
     <div class="coords coverage-link-row">
         {% if multibeam %}
         <a href="#" onclick="openMultibeamLog(false); return false;">Open Multibeam CINR CSV in Excel</a>
-        &nbsp;|&nbsp;<a href="#" onclick="openMultibeamLog(true); return false;">Clutter Manifest</a>
         {% else %}
         <a href="#" onclick="openCoverageLog(); return false;">Open Coverage CSV in Excel</a>
-        &nbsp;|&nbsp;<a href="#" onclick="openCoverageManifest(); return false;">Clutter Manifest</a>
         {% endif %}
     </div>
     {% endif %}
@@ -100,7 +98,6 @@
         <span id="final-time" class="rec-time">00:00:00</span>
     </div>
     <button id="open-coverage-log-btn" onclick="openCoverageLog()">Open Coverage Log</button>
-    <button id="open-coverage-manifest-btn" onclick="openCoverageManifest()">Clutter Manifest</button>
 </div>
 {% endif %}
 
