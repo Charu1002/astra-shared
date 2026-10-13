@@ -318,11 +318,28 @@ def test_multibeam_footprint_prepare_merges_cinr_clutter_counts(monkeypatch, tmp
     monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", lambda *args, **kwargs: None)
 
     response = client.get("/footprint", query_string=params)
+    header_response = client.get(
+        "/footprint",
+        query_string={**params, "run_id": "multibeam-header-run"},
+        headers={"X-Astra-Loading-Prepare": "1"},
+    )
 
     assert response.status_code == 302
     location = response.headers["Location"]
     run_id = parse_qs(urlparse(location).query)["run_id"][0]
     assert client.get(location).status_code == 200
+    assert header_response.status_code == 200
+    assert header_response.get_json() == {"ready": True, "run_id": "multibeam-header-run"}
+    assert header_response.location is None
+    header_ready_params = {
+        **{key: value for key, value in params.items() if key != "prepare"},
+        "ready": "1",
+        "run_id": "multibeam-header-run",
+    }
+    assert client.get(
+        "/footprint",
+        query_string=header_ready_params,
+    ).status_code == 200
     prepared = satellite_planner.get_user_state(USER_ID).progress.prepared_footprint_by_run[run_id]
     notice = next(item for item in prepared["config"]["clutter"]["notices"] if item["code"] == "clutter.data_unavailable")
     assert (notice["count"], notice["total"]) == (3, 10)

@@ -7,6 +7,7 @@ could be deleted with the whole suite still green. These pin them.
 """
 
 import json
+import logging
 
 import pytest
 
@@ -44,18 +45,22 @@ def test_prepared_run_without_a_run_id_is_refused(analysis_mode):
 
 
 @pytest.mark.parametrize("analysis_mode", ANALYSIS_MODES)
-def test_prepared_run_with_an_unknown_run_id_is_refused(analysis_mode):
+def test_prepared_run_with_an_unknown_run_id_is_refused(analysis_mode, caplog):
     """An unknown id must 410, not fall back to whatever else is cached."""
     us = sp.UserState()
     cache = _cache(us, analysis_mode)
     params = {"const_mode": "synthetic", "num_sats": "1"}
     sp._store_prepared_run(us, cache, "run-a", params, analysis_mode, {"marker": "a"})
 
-    prepared, error = sp._get_prepared_run(cache, "run-missing", params, analysis_mode)
+    with caplog.at_level(logging.WARNING):
+        prepared, error = sp._get_prepared_run(cache, "run-missing", params, analysis_mode)
 
     assert prepared is None
     assert error is not None
     assert error.status_code == 410
+    assert "Prepared " + analysis_mode + " run missing from cache" in caplog.text
+    assert "run-missing" in caplog.text
+    assert "run-a" in caplog.text
 
 
 @pytest.mark.parametrize("analysis_mode", ANALYSIS_MODES)

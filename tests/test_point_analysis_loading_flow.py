@@ -396,7 +396,10 @@ class TestCacheIsModeSpecific:
                 {"south": 12.8, "north": 13.0, "west": 77.4, "east": 77.6},
             )
 
+        footprint_calls = []
+
         def _footprint(*_args, **_kwargs):
+            footprint_calls.append(1)
             return {
                 "footprints": [
                     {
@@ -416,6 +419,7 @@ class TestCacheIsModeSpecific:
 
         coverage_run_id = "coverage-route-status"
         footprint_run_id = "footprint-route-status"
+        footprint_header_run_id = "footprint-header-status"
         coverage_params = {
             **_params(
                 const_mode="fixed",
@@ -442,13 +446,28 @@ class TestCacheIsModeSpecific:
             "prepare": "1",
             "run_id": footprint_run_id,
         }
+        footprint_header_params = {**footprint_params, "run_id": footprint_header_run_id}
 
         with APP.test_client() as client:
             coverage_response = client.get("/globe", query_string=coverage_params)
             footprint_response = client.get("/footprint", query_string=footprint_params)
             footprint_ready_response = client.get(footprint_response.headers["Location"])
+            footprint_ready_again_response = client.get(footprint_response.headers["Location"])
+            footprint_header_response = client.get(
+                "/footprint",
+                query_string=footprint_header_params,
+                headers={"X-Astra-Loading-Prepare": "1"},
+            )
+            footprint_header_ready_response = client.get(
+                "/footprint",
+                query_string={
+                    **{k: v for k, v in footprint_header_params.items() if k != "prepare"},
+                    "ready": "1",
+                },
+            )
             coverage_progress = client.get(f"/globe_progress?run_id={coverage_run_id}").get_json()
             footprint_progress = client.get(f"/footprint_progress?run_id={footprint_run_id}").get_json()
+            footprint_header_progress = client.get(f"/footprint_progress?run_id={footprint_header_run_id}").get_json()
 
         assert coverage_response.status_code == 200
         assert coverage_response.get_json()["ready"] is True
@@ -458,9 +477,18 @@ class TestCacheIsModeSpecific:
         assert footprint_response.status_code == 302
         assert parse_qs(urlparse(footprint_response.headers["Location"]).query)["run_id"] == [footprint_run_id]
         assert footprint_ready_response.status_code == 200
+        assert footprint_ready_again_response.status_code == 200
         assert footprint_progress["complete"] is True
         assert footprint_progress["error"] is None
         assert footprint_progress["run_id"] == footprint_run_id
+        assert footprint_header_response.status_code == 200
+        assert footprint_header_response.get_json() == {"ready": True, "run_id": footprint_header_run_id}
+        assert footprint_header_response.location is None
+        assert footprint_header_ready_response.status_code == 200
+        assert footprint_header_progress["complete"] is True
+        assert footprint_header_progress["error"] is None
+        assert footprint_header_progress["run_id"] == footprint_header_run_id
+        assert len(footprint_calls) == 2
 
     def test_coverage_and_footprint_prepare_errors_finish_run_progress(self, engine_calls):
         coverage_run_id = "coverage-route-error"

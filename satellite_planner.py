@@ -65,6 +65,7 @@ from flask import (
     Response,
     abort,
     after_this_request,
+    has_request_context,
     jsonify,
     redirect,
     render_template,
@@ -2880,6 +2881,26 @@ def _store_prepared_run(
     _trim_prepared_run_cache(us, cache)
 
 
+def _log_prepared_run_cache_miss(cache: dict[str, dict], run_id: str, params: dict, analysis_mode: str) -> None:
+    details = {
+        "analysis_mode": analysis_mode,
+        "requested_run_id": run_id,
+        "cache_size": len(cache),
+        "cache_keys": list(cache.keys()),
+        "request_fingerprint": _prepared_run_fingerprint(params, analysis_mode),
+    }
+    if has_request_context():
+        user = session.get("user") or {}
+        details.update(
+            {
+                "path": request.path,
+                "query_keys": sorted(request.args.keys()),
+                "session_user": user.get("sub"),
+            }
+        )
+    logging.warning("Prepared %s run missing from cache: %s", analysis_mode, details)
+
+
 def _get_prepared_run(
     cache: dict[str, dict],
     run_id: str,
@@ -2895,6 +2916,7 @@ def _get_prepared_run(
         )
     prepared = cache.get(run_id)
     if prepared is None:
+        _log_prepared_run_cache_miss(cache, run_id, params, analysis_mode)
         return None, _ready_run_error_page(
             f"This {analysis_mode} preparation has expired. Please start it from the form again.",
             410,
@@ -12123,6 +12145,21 @@ def footprint():
                 _finish_footprint_preparation(us, footprint_run_id)
             return response
 
+    def _footprint_prepare_error_response(message: str, status_code: int = 503, **extra):
+        us.progress.error = message
+        us.progress.complete = True
+        payload = {"ready": False, "error": message, "run_id": footprint_run_id}
+        payload.update(extra)
+        return jsonify(payload), status_code
+
+    def _footprint_prepare_success_response():
+        if request.headers.get("X-Astra-Loading-Prepare") == "1":
+            return jsonify({"ready": True, "run_id": footprint_run_id})
+        ready_url = "/footprint?" + urlencode(
+            {key: value for key, value in {**params, "ready": "1"}.items() if key != "prepare"}
+        )
+        return redirect(ready_url)
+
     # Check for replay mode FIRST (before ready check)
     if params.get("replay_mode") == "1":
         if not us.precomputed_footprints:
@@ -12181,11 +12218,6 @@ def footprint():
     if params.get("prepare") != "1":
         # Redirect to loading page
         return redirect("/footprint_loading?" + request.query_string.decode())
-
-    def _footprint_prepare_error_response(message: str, status: int = 500):
-        if request.headers.get("X-Astra-Loading-Prepare") == "1":
-            return jsonify({"error": message}), status
-        return redirect("/footprint?ready=1")
 
     # Parse parameters
     const_mode = params.get("const_mode", "synthetic")
@@ -12278,9 +12310,7 @@ def footprint():
                 max_sats = len(new_live_payload.get("satellites", []))
                 tle_source = new_live_payload.get("provider") or "user_tle"
             except Exception as e:
-                us.progress.error = str(e)
-                us.progress.complete = True
-                return _footprint_prepare_error_response(us.progress.error, 400)
+                return _footprint_prepare_error_response(str(e), 400)
 
         # Check for saved TLEs
         use_saved_tles = params.get("use_saved_tles") == "1" and us.saved_project_tles and new_live_payload is None
@@ -12327,7 +12357,6 @@ def footprint():
                         f"TLE fetch failed for category {category_id} via {tle_source}. "
                         "CelesTrak/provider may be temporarily unavailable"
                     )
-                us.progress.complete = True
                 return _footprint_prepare_error_response(us.progress.error, 503)
 
             us.constellation_epoch = _dt.datetime.now(_dt.timezone.utc)
@@ -12390,7 +12419,6 @@ def footprint():
                 f"No satellites could be propagated for live footprint category {category_id}. "
                 "The TLE set may be empty/invalid or outside the requested epoch."
             )
-            us.progress.complete = True
             return _footprint_prepare_error_response(us.progress.error, 400)
 
         if not rx_threshold_explicit:
@@ -12522,19 +12550,17 @@ def footprint():
                     us.constellation_epoch = _dt.datetime.now(_dt.timezone.utc)
                     attribution_tle_source = "celestrak"
                 except Exception as e:
-                    us.progress.error = f"Failed to fetch GEO TLEs: {e}"
-                    us.progress.complete = True
-                    return _footprint_prepare_error_response(us.progress.error, 503)
+                    return _footprint_prepare_error_response(f"Failed to fetch GEO TLEs: {e}", 503)
             else:
                 geo_sats = []
 
             geo_errors = validate_geo_satellite_definitions(geo_sats)
             if geo_errors:
-                us.progress.error = geo_errors[0]
-                us.progress.complete = True
-                if prepare_mode:
-                    return jsonify({"ready": False, "error": geo_errors[0], "validation_errors": geo_errors})
-                return redirect("/footprint?ready=1")
+                return _footprint_prepare_error_response(
+                    geo_errors[0],
+                    400,
+                    validation_errors=geo_errors,
+                )
 
             satellites = []
             for i, gs in enumerate(geo_sats):
@@ -12823,12 +12849,7 @@ def footprint():
                         "rx_power_threshold_dbm": rx_power_threshold_dbm,
                     },
                 )
-                ready_url = "/footprint?" + urlencode(
-                    {key: value for key, value in {**params, "ready": "1"}.items() if key != "prepare"}
-                )
-                if request.headers.get("X-Astra-Loading-Prepare") == "1":
-                    return jsonify({"ready": True, "run_id": footprint_run_id})
-                return redirect(ready_url)
+                return _footprint_prepare_success_response()
 
         else:
             # Synthetic constellation
@@ -12939,7 +12960,6 @@ def footprint():
             us.progress.error = (
                 f"No satellites available for {constellation_name}; cannot compute satellite footprints."
             )
-            us.progress.complete = True
             return _footprint_prepare_error_response(us.progress.error, 400)
 
         try:
@@ -13015,9 +13035,7 @@ def footprint():
                     ):
                         us.progress.add_message(f"[Footprint] Computing timestep {completed}/{num_timesteps}... {pct}%")
         except Exception as e:
-            us.progress.error = f"Failed to compute footprints: {e}"
-            us.progress.complete = True
-            return _footprint_prepare_error_response(us.progress.error, 500)
+            return _footprint_prepare_error_response(f"Failed to compute footprints: {e}", 500)
 
         us.precomputed_footprints = [ts for ts in timestep_results if ts is not None]
         warning = _footprint_timesteps_no_coverage_warning(us.precomputed_footprints, rx_power_threshold_dbm)
@@ -13073,10 +13091,7 @@ def footprint():
             "rx_power_threshold_dbm": us.footprint_rx_power_threshold,
         },
     )
-    ready_url = "/footprint?" + urlencode({key: value for key, value in {**params, "ready": "1"}.items() if key != "prepare"})
-    if request.headers.get("X-Astra-Loading-Prepare") == "1":
-        return jsonify({"ready": True, "run_id": footprint_run_id})
-    return redirect(ready_url)
+    return _footprint_prepare_success_response()
 
 
 @APP.route("/footprint_poll")
