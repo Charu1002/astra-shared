@@ -2190,6 +2190,7 @@ function updateSettingsVisibility() {
     const clutterModeField = document.getElementById('clutter-mode-field');
     const atmosphericModeField = document.getElementById('atmospheric-mode-field');
     const clutterSelect = document.getElementById('clutter_mode');
+    const clutterPercentile = document.getElementById('clutter_percentile');
     const atmSelect = document.getElementById('atmospheric_mode');
     if (clutterModeField) clutterModeField.style.display = '';
     if (atmosphericModeField) atmosphericModeField.style.display = '';
@@ -2198,6 +2199,11 @@ function updateSettingsVisibility() {
         clutterSelect.disabled = isFootprint;
         clutterSelect.style.opacity = isFootprint ? '0.5' : '';
         clutterSelect.style.cursor = isFootprint ? 'not-allowed' : '';
+    }
+    if (clutterPercentile) {
+        clutterPercentile.disabled = isFootprint;
+        clutterPercentile.style.opacity = isFootprint ? '0.5' : '';
+        clutterPercentile.style.cursor = isFootprint ? 'not-allowed' : '';
     }
     if (atmSelect && isFootprint) {
         atmSelect.value = 'disable';
@@ -3005,7 +3011,7 @@ if (runBtn) {
         params.set('element_exponent', document.querySelector('[name="element_exponent"]')?.value || '1.3');
         params.set('rf_schema_version', '1');
         params.set('clutter_mode', analysisMode === 'footprint' ? 'disabled' : document.querySelector('[name="clutter_mode"]').value);
-        params.set('clutter_percentile', document.querySelector('[name="clutter_percentile"]')?.value || '50.0');
+        params.set('clutter_percentile', analysisMode === 'footprint' ? '' : (document.querySelector('[name="clutter_percentile"]')?.value || '50.0'));
         // ITU-R P.618 atmospheric loss parameters
         params.set('atmospheric_mode', analysisMode === 'footprint' ? 'disable' : document.querySelector('[name="atmospheric_mode"]').value);
         params.set('availability_percent', document.querySelector('[name="availability_percent"]').value);
