@@ -365,7 +365,10 @@ def test_bulk_delete_resets_active_project_only_after_successful_delete():
 
 def test_loading_progress_preserves_run_id_from_prepare_response():
     assert "this.completedRunId = config.runId || '';" in LOADING_PROGRESS
-    assert "this.completedRunId && data.run_id !== this.completedRunId" in LOADING_PROGRESS
+    assert "this.completedRunId && data.run_id && data.run_id !== this.completedRunId" in LOADING_PROGRESS
+    # The run-id check runs before the redirect, so a mismatch is reported.
+    prepare = LOADING_PROGRESS[LOADING_PROGRESS.index("if (data.ready) {"):]
+    assert prepare.index("data.run_id !== this.completedRunId") < prepare.index("this.redirectToReady()")
     assert "if (this.completedRunId && !this.hasQueryParam(url, 'run_id'))" in LOADING_PROGRESS
     assert "url = this.withQueryParam(url, 'run_id', this.completedRunId);" in LOADING_PROGRESS
     assert "runId: '{{ run_id }}'" in (ROOT / "templates" / "loading.html").read_text(encoding="utf-8")

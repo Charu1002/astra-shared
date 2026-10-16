@@ -92,11 +92,11 @@ def _raise_structured_radio_error(response) -> None:
         return
     if not isinstance(body, dict):
         return
-    if body.get("error") == "earth_fixed_validation_failed":
+    if body.get("error") == "request_validation_failed":
         raise RadioValidationError(body)
     if body.get("error") == "earth_fixed_runtime_failed":
         raise RadioRuntimeError(body)
-    # The constellation routes now emit the standard earth_fixed_validation_failed
+    # The constellation routes now emit the standard request_validation_failed
     # envelope for client_sat_id_invalid (handled above), so no client-side bridge
     # of a flat {error,codes,field} body is needed any more.
 

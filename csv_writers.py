@@ -163,6 +163,36 @@ def _sanitize_csv_field(value: str) -> str:
     return text
 
 
+# User-supplied text columns in engine Point/RF-log rows (earth-fixed target
+# labels and ids). Numeric cells are never touched: a legitimate "-12.34"
+# must stay a number.
+_POINT_CSV_TEXT_COLUMNS = frozenset(
+    {
+        "sat_id",
+        "sat_name",
+        "serving_target_id",
+        "serving_target",
+        "previous_serving_target_id",
+        "previous_serving_target",
+    }
+)
+
+
+def sanitize_point_csv_rows(columns, rows) -> list:
+    """Return engine Point/RF-log rows with user-text columns formula-escaped."""
+    indexes = [i for i, name in enumerate(columns or []) if name in _POINT_CSV_TEXT_COLUMNS]
+    if not indexes:
+        return list(rows or [])
+    sanitized = []
+    for row in rows or []:
+        row = list(row)
+        for i in indexes:
+            if i < len(row) and isinstance(row[i], str):
+                row[i] = _sanitize_csv_field(row[i])
+        sanitized.append(row)
+    return sanitized
+
+
 def _fmt_or_default(value, default, fmt: str) -> str:
     """Format `value` (falling back to `default` when it's None), same
     contract as the f"{pt.get(key, default):.2f}" pattern this replaces —
@@ -348,8 +378,12 @@ def write_coverage_grid_csv(
             grouped = {str(value): [] for value in sorted(set(result["coverage_times"]))}
             for point in points:
                 timestamp = point.get("time")
-                if timestamp in grouped:
-                    grouped[timestamp].append(point)
+                if timestamp is None or str(timestamp) not in grouped:
+                    # Every merged sample must belong to exactly one declared
+                    # canonical time; a stray time is a data error, not a silent
+                    # drop (same rule as the batch CLI writer).
+                    raise ValueError(f"merged coverage point time {timestamp!r} is not in coverage_times")
+                grouped[str(timestamp)].append(point)
             timesteps = [
                 {"time_iso": timestamp, "coverage_time": timestamp, "grid": grouped[timestamp]}
                 for timestamp in grouped
@@ -442,7 +476,7 @@ def write_coverage_grid_csv(
                 no_serving = assignment_index == -1 or pt.get("serving_satellite_present") is False
                 # Canonical id only — never the display name (duplicate names must
                 # not replace stable ids), per §7.4 shared Coverage CSV contract.
-                sat_id = "" if no_serving else pt.get("sat_id", "")
+                sat_id = "" if no_serving else _sanitize_csv_field(pt.get("sat_id", ""))
                 sat_lat = "" if no_serving else pt.get("sat_lat", "")
                 sat_lon = "" if no_serving else pt.get("sat_lon", "")
                 sat_alt = "" if no_serving else pt.get("sat_alt", "")
@@ -489,8 +523,8 @@ def write_coverage_grid_csv(
                     row[11:11] = [
                         "-1" if no_serving else ("" if assignment_index is None else str(assignment_index)),
                         pt.get("pointing_mode", ""),
-                        "" if no_serving else pt.get("serving_target_id", ""),
-                        "" if no_serving else pt.get("serving_target", ""),
+                        "" if no_serving else _sanitize_csv_field(pt.get("serving_target_id", "")),
+                        "" if no_serving else _sanitize_csv_field(pt.get("serving_target", "")),
                         "" if no_serving else _format_optional_number(pt.get("serving_target_index"), "d"),
                         "" if no_serving else _format_optional_number(pt.get("target_lat"), ".6f"),
                         "" if no_serving else _format_optional_number(pt.get("target_lon"), ".6f"),
@@ -573,8 +607,8 @@ def write_footprint_csv(
         for fp in footprints:
             row = [
                 timestamp_iso,
-                fp["sat_id"],
-                fp["sat_name"],
+                _sanitize_csv_field(fp["sat_id"]),
+                _sanitize_csv_field(fp["sat_name"]),
                 f"{fp['sat_lat']:.6f}",
                 f"{fp['sat_lon']:.6f}",
                 f"{fp['sat_alt_km']:.2f}",
@@ -807,8 +841,8 @@ def write_all_footprints_csv(
             for fp in ts.get("footprints", []):
                 row = [
                     timestamp,
-                    fp["sat_id"],
-                    fp["sat_name"],
+                    _sanitize_csv_field(fp["sat_id"]),
+                    _sanitize_csv_field(fp["sat_name"]),
                     f"{fp['sat_lat']:.6f}",
                     f"{fp['sat_lon']:.6f}",
                     f"{fp['sat_alt_km']:.2f}",

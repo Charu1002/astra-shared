@@ -97,6 +97,9 @@ class RunExecution:
     snapshot_generation: int | None = None
     persisted: bool = False
     durable_failure: bool = False
+    # The Point CSV projection is healed once when a persisted run is first
+    # restored in this process (startup/backstop), not on every poll.
+    point_projection_repaired: bool = False
     last_touched: float = field(default_factory=time.monotonic)
 
 

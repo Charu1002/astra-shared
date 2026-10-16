@@ -122,14 +122,14 @@ const LoadingProgress = {
                     return;
                 }
                 if (data.ready) {
-                    if (data.run_id) this.completedRunId = data.run_id;
-                    this.redirectToReady();
+                    // Check the run id BEFORE redirecting, so a preparation that
+                    // returns a different run is reported instead of followed.
                     if (this.completedRunId && data.run_id && data.run_id !== this.completedRunId) {
                         this.showError('Preparation returned a different run ID. Please reload the form.');
                         return;
                     }
-                    if (!this.completedRunId && data.run_id) this.completedRunId = data.run_id;
-                    window.location.href = this.readyUrl();
+                    if (data.run_id) this.completedRunId = data.run_id;
+                    this.redirectToReady();
                 }
             })
             .catch((err) => console.error('[Loading] startPreparation error:', err));
@@ -225,12 +225,11 @@ const LoadingProgress = {
                     document.getElementById('error').style.display = 'block';
                     document.getElementById('spinner').style.display = 'none';
                 } else if (data.complete) {
-                    this.redirectToReady();
-                    if (this.completedRunId && data.run_id !== this.completedRunId) {
+                    if (this.completedRunId && data.run_id && data.run_id !== this.completedRunId) {
                         this.showError('Preparation completed without a matching run ID. Please reload the form.');
                     } else {
                         if (!this.completedRunId && data.run_id) this.completedRunId = data.run_id;
-                        window.location.href = this.readyUrl();
+                        this.redirectToReady();
                     }
                 } else {
                     setTimeout(() => this.updateProgress(), 300);

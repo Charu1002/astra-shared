@@ -1036,7 +1036,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             addTextMetric(lines, 'Serving target', assignment.serving_target);
             addNumberMetric(lines, 'Steering angle', assignment.steering_deg ?? assignment.steering_angle_deg, 2, ' deg');
             addNumberMetric(lines, 'Target elevation', assignment.target_elevation_deg, 2, ' deg');
-            if (assignment.in_field_of_regard !== undefined) addTextMetric(lines, 'In Field of Regard', assignment.in_field_of_regard ? 'Yes' : 'No');
+            if (assignment.in_field_of_regard !== undefined && assignment.in_field_of_regard !== null) addTextMetric(lines, 'In Field of Regard', assignment.in_field_of_regard ? 'Yes' : 'No');
             if (assignment.beam_idle !== undefined) addTextMetric(lines, 'Beam idle', assignment.beam_idle ? 'Yes' : 'No');
             addTextMetric(lines, 'No coverage reason', assignment.no_coverage_reason || assignment.beam_idle_reason);
             lines.push(`<div class="coords">Rx Power: ${formatRxPower(rxPowerVal)}</div>`);

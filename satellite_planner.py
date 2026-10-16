@@ -172,7 +172,7 @@ from astra_shared.earth_fixed_time import normalize_simulation_time, parse_simul
 from astra_shared.earth_fixed_validation import (
     EarthFixedRuntimeError,
     earth_fixed_runtime_error_envelope,
-    earth_fixed_validation_error_envelope,
+    request_validation_error_envelope,
     validation_error_detail,
 )
 from astra_shared.geo_math import (
@@ -212,6 +212,7 @@ from config_ui import (
 from csv_writers import (
     export_manifest_path,
     run_window_path,
+    sanitize_point_csv_rows,
     write_coverage_grid_csv,
     write_export_manifest,
     write_run_window,
@@ -1123,6 +1124,10 @@ def _bind_execution_run(us: UserState, run_id: str | None, analysis_mode: str) -
             lifecycle_state=str(stored.get("_lifecycle_state", "active")),
             failure=stored.get("run_failure"),
             persisted=True,
+            # A persisted live_source_selection_v2 run is a live run: its failure
+            # must be recorded durably even when this process re-binds it from a
+            # poll route that carries no const_mode argument.
+            durable_failure=True,
             state=_new_run_state(us),
         )
         _share_user_progress_registries(candidate.progress, us.progress)
@@ -1241,7 +1246,7 @@ def _run_compute_guard(analysis_mode: str):
                         error_envelope = None
                 elif isinstance(error_codes, (list, tuple)) and error_codes:
                     try:
-                        error_envelope = earth_fixed_validation_error_envelope(list(error_codes))
+                        error_envelope = request_validation_error_envelope(list(error_codes))
                     except Exception:
                         error_envelope = None
                 if error_envelope is None:
@@ -4420,9 +4425,11 @@ def _write_point_analysis_csv_rows(
         if include_header:
             writer.writerow(["timestamp"] + _result["columns"])
         sat_id_index = _result["columns"].index("sat_id") if "sat_id" in _result["columns"] else None
-        for row in _result["rows"]:
+        for raw_row, row in zip(_result["rows"], sanitize_point_csv_rows(_result["columns"], _result["rows"])):
             if projection_keys is not None and projection_key_prefix is not None and sat_id_index is not None:
-                key = f"{projection_key_prefix}:{str(row[sat_id_index]).strip()}:{_pointing_config_hash(rf_params)}"
+                # Key on the engine's raw sat_id (as the durable projection rows do),
+                # not the formula-escaped CSV cell, or a retry would not match.
+                key = f"{projection_key_prefix}:{str(raw_row[sat_id_index]).strip()}:{_pointing_config_hash(rf_params)}"
                 if key in projection_keys:
                     continue
                 projection_keys.add(key)
@@ -4560,9 +4567,100 @@ def _build_point_handover_context(result: dict) -> dict:
             "previous_serving_target": (
                 row[tgt_label_idx] if tgt_label_idx is not None and tgt_label_idx < len(row) else None
             ),
-            "previous_beam_idle": bool(row[idle_idx]) if idle_idx is not None and idle_idx < len(row) else False,
+            # The engine CSV row carries the flag as the text "true"/"false";
+            # bool("false") would be True, so read the value, not its truthiness.
+            "previous_beam_idle": (
+                str(row[idle_idx]).strip().lower() == "true" if idle_idx is not None and idle_idx < len(row) else False
+            ),
         }
     return context
+
+
+# Per-satellite handover state value shape (see _build_point_handover_context).
+_POINT_HANDOVER_STATE_FIELDS = {
+    "previous_serving_target_id": (str, type(None)),
+    "previous_serving_target": (str, type(None)),
+    "previous_beam_idle": (bool,),
+}
+_POINT_HANDOVER_KEY_FIELDS = ("user_or_session_id", "run_id", "pointing_config_hash", "sat_id")
+
+
+def _point_handover_scope(run_id: str | None, rf_params: dict | None) -> tuple[str, str, str]:
+    """First three parts of the plan §6.5 handover key:
+    (user_or_session_id, run_id, pointing_config_hash). sat_id is the fourth."""
+    return (str(get_user_id() or ""), str(run_id or ""), _pointing_config_hash(rf_params or {}))
+
+
+def _keyed_point_handover_state(scope: tuple[str, str, str], context_by_sat_id: dict) -> dict:
+    """Key a per-satellite handover context by the full four-part key."""
+    return {(*scope, sat_id): dict(state) for sat_id, state in (context_by_sat_id or {}).items()}
+
+
+def _point_handover_context_for_scope(state: dict, scope: tuple[str, str, str]) -> dict | None:
+    """The {sat_id: context} the engine needs, taken only from records that
+    belong to this user, run and pointing configuration."""
+    context = {
+        key[3]: dict(value)
+        for key, value in (state or {}).items()
+        if isinstance(key, tuple) and len(key) == 4 and key[:3] == scope
+    }
+    return context or None
+
+
+def _serialize_point_handover_state(state: dict) -> list[dict]:
+    """Persist the tuple-keyed map as a sorted array of records (REV1-02):
+    a tuple dict key is not JSON-serializable."""
+    records = [
+        {**dict(zip(_POINT_HANDOVER_KEY_FIELDS, key)), "state": _jsonable(value)}
+        for key, value in (state or {}).items()
+        if isinstance(key, tuple) and len(key) == 4
+    ]
+    return sorted(records, key=lambda record: tuple(record[field] for field in _POINT_HANDOVER_KEY_FIELDS))
+
+
+def _point_handover_record_key(record) -> tuple[str, str, str, str] | None:
+    if not isinstance(record, dict):
+        return None
+    key = tuple(record.get(field) for field in _POINT_HANDOVER_KEY_FIELDS)
+    if not all(isinstance(part, str) for part in key) or not all(key[1:]):
+        return None
+    state = record.get("state")
+    if not isinstance(state, dict) or set(state) != set(_POINT_HANDOVER_STATE_FIELDS):
+        return None
+    if not all(isinstance(state[field], types) for field, types in _POINT_HANDOVER_STATE_FIELDS.items()):
+        return None
+    return key
+
+
+def _restore_point_handover_state(records, scope: tuple[str, str, str]) -> dict:
+    """Rebuild the handover map from its persisted array (REV1-02 / REV2-07).
+
+    Malformed records, records for another user/run/pointing configuration, and
+    every record of a duplicated four-part key are discarded (those satellites
+    restart at transition_type="initial"); unrelated valid records survive.
+    The whole array is validated before anything is returned, so the caller
+    installs the result in one assignment.
+    """
+    if not isinstance(records, list):
+        return {}
+    candidates: dict[tuple[str, str, str, str], dict] = {}
+    seen: dict[tuple[str, str, str, str], int] = {}
+    rejected = 0
+    for record in records:
+        key = _point_handover_record_key(record)
+        if key is None or key[:3] != scope:
+            rejected += 1
+            continue
+        seen[key] = seen.get(key, 0) + 1
+        candidates[key] = dict(record["state"])
+    duplicated = {key for key, count in seen.items() if count > 1}
+    if rejected or duplicated:
+        APP.logger.warning(
+            "Point handover restore dropped %d malformed/foreign record(s) and %d duplicated key(s)",
+            rejected,
+            len(duplicated),
+        )
+    return {key: state for key, state in candidates.items() if key not in duplicated}
 
 
 def _repair_point_csv_projection(run_id: str, stored_rows: list[dict]) -> None:
@@ -4617,7 +4715,7 @@ def _repair_point_csv_projection(run_id: str, stored_rows: list[dict]) -> None:
             writer.writerow(["timestamp"] + list(first.get("columns", [])))
             for item in stored_rows:
                 timestamp = item.get("time_iso", "")
-                for row in item.get("rows", []):
+                for row in sanitize_point_csv_rows(item.get("columns") or first.get("columns", []), item.get("rows", [])):
                     writer.writerow([timestamp] + row)
         return
 
@@ -4631,7 +4729,7 @@ def _repair_point_csv_projection(run_id: str, stored_rows: list[dict]) -> None:
         writer = csv.writer(stream)
         for item in stored_rows:
             timestamp = str(item.get("time_iso", ""))
-            for row in item.get("rows", []):
+            for row in sanitize_point_csv_rows(item.get("columns") or first.get("columns", []), item.get("rows", [])):
                 identity = (_norm_ts(timestamp), str(row[sat_id_index]).strip() if sat_id_index < len(row) else "")
                 if identity in existing:
                     continue
@@ -6180,7 +6278,7 @@ def _new_live_run_record(
             # Persist the run-local handover state so a restart / reconstructed
             # UserState continues the transition + collision logic instead of
             # treating the first post-restore poll as a brand-new run.
-            "handover_state": _jsonable(us.point_handover_state),
+            "handover_state": _serialize_point_handover_state(us.point_handover_state),
             "last_instant_ms": us.last_point_analysis_instant_ms,
             "last_semantic_hash": us.last_point_analysis_semantic_hash,
             "replay_timesteps": _jsonable(us.precomputed_point_analysis_timesteps),
@@ -6406,7 +6504,7 @@ def _restore_new_live_run_from_request(
         raise RunBindingError("run analysis mode mismatch")
     if run.get("_lifecycle_state") == "closed":
         raise RunBindingError("run is closed")
-    _bind_execution_run(us, run_id, expected_analysis or str(run.get("analysis_mode") or "point"))
+    restored_execution = _bind_execution_run(us, run_id, expected_analysis or str(run.get("analysis_mode") or "point"))
 
     # Shared run context (main): satellites, epoch, AOI, cached RF, TLEs.
     us.constellation_sats = _build_satrecs_from_tles(run.get("satellites") or [])
@@ -6451,10 +6549,16 @@ def _restore_new_live_run_from_request(
         us.live_point_analysis_projection_keys = set(point.get("projection_keys") or [])
         # Restore the handover state so transition/collision logic survives a
         # restart (see the matching persist block in _new_live_run_record).
-        us.point_handover_state = point.get("handover_state") or {}
+        us.point_handover_state = _restore_point_handover_state(
+            point.get("handover_state"),
+            _point_handover_scope(run_id, us.point_analysis_rf_params),
+        )
         us.last_point_analysis_instant_ms = point.get("last_instant_ms")
         us.last_point_analysis_semantic_hash = point.get("last_semantic_hash")
-        _repair_point_csv_projection(run_id, us.live_point_analysis_csv_rows)
+        if restored_execution is None or not restored_execution.point_projection_repaired:
+            _repair_point_csv_projection(run_id, us.live_point_analysis_csv_rows)
+            if restored_execution is not None:
+                restored_execution.point_projection_repaired = True
 
     if expected_analysis in {None, "coverage"}:
         coverage = run.get("coverage") or {}
@@ -7073,13 +7177,18 @@ def view():
                 "eirp_dbw": eirp_dbw,
                 "rx_gain_dbi": rx_gain_dbi,
                 "beamwidth_deg": tx_bw_deg,
-                # Carry the FULL canonical RF identity so enabled atmosphere is
-                # not silently downgraded to the engine default and per-target
-                # highest-C/N gets the versioned clutter mode/percentile below —
-                # and so an edit to any of these changes the pointing-config
-                # hash / handover key.
-                "atmospheric_mode": rf.get("atmospheric_mode", "disable"),
-                "availability_percent": rf.get("availability_percent", 99.0),
+                # Earth-fixed runs carry the atmosphere settings: they are part of
+                # the pointing-config hash / handover key and of highest-C/N
+                # availability. A nadir live run keeps its existing RF payload
+                # (plan §11: nadir numbers are unchanged by this feature).
+                **(
+                    {
+                        "atmospheric_mode": rf.get("atmospheric_mode", "disable"),
+                        "availability_percent": rf.get("availability_percent", 99.0),
+                    }
+                    if rf.get("pointing_mode", "nadir") == "earth_fixed"
+                    else {}
+                ),
                 **_clutter_fields(point_clutter_mode, point_clutter_percentile),
                 "additional_losses_db": additional_losses_db,
                 "polarization_loss_db": polarization_loss_db,
@@ -7165,7 +7274,10 @@ def view():
                         "rows": initial_point_result.get("rows", []),
                     }
                 )
-                us.point_handover_state = _build_point_handover_context(initial_point_result)
+                us.point_handover_state = _keyed_point_handover_state(
+                    _point_handover_scope(preparation_run_id, us.point_analysis_rf_params),
+                    _build_point_handover_context(initial_point_result),
+                )
                 us.last_point_analysis_semantic_hash = _point_semantic_content_hash(initial_point_result)
                 _initial_instant, _ = parse_simulation_time_instant(start_iso)
                 if _initial_instant is not None:
@@ -7514,7 +7626,7 @@ def view():
             with rf_log_csv.open("w", newline="", encoding="utf-8") as _f:
                 _w = _csv.writer(_f)
                 _w.writerow(_http_result["columns"])
-                _w.writerows(_http_result["rows"])
+                _w.writerows(sanitize_point_csv_rows(_http_result["columns"], _http_result["rows"]))
             write_export_manifest(
                 rf_log_csv,
                 _run_clutter_envelope_from_tally(
@@ -10961,7 +11073,9 @@ def view_poll():
     # content) is rendered but commits nothing; a DIFFERENT sample at the same
     # instant is a collision — return 409 and mutate no stored state.
     if _point_active and _same_instant:
-        _hc = dict(us.point_handover_state) if us.point_handover_state else None
+        _hc = _point_handover_context_for_scope(
+            us.point_handover_state, _point_handover_scope(run_id, us.point_analysis_rf_params)
+        )
         retry_result = write_point_analysis_live_csv(
             satellites=positions,
             ground_lat=us.point_analysis_ground[0],
@@ -11003,7 +11117,8 @@ def view_poll():
             # Hand the prior accepted serving context back to the engine so the
             # live series is handover-aware (stay/switch/idle), not a sequence of
             # independent initial selections.
-            handover_context = dict(us.point_handover_state) if us.point_handover_state else None
+            handover_scope = _point_handover_scope(run_id, us.point_analysis_rf_params)
+            handover_context = _point_handover_context_for_scope(us.point_handover_state, handover_scope)
             # The run's tally BEFORE this sample; the manifest adds the sample's
             # own counts on write (main's export-manifest semantics).
             manifest_tally = point_clutter_tally
@@ -11049,7 +11164,9 @@ def view_poll():
                 _old_hash = us.last_point_analysis_semantic_hash
                 _old_instant = us.last_point_analysis_instant_ms
                 if point_result:
-                    us.point_handover_state = _build_point_handover_context(point_result)
+                    us.point_handover_state = _keyed_point_handover_state(
+                        handover_scope, _build_point_handover_context(point_result)
+                    )
                     us.last_point_analysis_semantic_hash = _point_semantic_content_hash(point_result)
                 else:
                     # A falsy (empty/engine-error) result advances the instant too,
@@ -11086,9 +11203,17 @@ def view_poll():
                     del us.live_point_analysis_csv_rows[previous_csv_count:]
                     us.live_point_analysis_projection_keys = previous_projection_keys
                     _restore_prev_handover_state()
+                    # Idempotent retry: an earlier attempt may have committed the
+                    # durable rows without writing the CSV, so heal it here. The
+                    # normal commit writes its own row below; the startup
+                    # repair runs once in _restore_new_live_run_from_request().
+                    _repair_point_csv_projection(run_id, us.live_point_analysis_csv_rows)
+                    # The repair may have written this sample's rows; register their
+                    # keys so the normal write below skips them instead of appending
+                    # a second copy.
+                    us.live_point_analysis_projection_keys.update(row["key"] for row in projection_rows)
                 if commit_status == "committed":
                     us.live_point_analysis_projection_keys.update(row["key"] for row in projection_rows)
-                _repair_point_csv_projection(run_id, us.live_point_analysis_csv_rows)
                 if point_result:
                     _write_point_analysis_csv_rows(
                         point_result,

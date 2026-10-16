@@ -28,7 +28,13 @@ from cli_config import (
     resolve_epoch,
 )
 from config_ui import GEO_PRESETS
-from csv_writers import write_all_footprints_csv, write_coverage_grid_csv, write_export_manifest, write_run_window
+from csv_writers import (
+    sanitize_point_csv_rows,
+    write_all_footprints_csv,
+    write_coverage_grid_csv,
+    write_export_manifest,
+    write_run_window,
+)
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import constellation_geo_build as _constellation_geo_build_http
@@ -778,7 +784,7 @@ def run_point_analysis(
         with out_path.open("w", newline="", encoding="utf-8") as _f:
             _w = _csv.writer(_f)
             _w.writerow(_http_result["columns"])
-            _w.writerows(_http_result["rows"])
+            _w.writerows(sanitize_point_csv_rows(_http_result["columns"], _http_result["rows"]))
         # The CSV is written directly here rather than through csv_writers, so the
         # sidecar has to be published explicitly. Without it a CLI export is
         # unidentified, and an enabled-mode run over a disabled-mode one would leave the
