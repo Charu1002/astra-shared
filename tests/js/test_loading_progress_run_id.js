@@ -235,6 +235,19 @@ async function testProgressCompleteAdoptsRunIdBeforeRedirect() {
     }
 }
 
+async function testUrlBuildersPreserveFragmentsAndEncoding() {
+    const { loading } = setup(() => response({ messages: [], complete: false, error: null }));
+    loading.targetUrl = '/view?label=hello%20world&prepare=1#details';
+    loading.completedRunId = 'run-fragment';
+
+    if (loading.prepareUrl() !== '/view?label=hello%20world&prepare=1#details') {
+        throw new Error('prepare URL did not preserve the fragment or percent encoding');
+    }
+    if (loading.readyUrl() !== '/view?label=hello%20world&ready=1&run_id=run-fragment#details') {
+        throw new Error('ready URL did not preserve the fragment or percent encoding');
+    }
+}
+
 (async () => {
     await testProgressFirstRecoversWithItsOwnId();
     await testPrepareFirstRedirectsWithItsOwnId();
@@ -248,6 +261,7 @@ async function testProgressCompleteAdoptsRunIdBeforeRedirect() {
     await testReadyRedirectDropsPrepareFlag();
     await testPrepareRedirectIsNotFollowedBeforeProgressCompletes();
     await testProgressCompleteAdoptsRunIdBeforeRedirect();
+    await testUrlBuildersPreserveFragmentsAndEncoding();
     console.log('loading progress run-id checks passed');
 })().catch(error => {
     console.error(error);

@@ -131,23 +131,16 @@ const LoadingProgress = {
     },
 
     prepareUrl() {
-        const [path, query = ''] = this.targetUrl.split('?');
-        const params = new URLSearchParams(query);
-        params.set('prepare', '1');
-        const prepareQuery = params.toString();
-        return prepareQuery ? `${path}?${prepareQuery}` : `${path}?prepare=1`;
+        return this.withQueryParam(this.targetUrl, 'prepare', '1');
     },
 
     readyUrl() {
-        const [path, query = ''] = this.targetUrl.split('?');
-        const params = new URLSearchParams(query);
-        params.delete('prepare');
-        params.set('ready', '1');
-        if (this.completedRunId && !params.has('run_id')) {
-            params.set('run_id', this.completedRunId);
+        let url = this.withoutQueryParam(this.targetUrl, 'prepare');
+        url = this.withQueryParam(url, 'ready', '1');
+        if (this.completedRunId && !this.hasQueryParam(url, 'run_id')) {
+            url = this.withQueryParam(url, 'run_id', this.completedRunId);
         }
-        const readyQuery = params.toString();
-        return readyQuery ? `${path}?${readyQuery}` : `${path}?ready=1`;
+        return url;
     },
 
     querySplit(url) {
