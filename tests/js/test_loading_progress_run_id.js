@@ -10,6 +10,10 @@ function redirectResponse() {
     return Promise.resolve({ ok: false, status: 302, type: 'basic', json: () => Promise.reject(new Error('redirect')) });
 }
 
+function opaqueRedirectResponse() {
+    return Promise.resolve({ ok: false, status: 0, type: 'opaqueredirect' });
+}
+
 async function tick() {
     await new Promise(resolve => setImmediate(resolve));
     await new Promise(resolve => setImmediate(resolve));
@@ -55,12 +59,41 @@ async function testPrepareFirstRedirectsWithItsOwnId() {
         ? response({ ready: true, run_id: 'run-B' })
         : response({ messages: [], complete: false, error: null }));
     loading.init({
-        targetUrl: '/view?run_id=run-B&x=1',
+        targetUrl: '/view?run_id=run-B&prepare=1&x=1',
         progressEndpoint: '/view_progress?run_id=run-B',
         runId: 'run-B',
     });
     await tick();
-    if (!context.window.location.href.includes('run_id=run-B')) throw new Error('prepare-first lost run B id');
+    if (context.window.location.href !== '/view?run_id=run-B&x=1&ready=1') {
+        throw new Error('prepare-first ready URL did not strip prepare=1');
+    }
+}
+
+async function testPrepareOpaqueRedirectDoesNotHangProgress() {
+    const calls = [];
+    const { loading, context, elements } = setup((url, options) => {
+        calls.push({ url, options });
+        if (url.includes('prepare=1')) return opaqueRedirectResponse();
+        return response({ messages: [], complete: true, error: null, run_id: 'run-F' });
+    });
+    loading.init({
+        targetUrl: '/footprint?run_id=run-F&prepare=1&x=1',
+        progressEndpoint: '/footprint_progress?run_id=run-F',
+        runId: 'run-F',
+    });
+    await tick();
+    const prepareCall = calls.find(call => call.url.includes('prepare=1'));
+    if (!prepareCall) throw new Error('prepare fetch was not called');
+    if (!prepareCall.options || prepareCall.options.redirect !== 'manual') {
+        throw new Error('prepare fetch did not use manual redirect handling');
+    }
+    if (!prepareCall.options.headers || prepareCall.options.headers['X-Astra-Loading-Prepare'] !== '1') {
+        throw new Error('prepare fetch did not send the prepare header');
+    }
+    if (elements.error.textContent) throw new Error('opaqueredirect prepare response showed an error');
+    if (context.window.location.href !== '/footprint?run_id=run-F&x=1&ready=1') {
+        throw new Error('progress redirect kept prepare=1 in ready URL');
+    }
 }
 
 async function testLostPrepareResponseRecoversFromProgressStatus() {
@@ -187,9 +220,38 @@ async function testPrepareRedirectIsNotFollowedBeforeProgressCompletes() {
     }
 }
 
+async function testProgressCompleteAdoptsRunIdBeforeRedirect() {
+    const { loading, context } = setup(url => url.includes('prepare=1')
+        ? new Promise(() => {})
+        : response({ messages: [], complete: true, error: null, run_id: 'run-from-progress' }));
+    loading.init({
+        targetUrl: '/footprint?prepare=1&x=1',
+        progressEndpoint: '/footprint_progress?run_id=run-from-progress',
+        runId: '',
+    });
+    await tick();
+    if (context.window.location.href !== '/footprint?x=1&ready=1&run_id=run-from-progress') {
+        throw new Error('progress-complete path did not carry progress run_id into ready URL');
+    }
+}
+
+async function testUrlBuildersPreserveFragmentsAndEncoding() {
+    const { loading } = setup(() => response({ messages: [], complete: false, error: null }));
+    loading.targetUrl = '/view?label=hello%20world&prepare=1#details';
+    loading.completedRunId = 'run-fragment';
+
+    if (loading.prepareUrl() !== '/view?label=hello%20world&prepare=1#details') {
+        throw new Error('prepare URL did not preserve the fragment or percent encoding');
+    }
+    if (loading.readyUrl() !== '/view?label=hello%20world&ready=1&run_id=run-fragment#details') {
+        throw new Error('ready URL did not preserve the fragment or percent encoding');
+    }
+}
+
 (async () => {
     await testProgressFirstRecoversWithItsOwnId();
     await testPrepareFirstRedirectsWithItsOwnId();
+    await testPrepareOpaqueRedirectDoesNotHangProgress();
     await testLostPrepareResponseRecoversFromProgressStatus();
     await testOtherTabCannotRedirectThisPreparation();
     await testOtherTabProgressCannotRedirectThisPreparation();
@@ -198,6 +260,8 @@ async function testPrepareRedirectIsNotFollowedBeforeProgressCompletes() {
     await testProgressCompleteWithoutRunIdKeepsLegacyRedirect();
     await testReadyRedirectDropsPrepareFlag();
     await testPrepareRedirectIsNotFollowedBeforeProgressCompletes();
+    await testProgressCompleteAdoptsRunIdBeforeRedirect();
+    await testUrlBuildersPreserveFragmentsAndEncoding();
     console.log('loading progress run-id checks passed');
 })().catch(error => {
     console.error(error);

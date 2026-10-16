@@ -131,23 +131,59 @@ const LoadingProgress = {
     },
 
     prepareUrl() {
-        const [path, query = ''] = this.targetUrl.split('?');
-        const params = new URLSearchParams(query);
-        params.set('prepare', '1');
-        const prepareQuery = params.toString();
-        return prepareQuery ? `${path}?${prepareQuery}` : `${path}?prepare=1`;
+        return this.withQueryParam(this.targetUrl, 'prepare', '1');
     },
 
     readyUrl() {
-        const [path, query = ''] = this.targetUrl.split('?');
-        const params = new URLSearchParams(query);
-        params.delete('prepare');
-        params.set('ready', '1');
-        if (this.completedRunId && !params.has('run_id')) {
-            params.set('run_id', this.completedRunId);
+        let url = this.withoutQueryParam(this.targetUrl, 'prepare');
+        url = this.withQueryParam(url, 'ready', '1');
+        if (this.completedRunId && !this.hasQueryParam(url, 'run_id')) {
+            url = this.withQueryParam(url, 'run_id', this.completedRunId);
         }
-        const readyQuery = params.toString();
-        return readyQuery ? `${path}?${readyQuery}` : `${path}?ready=1`;
+        return url;
+    },
+
+    querySplit(url) {
+        const hashIndex = url.indexOf('#');
+        const hash = hashIndex >= 0 ? url.slice(hashIndex) : '';
+        const withoutHash = hashIndex >= 0 ? url.slice(0, hashIndex) : url;
+        const queryIndex = withoutHash.indexOf('?');
+        return {
+            base: queryIndex >= 0 ? withoutHash.slice(0, queryIndex) : withoutHash,
+            query: queryIndex >= 0 ? withoutHash.slice(queryIndex + 1) : '',
+            hash,
+        };
+    },
+
+    queryParts(query) {
+        return query ? query.split('&').filter(part => part.length > 0) : [];
+    },
+
+    paramName(part) {
+        return decodeURIComponent(part.split('=')[0].replace(/\+/g, ' '));
+    },
+
+    joinUrlParts(parts) {
+        const query = parts.params.length ? '?' + parts.params.join('&') : '';
+        return parts.base + query + parts.hash;
+    },
+
+    hasQueryParam(url, name) {
+        const parts = this.querySplit(url);
+        return this.queryParts(parts.query).some(part => this.paramName(part) === name);
+    },
+
+    withoutQueryParam(url, name) {
+        const parts = this.querySplit(url);
+        const params = this.queryParts(parts.query).filter(part => this.paramName(part) !== name);
+        return this.joinUrlParts({ base: parts.base, params, hash: parts.hash });
+    },
+
+    withQueryParam(url, name, value) {
+        const parts = this.querySplit(this.withoutQueryParam(url, name));
+        const params = this.queryParts(parts.query);
+        params.push(`${encodeURIComponent(name)}=${encodeURIComponent(value)}`);
+        return this.joinUrlParts({ base: parts.base, params, hash: parts.hash });
     },
 
     showError(message) {
@@ -182,6 +218,7 @@ const LoadingProgress = {
                     if (this.completedRunId && data.run_id !== this.completedRunId) {
                         this.showError('Preparation completed without a matching run ID. Please reload the form.');
                     } else {
+                        if (!this.completedRunId && data.run_id) this.completedRunId = data.run_id;
                         window.location.href = this.readyUrl();
                     }
                 } else {
