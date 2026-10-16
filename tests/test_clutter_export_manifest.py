@@ -2,6 +2,7 @@ import ast
 import inspect
 import json
 import textwrap
+import time
 import zipfile
 from io import BytesIO
 from pathlib import Path
@@ -224,6 +225,88 @@ def test_multibeam_writer_publishes_matching_manifest(tmp_path):
     )
 
     assert _read_manifest(csv_path)["clutter"] == envelope
+
+
+def test_viewer_templates_do_not_offer_the_sidecar():
+    """The 2026-10-16 decision, kept as a guard rather than as the delivery test."""
+    template_dir = Path(__file__).resolve().parents[1] / "templates"
+    templates = {
+        name: (template_dir / name).read_text(encoding="utf-8")
+        for name in ("point_analysis.html", "coverage_viewer.html", "footprint_viewer.html")
+    }
+
+    for name, template in templates.items():
+        assert "Clutter Manifest" not in template, name
+        assert "download=manifest" not in template, name
+        assert "openMultibeamLog(true)" not in template, name
+
+    assert "pointManifestLink" not in templates["point_analysis.html"]
+    assert "openCoverageManifest()" not in templates["coverage_viewer.html"]
+
+
+def test_saved_project_download_delivers_the_csv_and_its_sidecar_together(tmp_path, monkeypatch):
+    """Spec section 9: Project Save and download deliver matching clutter provenance."""
+    user = "manifest-delivery"
+    projects_root = tmp_path / "projects"
+    # Project Save reads exports from the user's Current project folder.
+    current = projects_root / user / sp.CURRENT_PROJECT_FOLDER
+    current.mkdir(parents=True)
+    monkeypatch.setattr(sp, "PROJECTS_DIR", projects_root)
+
+    envelope = {
+        "model": "worldcover_p2108_p833",
+        "rf_schema_version": 1,
+        "percentile": 80.0,
+        "notices": [],
+    }
+    (current / "coverage_grid.csv").write_text(
+        "time_iso,sat_id,clutter_db\n2026-01-01T00:00:00Z,SAT-1,4.43\n", encoding="utf-8"
+    )
+    csv_writers.write_export_manifest(current / "coverage_grid.csv", envelope)
+
+    with sp.APP.test_client() as client:
+        with client.session_transaction() as session:
+            session["user"] = {"sub": user}
+
+        saved = client.post(
+            "/save_project",
+            json={
+                "name": "DeliveryCheck",
+                "constellation": {"mode": "synthetic"},
+                "rf": {
+                    "rf_schema_version": 1,
+                    "clutter_mode": "worldcover_p2108_p833",
+                    "clutter_percentile": 80.0,
+                },
+            },
+        )
+        assert saved.status_code == 200, saved.get_json()
+        # The save runs in a background thread; wait for its progress response.
+        deadline = time.monotonic() + 10
+        state = {}
+        while time.monotonic() < deadline:
+            state = client.get("/save_progress").get_json() or {}
+            if state.get("complete") or state.get("error"):
+                break
+            time.sleep(0.05)
+        assert not state.get("error"), state
+        assert state.get("complete"), state
+
+        resp = client.post(
+            "/user_files/DeliveryCheck/download_zip",
+            json={"filenames": ["coverage_grid.csv"]},
+        )
+
+    assert resp.status_code == 200, resp.get_json()
+    with zipfile.ZipFile(BytesIO(resp.data)) as archive:
+        assert sorted(archive.namelist()) == ["coverage_grid.csv", "coverage_grid.meta.json"]
+        delivered = json.loads(archive.read("coverage_grid.meta.json").decode("utf-8"))
+        assert delivered["clutter"]["model"] == "worldcover_p2108_p833"
+        assert delivered["clutter"]["rf_schema_version"] == 1
+        assert delivered["clutter"]["percentile"] == 80.0
+        assert archive.read("coverage_grid.csv").decode("utf-8").startswith(
+            "time_iso,sat_id,clutter_db"
+        )
 
 
 def test_publish_prepared_exports_copies_csv_and_sidecar(tmp_path, monkeypatch):
