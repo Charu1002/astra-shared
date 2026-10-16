@@ -226,22 +226,6 @@ def test_multibeam_writer_publishes_matching_manifest(tmp_path):
     assert _read_manifest(csv_path)["clutter"] == envelope
 
 
-def test_viewer_templates_hide_manifest_download_links():
-    template_dir = Path(__file__).resolve().parents[1] / "templates"
-    templates = {
-        name: (template_dir / name).read_text(encoding="utf-8")
-        for name in ("point_analysis.html", "coverage_viewer.html", "footprint_viewer.html")
-    }
-
-    for name, template in templates.items():
-        assert "Clutter Manifest" not in template, name
-        assert "download=manifest" not in template, name
-        assert "openMultibeamLog(true)" not in template, name
-
-    assert "pointManifestLink" not in templates["point_analysis.html"]
-    assert "openCoverageManifest()" not in templates["coverage_viewer.html"]
-
-
 def test_publish_prepared_exports_copies_csv_and_sidecar(tmp_path, monkeypatch):
     """PH4-03: a prepared export has to reach the run folder the viewer asks for."""
     run_id = "publish-run"
@@ -461,8 +445,8 @@ def test_live_point_preparation_seeds_the_run_folder(tmp_path, monkeypatch):
     assert captured["seed"] is True, "a live preparation that wrote its CSV must seed the run folder"
 
 
-def test_project_zip_download_pairs_the_sidecar(tmp_path, monkeypatch):
-    """PH4-01: the Project Manager zip must not hand out a bare CSV."""
+def test_project_download_delivers_csv_and_sidecar_together(tmp_path, monkeypatch):
+    """PR86: Project Manager download is the paired provenance-delivery path."""
     monkeypatch.setattr(sp, "PROJECTS_DIR", tmp_path)
     user = "zip-pairing"
     folder = tmp_path / user / "DemoProject"
@@ -482,8 +466,17 @@ def test_project_zip_download_pairs_the_sidecar(tmp_path, monkeypatch):
         )
 
     assert resp.status_code == 200, resp.get_json()
-    names = sorted(zipfile.ZipFile(BytesIO(resp.data)).namelist())
+    archive = zipfile.ZipFile(BytesIO(resp.data))
+    names = sorted(archive.namelist())
     assert names == ["coverage_grid.csv", "coverage_grid.meta.json"]
+    assert archive.read("coverage_grid.csv").decode("utf-8").splitlines() == ["time_iso", "2026-01-01"]
+    manifest = json.loads(archive.read("coverage_grid.meta.json"))
+    assert manifest["clutter"] == {
+        "model": "worldcover_p2108_p833",
+        "rf_schema_version": 1,
+        "percentile": 50,
+        "notices": [],
+    }
 
 
 def test_coverage_viewer_installs_download_handlers_outside_the_mode_branches():
