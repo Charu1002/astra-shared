@@ -1179,6 +1179,36 @@ def _bind_user_state_run(us: UserState, run_id: str, analysis_mode: str) -> RunE
     return execution
 
 
+def _tag_failed_timestep_index(exc: BaseException, index: int) -> None:
+    """Record which timestep failed on the exception (innermost tag wins)."""
+    if getattr(exc, "failed_timestep_index", None) is None:
+        try:
+            exc.failed_timestep_index = int(index)
+        except (AttributeError, TypeError, ValueError):
+            pass
+
+
+def _failed_timestep_index(exc: BaseException, us: UserState, analysis_mode: str, live: bool) -> int | None:
+    """earth_fixed_run_failure_v1.failed_timestep_index: the index the compute
+    tagged on the exception (temporal runs), else for a live run the index of
+    the sample being added (each poll rolls its own timestep back on failure, so
+    that is the count of committed samples). None when unknown."""
+    tagged = getattr(exc, "failed_timestep_index", None)
+    if isinstance(tagged, int) and not isinstance(tagged, bool) and tagged >= 0:
+        return tagged
+    if not live:
+        return None
+    try:
+        series = {
+            "point": us.live_point_analysis_timesteps,
+            "coverage": us.live_session_timesteps,
+            "footprint": us.live_footprint_timesteps,
+        }.get(analysis_mode)
+        return len(series) if isinstance(series, list) else None
+    except Exception:
+        return None
+
+
 def _run_compute_guard(analysis_mode: str):
     """Serialize one run's compute phase while allowing stop/cancel requests through."""
     def decorator(handler):
@@ -1276,7 +1306,11 @@ def _run_compute_guard(analysis_mode: str):
                     # temporal_coverage / ...), not just the coarse analysis mode.
                     "failed_operation": (f"live_{analysis_mode}" if execution.durable_failure else f"temporal_{analysis_mode}"),
                     "failed_at": normalize_simulation_time(_dt.datetime.now(_dt.timezone.utc))[0],
-                    "failed_timestep_index": getattr(execution, "failed_timestep_index", None),
+                    # The run's own state holds its timesteps (an isolated copy
+                    # for a reserved/persisted run, the user-wide state otherwise).
+                    "failed_timestep_index": _failed_timestep_index(
+                        exc, getattr(execution, "state", None) or us, analysis_mode, bool(execution.durable_failure)
+                    ),
                 }
                 if execution.durable_failure and not execution.persisted:
                     # First failure before any persistence: a SINGLE atomic INSERT
@@ -4577,12 +4611,59 @@ def _build_point_handover_context(result: dict) -> dict:
 
 
 # Per-satellite handover state value shape (see _build_point_handover_context).
+# These three fields are the engine's prior-serving context.
 _POINT_HANDOVER_STATE_FIELDS = {
     "previous_serving_target_id": (str, type(None)),
     "previous_serving_target": (str, type(None)),
     "previous_beam_idle": (bool,),
 }
+# Plan §6.5 per-key bookkeeping stored beside the context: the accepted sample's
+# time, that satellite's semantic-content hash, and its transition metadata.
+# Optional so a record persisted before these fields existed still restores.
+_POINT_HANDOVER_VALUE_FIELDS = {
+    "last_time": (str,),
+    "last_semantic_content_hash": (str, type(None)),
+    "last_transition_metadata": (dict, type(None)),
+}
+_POINT_TRANSITION_METADATA_FIELDS = (
+    "transition_type",
+    "assignment_changed",
+    "previous_serving_target_id",
+    "previous_serving_target",
+)
 _POINT_HANDOVER_KEY_FIELDS = ("user_or_session_id", "run_id", "pointing_config_hash", "sat_id")
+
+
+def _point_handover_value_by_sat_id(result: dict, time_iso: str) -> dict:
+    """The handover context for each satellite of an accepted sample, plus the
+    §6.5 per-key last_time / last_semantic_content_hash / last_transition_metadata."""
+    context = _build_point_handover_context(result)
+    columns = (result or {}).get("columns") or []
+    if not context or "sat_id" not in columns:
+        return context
+    sat_idx = columns.index("sat_id")
+    for row in result.get("rows") or []:
+        if sat_idx >= len(row):
+            continue
+        sat_id = str(row[sat_idx]).strip()
+        if sat_id not in context:
+            continue
+        metadata = {}
+        for field in _POINT_TRANSITION_METADATA_FIELDS:
+            index = columns.index(field) if field in columns else None
+            value = row[index] if index is not None and index < len(row) else None
+            if field == "assignment_changed" and value is not None:
+                value = str(value).strip().lower() == "true"
+            elif value in ("",):
+                value = None
+            metadata[field] = value
+        context[sat_id] = {
+            **context[sat_id],
+            "last_time": str(time_iso),
+            "last_semantic_content_hash": _point_semantic_content_hash({"columns": columns, "rows": [row]}),
+            "last_transition_metadata": metadata if any(v is not None for v in metadata.values()) else None,
+        }
+    return context
 
 
 def _point_handover_scope(run_id: str | None, rf_params: dict | None) -> tuple[str, str, str]:
@@ -4598,9 +4679,10 @@ def _keyed_point_handover_state(scope: tuple[str, str, str], context_by_sat_id: 
 
 def _point_handover_context_for_scope(state: dict, scope: tuple[str, str, str]) -> dict | None:
     """The {sat_id: context} the engine needs, taken only from records that
-    belong to this user, run and pointing configuration."""
+    belong to this user, run and pointing configuration. Only the engine's
+    prior-serving fields are sent, not the per-key bookkeeping."""
     context = {
-        key[3]: dict(value)
+        key[3]: {field: value[field] for field in _POINT_HANDOVER_STATE_FIELDS if field in value}
         for key, value in (state or {}).items()
         if isinstance(key, tuple) and len(key) == 4 and key[:3] == scope
     }
@@ -4625,9 +4707,13 @@ def _point_handover_record_key(record) -> tuple[str, str, str, str] | None:
     if not all(isinstance(part, str) for part in key) or not all(key[1:]):
         return None
     state = record.get("state")
-    if not isinstance(state, dict) or set(state) != set(_POINT_HANDOVER_STATE_FIELDS):
+    if not isinstance(state, dict) or not set(_POINT_HANDOVER_STATE_FIELDS) <= set(state):
+        return None
+    if set(state) - set(_POINT_HANDOVER_STATE_FIELDS) - set(_POINT_HANDOVER_VALUE_FIELDS):
         return None
     if not all(isinstance(state[field], types) for field, types in _POINT_HANDOVER_STATE_FIELDS.items()):
+        return None
+    if not all(isinstance(state[field], types) for field, types in _POINT_HANDOVER_VALUE_FIELDS.items() if field in state):
         return None
     return key
 
@@ -4663,77 +4749,103 @@ def _restore_point_handover_state(records, scope: tuple[str, str, str]) -> dict:
     return {key: state for key, state in candidates.items() if key not in duplicated}
 
 
-def _repair_point_csv_projection(run_id: str, stored_rows: list[dict]) -> None:
-    """Rebuild a missing Point CSV projection from persisted RF rows."""
+def _repair_point_csv_projection(
+    run_id: str, stored_rows: list[dict], *, pointing_config_hash: str | None = None
+) -> None:
+    """Rebuild a missing Point CSV projection from persisted RF rows.
+
+    Rows are deduplicated on (instant, sat_id, pointing_config_hash), matching
+    the durable projection key. Durable rows carry their hash in their key; the
+    run's in-memory rows and the rows already in the run-scoped CSV (which has
+    no hash column) belong to this run, so they carry the run's hash.
+    """
     durable_rows = live_source_store.retrieve_point_projection_rows(run_id)
-    if durable_rows:
-        stored_rows = stored_rows or []
-        by_time = {str(item.get("time_iso")): dict(item) for item in stored_rows}
-        for item in durable_rows:
-            timestamp = str(item.get("time_iso"))
-            bucket = by_time.setdefault(
-                timestamp,
-                {
-                    "time_iso": item.get("time_iso"),
-                    "columns": item.get("columns", []),
-                    "rows": [],
-                },
-            )
-            columns = bucket.get("columns") or item.get("columns", [])
-            sat_id_index = list(columns).index("sat_id") if "sat_id" in columns else None
-            row = item.get("row", [])
-            if sat_id_index is not None:
-                sat_id = str(row[sat_id_index]).strip() if sat_id_index < len(row) else ""
-                existing_ids = {
-                    str(existing[sat_id_index]).strip()
-                    for existing in bucket.get("rows", [])
-                    if sat_id_index < len(existing)
-                }
-                if sat_id in existing_ids:
-                    continue
-            bucket.setdefault("rows", []).append(row)
-        stored_rows = list(by_time.values())
-    if not stored_rows:
+    durable_hashes = {
+        str(item.get("key")).rsplit(":", 1)[-1] for item in durable_rows if isinstance(item.get("key"), str) and ":" in item["key"]
+    }
+    run_hash = pointing_config_hash
+    if run_hash is not None and durable_hashes and run_hash not in durable_hashes:
+        # The run's hash should always appear in its own durable keys. If it
+        # does not, do not guess: fall back to (instant, sat_id), which cannot
+        # write a second copy of a row.
+        APP.logger.warning("Point CSV repair for %s: run hash not among durable keys; deduping without it", run_id)
+        run_hash = None
+
+    def _row_hash(item) -> str | None:
+        if run_hash is None:
+            return None
+        key = item.get("key")
+        return key.rsplit(":", 1)[-1] if isinstance(key, str) and ":" in key else run_hash
+
+    def _norm_ts(value):
+        # Normalize to the canonical millisecond instant for DEDUP IDENTITY only,
+        # so alternate spellings of one instant match the durable projection key
+        # (keyed on the normalized instant); the written timestamp column keeps
+        # its original value.
+        return normalize_simulation_time(value)[0] or str(value or "")
+
+    # Rows grouped by time in first-seen order (the run's rows, then durable
+    # rows; a durable row joins its time's group), each with its hash.
+    groups: dict[str, dict] = {}
+    for item in stored_rows or []:
+        group = groups.setdefault(
+            str(item.get("time_iso")), {"time_iso": item.get("time_iso"), "columns": item.get("columns", []), "rows": []}
+        )
+        group["rows"].extend((row, run_hash) for row in item.get("rows") or [])
+    for item in durable_rows:
+        group = groups.setdefault(
+            str(item.get("time_iso")), {"time_iso": item.get("time_iso"), "columns": item.get("columns", []), "rows": []}
+        )
+        columns = group.get("columns") or item.get("columns", [])
+        row = item.get("row", [])
+        row_hash = _row_hash(item)
+        sat_id_index = list(columns).index("sat_id") if "sat_id" in columns else None
+        if sat_id_index is not None:
+            sat_id = str(row[sat_id_index]).strip() if sat_id_index < len(row) else ""
+            if any(
+                sat_id_index < len(other) and str(other[sat_id_index]).strip() == sat_id and other_hash == row_hash
+                for other, other_hash in group["rows"]
+            ):
+                continue
+        group["rows"].append((row, row_hash))
+    entries = [
+        (group["time_iso"], group.get("columns") or [], row, row_hash)
+        for group in groups.values()
+        for row, row_hash in group["rows"]
+    ]
+    if not groups:
         return
     out_dir = resolve_run_output_dir(run_id)
     if out_dir is None:
         return
     out_path = out_dir / "point_analysis.csv"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    first = stored_rows[0]
-
-    def _norm_ts(value):
-        # Normalize to the canonical millisecond instant for DEDUP IDENTITY only,
-        # so alternate spellings of one instant match the durable projection key
-        # (keyed on the normalized instant); the written timestamp column keeps
-        # its original value, and pointing_config_hash is constant within a run.
-        return normalize_simulation_time(value)[0] or str(value or "")
+    first_columns = list(next(iter(groups.values())).get("columns") or [])
 
     if not out_path.exists():
         with out_path.open("w", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)
-            writer.writerow(["timestamp"] + list(first.get("columns", [])))
-            for item in stored_rows:
-                timestamp = item.get("time_iso", "")
-                for row in sanitize_point_csv_rows(item.get("columns") or first.get("columns", []), item.get("rows", [])):
-                    writer.writerow([timestamp] + row)
+            writer.writerow(["timestamp"] + first_columns)
+            for time_iso, columns, row, _row_hash_value in entries:
+                for clean in sanitize_point_csv_rows(columns or first_columns, [row]):
+                    writer.writerow([time_iso or ""] + clean)
         return
 
     with out_path.open("r", newline="", encoding="utf-8") as stream:
         reader = csv.DictReader(stream)
-        existing = {(_norm_ts(row.get("timestamp", "")), str(row.get("sat_id", "")).strip()) for row in reader}
-    sat_id_index = list(first.get("columns", [])).index("sat_id") if "sat_id" in first.get("columns", []) else None
+        existing = {(_norm_ts(row.get("timestamp", "")), str(row.get("sat_id", "")).strip(), run_hash) for row in reader}
+    sat_id_index = first_columns.index("sat_id") if "sat_id" in first_columns else None
     if sat_id_index is None:
         return
     with out_path.open("a", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        for item in stored_rows:
-            timestamp = str(item.get("time_iso", ""))
-            for row in sanitize_point_csv_rows(item.get("columns") or first.get("columns", []), item.get("rows", [])):
-                identity = (_norm_ts(timestamp), str(row[sat_id_index]).strip() if sat_id_index < len(row) else "")
+        for time_iso, columns, row, row_hash in entries:
+            timestamp = str(time_iso or "")
+            for clean in sanitize_point_csv_rows(columns or first_columns, [row]):
+                identity = (_norm_ts(timestamp), str(clean[sat_id_index]).strip() if sat_id_index < len(clean) else "", row_hash)
                 if identity in existing:
                     continue
-                writer.writerow([timestamp] + row)
+                writer.writerow([timestamp] + clean)
                 existing.add(identity)
 
 
@@ -5224,6 +5336,69 @@ def _valid_coverage_assignment_record(record: dict, pointing_mode: str) -> bool:
     )
 
 
+# Plan §5.4: envelope identity keys a chunk may carry (presence AND value must
+# match across a merge), transport/cache fields that are never content, and the
+# serving fields every covered grid cell must carry and agree on.
+_COVERAGE_ENVELOPE_IDENTITY_KEYS = frozenset({"run_id", "project_result_id", "saved_result_id"})
+_COVERAGE_TRANSPORT_FIELDS = frozenset(
+    {"chunk_id", "source_chunk_id", "poll_id", "cache_key", "run_id", "user_or_session_id", "sequence", "seq"}
+)
+_COVERAGE_COVERED_SERVING_KEYS = (
+    "sat_id", "serving_target_id", "serving_target", "serving_target_index", "target_lat", "target_lon",
+    "target_alt_km", "steering_deg", "target_elevation_deg",
+)
+_COVERAGE_GEO_FIELDS = frozenset(
+    {"lat", "lon", "grid_lat", "grid_lon", "sat_lat", "sat_lon", "target_lat", "target_lon", "west", "south",
+     "east", "north", "latStep", "lonStep", "effectiveLatStepDeg", "effectiveLonStepDeg"}
+)
+_COVERAGE_LINK_SUFFIXES = ("_db", "_dbm", "_dbw_m2", "_db_hz", "_db_per_k", "_bps", "_baud")
+_COVERAGE_LINK_FIELDS = frozenset({"rx_dbm", "rx", "fspl", "clutter"})
+
+
+class _NonFiniteMergeValue(ValueError):
+    pass
+
+
+def _coverage_merge_equality_value(key, value):
+    """Merge-output quantization for equality only (plan §5.4): -0.0 == 0.0,
+    non-finite rejected, angular/geographic 9 dp, dB/link/rate 6 dp, other
+    computed floats 9 significant digits. Output rows keep their values."""
+    if isinstance(value, dict):
+        return {k: _coverage_merge_equality_value(k, v) for k, v in value.items() if k not in _COVERAGE_TRANSPORT_FIELDS}
+    if isinstance(value, (list, tuple)):
+        return [_coverage_merge_equality_value(key, item) for item in value]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return value
+    number = float(value)
+    if not math.isfinite(number):
+        raise _NonFiniteMergeValue(key)
+    if number == 0.0:
+        return 0.0
+    name = str(key)
+    if name in _COVERAGE_GEO_FIELDS or name.endswith("_deg"):
+        return round(number, 9)
+    if name in _COVERAGE_LINK_FIELDS or name.endswith(_COVERAGE_LINK_SUFFIXES):
+        return round(number, 6)
+    return float(format(number, ".9g"))
+
+
+def _coverage_envelope_identity(raw: dict) -> tuple | None:
+    """Allowlisted envelope identity of a chunk, or None when it is malformed or
+    carries a key outside the allowlist."""
+    envelope = raw.get("envelope_identity")
+    if envelope is None:
+        return ()
+    if not isinstance(envelope, dict) or set(envelope) - _COVERAGE_ENVELOPE_IDENTITY_KEYS:
+        return None
+    normalized = []
+    for key in sorted(envelope):
+        value = envelope[key]
+        if not isinstance(value, str) or not value.strip():
+            return None
+        normalized.append((key, value.strip()))
+    return tuple(normalized)
+
+
 def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, list[str]]:
     """Normalize and merge v2 Coverage chunks by time, assignment, and grid cell."""
     if not isinstance(chunks, list) or not chunks:
@@ -5266,7 +5441,13 @@ def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, l
             return None, ["conflicting_coverage_assignment_chunk"]
         if not config_hash or not result_id or mode not in {"nadir", "earth_fixed"} or not isinstance(order, list):
             return None, ["conflicting_coverage_assignment_chunk"]
-        current_identity = (config_hash, result_id, mode)
+        envelope_identity = _coverage_envelope_identity(raw)
+        if envelope_identity is None:
+            return None, ["conflicting_coverage_assignment_chunk"]
+        # Allowlisted envelope identity (run_id / project_result_id /
+        # saved_result_id) is part of the series identity: a key present in one
+        # chunk and absent in another is a conflict, not a wildcard.
+        current_identity = (config_hash, result_id, mode, envelope_identity)
         if identity is None:
             identity = current_identity
         elif identity != current_identity:
@@ -5341,9 +5522,14 @@ def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, l
                     return None, ["conflicting_coverage_assignment_chunk"]
                 if point.get("no_coverage_reason") not in (None, ""):
                     return None, ["conflicting_coverage_assignment_chunk"]
-                for key in ("sat_id", "serving_target_id", "serving_target", "serving_target_index", "target_lat", "target_lon", "target_alt_km", "steering_deg", "target_elevation_deg"):
-                    if key in point and point.get(key) != assignment.get(key):
-                        return None, ["conflicting_coverage_assignment_chunk"]
+                # A covered cell must CARRY its serving fields and agree with its
+                # assignment row; an absent field is not a pass.
+                try:
+                    for key in _COVERAGE_COVERED_SERVING_KEYS:
+                        if key not in point or _coverage_merge_equality_value(key, point.get(key)) != _coverage_merge_equality_value(key, assignment.get(key)):
+                            return None, ["conflicting_coverage_assignment_chunk"]
+                except _NonFiniteMergeValue:
+                    return None, ["conflicting_coverage_assignment_chunk"]
             else:
                 if point.get("serving_satellite_present") is not False or point.get("serving_beam_idle") is not False:
                     return None, ["conflicting_coverage_assignment_chunk"]
@@ -5406,30 +5592,47 @@ def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, l
             if order_by_time.get(item["time"]) != item["order"]:
                 return None, ["conflicting_coverage_assignment_chunk"]
 
+    # Cross-chunk dedupe compares canonical content: transport/cache fields
+    # removed and the merge-output numeric quantization applied, so harmless
+    # last-ULP recomputation or -0.0 differences are not false conflicts. The
+    # emitted rows keep their values (minus transport fields).
+    # Canonical content is computed only when two chunks actually share a key,
+    # so a single chunk is never rejected by the equality rules.
+    def _same_content(first: dict, second: dict, *, ignore: tuple[str, ...] = ()) -> bool:
+        def _content(record):
+            return _coverage_merge_equality_value(None, {k: v for k, v in record.items() if k not in ignore})
+
+        return _content(first) == _content(second)
+
     assignment_by_key = {}
     assignment_remap = {}
-    for item in normalized:
-        for old_index, record in item["assignments"].items():
-            key = (item["time"], record["sat_id"])
-            content = {key: value for key, value in record.items() if key != "assignment_index"}
-            existing = assignment_by_key.get(key)
-            if existing is not None and existing["content"] != content:
-                return None, ["conflicting_coverage_assignment_chunk"]
-            if existing is None:
-                existing = {"record": dict(record), "content": content, "index": len(assignment_by_key)}
-                assignment_by_key[key] = existing
-            assignment_remap[(item["chunk"], old_index)] = existing["index"]
+    try:
+        for item in normalized:
+            for old_index, record in item["assignments"].items():
+                key = (item["time"], record["sat_id"])
+                existing = assignment_by_key.get(key)
+                if existing is not None and not _same_content(existing["record"], record, ignore=("assignment_index",)):
+                    return None, ["conflicting_coverage_assignment_chunk"]
+                if existing is None:
+                    existing = {
+                        "record": {name: value for name, value in record.items() if name not in _COVERAGE_TRANSPORT_FIELDS},
+                        "index": len(assignment_by_key),
+                    }
+                    assignment_by_key[key] = existing
+                assignment_remap[(item["chunk"], old_index)] = existing["index"]
 
-    merged_points = {}
-    for item in normalized:
-        for cell, old_index, point in item["cells"]:
-            key = (item["time"], cell)
-            row = dict(point)
-            row["assignment_index"] = -1 if old_index == -1 else assignment_remap[(item["chunk"], old_index)]
-            existing = merged_points.get(key)
-            if existing is not None and existing != row:
-                return None, ["conflicting_coverage_assignment_chunk"]
-            merged_points.setdefault(key, row)
+        merged_points = {}
+        for item in normalized:
+            for cell, old_index, point in item["cells"]:
+                key = (item["time"], cell)
+                row = {name: value for name, value in point.items() if name not in _COVERAGE_TRANSPORT_FIELDS}
+                row["assignment_index"] = -1 if old_index == -1 else assignment_remap[(item["chunk"], old_index)]
+                existing = merged_points.get(key)
+                if existing is not None and not _same_content(existing, row):
+                    return None, ["conflicting_coverage_assignment_chunk"]
+                merged_points.setdefault(key, row)
+    except _NonFiniteMergeValue:
+        return None, ["conflicting_coverage_assignment_chunk"]
 
     # Assignment-table order is ascending time, then the per-time satellite
     # computation order (rank), then sat_id (plan §5.4 rule 4) — not plain sat_id.
@@ -5454,11 +5657,16 @@ def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, l
     points_out = [merged_points[key] for key in sorted(merged_points, key=lambda key: (key[0], key[1]))]
     first = normalized[0]
     bounds_by_time = {}
-    for item in normalized:
-        existing_bounds = bounds_by_time.get(item["time"])
-        if existing_bounds is not None and existing_bounds != item["bounds"]:
-            return None, ["conflicting_coverage_assignment_chunk"]
-        bounds_by_time[item["time"]] = item["bounds"]
+    try:
+        for item in normalized:
+            existing_bounds = bounds_by_time.get(item["time"])
+            if existing_bounds is not None and _coverage_merge_equality_value(
+                None, existing_bounds
+            ) != _coverage_merge_equality_value(None, item["bounds"]):
+                return None, ["conflicting_coverage_assignment_chunk"]
+            bounds_by_time.setdefault(item["time"], item["bounds"])
+    except _NonFiniteMergeValue:
+        return None, ["conflicting_coverage_assignment_chunk"]
     # Recompute the merged summaries over finite received-power values (plan §5.4
     # CoverageMergedEnvelopeV2); all three are None when no finite value exists.
     # Use rx_dbm; fall back to legacy rx ONLY for a row with no rx_dbm key
@@ -5780,7 +5988,11 @@ def compute_temporal_coverage_grid(
     with _cf.ThreadPoolExecutor(max_workers=max_workers) as pool:
         future_to_index = {pool.submit(_compute_one_timestep, i): i for i in range(total_steps)}
         for future in _cf.as_completed(future_to_index):
-            i, timestep = future.result()
+            try:
+                i, timestep = future.result()
+            except Exception as exc:
+                _tag_failed_timestep_index(exc, future_to_index[future])
+                raise
             timesteps[i] = timestep
             with completed_lock:
                 completed += 1
@@ -6315,6 +6527,8 @@ def _store_new_live_run(
     us: UserState,
     analysis_mode: str,
     run_id: str | None = None,
+    *,
+    point_projection_rows: list[dict] | None = None,
 ) -> str | None:
     if not payload or not _new_live_run_enabled(params):
         return None
@@ -6327,8 +6541,19 @@ def _store_new_live_run(
             and reserved.analysis_mode == analysis_mode
             else None
         )
-    run = _new_live_run_record(params, payload, us, analysis_mode, run_id)
-    run_id = live_source_store.store_run(run, run_id=run_id)
+    if point_projection_rows:
+        # The initial Point sample is stored SQLite-first, like every poll: the
+        # record lists its projection keys and the projection rows are inserted
+        # in the same transaction as the record (REV4-06).
+        projected_keys = set(us.live_point_analysis_projection_keys)
+        projected_keys.update(str(row["key"]) for row in point_projection_rows)
+        run = _new_live_run_record(
+            params, payload, us, analysis_mode, run_id, point_projection_keys=projected_keys
+        )
+        run_id = live_source_store.store_run(run, run_id=run_id, projection_rows=point_projection_rows)
+    else:
+        run = _new_live_run_record(params, payload, us, analysis_mode, run_id)
+        run_id = live_source_store.store_run(run, run_id=run_id)
     with us.run_registry_lock:
         execution = us.run_registry.get(run_id)
         if execution:
@@ -6556,7 +6781,11 @@ def _restore_new_live_run_from_request(
         us.last_point_analysis_instant_ms = point.get("last_instant_ms")
         us.last_point_analysis_semantic_hash = point.get("last_semantic_hash")
         if restored_execution is None or not restored_execution.point_projection_repaired:
-            _repair_point_csv_projection(run_id, us.live_point_analysis_csv_rows)
+            _repair_point_csv_projection(
+                run_id,
+                us.live_point_analysis_csv_rows,
+                pointing_config_hash=_pointing_config_hash(us.point_analysis_rf_params),
+            )
             if restored_execution is not None:
                 restored_execution.point_projection_repaired = True
 
@@ -6836,6 +7065,7 @@ def view():
 
     _http_result = None
     initial_point_result = None
+    deferred_initial_csv = None
 
     # Check for SGP4
     if not HAS_SGP4:
@@ -7181,10 +7411,15 @@ def view():
                 # the pointing-config hash / handover key and of highest-C/N
                 # availability. A nadir live run keeps its existing RF payload
                 # (plan §11: nadir numbers are unchanged by this feature).
+                # The wavelength-domain aperture is earth-fixed only for the same
+                # reason: it is part of earth_fixed_rf_identity_v1, so an aperture
+                # change must change the pointing-config hash; it was never on the
+                # nadir live payload (the engine uses aperture_radius_m first).
                 **(
                     {
                         "atmospheric_mode": rf.get("atmospheric_mode", "disable"),
                         "availability_percent": rf.get("availability_percent", 99.0),
+                        "aperture_radius_wl": rf.get("aperture_radius_wl"),
                     }
                     if rf.get("pointing_mode", "nadir") == "earth_fixed"
                     else {}
@@ -7205,10 +7440,6 @@ def view():
                 "antenna_model": antenna_model,
                 "custom_antenna": rf.get("custom_antenna"),
                 "aperture_radius_m": aperture_radius_m,
-                # Carry the wavelength-domain aperture too: it is an antenna-pattern
-                # computation input and part of the shared earth_fixed_rf_identity_v1,
-                # so an aperture change must change the pointing-config hash.
-                "aperture_radius_wl": rf.get("aperture_radius_wl"),
                 "max_gain_dbi": max_gain_dbi,
                 "ln_db": ln_db,
                 "ellipticity_ratio": ellipticity_ratio,
@@ -7243,6 +7474,12 @@ def view():
             out_path = (out_dir / "point_analysis.csv") if out_dir is not None else (BASE_DIR / "point_analysis.csv")
             write_run_window(out_path, None)
             initial_point_tally = _get_point_run_clutter_tally(us.progress, preparation_run_id)
+            # A durable live run (prepared tle_list/ids_names run) stores its
+            # initial sample SQLite-first, exactly like a poll: compute it here,
+            # and write the CSV row only after _store_new_live_run has committed
+            # the record and its projection rows (see the prepare block below).
+            # Other live runs have no durable record and write it straight away.
+            defer_initial_csv = bool(prepare_mode and new_live_payload and _new_live_run_enabled(params))
             initial_point_result = write_point_analysis_live_csv(
                 satellites=initial_positions,
                 ground_lat=point_lat,
@@ -7251,8 +7488,11 @@ def view():
                 out_path=out_path,
                 rf_params=us.point_analysis_rf_params,
                 append=False,  # Start fresh file
+                write=not defer_initial_csv,
                 clutter_tally=initial_point_tally,
             )
+            if defer_initial_csv:
+                deferred_initial_csv = (out_path, start_iso, initial_point_tally)
             _record_point_run_clutter_result(us.progress, preparation_run_id, initial_point_result)
             us.live_point_analysis_timesteps.append(
                 {
@@ -7276,7 +7516,7 @@ def view():
                 )
                 us.point_handover_state = _keyed_point_handover_state(
                     _point_handover_scope(preparation_run_id, us.point_analysis_rf_params),
-                    _build_point_handover_context(initial_point_result),
+                    _point_handover_value_by_sat_id(initial_point_result, start_iso),
                 )
                 us.last_point_analysis_semantic_hash = _point_semantic_content_hash(initial_point_result)
                 _initial_instant, _ = parse_simulation_time_instant(start_iso)
@@ -7676,9 +7916,35 @@ def view():
                 )
     # Prepare mode: finish only after CSV/logging is done, then return JSON for loading page.
     if prepare_mode:
+        initial_projection_rows = (
+            _point_projection_rows(
+                preparation_run_id, deferred_initial_csv[1], us.point_analysis_rf_params, initial_point_result
+            )
+            if deferred_initial_csv is not None and initial_point_result
+            else None
+        )
         run_id = _store_new_live_run(
-            params, new_live_payload, us, "point", run_id=preparation_run_id
+            params,
+            new_live_payload,
+            us,
+            "point",
+            run_id=preparation_run_id,
+            point_projection_rows=initial_projection_rows,
         ) or preparation_run_id
+        if deferred_initial_csv is not None and initial_point_result:
+            # The record and the initial projection rows are committed; now the
+            # CSV row (a crash before this point is healed by the restore repair).
+            initial_out_path, initial_time_iso, initial_tally = deferred_initial_csv
+            _write_point_analysis_csv_rows(
+                initial_point_result,
+                initial_time_iso,
+                initial_out_path,
+                us.point_analysis_rf_params,
+                append=False,  # Start fresh file
+                projection_keys=us.live_point_analysis_projection_keys,
+                projection_key_prefix=f"{run_id}:{normalize_simulation_time(initial_time_iso)[0] or initial_time_iso}",
+                clutter_tally=initial_tally,
+            )
         # Seed the run folder from the CSV this preparation just wrote -- live included.
         # Phase 3 skipped live here to stop a run seeding itself from an *earlier* run's
         # top-level CSV; that cannot happen when this preparation wrote the file itself,
@@ -11165,7 +11431,7 @@ def view_poll():
                 _old_instant = us.last_point_analysis_instant_ms
                 if point_result:
                     us.point_handover_state = _keyed_point_handover_state(
-                        handover_scope, _build_point_handover_context(point_result)
+                        handover_scope, _point_handover_value_by_sat_id(point_result, time_iso)
                     )
                     us.last_point_analysis_semantic_hash = _point_semantic_content_hash(point_result)
                 else:
@@ -11207,13 +11473,18 @@ def view_poll():
                     # durable rows without writing the CSV, so heal it here. The
                     # normal commit writes its own row below; the startup
                     # repair runs once in _restore_new_live_run_from_request().
-                    _repair_point_csv_projection(run_id, us.live_point_analysis_csv_rows)
+                    _repair_point_csv_projection(
+                        run_id,
+                        us.live_point_analysis_csv_rows,
+                        pointing_config_hash=_pointing_config_hash(us.point_analysis_rf_params),
+                    )
                     # The repair may have written this sample's rows; register their
                     # keys so the normal write below skips them instead of appending
                     # a second copy.
                     us.live_point_analysis_projection_keys.update(row["key"] for row in projection_rows)
-                if commit_status == "committed":
-                    us.live_point_analysis_projection_keys.update(row["key"] for row in projection_rows)
+                # On "committed" the keys are NOT pre-registered: the writer below
+                # adds each key as it writes the row. Pre-registering them made the
+                # writer skip every row of a normal committed poll.
                 if point_result:
                     _write_point_analysis_csv_rows(
                         point_result,
@@ -14346,11 +14617,15 @@ def load_replay(name):
     """Load replay timesteps from folder/replay.json into PRECOMPUTED_TIMESTEPS."""
     us = get_user_state()
     run_id = request.args.get("run_id")
+    # A failed run still serves the timesteps it saved before failing (as
+    # /timestep does); the failure is returned beside them, and only when there
+    # is nothing saved does the request answer with the stored error envelope.
+    run_failure = None
     if run_id:
         execution = _bind_execution_run(us, run_id, request.args.get("analysis", "coverage"))
         us = _activate_execution_run(execution)
         if execution.lifecycle_state == "failed":
-            return _earth_fixed_failed_response(execution.failure, run_id)
+            run_failure = execution.failure or {}
 
     safe_name = sanitize_project_name(name)
     if not safe_name:
@@ -14367,6 +14642,8 @@ def load_replay(name):
         return jsonify({"error": "Invalid project path"}), 400
 
     if not replay_path.exists():
+        if run_failure is not None:
+            return _earth_fixed_failed_response(run_failure, run_id)
         return jsonify({"error": "Replay file not found"}), 404
 
     try:
@@ -14374,6 +14651,8 @@ def load_replay(name):
             data = json.load(f)
 
         replay_timesteps = data.get("timesteps", [])
+        if run_failure is not None and not replay_timesteps:
+            return _earth_fixed_failed_response(run_failure, run_id)
         analysis_type = data.get("analysis_type", "coverage")
         if analysis_type == "live_point":
             us.precomputed_point_analysis_timesteps = replay_timesteps
@@ -14457,6 +14736,9 @@ def load_replay(name):
                 "city": city,
                 "country": country,
                 "state": state,
+                # Only for a failed run: the stored failure, so the viewer knows
+                # timesteps after failed_timestep_index were never produced.
+                **({"run_failure": run_failure} if run_failure is not None else {}),
             }
         )
     except ClutterConfigError as exc:
@@ -14474,11 +14756,14 @@ def load_footprint_replay(name: str):
     """Load footprint replay timesteps into PRECOMPUTED_FOOTPRINTS."""
     us = get_user_state()
     run_id = request.args.get("run_id")
+    # As /load_replay: a failed run still serves its saved timesteps, with the
+    # failure beside them; with nothing saved it answers with the stored error.
+    run_failure = None
     if run_id:
         execution = _bind_execution_run(us, run_id, "footprint")
         us = _activate_execution_run(execution)
         if execution.lifecycle_state == "failed":
-            return _earth_fixed_failed_response(execution.failure, run_id)
+            run_failure = execution.failure or {}
 
     safe_name = sanitize_project_name(name)
     if not safe_name:
@@ -14495,6 +14780,8 @@ def load_footprint_replay(name: str):
         return jsonify({"error": "Invalid project path"}), 400
 
     if not replay_path.exists():
+        if run_failure is not None:
+            return _earth_fixed_failed_response(run_failure, run_id)
         return jsonify({"error": "Footprint replay file not found"}), 404
 
     try:
@@ -14503,6 +14790,8 @@ def load_footprint_replay(name: str):
     except json.JSONDecodeError as e:
         return jsonify({"error": f"Corrupted replay file: {e}"}), 400
 
+    if run_failure is not None and not data.get("timesteps"):
+        return _earth_fixed_failed_response(run_failure, run_id)
     us.precomputed_footprints = data.get("timesteps", [])
     us.footprint_rx_power_threshold = data.get("rx_power_threshold_dbm", -110.0)
     # Timesteps recorded before per-timestep warnings existed fall back to the
@@ -14534,6 +14823,7 @@ def load_footprint_replay(name: str):
             "num_timesteps": len(us.precomputed_footprints),
             "analysis_type": data.get("analysis_type", "footprint"),
             "step_s": data.get("step_s", 5),
+            **({"run_failure": run_failure} if run_failure is not None else {}),
         }
     )
 
@@ -15515,7 +15805,11 @@ def footprint():
             with _cf.ThreadPoolExecutor(max_workers=max_workers) as pool:
                 future_to_index = {pool.submit(_compute_footprint_timestep, i): i for i in range(num_timesteps)}
                 for future in _cf.as_completed(future_to_index):
-                    ts_idx, timestep = future.result()
+                    try:
+                        ts_idx, timestep = future.result()
+                    except Exception as exc:
+                        _tag_failed_timestep_index(exc, future_to_index[future])
+                        raise
                     timestep_results[ts_idx] = timestep
                     with completed_lock:
                         completed += 1

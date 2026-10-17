@@ -35,6 +35,9 @@ def test_coverage_merge_rejects_conflicting_same_cell_assignment():
         "bounds": {"west": 0, "south": 0, "east": 1, "north": 1, "latSteps": 1, "lonSteps": 1, "latStep": 1, "lonStep": 1},
     }
     cell = {"row": 0, "col": 0, "assignment_index": 0, "serving_satellite_present": True, "serving_beam_idle": False, "no_coverage_reason": None}
+    # A complete covered cell (it carries its serving fields), so the only
+    # difference between the two chunks is rx_dbm.
+    cell.update({key: assignment[key] for key in sp._COVERAGE_COVERED_SERVING_KEYS})
     first = {**base, "points": [{**cell, "rx_dbm": -80.0}]}
     second = {**base, "points": [{**cell, "rx_dbm": -90.0}]}
     merged, errors = merge_coverage_assignment_chunks([first, second])

@@ -88,7 +88,7 @@ def test_persisted_live_run_rebound_in_new_process_fails_durably(ctx):
 
 def test_point_csv_projection_repair_runs_once_per_restored_run(ctx, monkeypatch):
     calls = []
-    monkeypatch.setattr(sp, "_repair_point_csv_projection", lambda run_id, rows: calls.append(run_id))
+    monkeypatch.setattr(sp, "_repair_point_csv_projection", lambda run_id, rows, **kwargs: calls.append(run_id))
     run_id = live_source_store.store_run(
         {
             "kind": "live_source_selection_v2",
