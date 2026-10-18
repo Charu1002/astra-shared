@@ -7,6 +7,7 @@ written during a continuous live session.
 
 import csv
 import datetime as dt
+import re
 import time
 import uuid
 from pathlib import Path
@@ -30,7 +31,7 @@ def client(monkeypatch, tmp_path):
     data_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("ASTRA_DATA_DIR", str(data_dir))
     live_source_store.init_schema()
-    monkeypatch.setattr(sp, "resolve_run_output_dir", lambda run_id: tmp_path)
+    monkeypatch.setattr(sp, "resolve_run_output_dir", lambda run_id, create=True: tmp_path)
     monkeypatch.setattr(
         sp,
         "_radio_point_analysis_bulk",
@@ -44,7 +45,7 @@ def client(monkeypatch, tmp_path):
         yield test_client
 
 
-def _start_live_point_run():
+def _start_live_point_run(clutter_mode="disabled"):
     payload = {
         "source": "tle_list",
         "provider": "user_tle",
@@ -62,8 +63,8 @@ def _start_live_point_run():
         "min_el_deg": 10,
         "freq_hz": 12e9,
         "rf_schema_version": 1,
-        "clutter_mode": "disabled",
-        "clutter_percentile": None,
+        "clutter_mode": clutter_mode,
+        "clutter_percentile": None if clutter_mode == "disabled" else 50.0,
     }
     us.session_tles = {"source": "tle_list", "provider": "user_tle", "satellites": payload["satellites"]}
     with sp.APP.test_request_context(f"/view?const_mode=live&live_source=tle_list&payload_id={payload_id}"):
@@ -141,6 +142,8 @@ def test_restart_rebuilds_a_lost_csv_and_the_next_poll_appends_once(client, tmp_
     rows = _csv_rows(tmp_path)
     assert len(rows) == 2
     assert len({(row["timestamp"], row["sat_id"]) for row in rows}) == 2
+    # Rebuilt rows use the live writer's canonical millisecond timestamp.
+    assert all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", row["timestamp"]) for row in rows)
 
     # The restored run keeps recording: the next poll appends exactly one row.
     monkeypatch.setattr(sp, "get_user_state", lambda user_id=None: us)

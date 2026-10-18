@@ -93,3 +93,28 @@ def test_a_covered_cell_missing_a_serving_field_is_rejected():
     chunk = _chunk()
     del chunk["points"][0]["serving_target_id"]
     assert merge_coverage_assignment_chunks([chunk]) == _CONFLICT
+
+
+def test_top_level_identity_from_a_real_source_payload_is_compared():
+    # A source payload carries run_id / project_result_id / saved_result_id at
+    # its top level, not under envelope_identity (R2-02).
+    run_one = _chunk(run_id="run-1", saved_result_id="saved-1")
+    assert merge_coverage_assignment_chunks([run_one, _chunk(run_id="run-1", saved_result_id="saved-1")])[1] == []
+    assert merge_coverage_assignment_chunks([run_one, _chunk(run_id="run-2", saved_result_id="saved-1")]) == _CONFLICT
+    assert merge_coverage_assignment_chunks([run_one, _chunk(run_id="run-1")]) == _CONFLICT
+
+
+def test_top_level_and_nested_identity_must_agree():
+    nested_and_top = _chunk(run_id="run-1", envelope_identity={"run_id": "run-1"})
+    assert merge_coverage_assignment_chunks([nested_and_top, _chunk(run_id="run-1")])[1] == []
+    assert merge_coverage_assignment_chunks([_chunk(run_id="run-1", envelope_identity={"run_id": "run-2"})]) == _CONFLICT
+
+
+def test_a_structurally_empty_grid_merges_and_a_negative_size_does_not():
+    # The plan allows a grid with 0 rows or 0 columns (R2-05).
+    empty_bounds = {"west": 0, "south": 0, "east": 0, "north": 0, "latSteps": 0, "lonSteps": 0, "latStep": 1, "lonStep": 1}
+    merged, errors = merge_coverage_assignment_chunks([_chunk(points=[], bounds=empty_bounds)])
+    assert errors == []
+    assert merged["num_points"] == 0
+    negative = {**empty_bounds, "latSteps": -1, "lonSteps": -1}
+    assert merge_coverage_assignment_chunks([_chunk(points=[], bounds=negative)]) == _CONFLICT

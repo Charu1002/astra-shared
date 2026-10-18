@@ -141,8 +141,9 @@ def test_point_csv_repair_keeps_multiple_satellites_at_one_timestamp(monkeypatch
         lines = (out_dir / "point_analysis.csv").read_text(encoding="utf-8").splitlines()
         assert lines == [
             "timestamp,sat_id,rx",
-            "2026-01-01T00:00:00Z,SAT-1,-80.0",
-            "2026-01-01T00:00:00Z,SAT-2,-81.0",
+            # Written with the live CSV writer's canonical millisecond timestamp.
+            "2026-01-01T00:00:00.000Z,SAT-1,-80.0",
+            "2026-01-01T00:00:00.000Z,SAT-2,-81.0",
         ]
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)

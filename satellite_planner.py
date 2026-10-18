@@ -1188,6 +1188,35 @@ def _tag_failed_timestep_index(exc: BaseException, index: int) -> None:
             pass
 
 
+def _settle_timestep_failure(future_to_index: dict, results: list, failed_index: int, exc: BaseException) -> BaseException:
+    """Called when timestep `failed_index` raised `exc` in a parallel temporal run.
+
+    Waits for the earlier timesteps (they may still be running), stores each one
+    that succeeded in `results`, and returns the exception of the lowest failing
+    timestep, tagged with its index. The unbroken run of finished timesteps before
+    it is attached as `completed_timesteps`, so the caller can keep them readable
+    after the run fails (REV4-05).
+    """
+    first_exc, first_index = exc, failed_index
+    for earlier_future, earlier_index in sorted(future_to_index.items(), key=lambda item: item[1]):
+        if earlier_index >= first_index:
+            break
+        if results[earlier_index] is not None:
+            continue
+        try:
+            _, timestep = earlier_future.result()
+        except Exception as earlier_exc:
+            first_exc, first_index = earlier_exc, earlier_index
+            break
+        results[earlier_index] = timestep
+    _tag_failed_timestep_index(first_exc, first_index)
+    try:
+        first_exc.completed_timesteps = list(results[:first_index])
+    except AttributeError:
+        pass
+    return first_exc
+
+
 def _failed_timestep_index(exc: BaseException, us: UserState, analysis_mode: str, live: bool) -> int | None:
     """earth_fixed_run_failure_v1.failed_timestep_index: the index the compute
     tagged on the exception (temporal runs), else for a live run the index of
@@ -1207,6 +1236,101 @@ def _failed_timestep_index(exc: BaseException, us: UserState, analysis_mode: str
         return len(series) if isinstance(series, list) else None
     except Exception:
         return None
+
+
+def _record_run_failure(execution, exc: BaseException, analysis_mode: str, us: UserState) -> None:
+    """Record `exc` as the run's failure (earth_fixed_run_failure_v1) and move the
+    run to the failed state; durable runs persist it. Does nothing when the run is
+    no longer active. Used by _run_compute_guard and by routes that report a
+    failure themselves instead of raising it."""
+    with execution.lock:
+        lifecycle_state = execution.lifecycle_state
+    if lifecycle_state != "active":
+        return
+    error_codes = getattr(exc, "codes", None)
+    failure_code = getattr(exc, "code", None)
+    if not failure_code and isinstance(error_codes, (list, tuple)) and error_codes:
+        failure_code = error_codes[0]
+    # Capture the EXACT original error envelope so failed routes can
+    # replay it deterministically rather than only a reduced summary.
+    error_envelope = None
+    exc_payload = exc.args[0] if getattr(exc, "args", None) else None
+    if isinstance(exc_payload, dict) and exc_payload.get("error"):
+        error_envelope = exc_payload
+    elif getattr(exc, "code", None) is not None:
+        try:
+            error_envelope = earth_fixed_runtime_error_envelope(exc)
+        except Exception:
+            error_envelope = None
+    elif isinstance(error_codes, (list, tuple)) and error_codes:
+        try:
+            error_envelope = request_validation_error_envelope(list(error_codes))
+        except Exception:
+            error_envelope = None
+    if error_envelope is None:
+        # Always materialize a non-null envelope, even for a generic
+        # exception, so the stored failure can be replayed exactly.
+        try:
+            error_envelope = earth_fixed_runtime_error_envelope(
+                EarthFixedRuntimeError(failure_code or "run_compute_failed", detail=str(exc))
+            )
+        except Exception:
+            error_envelope = {
+                "error": "earth_fixed_runtime_failed",
+                "errors": [{
+                    "code": failure_code or "run_compute_failed",
+                    "message": str(exc),
+                    "field": getattr(exc, "field", None),
+                    "category": "runtime",
+                }],
+            }
+    failure = {
+        "schema": "earth_fixed_run_failure_v1",
+        "code": failure_code or "run_compute_failed",
+        "message": str(exc),
+        "field": getattr(exc, "field", None),
+        "error_envelope": error_envelope,
+        # Fine-grained operation (live_point / live_coverage /
+        # temporal_coverage / ...), not just the coarse analysis mode.
+        "failed_operation": (f"live_{analysis_mode}" if execution.durable_failure else f"temporal_{analysis_mode}"),
+        "failed_at": normalize_simulation_time(_dt.datetime.now(_dt.timezone.utc))[0],
+        # The run's own state holds its timesteps (an isolated copy
+        # for a reserved/persisted run, the user-wide state otherwise).
+        "failed_timestep_index": _failed_timestep_index(
+            exc, getattr(execution, "state", None) or us, analysis_mode, bool(execution.durable_failure)
+        ),
+    }
+    if execution.durable_failure and not execution.persisted:
+        # First failure before any persistence: a SINGLE atomic INSERT
+        # already in the failed terminal state (no active-then-fail
+        # window that a crash could leave as an empty active run).
+        live_source_store.store_run(
+            {
+                "kind": "live_source_selection_v2",
+                "analysis_mode": analysis_mode,
+                "user_id": execution.user_id,
+                "_lifecycle_state": "failed",
+                "_lifecycle_generation": 1,
+                "run_failure": failure,
+            },
+            run_id=execution.run_id,
+        )
+        execution.persisted = True
+        failed = True
+    else:
+        failed = (
+            live_source_store.fail_run(execution.run_id, failure)
+            if execution.durable_failure
+            else True
+        )
+    with execution.lock:
+        if failed:
+            execution.failure = failure
+            execution.lifecycle_state = "failed"
+        else:
+            current = live_source_store.retrieve_run(execution.run_id) or {}
+            execution.failure = current.get("run_failure")
+            execution.lifecycle_state = current.get("_lifecycle_state", execution.lifecycle_state)
 
 
 def _run_compute_guard(analysis_mode: str):
@@ -1255,94 +1379,7 @@ def _run_compute_guard(analysis_mode: str):
                 # still clears the in-flight snapshot state.
                 raise
             except Exception as exc:
-                with execution.lock:
-                    lifecycle_state = execution.lifecycle_state
-                if lifecycle_state != "active":
-                    raise
-                error_codes = getattr(exc, "codes", None)
-                failure_code = getattr(exc, "code", None)
-                if not failure_code and isinstance(error_codes, (list, tuple)) and error_codes:
-                    failure_code = error_codes[0]
-                # Capture the EXACT original error envelope so failed routes can
-                # replay it deterministically rather than only a reduced summary.
-                error_envelope = None
-                exc_payload = exc.args[0] if getattr(exc, "args", None) else None
-                if isinstance(exc_payload, dict) and exc_payload.get("error"):
-                    error_envelope = exc_payload
-                elif getattr(exc, "code", None) is not None:
-                    try:
-                        error_envelope = earth_fixed_runtime_error_envelope(exc)
-                    except Exception:
-                        error_envelope = None
-                elif isinstance(error_codes, (list, tuple)) and error_codes:
-                    try:
-                        error_envelope = request_validation_error_envelope(list(error_codes))
-                    except Exception:
-                        error_envelope = None
-                if error_envelope is None:
-                    # Always materialize a non-null envelope, even for a generic
-                    # exception, so the stored failure can be replayed exactly.
-                    try:
-                        error_envelope = earth_fixed_runtime_error_envelope(
-                            EarthFixedRuntimeError(failure_code or "run_compute_failed", detail=str(exc))
-                        )
-                    except Exception:
-                        error_envelope = {
-                            "error": "earth_fixed_runtime_failed",
-                            "errors": [{
-                                "code": failure_code or "run_compute_failed",
-                                "message": str(exc),
-                                "field": getattr(exc, "field", None),
-                                "category": "runtime",
-                            }],
-                        }
-                failure = {
-                    "schema": "earth_fixed_run_failure_v1",
-                    "code": failure_code or "run_compute_failed",
-                    "message": str(exc),
-                    "field": getattr(exc, "field", None),
-                    "error_envelope": error_envelope,
-                    # Fine-grained operation (live_point / live_coverage /
-                    # temporal_coverage / ...), not just the coarse analysis mode.
-                    "failed_operation": (f"live_{analysis_mode}" if execution.durable_failure else f"temporal_{analysis_mode}"),
-                    "failed_at": normalize_simulation_time(_dt.datetime.now(_dt.timezone.utc))[0],
-                    # The run's own state holds its timesteps (an isolated copy
-                    # for a reserved/persisted run, the user-wide state otherwise).
-                    "failed_timestep_index": _failed_timestep_index(
-                        exc, getattr(execution, "state", None) or us, analysis_mode, bool(execution.durable_failure)
-                    ),
-                }
-                if execution.durable_failure and not execution.persisted:
-                    # First failure before any persistence: a SINGLE atomic INSERT
-                    # already in the failed terminal state (no active-then-fail
-                    # window that a crash could leave as an empty active run).
-                    live_source_store.store_run(
-                        {
-                            "kind": "live_source_selection_v2",
-                            "analysis_mode": analysis_mode,
-                            "user_id": execution.user_id,
-                            "_lifecycle_state": "failed",
-                            "_lifecycle_generation": 1,
-                            "run_failure": failure,
-                        },
-                        run_id=execution.run_id,
-                    )
-                    execution.persisted = True
-                    failed = True
-                else:
-                    failed = (
-                        live_source_store.fail_run(execution.run_id, failure)
-                        if execution.durable_failure
-                        else True
-                    )
-                with execution.lock:
-                    if failed:
-                        execution.failure = failure
-                        execution.lifecycle_state = "failed"
-                    else:
-                        current = live_source_store.retrieve_run(execution.run_id) or {}
-                        execution.failure = current.get("run_failure")
-                        execution.lifecycle_state = current.get("_lifecycle_state", execution.lifecycle_state)
+                _record_run_failure(execution, exc, analysis_mode, us)
                 raise
             finally:
                 with execution.lock:
@@ -2360,6 +2397,17 @@ def _live_point_run_window_config(us: UserState, category_id, max_sats) -> dict:
         },
         "rf": _point_run_window_rf(rf_params),
     }
+
+
+def _mark_point_csv_repair_needed(us: UserState, run_id: str | None) -> None:
+    """Let the run's next restore re-run the Point CSV repair (after a CSV write
+    failed, SQLite can hold rows the CSV is missing)."""
+    if not run_id:
+        return
+    with us.run_registry_lock:
+        execution = us.run_registry.get(run_id)
+    if execution is not None:
+        execution.point_projection_repaired = False
 
 
 def _close_live_point_run_window(us: UserState, run_id: str | None) -> None:
@@ -4459,15 +4507,20 @@ def _write_point_analysis_csv_rows(
         if include_header:
             writer.writerow(["timestamp"] + _result["columns"])
         sat_id_index = _result["columns"].index("sat_id") if "sat_id" in _result["columns"] else None
+        written_keys: set[str] = set()
         for raw_row, row in zip(_result["rows"], sanitize_point_csv_rows(_result["columns"], _result["rows"])):
             if projection_keys is not None and projection_key_prefix is not None and sat_id_index is not None:
                 # Key on the engine's raw sat_id (as the durable projection rows do),
                 # not the formula-escaped CSV cell, or a retry would not match.
                 key = f"{projection_key_prefix}:{str(raw_row[sat_id_index]).strip()}:{_pointing_config_hash(rf_params)}"
-                if key in projection_keys:
+                if key in projection_keys or key in written_keys:
                     continue
-                projection_keys.add(key)
+                written_keys.add(key)
             writer.writerow([normalize_simulation_time(time_iso)[0] or time_iso] + row)
+    # Register the keys only after the file is written and closed, so a failed or
+    # partial write never leaves a row marked as written.
+    if projection_keys is not None:
+        projection_keys.update(written_keys)
     manifest_tally = ClutterTally.from_dict(clutter_tally.to_dict() if clutter_tally else None)
     manifest_tally.merge(ClutterTally.from_dict(_result.get("clutter_counts")))
     write_export_manifest(
@@ -4751,13 +4804,15 @@ def _restore_point_handover_state(records, scope: tuple[str, str, str]) -> dict:
 
 def _repair_point_csv_projection(
     run_id: str, stored_rows: list[dict], *, pointing_config_hash: str | None = None
-) -> None:
-    """Rebuild a missing Point CSV projection from persisted RF rows.
+) -> bool:
+    """Rebuild a missing Point CSV projection from persisted RF rows; return True
+    when it wrote anything.
 
     Rows are deduplicated on (instant, sat_id, pointing_config_hash), matching
     the durable projection key. Durable rows carry their hash in their key; the
     run's in-memory rows and the rows already in the run-scoped CSV (which has
-    no hash column) belong to this run, so they carry the run's hash.
+    no hash column) belong to this run, so they carry the run's hash. Written
+    rows use the canonical millisecond timestamp, like the live CSV writer.
     """
     durable_rows = live_source_store.retrieve_point_projection_rows(run_id)
     durable_hashes = {
@@ -4778,10 +4833,9 @@ def _repair_point_csv_projection(
         return key.rsplit(":", 1)[-1] if isinstance(key, str) and ":" in key else run_hash
 
     def _norm_ts(value):
-        # Normalize to the canonical millisecond instant for DEDUP IDENTITY only,
-        # so alternate spellings of one instant match the durable projection key
-        # (keyed on the normalized instant); the written timestamp column keeps
-        # its original value.
+        # The canonical millisecond instant: alternate spellings of one instant
+        # match the durable projection key (keyed on the normalized instant), and
+        # repaired rows are written in the same form as the live CSV writer's.
         return normalize_simulation_time(value)[0] or str(value or "")
 
     # Rows grouped by time in first-seen order (the run's rows, then durable
@@ -4814,29 +4868,38 @@ def _repair_point_csv_projection(
         for row, row_hash in group["rows"]
     ]
     if not groups:
-        return
+        return False
     out_dir = resolve_run_output_dir(run_id)
     if out_dir is None:
-        return
+        return False
     out_path = out_dir / "point_analysis.csv"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     first_columns = list(next(iter(groups.values())).get("columns") or [])
+    sat_id_index = first_columns.index("sat_id") if "sat_id" in first_columns else None
 
     if not out_path.exists():
+        written: set[tuple] = set()
         with out_path.open("w", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)
             writer.writerow(["timestamp"] + first_columns)
-            for time_iso, columns, row, _row_hash_value in entries:
+            for time_iso, columns, row, row_hash in entries:
                 for clean in sanitize_point_csv_rows(columns or first_columns, [row]):
-                    writer.writerow([time_iso or ""] + clean)
-        return
+                    if sat_id_index is not None:
+                        identity = (_norm_ts(time_iso), str(clean[sat_id_index]).strip() if sat_id_index < len(clean) else "", row_hash)
+                        if identity in written:
+                            continue
+                        written.add(identity)
+                    writer.writerow([_norm_ts(time_iso)] + clean)
+        return True
 
     with out_path.open("r", newline="", encoding="utf-8") as stream:
         reader = csv.DictReader(stream)
         existing = {(_norm_ts(row.get("timestamp", "")), str(row.get("sat_id", "")).strip(), run_hash) for row in reader}
-    sat_id_index = first_columns.index("sat_id") if "sat_id" in first_columns else None
     if sat_id_index is None:
-        return
+        return False
+    if _rewrite_damaged_point_csv(out_path, first_columns, sat_id_index, entries, run_hash, _norm_ts):
+        return True
+    wrote = False
     with out_path.open("a", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
         for time_iso, columns, row, row_hash in entries:
@@ -4845,8 +4908,130 @@ def _repair_point_csv_projection(
                 identity = (_norm_ts(timestamp), str(clean[sat_id_index]).strip() if sat_id_index < len(clean) else "", row_hash)
                 if identity in existing:
                     continue
-                writer.writerow([timestamp] + clean)
+                writer.writerow([_norm_ts(timestamp)] + clean)
                 existing.add(identity)
+                wrote = True
+    return wrote
+
+
+def _repair_point_run_csv(run_id: str, point: dict, rf_params: dict) -> bool:
+    """Repair a stored Point run's CSV from SQLite (rows SQLite holds but the CSV
+    lacks) and, when rows were written, refresh the CSV's export manifest from the
+    run's stored clutter tally, as the live writer does on every write.
+
+    Returns False when the CSV could not be written (e.g. it is open in Excel), so
+    the caller can try again later; SQLite still holds the rows.
+    """
+    try:
+        wrote = _repair_point_csv_projection(
+            run_id,
+            point.get("csv_rows") or [],
+            pointing_config_hash=_pointing_config_hash(rf_params),
+        )
+        if wrote:
+            out_dir = resolve_run_output_dir(run_id)
+            if out_dir is not None:
+                write_export_manifest(
+                    out_dir / "point_analysis.csv",
+                    _run_clutter_envelope_from_tally(
+                        rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                        rf_params.get("clutter_percentile"),
+                        rf_params.get("freq_hz", 0.0),
+                        ClutterTally.from_dict(point.get("clutter_tally")),
+                    ),
+                )
+    except OSError as exc:
+        APP.logger.warning("Point CSV repair for %s deferred: %s", run_id, exc)
+        return False
+    return True
+
+
+def _repair_point_csv_for_report(run_id: str) -> None:
+    """Before a report reads a run's Point CSV, rebuild rows SQLite holds but the
+    CSV lacks (after a CSV write failure stopped the session, or after a restart).
+    The user's own stored Point runs only, and serialized with live polls so a
+    repair never interleaves with a poll's own write."""
+    run = _retrieve_live_run(run_id)
+    if not run or run.get("analysis_mode") != "point" or str(run.get("user_id") or "") != get_user_id():
+        return
+    point = run.get("point_analysis") or {}
+    user_state = get_user_state()
+    with user_state.point_live_session_lock:
+        try:
+            point_rf = point.get("rf_params")
+            rf_params = _load_saved_rf_settings(point_rf, label="point_analysis.rf_params") if point_rf else {}
+            _repair_point_run_csv(run_id, point, rf_params)
+        except Exception as exc:
+            # Best effort: the report still opens with what the CSV holds.
+            APP.logger.warning("Point CSV repair before report for %s skipped: %s", run_id, exc)
+
+
+def _rewrite_damaged_point_csv(out_path: Path, first_columns: list, sat_id_index: int, entries: list, run_hash, norm_ts) -> bool:
+    """Rewrite the run's Point CSV when a row in it is damaged; return True if it did.
+
+    A row is damaged when it has the wrong number of fields (a write cut off part
+    way) or when its (instant, sat_id) matches a sample the run holds but its values
+    differ. Matching on the key alone would treat such a row as present. The file
+    is rebuilt in place: good rows are kept in order, damaged ones are replaced by
+    the stored sample, and missing samples are appended. A file whose header does
+    not match the run's columns is left to the normal append.
+    """
+    header = ["timestamp"] + [str(column) for column in first_columns]
+    expected: dict[tuple, list[str]] = {}
+    for time_iso, columns, row, row_hash in entries:
+        for clean in sanitize_point_csv_rows(columns or first_columns, [row]):
+            identity = (norm_ts(str(time_iso or "")), str(clean[sat_id_index]).strip() if sat_id_index < len(clean) else "", row_hash)
+            expected.setdefault(identity, ["" if value is None else str(value) for value in clean])
+    with out_path.open("r", newline="", encoding="utf-8") as stream:
+        file_rows = [line for line in csv.reader(stream) if line]
+    if not file_rows or file_rows[0] != header:
+        return False
+
+    def _identity(line: list[str]) -> tuple:
+        return (norm_ts(line[0]), line[1 + sat_id_index].strip(), run_hash)
+
+    damaged = any(
+        len(line) != len(header) or expected.get(_identity(line), line[1:]) != line[1:]
+        for line in file_rows[1:]
+    )
+    if not damaged:
+        return False
+    rewritten = [header]
+    done: set[tuple] = set()
+    for line in file_rows[1:]:
+        if len(line) != len(header):
+            continue  # cut off part way; the sample is written again below
+        identity = _identity(line)
+        if identity in expected:
+            if identity in done:
+                continue
+            if line[1:] == expected[identity]:
+                rewritten.append(line)  # a good row is kept exactly as it is
+            else:
+                rewritten.append([norm_ts(line[0])] + expected[identity])
+            done.add(identity)
+        else:
+            rewritten.append(line)
+    for time_iso, columns, row, row_hash in entries:
+        timestamp = str(time_iso or "")
+        for clean in sanitize_point_csv_rows(columns or first_columns, [row]):
+            identity = (norm_ts(timestamp), str(clean[sat_id_index]).strip() if sat_id_index < len(clean) else "", row_hash)
+            if identity in done:
+                continue
+            rewritten.append([norm_ts(timestamp)] + clean)
+            done.add(identity)
+    tmp_path = out_path.with_name(out_path.name + ".repair-tmp")
+    try:
+        with tmp_path.open("w", newline="", encoding="utf-8") as stream:
+            csv.writer(stream).writerows(rewritten)
+        os.replace(tmp_path, out_path)
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    APP.logger.warning("Point CSV %s had damaged rows; rewrote it from the stored samples", out_path)
+    return True
 
 
 def _to_float_or_none(value) -> float | None:
@@ -5383,16 +5568,23 @@ def _coverage_merge_equality_value(key, value):
 
 
 def _coverage_envelope_identity(raw: dict) -> tuple | None:
-    """Allowlisted envelope identity of a chunk, or None when it is malformed or
-    carries a key outside the allowlist."""
+    """Allowlisted envelope identity of a chunk (run_id / project_result_id /
+    saved_result_id), read from a nested envelope_identity and from the chunk's
+    top level, where a source payload carries them. None when a value is
+    malformed, a nested key is outside the allowlist, or the two places disagree."""
     envelope = raw.get("envelope_identity")
-    if envelope is None:
-        return ()
-    if not isinstance(envelope, dict) or set(envelope) - _COVERAGE_ENVELOPE_IDENTITY_KEYS:
+    if envelope is not None and (not isinstance(envelope, dict) or set(envelope) - _COVERAGE_ENVELOPE_IDENTITY_KEYS):
         return None
+    values = dict(envelope or {})
+    for key in _COVERAGE_ENVELOPE_IDENTITY_KEYS:
+        if raw.get(key) is None:
+            continue
+        if key in values and values[key] != raw[key]:
+            return None
+        values[key] = raw[key]
     normalized = []
-    for key in sorted(envelope):
-        value = envelope[key]
+    for key in sorted(values):
+        value = values[key]
         if not isinstance(value, str) or not value.strip():
             return None
         normalized.append((key, value.strip()))
@@ -5554,13 +5746,16 @@ def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, l
         if lat_steps is None or lon_steps is None:
             return None, ["conflicting_coverage_assignment_chunk"]
         try:
-            expected_cells = int(lat_steps) * int(lon_steps)
+            lat_count, lon_count = int(lat_steps), int(lon_steps)
         except (TypeError, ValueError):
             return None, ["conflicting_coverage_assignment_chunk"]
+        # A structurally empty grid (0 rows or 0 columns, so no cells) is allowed.
+        expected_cells = lat_count * lon_count
         chunk_cells = [cell for cell, _idx, _row in cell_rows]
         unique_cells = set(chunk_cells)
         if (
-            expected_cells <= 0
+            lat_count < 0
+            or lon_count < 0
             or len(chunk_cells) != len(unique_cells)
             or len(unique_cells) != expected_cells
         ):
@@ -5991,8 +6186,7 @@ def compute_temporal_coverage_grid(
             try:
                 i, timestep = future.result()
             except Exception as exc:
-                _tag_failed_timestep_index(exc, future_to_index[future])
-                raise
+                raise _settle_timestep_failure(future_to_index, timesteps, future_to_index[future], exc)
             timesteps[i] = timestep
             with completed_lock:
                 completed += 1
@@ -6599,6 +6793,10 @@ def _update_new_live_run(
         )
         if analysis_mode == "point":
             projected_keys = set(us.live_point_analysis_projection_keys)
+            # Keys the run already records stay recorded: a commit without rows
+            # (e.g. persisting a session stop after a CSV write failure) must not
+            # drop the keys of samples SQLite already holds.
+            projected_keys.update((current.get("point_analysis") or {}).get("projection_keys") or [])
             projected_keys.update(str(row["key"]) for row in (point_projection_rows or []))
             status = live_source_store.commit_point_run_cas(
                 run_id,
@@ -6626,6 +6824,11 @@ def _update_new_live_run(
         raise LiveRunConflict("live run changed or was closed while updating")
     if status == "committed" and execution:
         execution.state_version = int(expected_version) + 1
+        if execution.snapshot_version is not None:
+            # This request's own commit is the new base for any later commit in the
+            # same request (e.g. persisting a session stop after a CSV failure);
+            # the old snapshot would make that second commit a false conflict.
+            execution.snapshot_version = int(expected_version) + 1
     return status
 
 
@@ -6781,12 +6984,8 @@ def _restore_new_live_run_from_request(
         us.last_point_analysis_instant_ms = point.get("last_instant_ms")
         us.last_point_analysis_semantic_hash = point.get("last_semantic_hash")
         if restored_execution is None or not restored_execution.point_projection_repaired:
-            _repair_point_csv_projection(
-                run_id,
-                us.live_point_analysis_csv_rows,
-                pointing_config_hash=_pointing_config_hash(us.point_analysis_rf_params),
-            )
-            if restored_execution is not None:
+            # A locked CSV leaves the run unrepaired, so the next request retries.
+            if _repair_point_run_csv(run_id, point, us.point_analysis_rf_params) and restored_execution is not None:
                 restored_execution.point_projection_repaired = True
 
     if expected_analysis in {None, "coverage"}:
@@ -7931,26 +8130,34 @@ def view():
             run_id=preparation_run_id,
             point_projection_rows=initial_projection_rows,
         ) or preparation_run_id
+        initial_csv_written = True
         if deferred_initial_csv is not None and initial_point_result:
             # The record and the initial projection rows are committed; now the
             # CSV row (a crash before this point is healed by the restore repair).
             initial_out_path, initial_time_iso, initial_tally = deferred_initial_csv
-            _write_point_analysis_csv_rows(
-                initial_point_result,
-                initial_time_iso,
-                initial_out_path,
-                us.point_analysis_rf_params,
-                append=False,  # Start fresh file
-                projection_keys=us.live_point_analysis_projection_keys,
-                projection_key_prefix=f"{run_id}:{normalize_simulation_time(initial_time_iso)[0] or initial_time_iso}",
-                clutter_tally=initial_tally,
-            )
+            try:
+                _write_point_analysis_csv_rows(
+                    initial_point_result,
+                    initial_time_iso,
+                    initial_out_path,
+                    us.point_analysis_rf_params,
+                    append=False,  # Start fresh file
+                    projection_keys=us.live_point_analysis_projection_keys,
+                    projection_key_prefix=f"{run_id}:{normalize_simulation_time(initial_time_iso)[0] or initial_time_iso}",
+                    clutter_tally=initial_tally,
+                )
+            except OSError as exc:
+                # SQLite already holds the initial sample, so a CSV failure must not
+                # fail the run: the run's first restore rebuilds the row.
+                APP.logger.warning("Initial Point CSV write for %s failed: %s", run_id, exc)
+                initial_csv_written = False
+                _mark_point_csv_repair_needed(us, run_id)
         # Seed the run folder from the CSV this preparation just wrote -- live included.
         # Phase 3 skipped live here to stop a run seeding itself from an *earlier* run's
         # top-level CSV; that cannot happen when this preparation wrote the file itself,
         # and skipping it left the live run's output split across two files while the
         # manifest counted both (PH4-05).
-        seed_run_csv = initial_point_result is not None if const_mode == "live" else True
+        seed_run_csv = (initial_point_result is not None and initial_csv_written) if const_mode == "live" else True
         _copy_point_analysis_csv_to_run(run_id, seed=seed_run_csv)
         point_result = initial_point_result if const_mode == "live" else _http_result
         prepared_tally = ClutterTally.from_dict((point_result or {}).get("clutter_counts"))
@@ -10330,6 +10537,13 @@ def globe():
             except ValueError as e:
                 us.progress.error = str(e)
                 return jsonify({"ready": False, "error": str(e)})
+            except Exception as exc:
+                completed_timesteps = getattr(exc, "completed_timesteps", None)
+                if completed_timesteps:
+                    # The run fails, but the timesteps finished before the failure
+                    # stay readable through /timestep (REV4-05).
+                    us.precomputed_timesteps = completed_timesteps
+                raise
 
             if not timesteps:
                 us.progress.error = "No visible satellites during specified time range"
@@ -11471,8 +11685,9 @@ def view_poll():
                     _restore_prev_handover_state()
                     # Idempotent retry: an earlier attempt may have committed the
                     # durable rows without writing the CSV, so heal it here. The
-                    # normal commit writes its own row below; the startup
-                    # repair runs once in _restore_new_live_run_from_request().
+                    # normal commit writes its own row below; the restore repair
+                    # in _restore_new_live_run_from_request() runs once per run,
+                    # and again after a CSV write failure.
                     _repair_point_csv_projection(
                         run_id,
                         us.live_point_analysis_csv_rows,
@@ -11512,6 +11727,9 @@ def view_poll():
             us.point_analysis_session_active = False
             write_error = f"Cannot write to CSV (file may be open in another application): {e}"
             _close_live_point_run_window(us, run_id)
+            # SQLite may already hold this sample: the next request for the run
+            # re-runs the CSV repair instead of leaving the gap until a restart.
+            _mark_point_csv_repair_needed(us, run_id)
             print(f"[ViewPoll] Write error, session stopped: {e}")
     elif _point_active and _older:
         # A backwards-in-time (out-of-order) sample is rendered READ-ONLY as
@@ -11888,6 +12106,8 @@ def _resolve_point_report_inputs(us: UserState):
         candidates = candidates[:1]
         if not candidates:
             return None, None, None, ("Point analysis not found for this run.", 404)
+        if user_id is not None:
+            _repair_point_csv_for_report(run_id)
     else:
         if us.active_project_name:
             try:
@@ -14875,7 +15095,12 @@ def footprint_progress():
     execution = _bind_execution_run(us, run_id, "footprint")
     us = get_user_state()
     if execution and execution.lifecycle_state == "failed":
-        return _earth_fixed_failed_response(execution.failure, execution.run_id)
+        failure = execution.failure if isinstance(execution.failure, dict) else {}
+        # A footprint preparation that failed part way already reported its own
+        # message through this run's progress (the loading page shows it); keep
+        # serving that. Every other failed run returns its stored failure.
+        if not (failure.get("failed_operation") == "temporal_footprint" and us.progress.error):
+            return _earth_fixed_failed_response(execution.failure, execution.run_id)
     data = us.progress.to_dict()
     if run_id:
         status = _get_footprint_preparation_status(us, str(run_id))
@@ -15808,8 +16033,7 @@ def footprint():
                     try:
                         ts_idx, timestep = future.result()
                     except Exception as exc:
-                        _tag_failed_timestep_index(exc, future_to_index[future])
-                        raise
+                        raise _settle_timestep_failure(future_to_index, timestep_results, future_to_index[future], exc)
                     timestep_results[ts_idx] = timestep
                     with completed_lock:
                         completed += 1
@@ -15821,7 +16045,16 @@ def footprint():
                     ):
                         us.progress.add_message(f"[Footprint] Computing timestep {completed}/{num_timesteps}... {pct}%")
         except Exception as e:
-            return _footprint_prepare_error_response(f"Failed to compute footprints: {e}", 500)
+            # REV4-05: the run fails at the failing timestep and the timesteps
+            # finished before it stay readable through /footprint_timestep. The
+            # response and the loading page's message are unchanged: the progress
+            # error is set before the failure is recorded, and /footprint_progress
+            # keeps reporting it.
+            us.precomputed_footprints = list(getattr(e, "completed_timesteps", None) or [])
+            error_response = _footprint_prepare_error_response(f"Failed to compute footprints: {e}", 500)
+            if execution is not None and execution.run_id == footprint_run_id:
+                _record_run_failure(execution, e, "footprint", us)
+            return error_response
 
         us.precomputed_footprints = [ts for ts in timestep_results if ts is not None]
         warning = _footprint_timesteps_no_coverage_warning(us.precomputed_footprints, rx_power_threshold_dbm)
@@ -16090,7 +16323,9 @@ def footprint_timestep(index: int):
     requested_run_id = str(request.args.get("run_id") or "")
     _, live_run = _restore_new_live_run_from_request(us, "footprint")
     prepared = us.progress.prepared_footprint_by_run.get(requested_run_id) if requested_run_id else None
-    if requested_run_id and prepared is None and live_run is None:
+    # A failed run (already bound to this user above) serves the timesteps it
+    # finished before the failure; later indexes returned its failure above.
+    if requested_run_id and prepared is None and live_run is None and not run_failed:
         return jsonify({"error": "Unknown or expired footprint run_id"}), 410
     want_timing = request.args.get("timing") == "1"
     t0 = time.perf_counter() if want_timing else None
