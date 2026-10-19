@@ -905,6 +905,7 @@ def radio_multibeam_cinr(
             "center_lon": float(center_lon),
             "span_km": float(span_km) if span_km is not None else None,
             "step_km": float(step_km),
+            "min_el_deg": float(min_el_deg),
             "rf": rf,
         }
         if bbox is not None:

@@ -212,6 +212,35 @@ class TestRadioFootprint:
 
 
 class TestRadioMultibeamCinr:
+    def test_radio_multibeam_cinr_sends_minimum_elevation(self, monkeypatch):
+        """The selected multibeam elevation threshold must reach the engine."""
+        monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+        monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
+
+        captured_payload = {}
+
+        def fake_post(url, json=None, **kwargs):
+            captured_payload.update(json or {})
+            return _mock_response({"id": "min-el-job"})
+
+        status_resp = _mock_response({"status": "COMPLETED", "result_ready": True, "progress_percent": 100})
+        result_resp = _mock_response({"points": [], "bounds": {}})
+
+        with (
+            patch.object(requests.Session, "post", side_effect=fake_post),
+            patch.object(requests.Session, "get", side_effect=[status_resp, result_resp]),
+        ):
+            radio_multibeam_cinr(
+                sat_lat=0.0,
+                sat_lon=13.0,
+                sat_alt_km=35786.0,
+                beams=[{"target_lat": 0.0, "target_lon": 13.0}],
+                rf_params=_versioned_rf(),
+                min_el_deg=37.5,
+            )
+
+        assert captured_payload["min_el_deg"] == 37.5
+
     def test_radio_multibeam_cinr_success(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
         monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
