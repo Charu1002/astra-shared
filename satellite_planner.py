@@ -4501,7 +4501,8 @@ def _write_point_analysis_csv_rows(
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     mode = "a" if append else "w"
-    include_header = not append or not out_path.exists()
+    # An empty file (a header write that failed) gets its header too.
+    include_header = not append or not out_path.exists() or out_path.stat().st_size == 0
     with out_path.open(mode, newline="", encoding="utf-8") as f:
         writer = _csv.writer(f)
         if include_header:
@@ -4916,41 +4917,47 @@ def _repair_point_csv_projection(
 
 def _repair_point_run_csv(run_id: str, point: dict, rf_params: dict) -> bool:
     """Repair a stored Point run's CSV from SQLite (rows SQLite holds but the CSV
-    lacks) and, when rows were written, refresh the CSV's export manifest from the
-    run's stored clutter tally, as the live writer does on every write.
+    lacks), then refresh the CSV's export manifest from the run's stored clutter
+    tally, as the live writer does on every write.
 
-    Returns False when the CSV could not be written (e.g. it is open in Excel), so
-    the caller can try again later; SQLite still holds the rows.
+    The manifest is refreshed whenever the run's CSV exists, not only when rows
+    were written: a write whose rows landed but whose manifest failed leaves no
+    rows to repair, and its manifest must still be healed. The stored tally is
+    the one the live writer's manifest was built from, so an up-to-date manifest
+    is rewritten unchanged.
+
+    Returns False when the CSV or manifest could not be written (e.g. it is open
+    in Excel), so the caller can try again later; SQLite still holds the rows.
     """
     try:
-        wrote = _repair_point_csv_projection(
+        _repair_point_csv_projection(
             run_id,
             point.get("csv_rows") or [],
             pointing_config_hash=_pointing_config_hash(rf_params),
         )
-        if wrote:
-            out_dir = resolve_run_output_dir(run_id)
-            if out_dir is not None:
-                write_export_manifest(
-                    out_dir / "point_analysis.csv",
-                    _run_clutter_envelope_from_tally(
-                        rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
-                        rf_params.get("clutter_percentile"),
-                        rf_params.get("freq_hz", 0.0),
-                        ClutterTally.from_dict(point.get("clutter_tally")),
-                    ),
-                )
+        out_dir = resolve_run_output_dir(run_id, create=False)
+        if out_dir is not None and (out_dir / "point_analysis.csv").is_file():
+            write_export_manifest(
+                out_dir / "point_analysis.csv",
+                _run_clutter_envelope_from_tally(
+                    rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                    rf_params.get("clutter_percentile"),
+                    rf_params.get("freq_hz", 0.0),
+                    ClutterTally.from_dict(point.get("clutter_tally")),
+                ),
+            )
     except OSError as exc:
         APP.logger.warning("Point CSV repair for %s deferred: %s", run_id, exc)
         return False
     return True
 
 
-def _repair_point_csv_for_report(run_id: str) -> None:
-    """Before a report reads a run's Point CSV, rebuild rows SQLite holds but the
-    CSV lacks (after a CSV write failure stopped the session, or after a restart).
-    The user's own stored Point runs only, and serialized with live polls so a
-    repair never interleaves with a poll's own write."""
+def _repair_point_csv_before_read(run_id: str) -> None:
+    """Before anything reads a run's Point CSV (a report, the CSV or manifest
+    download, a project save), rebuild rows SQLite holds but the CSV lacks (after
+    a CSV write failure stopped the session, or after a restart) and heal its
+    manifest. The user's own stored Point runs only, and serialized with live
+    polls so a repair never interleaves with a poll's own write."""
     run = _retrieve_live_run(run_id)
     if not run or run.get("analysis_mode") != "point" or str(run.get("user_id") or "") != get_user_id():
         return
@@ -4963,7 +4970,7 @@ def _repair_point_csv_for_report(run_id: str) -> None:
             _repair_point_run_csv(run_id, point, rf_params)
         except Exception as exc:
             # Best effort: the report still opens with what the CSV holds.
-            APP.logger.warning("Point CSV repair before report for %s skipped: %s", run_id, exc)
+            APP.logger.warning("Point CSV repair before read for %s skipped: %s", run_id, exc)
 
 
 def _rewrite_damaged_point_csv(out_path: Path, first_columns: list, sat_id_index: int, entries: list, run_hash, norm_ts) -> bool:
@@ -4973,8 +4980,11 @@ def _rewrite_damaged_point_csv(out_path: Path, first_columns: list, sat_id_index
     way) or when its (instant, sat_id) matches a sample the run holds but its values
     differ. Matching on the key alone would treat such a row as present. The file
     is rebuilt in place: good rows are kept in order, damaged ones are replaced by
-    the stored sample, and missing samples are appended. A file whose header does
-    not match the run's columns is left to the normal append.
+    the stored sample, and missing samples are appended. A missing, cut-off or
+    wrong header is damage too (rows appended under it would stay unreadable):
+    the file is rebuilt with the run's header, its first line dropped, and every
+    stored sample written again. The rebuild goes through a temporary file and
+    os.replace, so a failed rewrite leaves the old file in place.
     """
     header = ["timestamp"] + [str(column) for column in first_columns]
     expected: dict[tuple, list[str]] = {}
@@ -4984,13 +4994,12 @@ def _rewrite_damaged_point_csv(out_path: Path, first_columns: list, sat_id_index
             expected.setdefault(identity, ["" if value is None else str(value) for value in clean])
     with out_path.open("r", newline="", encoding="utf-8") as stream:
         file_rows = [line for line in csv.reader(stream) if line]
-    if not file_rows or file_rows[0] != header:
-        return False
+    header_damaged = not file_rows or file_rows[0] != header
 
     def _identity(line: list[str]) -> tuple:
         return (norm_ts(line[0]), line[1 + sat_id_index].strip(), run_hash)
 
-    damaged = any(
+    damaged = header_damaged or any(
         len(line) != len(header) or expected.get(_identity(line), line[1:]) != line[1:]
         for line in file_rows[1:]
     )
@@ -5030,7 +5039,7 @@ def _rewrite_damaged_point_csv(out_path: Path, first_columns: list, sat_id_index
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
-    APP.logger.warning("Point CSV %s had damaged rows; rewrote it from the stored samples", out_path)
+    APP.logger.warning("Point CSV %s was damaged; rewrote it from the stored samples", out_path)
     return True
 
 
@@ -5091,6 +5100,25 @@ def _validate_geo_coverage_timing(params: dict) -> str | None:
     step_s = _to_float_or_none(params.get("step_s"))
     if step_s is None or not 60.0 <= step_s <= 3600.0:
         return "GEO Coverage time step must be between 60 and 3600 seconds."
+    return None
+
+
+def _validate_point_ground_params(params: dict) -> str | None:
+    """Validate the Point Analysis ground point before any run starts. The radio
+    engine rejects an observer outside these ranges, so an out-of-range value
+    gets this message instead of a failed run. An absent or blank value keeps
+    the form default, as the parser below does."""
+    lat = params.get("lat")
+    if lat not in (None, ""):
+        lat = _to_float_or_none(lat)
+        if lat is None or not -90.0 <= lat <= 90.0:
+            return "Point latitude must be between -90 and 90 degrees."
+
+    lon = params.get("lon")
+    if lon not in (None, ""):
+        lon = _to_float_or_none(lon)
+        if lon is None or not -180.0 <= lon <= 180.0:
+            return "Point longitude must be between -180 and 180 degrees."
     return None
 
 
@@ -7338,6 +7366,14 @@ def view():
             if prepare_mode:
                 return jsonify({"ready": False, "error": fixed_satellite_error}), 400
             return _ready_run_error_page(fixed_satellite_error, 400)
+
+    ground_error = _validate_point_ground_params(params)
+    if ground_error:
+        us.progress.error = ground_error
+        us.progress.complete = True
+        if prepare_mode:
+            return jsonify({"ready": False, "error": ground_error}), 400
+        return _ready_run_error_page(ground_error, 400)
 
     # RF parameters (common to both modes)
     invalid_rf_response = _reject_invalid_cn_rf_inputs(params)
@@ -10416,6 +10452,10 @@ def globe():
             # slip through as an unhandled 500 instead of this same clean
             # progress-error response. No partial CSV is at risk either way
             # (write_coverage_grid_csv() only runs after this call returns).
+            # This run's timesteps start empty: a run's state is copied from the
+            # user's earlier state, so a failure must never leave another run's
+            # timesteps readable as this run's.
+            us.precomputed_timesteps = []
             try:
                 timesteps, aggregate_stats = _compute_polygon_coverage(
                     polygon_regions=polygon_regions,
@@ -10483,6 +10523,10 @@ def globe():
                 else None
             )
 
+            # This run's timesteps start empty: a run's state is copied from the
+            # user's earlier state, so a failure must never leave another run's
+            # timesteps readable as this run's.
+            us.precomputed_timesteps = []
             try:
                 timesteps = compute_temporal_coverage_grid(
                     start_time=us.constellation_epoch,
@@ -10538,11 +10582,10 @@ def globe():
                 us.progress.error = str(e)
                 return jsonify({"ready": False, "error": str(e)})
             except Exception as exc:
-                completed_timesteps = getattr(exc, "completed_timesteps", None)
-                if completed_timesteps:
-                    # The run fails, but the timesteps finished before the failure
-                    # stay readable through /timestep (REV4-05).
-                    us.precomputed_timesteps = completed_timesteps
+                # The run fails, but the timesteps finished before the failure
+                # stay readable through /timestep (REV4-05); none when it failed
+                # at its first timestep.
+                us.precomputed_timesteps = list(getattr(exc, "completed_timesteps", None) or [])
                 raise
 
             if not timesteps:
@@ -12064,6 +12107,10 @@ def rf_log():
     if request.args.get("download") == "manifest":
         filename = export_manifest_path(Path(filename)).name
     if run_id:
+        if out_dir is not None and _current_user_id_or_none() is not None:
+            # Serve the CSV and manifest only after rows SQLite holds are back in
+            # the CSV and the manifest is healed, as the report routes do.
+            _repair_point_csv_before_read(run_id)
         if out_dir is not None and (Path(out_dir) / filename).exists():
             return send_from_directory(str(Path(out_dir)), filename, as_attachment=True)
         return ("Point analysis file not found for this run.", 404)
@@ -12107,7 +12154,7 @@ def _resolve_point_report_inputs(us: UserState):
         if not candidates:
             return None, None, None, ("Point analysis not found for this run.", 404)
         if user_id is not None:
-            _repair_point_csv_for_report(run_id)
+            _repair_point_csv_before_read(run_id)
     else:
         if us.active_project_name:
             try:
@@ -13794,6 +13841,13 @@ def save_project():
                 "existing": existing_details,
             }
         ), 409
+
+    # The save copies the run's Point CSV and manifest: repair them first, here
+    # in the request where the user and their run are known (and before the
+    # save is marked in progress).
+    save_run_id = data.get("run_id")
+    if current_user_id and isinstance(save_run_id, str) and save_run_id:
+        _repair_point_csv_before_read(save_run_id)
 
     # Check if a save is already in progress
     with us.save_lock:

@@ -172,6 +172,52 @@ def test_repair_leaves_an_undamaged_file_to_the_normal_append(monkeypatch, tmp_p
     assert (tmp_path / "point_analysis.csv").read_text(encoding="utf-8").startswith(original)
 
 
+# R3-01: a missing, cut-off or wrong header is damage too, rebuilt atomically.
+
+
+@pytest.mark.parametrize(
+    "csv_text",
+    [
+        "",  # the header write failed before anything landed
+        f"timestamp,sat_id,rx_po\n{_TIME},SAT-1,-80.25\n",  # header cut off
+        f"timestamp,sat,power\n{_TIME},SAT-1,-80.25\n",  # wrong header
+    ],
+)
+def test_repair_rebuilds_a_file_with_a_damaged_header(monkeypatch, tmp_path, csv_text):
+    rows = _repair_existing(monkeypatch, tmp_path, csv_text)
+    assert rows == [("SAT-1", "-80.25"), ("SAT-2", "-91.5")]
+    with (tmp_path / "point_analysis.csv").open(newline="", encoding="utf-8") as stream:
+        assert next(csv.reader(stream)) == ["timestamp", "sat_id", "rx_power_dbm"]
+    assert not (tmp_path / "point_analysis.csv.repair-tmp").exists()
+
+
+def test_a_failed_header_rebuild_leaves_the_old_file(monkeypatch, tmp_path):
+    original = f"timestamp,sat_id,rx_po\n{_TIME},SAT-1,-80.25\n"
+
+    def replace_fails(*args, **kwargs):
+        raise PermissionError("point_analysis.csv is open in another application")
+
+    monkeypatch.setattr(sp.os, "replace", replace_fails)
+    with pytest.raises(PermissionError):
+        _repair_existing(monkeypatch, tmp_path, original)
+    assert (tmp_path / "point_analysis.csv").read_text(encoding="utf-8") == original
+    assert not (tmp_path / "point_analysis.csv.repair-tmp").exists()
+
+
+def test_the_live_writer_writes_the_header_into_an_empty_file(tmp_path):
+    out_path = tmp_path / "point_analysis.csv"
+    out_path.write_text("", encoding="utf-8")
+    sp._write_point_analysis_csv_rows(
+        {"columns": ["sat_id", "rx_power_dbm"], "rows": [["25544", -100.0]]},
+        _TIME,
+        out_path,
+        {"clutter_mode": "disabled"},
+        append=True,
+    )
+    with out_path.open(newline="", encoding="utf-8") as stream:
+        assert [(row["sat_id"], row["rx_power_dbm"]) for row in csv.DictReader(stream)] == [("25544", "-100.0")]
+
+
 def _fail_second_csv_write(monkeypatch):
     real_write = sp._write_point_analysis_csv_rows
     calls = []
@@ -241,3 +287,111 @@ def test_a_repair_refreshes_the_csv_export_manifest(client, tmp_path, monkeypatc
     assert len(_csv_rows(tmp_path)) == 2
     notices = json.loads(manifest_path.read_text(encoding="utf-8"))["clutter"]["notices"]
     assert [(n["count"], n["total"]) for n in notices] == [(2, 2)]
+
+
+# R3-01: every run-scoped reader of the CSV repairs it first, and the manifest
+# heals even when no row had to be rewritten.
+
+
+def _fail_csv_on_second_poll(client, tmp_path, monkeypatch, run_id):  # noqa: F811
+    _fail_second_csv_write(monkeypatch)
+    client.get(f"/view_poll?run_id={run_id}")
+    time.sleep(0.01)
+    client.get(f"/view_poll?run_id={run_id}")
+    assert len(_csv_rows(tmp_path)) == 1
+
+
+def test_the_csv_download_after_a_failed_csv_write_has_every_stored_sample(client, tmp_path, monkeypatch):  # noqa: F811
+    run_id = _start_live_point_run()
+    _fail_csv_on_second_poll(client, tmp_path, monkeypatch, run_id)
+
+    response = client.get(f"/rf_log?run_id={run_id}")
+    assert response.status_code == 200
+    served = list(csv.DictReader(response.get_data(as_text=True).splitlines()))
+    response.close()
+    assert len(served) == len(live_source_store.retrieve_point_projection_rows(run_id)) == 2
+
+
+def _clutter_run(client, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(
+        sp,
+        "_radio_point_analysis_bulk",
+        lambda *args, **kwargs: {
+            "columns": ["sat_id", "sat_name", "rx_power_dbm"],
+            "rows": [["25544", "ISS", -100.0]],
+            "clutter_counts": {"total": 1, "data_unavailable": 1, "rasterio_unavailable": False},
+        },
+    )
+    return _start_live_point_run(clutter_mode=sp.CLUTTER_MODE_WORLDCOVER)
+
+
+def _manifest_counts(tmp_path):
+    notices = json.loads((tmp_path / "point_analysis.meta.json").read_text(encoding="utf-8"))["clutter"]["notices"]
+    return [(n["count"], n["total"]) for n in notices]
+
+
+def _fail_second_manifest_write(monkeypatch):
+    # The rows of the second poll land; only its manifest write fails.
+    real_manifest = sp.write_export_manifest
+    calls = []
+
+    def manifest_fails_on_second_poll(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise PermissionError("point_analysis.meta.json is open in another application")
+        return real_manifest(*args, **kwargs)
+
+    monkeypatch.setattr(sp, "write_export_manifest", manifest_fails_on_second_poll)
+
+
+def test_the_manifest_download_after_a_failed_manifest_write_is_healed(client, tmp_path, monkeypatch):  # noqa: F811
+    run_id = _clutter_run(client, monkeypatch)
+    _fail_second_manifest_write(monkeypatch)
+    client.get(f"/view_poll?run_id={run_id}")
+    time.sleep(0.01)
+    client.get(f"/view_poll?run_id={run_id}")
+    assert len(_csv_rows(tmp_path)) == 2  # every row landed
+    assert _manifest_counts(tmp_path) == [(1, 1)]  # but the manifest is one sample behind
+
+    response = client.get(f"/rf_log?run_id={run_id}&download=manifest")
+    assert response.status_code == 200
+    served = json.loads(response.get_data(as_text=True))
+    response.close()
+    assert [(n["count"], n["total"]) for n in served["clutter"]["notices"]] == [(2, 2)]
+
+
+def test_the_runs_next_request_heals_a_failed_manifest_write(client, tmp_path, monkeypatch):  # noqa: F811
+    run_id = _clutter_run(client, monkeypatch)
+    _fail_second_manifest_write(monkeypatch)
+    client.get(f"/view_poll?run_id={run_id}")
+    time.sleep(0.01)
+    client.get(f"/view_poll?run_id={run_id}")
+    assert _manifest_counts(tmp_path) == [(1, 1)]
+
+    time.sleep(0.01)
+    client.get(f"/view_poll?run_id={run_id}")  # the run's next request repairs
+    # The failed write stopped the session (main's behaviour), so this request
+    # writes no sample of its own; the repair healed the manifest.
+    assert _manifest_counts(tmp_path) == [(2, 2)]
+    assert len(_csv_rows(tmp_path)) == 2
+
+
+def test_save_project_repairs_the_runs_csv_before_copying_it(client, tmp_path, monkeypatch):  # noqa: F811
+    run_id = _start_live_point_run()
+    _fail_csv_on_second_poll(client, tmp_path, monkeypatch, run_id)
+    project_root = tmp_path / "projects"
+    monkeypatch.setattr(sp, "PROJECTS_DIR", project_root)
+    monkeypatch.setattr(sp, "get_project_dir", lambda name, user_id=None: project_root / name)
+    copied = []
+    monkeypatch.setattr(sp, "_do_save_project", lambda data, user_id=None: copied.append(len(_csv_rows(tmp_path))))
+
+    response = client.post(
+        "/save_project",
+        json={"name": "saved-point-run", "run_id": run_id, "rf": {"rf_schema_version": 1, "clutter_mode": "disabled"}},
+    )
+    assert response.status_code == 200, response.get_json()
+    deadline = time.time() + 5
+    while not copied and time.time() < deadline:
+        time.sleep(0.01)
+    # The CSV the save thread starts from already holds every stored sample.
+    assert copied == [2]

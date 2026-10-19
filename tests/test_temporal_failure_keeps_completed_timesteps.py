@@ -189,3 +189,77 @@ def test_a_footprint_run_that_failed_some_other_way_still_returns_its_stored_fai
     progress = client.get(f"/footprint_progress?run_id={run_id}")
     assert progress.status_code == 500
     assert progress.get_json()["errors"][0]["message"] == "footprint engine unavailable"
+
+
+
+# R3-04: a run that fails at its first timestep must never serve timesteps it
+# inherited from the user's earlier state (a run's state is copied from it).
+
+_STALE = [{"time_iso": "2025-01-01T00:00:00Z", "grid": [], "bounds": {}, "stale": True}] * 3
+
+
+def _synthetic_params(**extra):
+    return {
+        "const_mode": "synthetic", "analysis_mode": "coverage", "num_planes": "1", "sats_per_plane": "1",
+        "altitude_km": "550", "inclination_deg": "53", "cov_lat": "12", "cov_lon": "77", "cov_side": "100",
+        "grid_granularity": "10", "min_el_deg": "0", "coverage_duration_h": "0.1", "coverage_step_s": "60",
+        "frequency": "12", "eirp": "70", "rx_gain": "0", "beamwidth": "3", "rf_schema_version": "1",
+        "clutter_mode": "disabled", "clutter_percentile": "50", **extra,
+    }
+
+
+def _run_failing_at_first_timestep(monkeypatch, user, params):
+    isolated = tempfile.mkdtemp(prefix="astra-index0-")
+    monkeypatch.setattr(sp, "PROJECTS_DIR", Path(isolated))
+    monkeypatch.setattr(sp, "resolve_output_dir", lambda: Path(isolated))
+    monkeypatch.setattr(
+        sp, "propagate_satellite_positions", lambda *args, **kwargs: [{"id": "SYN-1", "lat": 0.0, "lon": 0.0, "alt_km": 550.0}]
+    )
+    sp._USER_STATES.pop(user, None)
+    sp.get_user_state(user).precomputed_timesteps = list(_STALE)  # an earlier run's timesteps
+    try:
+        with sp.APP.test_client() as client:
+            with client.session_transaction() as sess:
+                sess["user"] = {"sub": user}
+            loading = client.get("/globe_loading", query_string=params).get_data(as_text=True)
+            run_id = re.search(r"runId: '([^']+)'", loading).group(1)
+            prepared = client.get("/globe", query_string={**params, "prepare": "1", "run_id": run_id})
+            first = client.get(f"/timestep/0?run_id={run_id}")
+    finally:
+        shutil.rmtree(isolated, ignore_errors=True)
+    return prepared, first
+
+
+def test_a_run_failing_at_its_first_timestep_serves_no_inherited_timesteps(monkeypatch):
+    def fails_at_first_timestep(**kwargs):
+        exc = EarthFixedRuntimeError("coverage_propagation_failed")
+        exc.failed_timestep_index = 0
+        exc.completed_timesteps = []
+        raise exc
+
+    monkeypatch.setattr(sp, "compute_temporal_coverage_grid", fails_at_first_timestep)
+    prepared, first = _run_failing_at_first_timestep(monkeypatch, "index0-user", _synthetic_params())
+    assert prepared.status_code == 500
+    # Not the inherited data: the run's own stored failure.
+    assert first.status_code == 500
+    assert first.get_json()["errors"][0]["code"] == "coverage_propagation_failed"
+
+
+def test_a_polygon_run_failing_at_its_first_timestep_serves_no_inherited_timesteps(monkeypatch):
+    calls = []
+
+    def polygon_fails(*args, **kwargs):
+        calls.append(1)
+        raise EarthFixedRuntimeError("coverage_propagation_failed")
+
+    region = {"id": "poly-1", "name": "P", "step_km": 10.0, "components": []}
+    monkeypatch.setattr(sp, "_build_polygon_regions", lambda us, user_id: ([region], None))
+    monkeypatch.setattr(sp, "_polygon_regions_union_bbox", lambda regions: ((76.9, 11.9, 77.1, 12.1), 12.0, 77.0, 20.0))
+    monkeypatch.setattr(sp, "_compute_polygon_coverage", polygon_fails)
+    prepared, first = _run_failing_at_first_timestep(
+        monkeypatch, "index0-polygon-user", _synthetic_params(area_of_interest_mode="polygon")
+    )
+    assert calls, "the polygon compute path was not reached"
+    assert prepared.status_code == 500
+    assert first.status_code == 500
+    assert first.get_json()["errors"][0]["code"] == "coverage_propagation_failed"
