@@ -4053,6 +4053,21 @@ def _extract_satellite_rx_map(columns: list[str] | None, rows: list[list] | None
     return rx_map
 
 
+def _filter_country_grid_points(grid: list[dict], boundary: dict | None) -> list[dict]:
+    """Keep rectangular country/city grid samples inside the loaded boundary."""
+    if not boundary or not grid:
+        return grid
+    if boundary.get("type") == "FeatureCollection":
+        parts = []
+        for feature in boundary.get("features", []):
+            parts.extend(polygon_parts_lonlat(feature))
+    else:
+        parts = polygon_parts_lonlat(boundary)
+    if not parts:
+        return grid
+    return filter_points_to_shape(grid, parts)
+
+
 def compute_temporal_coverage_grid(
     start_time: _dt.datetime,
     duration_h: float,
@@ -7863,9 +7878,17 @@ def globe():
             # Write single timestep to CSV
             now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             timesteps = [{"time_iso": now_iso, "grid": grid}]
+            csv_timesteps = [
+                {
+                    **timesteps[0],
+                    "grid": _filter_country_grid_points(grid, boundary)
+                    if area_mode != "polygon" and boundary
+                    else grid,
+                }
+            ]
             out_dir = resolve_output_dir()
             write_coverage_grid_csv(
-                timesteps,
+                csv_timesteps,
                 BASE_DIR / "coverage_grid.csv",
                 include_doppler=True,
                 output_dir=out_dir,
@@ -7953,9 +7976,17 @@ def globe():
             # Use sim_time for CSV timestamp (matches propagation time for reproducibility)
             sim_time_iso = sim_time.strftime("%Y-%m-%dT%H:%M:%SZ")
             timesteps = [{"time_iso": sim_time_iso, "grid": grid}]
+            csv_timesteps = [
+                {
+                    **timesteps[0],
+                    "grid": _filter_country_grid_points(grid, boundary)
+                    if area_mode != "polygon" and boundary
+                    else grid,
+                }
+            ]
             out_dir = resolve_output_dir()
             write_coverage_grid_csv(
-                timesteps,
+                csv_timesteps,
                 BASE_DIR / "coverage_grid.csv",
                 include_doppler=True,
                 output_dir=out_dir,
@@ -8127,9 +8158,18 @@ def globe():
 
             # Write full temporal CSV
             us.progress.add_message("Writing coverage data to CSV...")
+            csv_timesteps = [
+                {
+                    **timestep,
+                    "grid": _filter_country_grid_points(timestep.get("grid", []), boundary)
+                    if area_mode != "polygon" and boundary
+                    else timestep.get("grid", []),
+                }
+                for timestep in timesteps
+            ]
             out_dir = resolve_output_dir()
             write_coverage_grid_csv(
-                timesteps,
+                csv_timesteps,
                 BASE_DIR / "coverage_grid.csv",
                 output_dir=out_dir,
                 clutter=_run_clutter_envelope_from_tally(
@@ -8139,7 +8179,7 @@ def globe():
                     _get_coverage_run_clutter_tally(us.progress, coverage_run_id),
                 ),
             )
-            total_rows = sum(len(ts.get("grid", [])) for ts in timesteps)
+            total_rows = sum(len(ts.get("grid", [])) for ts in csv_timesteps)
             us.progress.add_message(f"Wrote {len(timesteps)} timesteps ({total_rows:,} rows) to coverage_grid.csv")
             _publish_prepared_exports_to_run(coverage_run_id, "coverage_grid.csv")
 
@@ -8357,6 +8397,19 @@ def poll():
         pfd_l25_dbw_m2 = us.coverage_aoi.get("pfd_l25_dbw_m2")
         if pfd_l25_dbw_m2 is not None:
             pfd_l25_dbw_m2 = float(pfd_l25_dbw_m2)
+
+        boundary = None
+        if area_of_interest_mode != "polygon":
+            preset_type = str(us.coverage_aoi.get("preset_type") or "country").lower()
+            country = us.coverage_aoi.get("country")
+            state = us.coverage_aoi.get("state")
+            city = us.coverage_aoi.get("city")
+            if preset_type == "city" and city:
+                boundary = load_city_boundary(city, BOUNDARIES_DIR, lambda _msg: None)
+            elif country:
+                boundary = load_country_boundary(
+                    country, BOUNDARIES_DIR, lambda _msg: None, state_code=state if state else None
+                )
     except Exception as e:
         print(f"[Poll] Error parsing AOI: {e}")
         return jsonify({"points": [], "grid": [], "bounds": {}})
@@ -8510,7 +8563,10 @@ def poll():
     write_error = None
     if const_mode == "live" and us.live_session_active:
         sim_time_iso = sim_time.strftime("%Y-%m-%dT%H:%M:%SZ")
-        timestep = {"time_iso": sim_time_iso, "grid": grid}
+        timestep = {
+            "time_iso": sim_time_iso,
+            "grid": _filter_country_grid_points(grid, boundary) if boundary else grid,
+        }
         try:
             out_dir = resolve_run_output_dir(run_id)
             write_coverage_grid_csv(
