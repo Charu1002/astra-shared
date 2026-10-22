@@ -7693,8 +7693,9 @@ def globe():
             # Write CSV
             now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             out_dir = resolve_output_dir()
+            multibeam_csv_grid = _filter_country_grid_points(grid, boundary) if boundary else grid
             write_multibeam_cinr_csv(
-                grid,
+                multibeam_csv_grid,
                 now_iso,
                 sat,
                 multibeam_beams,
