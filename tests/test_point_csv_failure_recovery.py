@@ -9,13 +9,17 @@ during repair must not fail the run, and a cut-off row must be rewritten.
 import csv
 import json
 import re
+import sqlite3
 import time
+
+from pathlib import Path
 
 import pytest
 from astra_shared import live_source_store
+from flask import session
 
 import satellite_planner as sp
-from tests.test_point_live_csv_commit import _csv_rows, _start_live_point_run, client  # noqa: F401
+from tests.test_point_live_csv_commit import USER_ID, _csv_rows, _start_live_point_run, client  # noqa: F401
 from tests.test_point_live_initial_sample_durable import _data_rows, live  # noqa: F401
 
 
@@ -395,3 +399,146 @@ def test_save_project_repairs_the_runs_csv_before_copying_it(client, tmp_path, m
         time.sleep(0.01)
     # The CSV the save thread starts from already holds every stored sample.
     assert copied == [2]
+
+
+# R4-01x: when the repair cannot finish, readers and Save refuse instead of
+# serving or copying an incomplete CSV; a complete CSV is only read, so one that
+# is open in another program is still served; a damaged header is rebuilt from
+# the stored samples only.
+
+_RUN_READERS = [
+    "/rf_log?run_id={}",
+    "/rf_log?run_id={}&download=manifest",
+    "/access_report?run_id={}",
+    "/time_series_plot?run_id={}",
+]
+
+
+def _lock_repair(monkeypatch):
+    calls = []
+
+    def locked(*args, **kwargs):
+        calls.append(1)
+        raise PermissionError("point_analysis.csv is open in another application")
+
+    monkeypatch.setattr(sp, "_repair_point_csv_projection", locked)
+    return calls
+
+
+def _execution(run_id):
+    us = sp.get_user_state(USER_ID)
+    with us.run_registry_lock:
+        return us.run_registry[run_id]
+
+
+@pytest.mark.parametrize("reader", _RUN_READERS)
+def test_a_reader_refuses_while_the_repair_cannot_finish(client, tmp_path, monkeypatch, reader):  # noqa: F811
+    run_id = _clutter_run(client, monkeypatch)
+    _fail_csv_on_second_poll(client, tmp_path, monkeypatch, run_id)
+    _execution(run_id).point_projection_repaired = True
+    real_repair = sp._repair_point_csv_projection
+    calls = _lock_repair(monkeypatch)
+
+    response = client.get(reader.format(run_id))
+    assert response.status_code == 503
+    assert sp.POINT_CSV_REPAIR_PENDING_MESSAGE in response.get_data(as_text=True)
+    response.close()
+    assert calls
+    assert _execution(run_id).point_projection_repaired is False  # still marked for repair
+    assert len(_csv_rows(tmp_path)) == 1
+
+    # Once the file is free, the same request repairs and is served.
+    monkeypatch.setattr(sp, "_repair_point_csv_projection", real_repair)
+    response = client.get(reader.format(run_id))
+    assert response.status_code == 200
+    response.close()
+    assert len(_csv_rows(tmp_path)) == 2
+
+
+def test_save_project_is_refused_while_the_repair_cannot_finish(client, tmp_path, monkeypatch):  # noqa: F811
+    run_id = _start_live_point_run()
+    _fail_csv_on_second_poll(client, tmp_path, monkeypatch, run_id)
+    project_root = tmp_path / "projects"
+    monkeypatch.setattr(sp, "PROJECTS_DIR", project_root)
+    monkeypatch.setattr(sp, "get_project_dir", lambda name, user_id=None: project_root / name)
+    copied = []
+    monkeypatch.setattr(sp, "_do_save_project", lambda data, user_id=None: copied.append(len(_csv_rows(tmp_path))))
+    real_repair = sp._repair_point_csv_projection
+    _lock_repair(monkeypatch)
+    payload = {"name": "saved-point-run", "run_id": run_id, "rf": {"rf_schema_version": 1, "clutter_mode": "disabled"}}
+
+    response = client.post("/save_project", json=payload)
+    assert response.status_code == 503
+    assert response.get_json() == {"error": sp.POINT_CSV_REPAIR_PENDING_MESSAGE}
+    time.sleep(0.05)
+    assert copied == []
+    assert sp.get_user_state(USER_ID).save_progress.get("active") is not True  # no save left in progress
+
+    monkeypatch.setattr(sp, "_repair_point_csv_projection", real_repair)
+    response = client.post("/save_project", json=payload)
+    assert response.status_code == 200, response.get_json()
+    deadline = time.time() + 5
+    while not copied and time.time() < deadline:
+        time.sleep(0.01)
+    assert copied == [2]
+
+
+@pytest.mark.parametrize("reader", _RUN_READERS)
+def test_a_complete_csv_that_cannot_be_written_is_still_served(client, tmp_path, monkeypatch, reader):  # noqa: F811
+    run_id = _clutter_run(client, monkeypatch)
+    time.sleep(0.01)
+    client.get(f"/view_poll?run_id={run_id}")
+    csv_before = (tmp_path / "point_analysis.csv").read_bytes()
+    manifest_before = (tmp_path / "point_analysis.meta.json").read_bytes()
+    real_open = Path.open
+
+    def no_writes(self, mode="r", *args, **kwargs):
+        if self.name.startswith("point_analysis") and any(flag in mode for flag in "wax+"):
+            raise PermissionError(f"{self.name} is open in another application")
+        return real_open(self, mode, *args, **kwargs)
+
+    def manifest_locked(*args, **kwargs):
+        raise PermissionError("point_analysis.meta.json is open in another application")
+
+    monkeypatch.setattr(Path, "open", no_writes)
+    monkeypatch.setattr(sp, "write_export_manifest", manifest_locked)
+
+    response = client.get(reader.format(run_id))
+    assert response.status_code == 200
+    response.close()
+    assert (tmp_path / "point_analysis.csv").read_bytes() == csv_before
+    assert (tmp_path / "point_analysis.meta.json").read_bytes() == manifest_before
+
+
+def test_a_damaged_header_is_rebuilt_from_the_stored_samples_only(monkeypatch, tmp_path):
+    # Under a reordered header a line's values sit under other column names, so
+    # no old line is kept: not the stored sample, and not the unknown SAT-9 line.
+    rows = _repair_existing(
+        monkeypatch,
+        tmp_path,
+        f"timestamp,rx_power_dbm,sat_id\n{_TIME},-80.25,SAT-1\n{_TIME},-70.0,SAT-9\n",
+    )
+    assert rows == [("SAT-1", "-80.25"), ("SAT-2", "-91.5")]
+
+
+def test_a_run_whose_record_cannot_be_read_is_not_served(client, tmp_path, monkeypatch):  # noqa: F811
+    # A store error is not "no such run": the files may be incomplete, so the
+    # reader must refuse, and the run stays marked for repair.
+    run_id = _start_live_point_run()
+    _fail_csv_on_second_poll(client, tmp_path, monkeypatch, run_id)
+    _execution(run_id).point_projection_repaired = True
+
+    def store_unreadable(_run_id):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(sp.live_source_store, "retrieve_run", store_unreadable)
+    with sp.APP.test_request_context("/"):
+        session["user"] = {"sub": USER_ID}
+        assert sp._repair_point_csv_before_read(run_id) is False
+    assert _execution(run_id).point_projection_repaired is False
+
+    # A run the store does not hold has nothing to repair and is still served.
+    monkeypatch.setattr(sp.live_source_store, "retrieve_run", lambda _run_id: None)
+    with sp.APP.test_request_context("/"):
+        session["user"] = {"sub": USER_ID}
+        assert sp._repair_point_csv_before_read(run_id) is True

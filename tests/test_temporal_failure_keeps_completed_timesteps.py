@@ -6,6 +6,7 @@ lowest failing index, and keeps the unbroken run of finished timesteps before it
 """
 
 import datetime as dt
+import json
 import re
 import shutil
 import tempfile
@@ -14,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from astra_shared.earth_fixed_validation import EarthFixedRuntimeError
+from engine_client import GridResult
 from flask import session
 
 import satellite_planner as sp
@@ -263,3 +265,71 @@ def test_a_polygon_run_failing_at_its_first_timestep_serves_no_inherited_timeste
     assert prepared.status_code == 500
     assert first.status_code == 500
     assert first.get_json()["errors"][0]["code"] == "coverage_propagation_failed"
+
+
+# R4-01: the live and fixed coverage paths start the run's timesteps empty too.
+
+
+@pytest.mark.parametrize(
+    "mode_params",
+    [
+        {"const_mode": "live", "polling_interval_s": "10", "live_recording_duration_h": "0.1"},
+        {"const_mode": "fixed", "fixed_sat_lat": "12", "fixed_sat_lon": "77", "fixed_sat_alt_km": "550"},
+    ],
+    ids=["live", "fixed"],
+)
+def test_a_live_or_fixed_run_that_fails_serves_no_inherited_timesteps(monkeypatch, mode_params):
+    calls = []
+
+    def grid_fails(*args, **kwargs):
+        calls.append(1)
+        raise EarthFixedRuntimeError("coverage_propagation_failed")
+
+    monkeypatch.setattr(sp, "build_coverage_grid", grid_fails)
+    # Live loads its TLEs before the grid; give it one satellite.
+    monkeypatch.setattr(
+        sp,
+        "build_live_coverage_constellation",
+        lambda *a, **k: [{"id": "LIVE-1", "lat": 0.0, "lon": 0.0, "alt_km": 550.0}],
+    )
+    prepared, first = _run_failing_at_first_timestep(
+        monkeypatch, f"index0-{mode_params['const_mode']}-user", _synthetic_params(**mode_params)
+    )
+    assert calls, "the coverage grid was not reached"
+    assert prepared.status_code == 500
+    # Not the inherited data: the run's own stored failure.
+    assert first.status_code == 500
+    assert first.get_json()["errors"][0]["code"] == "coverage_propagation_failed"
+
+
+# The same rule when the GEO multibeam path returns before the per-mode
+# branches (it succeeds here; the helper only seeds the inherited timesteps).
+
+
+def test_a_geo_multibeam_coverage_run_serves_no_inherited_timesteps(monkeypatch):
+    calls = []
+
+    def cinr_grid(**kwargs):
+        calls.append(1)
+        return GridResult(
+            [{"lat": 12.0, "lon": 77.0, "cinr_db": 10.0}],
+            {"min_lat": 11.0, "max_lat": 13.0, "min_lon": 76.0, "max_lon": 78.0},
+        )
+
+    monkeypatch.setattr(sp, "USE_ENGINE_HTTP", True)
+    monkeypatch.setattr(sp, "_radio_multibeam_cinr_http", cinr_grid)
+    monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+    params = _synthetic_params(
+        const_mode="geo",
+        geo_source="manual",
+        geo_satellites_json=json.dumps([{"id": "GEO-1", "name": "GEO-1", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}]),
+        multibeam_enabled="1",
+        multibeam_json=json.dumps([{"label": "B1", "target_lat": 12.0, "target_lon": 77.0}]),
+        freq_reuse_factor="1",
+        step_s="60",
+    )
+    prepared, first = _run_failing_at_first_timestep(monkeypatch, "index0-multibeam-user", params)
+    assert calls, "the multibeam compute path was not reached"
+    assert prepared.status_code == 200, prepared.get_data(as_text=True)
+    assert first.status_code != 200
+    assert "stale" not in first.get_data(as_text=True)

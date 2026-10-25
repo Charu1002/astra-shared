@@ -210,6 +210,7 @@ from config_ui import (
     WORLDCOVER_DIR,
 )
 from csv_writers import (
+    EXPORT_MANIFEST_SCHEMA_VERSION,
     export_manifest_path,
     run_window_path,
     sanitize_point_csv_rows,
@@ -4900,19 +4901,34 @@ def _repair_point_csv_projection(
         return False
     if _rewrite_damaged_point_csv(out_path, first_columns, sat_id_index, entries, run_hash, _norm_ts):
         return True
-    wrote = False
+    missing: list[list] = []
+    for time_iso, columns, row, row_hash in entries:
+        timestamp = str(time_iso or "")
+        for clean in sanitize_point_csv_rows(columns or first_columns, [row]):
+            identity = (_norm_ts(timestamp), str(clean[sat_id_index]).strip() if sat_id_index < len(clean) else "", row_hash)
+            if identity in existing:
+                continue
+            missing.append([_norm_ts(timestamp)] + clean)
+            existing.add(identity)
+    if not missing:
+        # Nothing to add: the file is not opened for writing, so a complete CSV
+        # that is open in another program (Excel locks it) still reads fine.
+        return False
     with out_path.open("a", newline="", encoding="utf-8") as stream:
-        writer = csv.writer(stream)
-        for time_iso, columns, row, row_hash in entries:
-            timestamp = str(time_iso or "")
-            for clean in sanitize_point_csv_rows(columns or first_columns, [row]):
-                identity = (_norm_ts(timestamp), str(clean[sat_id_index]).strip() if sat_id_index < len(clean) else "", row_hash)
-                if identity in existing:
-                    continue
-                writer.writerow([_norm_ts(timestamp)] + clean)
-                existing.add(identity)
-                wrote = True
-    return wrote
+        csv.writer(stream).writerows(missing)
+    return True
+
+
+def _point_manifest_is_current(csv_path: Path, clutter: dict) -> bool:
+    """True when the CSV's export manifest already holds exactly this content, so
+    the repair can skip rewriting it (an unchanged manifest open elsewhere is
+    then never a reason to refuse a read)."""
+    expected = json.loads(json.dumps({"export_schema_version": EXPORT_MANIFEST_SCHEMA_VERSION, "clutter": clutter}))
+    try:
+        current = json.loads(export_manifest_path(csv_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return current == expected
 
 
 def _repair_point_run_csv(run_id: str, point: dict, rf_params: dict) -> bool:
@@ -4928,6 +4944,7 @@ def _repair_point_run_csv(run_id: str, point: dict, rf_params: dict) -> bool:
 
     Returns False when the CSV or manifest could not be written (e.g. it is open
     in Excel), so the caller can try again later; SQLite still holds the rows.
+    Files that are already complete are only read, never rewritten.
     """
     try:
         _repair_point_csv_projection(
@@ -4937,40 +4954,62 @@ def _repair_point_run_csv(run_id: str, point: dict, rf_params: dict) -> bool:
         )
         out_dir = resolve_run_output_dir(run_id, create=False)
         if out_dir is not None and (out_dir / "point_analysis.csv").is_file():
-            write_export_manifest(
-                out_dir / "point_analysis.csv",
-                _run_clutter_envelope_from_tally(
-                    rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
-                    rf_params.get("clutter_percentile"),
-                    rf_params.get("freq_hz", 0.0),
-                    ClutterTally.from_dict(point.get("clutter_tally")),
-                ),
+            csv_path = out_dir / "point_analysis.csv"
+            clutter = _run_clutter_envelope_from_tally(
+                rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                rf_params.get("clutter_percentile"),
+                rf_params.get("freq_hz", 0.0),
+                ClutterTally.from_dict(point.get("clutter_tally")),
             )
+            if not _point_manifest_is_current(csv_path, clutter):
+                write_export_manifest(csv_path, clutter)
     except OSError as exc:
         APP.logger.warning("Point CSV repair for %s deferred: %s", run_id, exc)
         return False
     return True
 
 
-def _repair_point_csv_before_read(run_id: str) -> None:
+POINT_CSV_REPAIR_PENDING_MESSAGE = (
+    "This run's Point Analysis CSV is missing rows or its manifest is out of date, and it "
+    "could not be fixed right now (it may be open in another program). Close it and try again."
+)
+
+
+def _repair_point_csv_before_read(run_id: str) -> bool:
     """Before anything reads a run's Point CSV (a report, the CSV or manifest
     download, a project save), rebuild rows SQLite holds but the CSV lacks (after
     a CSV write failure stopped the session, or after a restart) and heal its
     manifest. The user's own stored Point runs only, and serialized with live
-    polls so a repair never interleaves with a poll's own write."""
-    run = _retrieve_live_run(run_id)
-    if not run or run.get("analysis_mode") != "point" or str(run.get("user_id") or "") != get_user_id():
-        return
-    point = run.get("point_analysis") or {}
-    user_state = get_user_state()
-    with user_state.point_live_session_lock:
-        try:
+    polls so a repair never interleaves with a poll's own write.
+
+    Returns True when the files can be read: the repair succeeded, or the run is
+    not one of the user's stored Point runs (nothing to repair). Returns False
+    when the repair could not finish, or when the run's record could not be read
+    at all; the caller must then not serve or copy the files, which may be
+    incomplete, and the run stays marked for repair."""
+    try:
+        # Read the store directly, not through _retrieve_live_run, which turns a
+        # store error into "no such run": a run whose record cannot be read must
+        # not be served as if it had nothing to repair.
+        run = live_source_store.retrieve_run(run_id) if run_id else None
+        if not run or run.get("kind") != "live_source_selection_v2":
+            return True
+        if run.get("analysis_mode") != "point" or str(run.get("user_id") or "") != get_user_id():
+            return True
+        point = run.get("point_analysis") or {}
+        user_state = get_user_state()
+        with user_state.point_live_session_lock:
             point_rf = point.get("rf_params")
             rf_params = _load_saved_rf_settings(point_rf, label="point_analysis.rf_params") if point_rf else {}
-            _repair_point_run_csv(run_id, point, rf_params)
-        except Exception as exc:
-            # Best effort: the report still opens with what the CSV holds.
-            APP.logger.warning("Point CSV repair before read for %s skipped: %s", run_id, exc)
+            if _repair_point_run_csv(run_id, point, rf_params):
+                return True
+    except Exception as exc:
+        APP.logger.warning("Point CSV repair before read for %s failed: %s", run_id, exc)
+    try:
+        _mark_point_csv_repair_needed(get_user_state(), run_id)
+    except Exception as exc:
+        APP.logger.warning("Could not mark Point CSV of %s for repair: %s", run_id, exc)
+    return False
 
 
 def _rewrite_damaged_point_csv(out_path: Path, first_columns: list, sat_id_index: int, entries: list, run_hash, norm_ts) -> bool:
@@ -4982,8 +5021,11 @@ def _rewrite_damaged_point_csv(out_path: Path, first_columns: list, sat_id_index
     is rebuilt in place: good rows are kept in order, damaged ones are replaced by
     the stored sample, and missing samples are appended. A missing, cut-off or
     wrong header is damage too (rows appended under it would stay unreadable):
-    the file is rebuilt with the run's header, its first line dropped, and every
-    stored sample written again. The rebuild goes through a temporary file and
+    the file is rebuilt from the stored samples alone, under the run's header.
+    None of its old lines are kept, because without the right header a line's
+    values cannot be matched to columns (a reordered header would put them
+    under the wrong names); every line of a live Point run's CSV is a stored
+    sample, so nothing is lost. The rebuild goes through a temporary file and
     os.replace, so a failed rewrite leaves the old file in place.
     """
     header = ["timestamp"] + [str(column) for column in first_columns]
@@ -5007,7 +5049,7 @@ def _rewrite_damaged_point_csv(out_path: Path, first_columns: list, sat_id_index
         return False
     rewritten = [header]
     done: set[tuple] = set()
-    for line in file_rows[1:]:
+    for line in [] if header_damaged else file_rows[1:]:
         if len(line) != len(header):
             continue  # cut off part way; the sample is written again below
         identity = _identity(line)
@@ -9369,6 +9411,12 @@ def globe():
     else:
         # Full computation path
         const_mode = _get_str(params, "const_mode", "synthetic").lower()
+        # This run's timesteps start empty in every mode (fixed, live and GEO
+        # multibeam too, not only the temporal paths below), before any branch
+        # can return: a run's state is copied from the user's earlier state, so
+        # neither a failure nor a mode without timesteps may leave another run's
+        # timesteps readable as this run's.
+        us.precomputed_timesteps = []
 
         # Clear caches from previous runs to avoid resource exhaustion
         clear_tile_cache()
@@ -12109,8 +12157,10 @@ def rf_log():
     if run_id:
         if out_dir is not None and _current_user_id_or_none() is not None:
             # Serve the CSV and manifest only after rows SQLite holds are back in
-            # the CSV and the manifest is healed, as the report routes do.
-            _repair_point_csv_before_read(run_id)
+            # the CSV and the manifest is healed, as the report routes do; never
+            # serve them while that repair cannot finish.
+            if not _repair_point_csv_before_read(run_id):
+                return (POINT_CSV_REPAIR_PENDING_MESSAGE, 503, {"Retry-After": "5"})
         if out_dir is not None and (Path(out_dir) / filename).exists():
             return send_from_directory(str(Path(out_dir)), filename, as_attachment=True)
         return ("Point analysis file not found for this run.", 404)
@@ -12153,8 +12203,8 @@ def _resolve_point_report_inputs(us: UserState):
         candidates = candidates[:1]
         if not candidates:
             return None, None, None, ("Point analysis not found for this run.", 404)
-        if user_id is not None:
-            _repair_point_csv_before_read(run_id)
+        if user_id is not None and not _repair_point_csv_before_read(run_id):
+            return None, None, None, (POINT_CSV_REPAIR_PENDING_MESSAGE, 503, {"Retry-After": "5"})
     else:
         if us.active_project_name:
             try:
@@ -13847,7 +13897,9 @@ def save_project():
     # save is marked in progress).
     save_run_id = data.get("run_id")
     if current_user_id and isinstance(save_run_id, str) and save_run_id:
-        _repair_point_csv_before_read(save_run_id)
+        if not _repair_point_csv_before_read(save_run_id):
+            # Do not save a copy of an incomplete CSV or stale manifest.
+            return jsonify({"error": POINT_CSV_REPAIR_PENDING_MESSAGE}), 503
 
     # Check if a save is already in progress
     with us.save_lock:
