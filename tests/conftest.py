@@ -86,3 +86,15 @@ def pytest_addoption(parser):
 def update_baselines(request):
     """Whether to update baselines instead of comparing against them."""
     return request.config.getoption("--update-baselines")
+
+
+@pytest.fixture(autouse=True)
+def clear_preset_shape_cache():
+    """Preset boundary shapes are cached per preset for the life of the
+    process. Tests stub the boundary loaders with different shapes under the
+    same preset names, so each test starts with an empty cache."""
+    import satellite_planner
+
+    satellite_planner._PRESET_SHAPE_CACHE.clear()
+    yield
+    satellite_planner._PRESET_SHAPE_CACHE.clear()

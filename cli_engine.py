@@ -18,11 +18,13 @@ from astra_shared.param_parsing import _get_float, _get_int
 from sgp4.api import jday
 
 from cli_config import (
+    boundary_bbox,
     build_polygon_regions,
     extract_analysis_params,
     extract_constellation_params,
     extract_rf_params,
-    resolve_bbox,
+    preset_label,
+    resolve_boundary,
     resolve_epoch,
 )
 from config_ui import GEO_PRESETS
@@ -36,7 +38,7 @@ from engine_client import constellation_live_positions as _constellation_live_po
 from engine_client import radio_coverage as _radio_coverage_http
 from engine_client import radio_footprint as _radio_footprint_http
 from engine_client import radio_rf_log as _radio_rf_log_http
-from polygon_geometry import filter_points_to_shape
+from polygon_geometry import filter_points_to_shape, filter_preset_csv_timesteps, preset_boundary_shape
 
 # ---------------------------------------------------------------------------
 # Progress helper
@@ -826,8 +828,10 @@ def run_coverage(
     step_s = float(analysis_params.get("step_s", 30))
     n_steps = max(1, int(duration_h * 3600 / step_s))
 
-    # Resolve bounding box from country preset
-    bbox = resolve_bbox(analysis_params, progress_cb=log)
+    # Resolve the preset boundary once: its bbox drives the engine grid and its
+    # shape filters the CSV rows to the inside of the boundary.
+    boundary = resolve_boundary(analysis_params, progress_cb=log)
+    bbox = boundary_bbox(boundary)
 
     sat_count = (
         state.constellation_params.get("sats_per_plane", 0) * state.constellation_params.get("planes", 0)
@@ -887,10 +891,22 @@ def run_coverage(
         pct = int((i + 1) / n_steps * 100)
         log(f"  Timestep {i + 1}/{n_steps} ({pct}%): {len(ts.get('grid', []))} grid points")
 
+    # Clutter totals come from each timestep's clutter_counts (the engine's
+    # tally over the computed grid), not from the rows, so filtering after
+    # this leaves the sidecar as it was.
     clutter_envelope = aggregate_clutter_timesteps(rf_params, timesteps)
+    rows = sum(len(ts.get("grid") or []) for ts in timesteps)
+    if boundary is not None:
+        timesteps, rows = filter_preset_csv_timesteps(
+            timesteps,
+            preset_boundary_shape(boundary),
+            label=preset_label(analysis_params),
+            step_km=float(analysis_params.get("granularity_km", 25)),
+            warn=log,
+        )
     write_coverage_grid_csv(timesteps, out_path, clutter=clutter_envelope)
     _log_clutter_notices(clutter_envelope, log)
-    log(f"Coverage written to {out_path}")
+    log(f"Coverage written to {out_path} ({rows:,} rows)")
     return out_path
 
 
@@ -1159,8 +1175,10 @@ def run_multibeam_cinr(
     step_km = float(analysis_params.get("granularity_km", 25))
     min_el_deg = float(analysis_params.get("min_el", 5))
 
-    # Resolve bounding box from country preset
-    bbox = resolve_bbox(analysis_params, progress_cb=log)
+    # Resolve the preset boundary once: bbox for the engine grid, shape for
+    # the CSV rows.
+    boundary = resolve_boundary(analysis_params, progress_cb=log)
+    bbox = boundary_bbox(boundary)
 
     # Propagate — single timestep for GEO
     if state.constellation_params and state.constellation_params.get("mode") == "geo":
@@ -1224,6 +1242,17 @@ def run_multibeam_cinr(
     _log_clutter_notices(getattr(result, "clutter", None), log)
     log(f"  Grid: {len(grid)} points computed")
 
+    rows = len(grid)
+    if boundary is not None:
+        csv_timesteps, rows = filter_preset_csv_timesteps(
+            [{"grid": grid}],
+            preset_boundary_shape(boundary),
+            label=preset_label(analysis_params),
+            step_km=step_km,
+            warn=log,
+        )
+        grid = csv_timesteps[0]["grid"]
+
     # Write CSV
     sat_info = {"lat": sat["lat"], "lon": sat["lon"], "alt_km": sat["alt_km"], "name": sat["name"]}
     timestamp_iso = state.epoch.isoformat()
@@ -1246,7 +1275,7 @@ def run_multibeam_cinr(
         ),
     )
 
-    log(f"Multibeam CINR written to {out_path}")
+    log(f"Multibeam CINR written to {out_path} ({rows:,} rows)")
     return out_path
 
 

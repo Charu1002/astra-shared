@@ -814,11 +814,11 @@ def extract_analysis_params(config: dict) -> tuple[str, dict]:
     return mode, a.get(mode, {})
 
 
-def resolve_bbox(
+def resolve_boundary(
     analysis_params: dict,
     progress_cb: Any = None,
-) -> tuple[float, float, float, float] | None:
-    """Resolve country/state or city preset to a bounding box.
+) -> dict | None:
+    """Load the country/state or city preset boundary GeoJSON.
 
     Checks analysis_params for 'preset_type'. City mode uses 'city_preset';
     country mode uses 'country_preset' and optionally 'state_preset'.
@@ -828,24 +828,40 @@ def resolve_bbox(
         progress_cb: Optional progress callback.
 
     Returns:
-        Bounding box tuple or None.
+        The boundary (a FeatureCollection) or None when there is no preset or
+        its file is missing.
     """
     preset_type = analysis_params.get("preset_type", "country")
     if preset_type == "city":
         city = analysis_params.get("city_preset", "")
         if not city or city == "none":
             return None
-        boundary = load_city_boundary(city, BOUNDARIES_DIR, progress_callback=progress_cb)
-    else:
-        country = analysis_params.get("country_preset", "")
-        if not country or country == "none":
-            return None
+        return load_city_boundary(city, BOUNDARIES_DIR, progress_callback=progress_cb)
 
-        state = analysis_params.get("state_preset")
-        if state and state.lower() in ("none", ""):
-            state = None
+    country = analysis_params.get("country_preset", "")
+    if not country or country == "none":
+        return None
 
-        boundary = load_country_boundary(country, BOUNDARIES_DIR, progress_callback=progress_cb, state_code=state)
+    state = analysis_params.get("state_preset")
+    if state and state.lower() in ("none", ""):
+        state = None
+
+    return load_country_boundary(country, BOUNDARIES_DIR, progress_callback=progress_cb, state_code=state)
+
+
+def preset_label(analysis_params: dict) -> str:
+    """Human-readable name of the preset in analysis_params, for progress messages."""
+    if analysis_params.get("preset_type", "country") == "city":
+        return str(analysis_params.get("city_preset") or "city")
+    country = str(analysis_params.get("country_preset") or "country")
+    state = analysis_params.get("state_preset")
+    if state and str(state).lower() not in ("none", ""):
+        return f"{str(state).replace('_', ' ').title()}, {country.replace('_', ' ').title()}"
+    return country.replace("_", " ").title()
+
+
+def boundary_bbox(boundary: dict | None) -> tuple[float, float, float, float] | None:
+    """The boundary's bounding box with the same 5% padding /globe uses, or None."""
     if boundary is None:
         return None
 
@@ -863,6 +879,24 @@ def resolve_bbox(
         max_lon + padding_lon,
         max_lat + padding_lat,
     )
+
+
+def resolve_bbox(
+    analysis_params: dict,
+    progress_cb: Any = None,
+) -> tuple[float, float, float, float] | None:
+    """Resolve country/state or city preset to a bounding box.
+
+    See resolve_boundary() for the keys read from analysis_params.
+
+    Args:
+        analysis_params: The analysis-mode-specific dict (e.g. config["analysis"]["coverage"]).
+        progress_cb: Optional progress callback.
+
+    Returns:
+        Bounding box tuple or None.
+    """
+    return boundary_bbox(resolve_boundary(analysis_params, progress_cb=progress_cb))
 
 
 def resolve_epoch(config: dict) -> datetime:
