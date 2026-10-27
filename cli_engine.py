@@ -1194,6 +1194,7 @@ def run_multibeam_cinr(
         "availability_percent",
         "aperture_radius_wl",
         "bandwidth_hz",
+        "min_el_deg",
         # PFD checks are parser metadata; the multibeam wrapper receives the
         # individual PFD settings above, not this aggregate helper field.
         "pfd_checks",
