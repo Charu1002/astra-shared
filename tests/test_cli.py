@@ -1086,6 +1086,42 @@ class TestCliMultibeamConfig:
 class TestCliMultibeamBatchRun:
     """Integration tests for multibeam CINR via run_batch()."""
 
+    def test_multibeam_real_rf_params_forward_explicit_values_once(self, tmp_path: Path):
+        """The real parser must not duplicate explicitly forwarded multibeam keys."""
+        from cli_engine import run_batch
+
+        config = _make_multibeam_config()
+        config["analysis"]["coverage"]["min_el"] = 17
+        config["rf"].update(
+            {
+                "min_el_deg": 42,
+                "clutter_mode": "worldcover_p2108_p833",
+                "clutter_percentile": 73,
+                "modulation": "16QAM",
+                "data_rate_bps": 9_876_543,
+                "code_rate": 0.75,
+            }
+        )
+        captured = {}
+
+        def capture_multibeam_http(*args, **kwargs):
+            captured.update(kwargs)
+            return _mock_multibeam_cinr_http(*args, **kwargs)
+
+        with (
+            patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
+            patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=capture_multibeam_http),
+        ):
+            result_path = run_batch(config, tmp_path)
+
+        assert result_path.exists()
+        assert captured["min_el_deg"] == 17.0
+        assert captured["rf_params"]["clutter_mode"] == "worldcover_p2108_p833"
+        assert captured["rf_params"]["clutter_percentile"] == 73.0
+        assert captured["rf_params"]["modulation"] == "16QAM"
+        assert captured["rf_params"]["data_rate_bps"] == 9_876_543
+        assert captured["rf_params"]["code_rate"] == 0.75
+
     def test_multibeam_cinr_produces_csv(self, tmp_path: Path):
         """Multibeam CINR produces a valid multibeam_cinr.csv."""
         from cli_engine import run_batch
