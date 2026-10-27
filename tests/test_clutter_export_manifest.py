@@ -248,8 +248,8 @@ def test_saved_project_download_delivers_the_csv_and_its_sidecar_together(tmp_pa
     """Spec section 9: Project Save and download deliver matching clutter provenance."""
     user = "manifest-delivery"
     projects_root = tmp_path / "projects"
-    # Project Save reads exports from the user's Current project folder.
-    current = projects_root / user / sp.CURRENT_PROJECT_FOLDER
+    # Project Save copies the exports of the run it is bound to, from its run folder.
+    current = projects_root / user / sp.CURRENT_PROJECT_FOLDER / "runs" / "delivery-run"
     current.mkdir(parents=True)
     monkeypatch.setattr(sp, "PROJECTS_DIR", projects_root)
 
@@ -272,6 +272,7 @@ def test_saved_project_download_delivers_the_csv_and_its_sidecar_together(tmp_pa
             "/save_project",
             json={
                 "name": "DeliveryCheck",
+                "run_id": "delivery-run",
                 "constellation": {"mode": "synthetic"},
                 "rf": {
                     "rf_schema_version": 1,

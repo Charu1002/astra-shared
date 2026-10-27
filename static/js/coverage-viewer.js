@@ -6,8 +6,11 @@
 (function() {
     'use strict';
 
-    const openedRunId = new URLSearchParams(window.location.search).get('run_id');
-    if (openedRunId && window.opener?.storeCurrentRunId) window.opener.storeCurrentRunId(openedRunId);
+    const openedParams = new URLSearchParams(window.location.search);
+    const openedRunId = openedParams.get('run_id');
+    if (openedRunId && window.opener?.storeCurrentRunId) {
+        window.opener.storeCurrentRunId(openedRunId, openedParams.get('run_token'));
+    }
 
     // === Animation Debug Instrumentation ===
     // Activated via ?debug=animation URL parameter. Zero overhead when disabled.

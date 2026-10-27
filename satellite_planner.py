@@ -4988,28 +4988,133 @@ def _repair_point_csv_before_read(run_id: str) -> bool:
     at all; the caller must then not serve or copy the files, which may be
     incomplete, and the run stays marked for repair."""
     try:
-        # Read the store directly, not through _retrieve_live_run, which turns a
-        # store error into "no such run": a run whose record cannot be read must
-        # not be served as if it had nothing to repair.
-        run = live_source_store.retrieve_run(run_id) if run_id else None
-        if not run or run.get("kind") != "live_source_selection_v2":
-            return True
-        if run.get("analysis_mode") != "point" or str(run.get("user_id") or "") != get_user_id():
-            return True
-        point = run.get("point_analysis") or {}
-        user_state = get_user_state()
-        with user_state.point_live_session_lock:
-            point_rf = point.get("rf_params")
-            rf_params = _load_saved_rf_settings(point_rf, label="point_analysis.rf_params") if point_rf else {}
-            if _repair_point_run_csv(run_id, point, rf_params):
+        # The lock is taken before the run is read, so the rows and the manifest
+        # are rebuilt from one committed generation (a poll commits under it).
+        with get_user_state().point_live_session_lock:
+            if _repair_point_run_locked(run_id):
                 return True
     except Exception as exc:
         APP.logger.warning("Point CSV repair before read for %s failed: %s", run_id, exc)
+    _mark_point_csv_repair_pending(run_id)
+    return False
+
+
+def _repair_point_run_locked(run_id: str) -> bool:
+    """The repair of _repair_point_csv_before_read; the caller holds
+    point_live_session_lock, so no poll can commit between the read of the run
+    and the rewrite of its CSV and manifest. Raises when the run's record cannot
+    be read."""
+    # Read the store directly, not through _retrieve_live_run, which turns a
+    # store error into "no such run": a run whose record cannot be read must
+    # not be served as if it had nothing to repair.
+    run = live_source_store.retrieve_run(run_id) if run_id else None
+    if not run or run.get("kind") != "live_source_selection_v2":
+        return True
+    if run.get("analysis_mode") != "point" or str(run.get("user_id") or "") != get_user_id():
+        return True
+    point = run.get("point_analysis") or {}
+    point_rf = point.get("rf_params")
+    rf_params = _load_saved_rf_settings(point_rf, label="point_analysis.rf_params") if point_rf else {}
+    return _repair_point_run_csv(run_id, point, rf_params)
+
+
+def _mark_point_csv_repair_pending(run_id: str) -> None:
     try:
         _mark_point_csv_repair_needed(get_user_state(), run_id)
     except Exception as exc:
         APP.logger.warning("Could not mark Point CSV of %s for repair: %s", run_id, exc)
-    return False
+
+
+# Every export a run folder can hold; Save Project copies these from the run.
+RUN_SCOPED_EXPORT_NAMES = (
+    "point_analysis.csv",
+    "coverage_grid.csv",
+    "satellite_footprint.csv",
+    "multibeam_cinr.csv",
+    "multibeam_footprint.csv",
+)
+
+
+def _snapshot_run_exports(run_id: str, csv_names, extra_names=()) -> tuple[bool, Path | None]:
+    """Repair a run's Point CSV and copy the run's exports, all under one lock.
+
+    Live polls append to a run's CSVs and replace their manifests while holding
+    point_live_session_lock. Taking it here before the run is read, repairing
+    from that one record, and copying each CSV with its manifest and run window
+    before releasing it gives the caller files from a single generation; the
+    caller then serves or copies the snapshot after the lock is released.
+
+    Returns (True, folder) with the copies (only the files the run has), or
+    (False, None) when the repair or the copy could not finish; the run then
+    stays marked for repair and the caller must not serve or copy anything.
+    The caller removes the folder when done.
+    """
+    snapshot_dir = None
+    try:
+        with get_user_state().point_live_session_lock:
+            if _repair_point_run_locked(run_id):
+                snapshot_dir = Path(tempfile.mkdtemp(prefix="astra-run-snapshot-"))
+                out_dir = resolve_run_output_dir(run_id, create=False)
+                if out_dir is not None and out_dir.is_dir():
+                    for csv_name in csv_names:
+                        src_csv = out_dir / csv_name
+                        # Each file on its own: the manifest download serves a
+                        # manifest even when its CSV is not there.
+                        for src in (src_csv, export_manifest_path(src_csv), run_window_path(src_csv)):
+                            if src.is_file():
+                                shutil.copy2(str(src), str(snapshot_dir / src.name))
+                    for name in extra_names:
+                        if (out_dir / name).is_file():
+                            shutil.copy2(str(out_dir / name), str(snapshot_dir / name))
+                return True, snapshot_dir
+    except Exception as exc:
+        APP.logger.warning("Snapshot of run %s exports failed: %s", run_id, exc)
+    if snapshot_dir is not None:
+        shutil.rmtree(snapshot_dir, ignore_errors=True)
+    _mark_point_csv_repair_pending(run_id)
+    return False, None
+
+
+def _remove_run_snapshot_after_request(snapshot_dir: Path) -> None:
+    """Remove a snapshot folder when this request ends (also on an error)."""
+    g.setdefault("run_export_snapshots", []).append(snapshot_dir)
+
+
+@APP.teardown_request
+def _remove_run_export_snapshots(_exc=None):
+    for snapshot_dir in g.pop("run_export_snapshots", []):
+        shutil.rmtree(snapshot_dir, ignore_errors=True)
+
+
+class _RunSnapshotFile(io.BufferedReader):
+    """A snapshot file that removes its snapshot folder when it is closed.
+
+    send_file streams a file straight through to the server, which closes the
+    file -- not the Flask response -- when the download ends, so the cleanup
+    belongs to the file itself (and, being after the close, works on Windows).
+    """
+
+    def __init__(self, path: Path, snapshot_dir: Path):
+        super().__init__(io.FileIO(str(path), "rb"))
+        self._snapshot_dir = snapshot_dir
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            shutil.rmtree(self._snapshot_dir, ignore_errors=True)
+
+
+def _send_run_snapshot_file(snapshot_dir: Path, filename: str, not_found):
+    """Send one file of a run snapshot as an attachment, then remove the snapshot."""
+    # Backstop for a response whose body is never read: the folder also goes
+    # when the request ends (a file still open then stays readable on POSIX,
+    # and on Windows is removed by its own close instead).
+    _remove_run_snapshot_after_request(snapshot_dir)
+    path = snapshot_dir / filename
+    if not path.is_file():
+        return not_found
+    return send_file(_RunSnapshotFile(path, snapshot_dir), as_attachment=True, download_name=filename)
 
 
 def _rewrite_damaged_point_csv(out_path: Path, first_columns: list, sat_id_index: int, entries: list, run_hash, norm_ts) -> bool:
@@ -6781,6 +6886,8 @@ def _new_live_run_record(
             "replay_epoch": _dt_to_z(us.footprint_replay_epoch),
         },
         "cached_rf_params": _jsonable(us.cached_rf_params),
+        # The replay cadence Save Project writes as step_s for this run.
+        "cached_polling_interval": us.cached_polling_interval,
         "session_tles": _jsonable(us.session_tles),
     }
 
@@ -12158,9 +12265,15 @@ def rf_log():
         if out_dir is not None and _current_user_id_or_none() is not None:
             # Serve the CSV and manifest only after rows SQLite holds are back in
             # the CSV and the manifest is healed, as the report routes do; never
-            # serve them while that repair cannot finish.
-            if not _repair_point_csv_before_read(run_id):
+            # serve them while that repair cannot finish. The file is served from
+            # a copy taken under the same lock as the repair, so a poll that
+            # appends or replaces the manifest meanwhile cannot change it mid-stream.
+            repaired, snapshot_dir = _snapshot_run_exports(run_id, ("point_analysis.csv",))
+            if not repaired:
                 return (POINT_CSV_REPAIR_PENDING_MESSAGE, 503, {"Retry-After": "5"})
+            return _send_run_snapshot_file(
+                snapshot_dir, filename, ("Point analysis file not found for this run.", 404)
+            )
         if out_dir is not None and (Path(out_dir) / filename).exists():
             return send_from_directory(str(Path(out_dir)), filename, as_attachment=True)
         return ("Point analysis file not found for this run.", 404)
@@ -12203,8 +12316,14 @@ def _resolve_point_report_inputs(us: UserState):
         candidates = candidates[:1]
         if not candidates:
             return None, None, None, ("Point analysis not found for this run.", 404)
-        if user_id is not None and not _repair_point_csv_before_read(run_id):
-            return None, None, None, (POINT_CSV_REPAIR_PENDING_MESSAGE, 503, {"Retry-After": "5"})
+        if user_id is not None:
+            # The report reads a copy taken under the repair's lock: the CSV and
+            # the run window it is read with come from one generation.
+            repaired, snapshot_dir = _snapshot_run_exports(run_id, ("point_analysis.csv",), ("config.json",))
+            if not repaired:
+                return None, None, None, (POINT_CSV_REPAIR_PENDING_MESSAGE, 503, {"Retry-After": "5"})
+            _remove_run_snapshot_after_request(snapshot_dir)
+            candidates = [snapshot_dir]
     else:
         if us.active_project_name:
             try:
@@ -13333,8 +13452,197 @@ def store_last_run_config():
         return _filesystem_error("Could not complete the operation", exc, 200)
 
 
-def _do_save_project(data: dict, user_id: str | None = None) -> None:
-    """Background save operation with progress updates."""
+SAVE_RUN_UNAVAILABLE_MESSAGE = (
+    "The results of the run you last opened are no longer available (the run has expired "
+    "or is not one of yours), so they cannot be saved with this project."
+)
+SAVE_NO_RUN_MESSAGE = (
+    "No run has been opened since this page loaded, so only the project configuration was saved."
+)
+SAVE_RUN_UNREADABLE_MESSAGE = "The run's saved record could not be read right now. Try again."
+SAVE_RUN_EXPIRED_WARNING = (
+    "Warning: this run's replay is no longer in memory, so only its output files were saved."
+)
+SAVE_OVERWRITE_RESULTS_REMOVED_WARNING = (
+    "Warning: this save has no run results, so the existing project's saved results were removed."
+)
+
+
+class SaveRunRejected(Exception):
+    """Save Project refused the run id it was given (R5-01)."""
+
+    def __init__(self, status: int, message: str, code: str | None = None):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.code = code
+
+    def response(self):
+        body = {"error": self.message}
+        if self.code:
+            body["code"] = self.code
+        return jsonify(body), self.status
+
+
+def _field_default(name: str):
+    return UserState.__dataclass_fields__[name].default
+
+
+def _save_replay_from_state(state: UserState, analysis_mode: str) -> dict:
+    """What Save Project writes into replay.json / footprint_replay.json, read
+    from one state: a run's own isolated state, or (no run id) the user's."""
+    if analysis_mode == "coverage":
+        timesteps = list(state.live_session_timesteps or state.precomputed_timesteps)
+    else:
+        timesteps = list(state.live_point_analysis_timesteps or state.precomputed_point_analysis_timesteps)
+    return {
+        "timesteps": timesteps,
+        "constellation_epoch": state.constellation_epoch,
+        "polling_interval": state.cached_polling_interval,
+        "coverage_aoi": copy.deepcopy(state.coverage_aoi),
+        "cached_rf_params": copy.deepcopy(state.cached_rf_params or {}),
+        "footprints": list(state.live_footprint_timesteps or state.precomputed_footprints),
+        "footprint_polling_interval": state.cached_footprint_polling_interval,
+        "footprint_rx_power_threshold": state.footprint_rx_power_threshold,
+        "footprint_rf_params": copy.deepcopy(state.footprint_rf_params),
+    }
+
+
+def _save_replay_from_record(run: dict, analysis_mode: str, execution: RunExecution | None) -> dict:
+    """The same inputs, read from a persisted live run's record (the durable
+    copy every poll and stop commits to)."""
+    point = run.get("point_analysis") or {}
+    coverage = run.get("coverage") or {}
+    footprint = run.get("footprint") or {}
+    if analysis_mode == "coverage":
+        timesteps = list(coverage.get("timesteps") or [])
+    else:
+        timesteps = list(point.get("timesteps") or point.get("replay_timesteps") or [])
+    polling_interval = run.get("cached_polling_interval")
+    if polling_interval is None:
+        # A record written before the cadence was stored: the run's own state
+        # when this process still holds it, else the default.
+        state = execution.state if execution is not None else None
+        polling_interval = state.cached_polling_interval if state is not None else _field_default("cached_polling_interval")
+    footprint_polling = footprint.get("polling_interval")
+    footprint_threshold = footprint.get("rx_power_threshold")
+    return {
+        "timesteps": timesteps,
+        "constellation_epoch": _parse_run_dt(run.get("scenario_epoch")),
+        "polling_interval": polling_interval,
+        "coverage_aoi": copy.deepcopy(run.get("coverage_aoi")),
+        "cached_rf_params": copy.deepcopy(run.get("cached_rf_params") or {}),
+        "footprints": list(footprint.get("timesteps") or footprint.get("precomputed_footprints") or []),
+        "footprint_polling_interval": (
+            footprint_polling if footprint_polling is not None else _field_default("cached_footprint_polling_interval")
+        ),
+        "footprint_rx_power_threshold": (
+            float(footprint_threshold) if footprint_threshold is not None else _field_default("footprint_rx_power_threshold")
+        ),
+        "footprint_rf_params": copy.deepcopy(footprint.get("rf_params") or {}),
+    }
+
+
+def _save_run_mismatch(run_mode: str, analysis_mode: str) -> SaveRunRejected:
+    return SaveRunRejected(
+        409,
+        f"The run you last opened is a {run_mode} run, but this project is set to {analysis_mode} "
+        "analysis, so its results cannot be saved with it.",
+        "save_run_mismatch",
+    )
+
+
+def _resolve_save_run_replay(us: UserState, run_id: str, analysis_mode: str) -> tuple[dict | None, list[str]]:
+    """Find the run a save names, and read its replay inputs (R5-01).
+
+    In order: a reserved run this process holds (its isolated state); a
+    persisted live run (its record; exact owner); main's per-user live session
+    (the user's own state); a run whose output folder alone remains (files
+    only). Anything else, another user's run, or a run of another analysis
+    mode is refused -- the save never falls back to another run's data.
+    """
+    user_id = get_user_id()
+    base = _user_wide_state(us)
+    with base.run_registry_lock:
+        execution = base.run_registry.get(run_id)
+    if execution is not None and not execution.persisted and not getattr(execution, "user_state_run", False):
+        if execution.user_id != user_id:
+            raise SaveRunRejected(404, SAVE_RUN_UNAVAILABLE_MESSAGE, "save_run_unavailable")
+        if execution.analysis_mode != analysis_mode:
+            raise _save_run_mismatch(execution.analysis_mode, analysis_mode)
+        if execution.state is None:
+            return None, [SAVE_RUN_EXPIRED_WARNING]
+        return _save_replay_from_state(execution.state, analysis_mode), []
+    try:
+        stored = live_source_store.retrieve_run(run_id)
+    except Exception as exc:
+        APP.logger.warning("Save Project could not read run %s: %s", run_id, exc)
+        raise SaveRunRejected(503, SAVE_RUN_UNREADABLE_MESSAGE) from exc
+    if stored and stored.get("kind") == "live_source_selection_v2":
+        # Exact owner, as _bind_execution_run: a row without a user id is no one's.
+        if stored.get("user_id") != user_id:
+            raise SaveRunRejected(404, SAVE_RUN_UNAVAILABLE_MESSAGE, "save_run_unavailable")
+        if stored.get("analysis_mode") != analysis_mode:
+            raise _save_run_mismatch(str(stored.get("analysis_mode")), analysis_mode)
+        return _save_replay_from_record(stored, analysis_mode, execution), []
+    session = base.point_live_sessions_by_run.get(run_id) if analysis_mode == "point" else None
+    if session is not None:
+        # Main's per-run live session: the run's point data is in the session,
+        # the rest of its context in the user's own state (main semantics).
+        replay = _save_replay_from_state(base, analysis_mode)
+        replay["timesteps"] = list(
+            session.get("live_point_analysis_timesteps") or session.get("precomputed_point_analysis_timesteps") or []
+        )
+        replay["constellation_epoch"] = session.get("constellation_epoch")
+        replay["cached_rf_params"] = copy.deepcopy(session.get("cached_rf_params") or {})
+        return replay, []
+    run_dir = resolve_run_output_dir(run_id, create=False)
+    if run_dir is not None and run_dir.is_dir():
+        # The user's own run folder (it can only be under their Current), whose
+        # in-memory run has been reaped: its files are still this run's.
+        return None, [SAVE_RUN_EXPIRED_WARNING]
+    raise SaveRunRejected(404, SAVE_RUN_UNAVAILABLE_MESSAGE, "save_run_unavailable")
+
+
+def _bind_save_run(us: UserState, run_id, analysis_mode: str) -> dict:
+    """Bind Save Project to the run it names, before the save thread starts.
+
+    Returns an immutable snapshot of that run: its replay inputs and a private
+    copy of its exports (CSVs, manifests, run windows), all taken under
+    point_live_session_lock so a poll cannot commit between them (R5-01,
+    R5-02). Raises SaveRunRejected for a malformed, unknown, foreign or
+    mode-mismatched run id, or when the run's files cannot be repaired.
+    """
+    if not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run_id):
+        raise SaveRunRejected(400, "Invalid run id.", "save_run_invalid")
+    with get_user_state().point_live_session_lock:
+        replay, warnings = _resolve_save_run_replay(us, run_id, analysis_mode)
+        repaired, exports_dir = _snapshot_run_exports(run_id, RUN_SCOPED_EXPORT_NAMES)
+    if not repaired:
+        # Do not save a copy of an incomplete CSV or stale manifest.
+        raise SaveRunRejected(503, POINT_CSV_REPAIR_PENDING_MESSAGE)
+    return {"run_id": run_id, "replay": replay, "exports_dir": exports_dir, "warnings": warnings}
+
+
+def _project_has_saved_results(project_dir: Path) -> bool:
+    """Whether a saved project holds run results (a replay or an export) that an
+    overwrite without a bound run deletes."""
+    names = ("replay.json", "footprint_replay.json", *RUN_SCOPED_EXPORT_NAMES)
+    try:
+        return any((project_dir / name).is_file() for name in names)
+    except OSError:
+        return False
+
+
+def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict | None = None) -> None:
+    """Background save operation with progress updates.
+
+    run_binding is what the save route bound before starting this thread: the
+    selected run's replay inputs and a private copy of its exports. Without a
+    run (no run id, or the user chose a configuration-only save) it is None or
+    holds neither, and only the configuration is saved: no replay and no CSV,
+    and never anything from the user-wide state, Current or BASE_DIR (R5-01).
+    """
     us = get_user_state(user_id)
 
     def update_progress(msg: str):
@@ -13364,7 +13672,7 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
             print(f"[Save] Warning: Failed to update config status to {status}: {e}")
 
     try:
-        save_run_id = data.pop("run_id", None)
+        data.pop("run_id", None)
         project_name = data.get("name", "").strip()
         safe_name = sanitize_project_name(project_name)
         if user_id:
@@ -13378,6 +13686,9 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
 
         if overwrite and project_dir.exists():
             update_progress("Overwriting existing project: removing old files...")
+            bound = run_binding or {}
+            if not (bound.get("exports_dir") or bound.get("replay")) and _project_has_saved_results(project_dir):
+                update_progress(SAVE_OVERWRITE_RESULTS_REMOVED_WARNING)
             shutil.rmtree(project_dir)
 
         update_progress("Creating project folder...")
@@ -13395,58 +13706,62 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
         analysis_mode = data.get("analysis", {}).get("mode", "point")
         replay_path = project_dir / "replay.json"
 
-        # Check for recorded session to save as replay.json in project folder
-        # Snapshot with list() for thread safety; fall back to PRECOMPUTED_*
-        # in case recording was already stopped (LIVE_* cleared).
-        if analysis_mode == "coverage":
-            timesteps_src = list(us.live_session_timesteps or us.precomputed_timesteps)
-        else:
-            timesteps_src = list(us.live_point_analysis_timesteps or us.precomputed_point_analysis_timesteps)
+        # The replay comes only from the bound run's own snapshot (its LIVE_*
+        # series, else PRECOMPUTED_* once recording was stopped). Without a
+        # bound run the save is configuration only: nothing is read from the
+        # user-wide state, which may hold another run's data (R5-01).
+        replay_src = run_binding.get("replay") if run_binding is not None else None
+        for warning in (run_binding or {}).get("warnings") or []:
+            update_progress(warning)
+        timesteps_src = replay_src["timesteps"] if replay_src else []
         if constellation_mode == "live" and timesteps_src:
             num_timesteps = len(timesteps_src)
             update_progress(f"Writing replay data ({num_timesteps} timesteps)...")
+            replay_epoch = replay_src["constellation_epoch"]
+            replay_aoi = replay_src["coverage_aoi"]
+            replay_rf = replay_src["cached_rf_params"]
             replay_data = {
                 "version": "1.0",
                 "analysis_type": "coverage" if analysis_mode == "coverage" else "live_point",
                 "timesteps": timesteps_src,
-                "epoch_iso": us.constellation_epoch.isoformat() if us.constellation_epoch else None,
-                "step_s": us.cached_polling_interval,
+                "epoch_iso": replay_epoch.isoformat() if replay_epoch else None,
+                "step_s": replay_src["polling_interval"],
                 "num_timesteps": num_timesteps,
                 "saved_at": now,
                 # Store coverage preset metadata for boundary loading during replay
-                "preset_type": us.coverage_aoi.get("preset_type") if us.coverage_aoi else None,
-                "city": us.coverage_aoi.get("city") if us.coverage_aoi else None,
-                "city_label": _city_preset_label(us.coverage_aoi.get("city")) if us.coverage_aoi else None,
-                "country": us.coverage_aoi.get("country") if us.coverage_aoi else None,
-                "state": us.coverage_aoi.get("state") if us.coverage_aoi else None,
+                "preset_type": replay_aoi.get("preset_type") if replay_aoi else None,
+                "city": replay_aoi.get("city") if replay_aoi else None,
+                "city_label": _city_preset_label(replay_aoi.get("city")) if replay_aoi else None,
+                "country": replay_aoi.get("country") if replay_aoi else None,
+                "state": replay_aoi.get("state") if replay_aoi else None,
                 "analysis_context": {
                     "point": data.get("analysis", {}).get("point", {}),
                     "coverage": data.get("analysis", {}).get("coverage", {}),
                 },
                 # Store RF settings used during recording for reference
                 "rf_settings": {
-                    "rf_schema_version": us.cached_rf_params.get("rf_schema_version", RF_SCHEMA_VERSION),
-                    "clutter_mode": us.cached_rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
-                    "clutter_percentile": us.cached_rf_params.get("clutter_percentile"),
-                    "atmospheric_mode": us.cached_rf_params.get("atmospheric_mode", "disable"),
-                    "antenna_model": us.cached_rf_params.get("antenna_model", "gaussian"),
-                    "custom_antenna": us.cached_rf_params.get("custom_antenna"),
-                    "frequency_hz": us.cached_rf_params.get("frequency_hz") or us.cached_rf_params.get("freq_hz"),
-                    "eirp_dbw": us.cached_rf_params.get("eirp_dbw"),
-                    "rx_gain_dbi": us.cached_rf_params.get("rx_gain_dbi"),
-                    "beamwidth_deg": us.cached_rf_params.get("beamwidth_deg"),
-                    "additional_losses_db": us.cached_rf_params.get("additional_losses_db"),
-                    "polarization_loss_db": us.cached_rf_params.get("polarization_loss_db"),
-                    "system_noise_temp_k": us.cached_rf_params.get("system_noise_temp_k"),
-                    "bandwidth_hz": us.cached_rf_params.get("bandwidth_hz"),
-                    "modulation": us.cached_rf_params.get("modulation", "QPSK"),
-                    "data_rate_bps": us.cached_rf_params.get("data_rate_bps"),
-                    "code_rate": us.cached_rf_params.get("code_rate", 1.0),
-                    "compute_pfd": us.cached_rf_params.get("compute_pfd", True),
-                    "pfd_limit_band": us.cached_rf_params.get("pfd_limit_band"),
-                    "pfd_ref_bw_hz": us.cached_rf_params.get("pfd_ref_bw_hz"),
-                    "pfd_l0_dbw_m2": us.cached_rf_params.get("pfd_l0_dbw_m2"),
-                    "pfd_l25_dbw_m2": us.cached_rf_params.get("pfd_l25_dbw_m2"),
+                    "rf_schema_version": replay_rf.get("rf_schema_version", RF_SCHEMA_VERSION),
+                    "clutter_mode": replay_rf.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                    "clutter_percentile": replay_rf.get("clutter_percentile"),
+                    "atmospheric_mode": replay_rf.get("atmospheric_mode", "disable"),
+                    "antenna_model": replay_rf.get("antenna_model", "gaussian"),
+                    "custom_antenna": replay_rf.get("custom_antenna"),
+                    "frequency_hz": replay_rf.get("frequency_hz") or replay_rf.get("freq_hz"),
+                    "eirp_dbw": replay_rf.get("eirp_dbw"),
+                    "rx_gain_dbi": replay_rf.get("rx_gain_dbi"),
+                    "beamwidth_deg": replay_rf.get("beamwidth_deg"),
+                    "additional_losses_db": replay_rf.get("additional_losses_db"),
+                    "polarization_loss_db": replay_rf.get("polarization_loss_db"),
+                    "system_noise_temp_k": replay_rf.get("system_noise_temp_k"),
+                    "bandwidth_hz": replay_rf.get("bandwidth_hz"),
+                    "modulation": replay_rf.get("modulation", "QPSK"),
+                    "data_rate_bps": replay_rf.get("data_rate_bps"),
+                    "code_rate": replay_rf.get("code_rate", 1.0),
+                    "compute_pfd": replay_rf.get("compute_pfd", True),
+                    "pfd_limit_band": replay_rf.get("pfd_limit_band"),
+                    "pfd_ref_bw_hz": replay_rf.get("pfd_ref_bw_hz"),
+                    "pfd_l0_dbw_m2": replay_rf.get("pfd_l0_dbw_m2"),
+                    "pfd_l25_dbw_m2": replay_rf.get("pfd_l25_dbw_m2"),
                 },
             }
             try:
@@ -13468,21 +13783,22 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
         # Save footprint replay only for footprint analysis mode.
         footprint_replay_path = project_dir / "footprint_replay.json"
 
-        # Snapshot with list() for thread safety; fall back to PRECOMPUTED_*
-        footprints_src = list(us.live_footprint_timesteps or us.precomputed_footprints)
+        # From the same snapshot as replay.json; LIVE_* falls back to PRECOMPUTED_*.
+        footprints_src = replay_src["footprints"] if replay_src else []
         if analysis_mode == "footprint" and footprints_src:
             num_fp_timesteps = len(footprints_src)
             update_progress(f"Writing footprint replay data ({num_fp_timesteps} timesteps)...")
+            footprint_epoch = replay_src["constellation_epoch"]
             footprint_replay_data = {
                 "version": "1.0",
                 "analysis_type": "footprint",
                 "timesteps": footprints_src,
-                "epoch_iso": us.constellation_epoch.isoformat() if us.constellation_epoch else None,
-                "step_s": us.cached_footprint_polling_interval,
+                "epoch_iso": footprint_epoch.isoformat() if footprint_epoch else None,
+                "step_s": replay_src["footprint_polling_interval"],
                 "num_timesteps": num_fp_timesteps,
                 "saved_at": now,
-                "rx_power_threshold_dbm": us.footprint_rx_power_threshold,
-                "rf_settings": us.footprint_rf_params,
+                "rx_power_threshold_dbm": replay_src["footprint_rx_power_threshold"],
+                "rf_settings": replay_src["footprint_rf_params"],
             }
             try:
                 with open(footprint_replay_path, "w", encoding="utf-8") as f:
@@ -13499,55 +13815,21 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                     print(f"Warning: Failed to remove stale footprint replay file: {e}")
             data["has_footprint_replay"] = False
 
-        # Live output is isolated by run id. The caller explicitly supplies the
-        # id it opened, so save never guesses from shared UserState.
-        current_folder = None
-        run_output_dir = None
-        if user_id:
-            try:
-                current_folder = get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id)
-                if isinstance(save_run_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", save_run_id):
-                    candidate = current_folder / "runs" / save_run_id
-                    if candidate.is_dir():
-                        run_output_dir = candidate
-            except Exception:
-                current_folder = None
+        # A bound run's exports come only from the private copy the route took
+        # of that run's folder: never from Current or BASE_DIR, which may hold
+        # another run's output. Without a bound run nothing is copied.
+        # LastRunConfig.json is the user's latest run's, not any particular
+        # run's, so it is never copied either.
+        run_exports_dir = run_binding.get("exports_dir") if run_binding is not None else None
 
-        # Copy CSVs from the selected run when it has live output. If a file is
-        # not present there, retain the existing Current/ then BASE_DIR fallback.
         # Clear any existing files in the saved project folder so overwrites
         # replace previous outputs instead of leaving stale files behind.
 
         csv_files_copied = []
-        run_scoped_csvs = {
-            "point_analysis.csv",
-            "coverage_grid.csv",
-            "satellite_footprint.csv",
-            "multibeam_cinr.csv",
-            "multibeam_footprint.csv",
-        }
-        for csv_name in [
-            "point_analysis.csv",
-            "coverage_grid.csv",
-            "satellite_footprint.csv",
-            "multibeam_cinr.csv",
-            "multibeam_footprint.csv",
-        ]:
+        for csv_name in RUN_SCOPED_EXPORT_NAMES:
             src_csv = None
-            if run_output_dir is not None and csv_name in run_scoped_csvs:
-                candidate = run_output_dir / csv_name
-                if candidate.exists():
-                    src_csv = candidate
-            if src_csv is None and current_folder is not None:
-                candidate = current_folder / csv_name
-                if candidate.exists():
-                    src_csv = candidate
-
-            # Fallback to BASE_DIR if not present in Current
-            if src_csv is None:
-                candidate = BASE_DIR / csv_name
-                if candidate.exists():
-                    src_csv = candidate
+            if run_exports_dir is not None and (run_exports_dir / csv_name).exists():
+                src_csv = run_exports_dir / csv_name
 
             if src_csv is not None and src_csv.exists():
                 update_progress(f"Copying {csv_name}...")
@@ -13651,29 +13933,6 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
                     + " — the saved coverage_grid.csv may not reflect the current configuration. Re-run before relying on these results."
                 )
 
-        # Also copy LastRunConfig.json from Current (or global) if present
-        try:
-            last_src = None
-            if user_id:
-                current_folder = get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id)
-                candidate = current_folder / "LastRunConfig.json"
-                if candidate.exists():
-                    last_src = candidate
-            if last_src is None:
-                candidate = _last_run_config_path()
-                if candidate.exists():
-                    last_src = candidate
-
-            if last_src is not None and last_src.exists():
-                update_progress("Copying LastRunConfig.json...")
-                try:
-                    shutil.copy2(str(last_src), str(project_dir / "LastRunConfig.json"))
-                    csv_files_copied.append("LastRunConfig.json")
-                except OSError as e:
-                    print(f"Warning: Failed to copy LastRunConfig.json: {e}")
-        except Exception:
-            pass
-
         # Generate access report CSVs if point_analysis.csv was copied
         if "point_analysis.csv" in csv_files_copied:
             const_mode = data.get("constellation", {}).get("mode", "")
@@ -13739,6 +13998,9 @@ def _do_save_project(data: dict, user_id: str | None = None) -> None:
             us.save_progress["complete"] = True
             us.save_progress["success"] = False
             us.save_progress["error"] = str(e)
+    finally:
+        if run_binding is not None and run_binding.get("exports_dir") is not None:
+            shutil.rmtree(run_binding["exports_dir"], ignore_errors=True)
 
 
 @APP.route("/save_progress")
@@ -13883,6 +14145,8 @@ def save_project():
             }
         except (OSError, json.JSONDecodeError):
             pass  # If unreadable, dialog will show without details
+        # The overwrite dialog warns that a save without run results deletes them.
+        existing_details["has_results"] = _project_has_saved_results(project_dir)
         return jsonify(
             {
                 "error": "duplicate",
@@ -13892,18 +14156,39 @@ def save_project():
             }
         ), 409
 
-    # The save copies the run's Point CSV and manifest: repair them first, here
-    # in the request where the user and their run are known (and before the
-    # save is marked in progress).
+    # Bind the save to the run it names, here in the request where the user and
+    # their run are known (and before the save is marked in progress): the
+    # thread gets that run's own replay inputs and a private, repaired copy of
+    # its exports, never the user-wide state or Current (R5-01). A run id that
+    # is malformed, unknown, another user's, or of another analysis mode is
+    # refused. "config_only" (the user chose to save without the run's results)
+    # and a save that names no run both save the configuration and nothing of
+    # any run: there is no fallback to the user-wide state or Current.
+    config_only = data.pop("config_only", False) is True
     save_run_id = data.get("run_id")
-    if current_user_id and isinstance(save_run_id, str) and save_run_id:
-        if not _repair_point_csv_before_read(save_run_id):
-            # Do not save a copy of an incomplete CSV or stale manifest.
-            return jsonify({"error": POINT_CSV_REPAIR_PENDING_MESSAGE}), 503
+    run_binding = None
+    if config_only or save_run_id in (None, ""):
+        data.pop("run_id", None)
+        warnings = [] if config_only else [SAVE_NO_RUN_MESSAGE]
+        run_binding = {"run_id": None, "replay": None, "exports_dir": None, "warnings": warnings}
+    else:
+        analysis = data.get("analysis")
+        analysis_mode = analysis.get("mode", "point") if isinstance(analysis, dict) else "point"
+        try:
+            if not current_user_id:
+                raise SaveRunRejected(404, SAVE_RUN_UNAVAILABLE_MESSAGE, "save_run_unavailable")
+            run_binding = _bind_save_run(us, save_run_id, analysis_mode)
+        except SaveRunRejected as exc:
+            return exc.response()
+
+    def _release_run_binding():
+        if run_binding is not None and run_binding.get("exports_dir") is not None:
+            shutil.rmtree(run_binding["exports_dir"], ignore_errors=True)
 
     # Check if a save is already in progress
     with us.save_lock:
         if us.save_progress["active"] and not us.save_progress["complete"]:
+            _release_run_binding()
             return jsonify({"error": "Save already in progress"}), 409
 
         # Reset progress state for new save
@@ -13917,8 +14202,14 @@ def save_project():
         }
 
     # Start background save thread
-    save_thread = threading.Thread(target=_do_save_project, args=(data, current_user_id), daemon=True)
-    save_thread.start()
+    save_thread = threading.Thread(
+        target=_do_save_project, args=(data, current_user_id), kwargs={"run_binding": run_binding}, daemon=True
+    )
+    try:
+        save_thread.start()
+    except Exception:
+        _release_run_binding()
+        raise
 
     # Return immediately - frontend will poll /save_progress
     return jsonify({"started": True, "message": "Save started"})
@@ -15858,6 +16149,9 @@ def footprint():
                     REPO_ROOT / "multibeam_footprint.csv",
                     output_dir=out_dir,
                 )
+                # Save Project copies a run's exports from its run folder only.
+                if footprint_run_id and out_dir is not None and (Path(out_dir) / "multibeam_footprint.csv").is_file():
+                    _publish_prepared_exports_to_run(footprint_run_id, "multibeam_footprint.csv")
 
                 # 4b. Write per-grid-point CINR data to multibeam_cinr.csv
                 if cinr_grid:
@@ -16184,6 +16478,16 @@ def footprint():
             output_dir=resolve_output_dir(),
             include_cn_columns=footprint_include_cn_columns,
         )
+        footprint_run_dir = resolve_run_output_dir(footprint_run_id, create=False) if footprint_run_id else None
+        if const_mode != "live" and footprint_run_dir is not None:
+            # The run-scoped download and Save Project read only the run folder.
+            # A non-live run's export is complete here, so it is written there
+            # too (a live run's polls append to its run folder themselves).
+            _write_all_footprints_csv(
+                us.precomputed_footprints,
+                output_dir=footprint_run_dir,
+                include_cn_columns=footprint_include_cn_columns,
+            )
 
         us.cached_rf_params = {
             **rf_params,

@@ -39,8 +39,9 @@ const PointAnalysis = {
         }
         this.updateClutterNotices(this.config.clutter);
         this.updateRunScopedLinks();
-        const runId = new URLSearchParams(window.location.search).get('run_id');
-        if (runId && window.opener?.storeCurrentRunId) window.opener.storeCurrentRunId(runId);
+        const openedParams = new URLSearchParams(window.location.search);
+        const runId = openedParams.get('run_id');
+        if (runId && window.opener?.storeCurrentRunId) window.opener.storeCurrentRunId(runId, openedParams.get('run_token'));
 
         // Set Cesium token
         if (this.config.cesiumToken) {

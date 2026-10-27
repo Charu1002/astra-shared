@@ -1465,7 +1465,7 @@ function resetFormToDefaults() {
     console.log('[ProjectManager] Form reset to defaults');
 }
 
-function saveProject(name, overwrite = false) {
+function saveProject(name, overwrite = false, options = {}) {
     console.log('[ProjectManager] saveProject called with name:', name);
 
     // Prevent double-clicks
@@ -1486,8 +1486,24 @@ function saveProject(name, overwrite = false) {
         showProjectMessage('Error: ' + err.message, true);
         return;
     }
+    // A configuration-only save names no run; otherwise the save is bound to
+    // the run this page started last, and the server refuses one it cannot bind.
+    // A bound save stores the run's results with the settings that run was
+    // started with; when the form has changed since, the user chooses between
+    // that and saving the current settings without results.
+    if (!options.configOnly && window.currentProjectRunId) {
+        const runConfig = runConfigForSave(formData);
+        if (runConfig) {
+            if (!options.runSettingsChosen && runSettingsForCompare(runConfig) !== runSettingsForCompare(formData)) {
+                chooseSettingsForChangedRun(name, overwrite, options);
+                return;
+            }
+            formData = runConfig;
+        }
+    }
     formData.name = name;
-    if (window.currentProjectRunId) formData.run_id = window.currentProjectRunId;
+    if (options.configOnly) formData.config_only = true;
+    else if (window.currentProjectRunId) formData.run_id = window.currentProjectRunId;
     if (overwrite) formData.overwrite = true;
 
     // Start save operation
@@ -1532,14 +1548,41 @@ function saveProject(name, overwrite = false) {
             const detail = detailLines.length
                 ? '\n\nExisting project:\n' + detailLines.map(l => '  \u2022 ' + l).join('\n')
                 : '';
+            // An overwrite removes the old project folder; a save without run
+            // results then writes only the settings back.
+            const savesRunResults = !options.configOnly && !!window.currentProjectRunId;
+            const resultsWarning = ex.has_results && !savesRunResults
+                ? "\n\nThis save has no run results, so the existing project's saved results will be deleted."
+                : '';
 
             const confirmed = await showConfirm(
                 'Overwrite Project',
-                `"${name}" already exists.${detail}\n\nOverwrite it?`,
+                `"${name}" already exists.${detail}${resultsWarning}\n\nOverwrite it?`,
                 'Overwrite', 'Cancel'
             );
             if (confirmed) {
-                saveProject(name, true);
+                saveProject(name, true, options);
+            }
+            return;
+        }
+
+        if (data.code === 'save_run_unavailable' || data.code === 'save_run_mismatch') {
+            // The run's results cannot be saved with this project: offer to save
+            // the configuration on its own rather than leaving the user stuck.
+            hideSaveOverlay();
+            window.removeEventListener('beforeunload', beforeUnloadHandler);
+            isSaving = false;
+            if (saveBtn) saveBtn.disabled = false;
+            const overwriteWarning = overwrite
+                ? "\n\nThis overwrites the existing project, so its saved results will be deleted."
+                : '';
+            const saveConfigOnly = await showConfirm(
+                'Save Without Results',
+                `${data.error}\n\nSave the project configuration without run results?${overwriteWarning}`,
+                'Save configuration', 'Cancel'
+            );
+            if (saveConfigOnly) {
+                saveProject(name, overwrite, {...options, configOnly: true});
             }
             return;
         }
@@ -1566,6 +1609,30 @@ function saveProject(name, overwrite = false) {
         console.error('[ProjectManager] Save request failed:', err);
         handleSaveError('Save failed: ' + err.message);
     });
+}
+
+async function chooseSettingsForChangedRun(name, overwrite, options) {
+    const withRunSettings = await showConfirm(
+        'Settings Changed Since This Run',
+        'The form has changed since the run you last opened was started. '
+        + "Save the run's results with the settings it ran with?",
+        "Save with run's settings", 'Other options'
+    );
+    if (withRunSettings) {
+        saveProject(name, overwrite, {...options, runSettingsChosen: true});
+        return;
+    }
+    const overwriteWarning = overwrite
+        ? "\n\nThis overwrites the existing project, so its saved results will be deleted."
+        : '';
+    const configOnly = await showConfirm(
+        'Save Without Results',
+        `Save the form's current settings without the run's results?${overwriteWarning}`,
+        'Save settings only', 'Cancel'
+    );
+    if (configOnly) {
+        saveProject(name, overwrite, {...options, configOnly: true});
+    }
 }
 
 // =============== Event Handlers ===============
@@ -3128,10 +3195,103 @@ window.storeFetchedTles = function(tles, source) {
     console.log(`[ProjectManager] Stored ${tles.length} TLEs for project save`);
 };
 
-window.storeCurrentRunId = function(runId) {
-    if (typeof runId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(runId)) return;
-    window.currentProjectRunId = runId;
+// The settings each run was started with, by the run_token of the viewer that
+// runs it, so a save stores a run's results with that run's own settings and
+// not with the form as it is at save time (which may have been edited since).
+const runConfigsByToken = new Map();
+const RUN_CONFIGS_KEPT = 20;
+let latestRunToken = null;
+
+/**
+ * Record the settings a run is about to start with and return its run_token,
+ * which the caller puts in the viewer's URL. The viewer hands the token back
+ * with its run id (storeCurrentRunId), which pairs the two.
+ */
+window.rememberRunConfig = function(config) {
+    const runToken = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    let snapshot = null;
+    try {
+        snapshot = config ? JSON.parse(JSON.stringify(config)) : null;
+    } catch (err) {
+        console.warn('[ProjectManager] Could not record the run settings:', err);
+    }
+    runConfigsByToken.set(runToken, snapshot);
+    while (runConfigsByToken.size > RUN_CONFIGS_KEPT) {
+        runConfigsByToken.delete(runConfigsByToken.keys().next().value);
+    }
+    latestRunToken = runToken;
+    window.currentProjectRunId = null;
+    window.currentProjectRunConfig = null;
+    return runToken;
 };
+
+window.storeCurrentRunId = function(runId, runToken) {
+    if (typeof runId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(runId)) return;
+    if (runToken && latestRunToken !== null) {
+        // Only the run this page started last is the one a save names: a slower
+        // or reloaded viewer of an earlier run must not take its place.
+        if (runToken !== latestRunToken) return;
+        window.currentProjectRunId = runId;
+        window.currentProjectRunConfig = runConfigsByToken.get(runToken) || null;
+        return;
+    }
+    // A viewer this page did not start with a token (or a page reloaded since):
+    // its run is saved as before, with the form's settings.
+    window.currentProjectRunId = runId;
+    window.currentProjectRunConfig = null;
+};
+
+/**
+ * Record the form's settings for a viewer this page opens without
+ * openViewerWithConfig (a replay) and return its run_token as a query
+ * parameter, starting with sep ('?' or '&').
+ */
+function runTokenQuery(sep) {
+    let config = null;
+    try {
+        config = collectFormData();
+    } catch (err) {
+        console.warn('[ProjectManager] Could not read the form for the run settings:', err);
+    }
+    return `${sep}run_token=${encodeURIComponent(window.rememberRunConfig(config))}`;
+}
+window.runTokenQuery = runTokenQuery;
+
+function stableJson(value) {
+    if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+    if (value && typeof value === 'object') {
+        return `{${Object.keys(value).filter(key => value[key] !== undefined).sort()
+            .map(key => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(',')}}`;
+    }
+    return JSON.stringify(value === undefined ? null : value);
+}
+
+// The run's settings for comparison with the form: the live TLEs are captured
+// while the run plays, after it started, so they are not a setting it ran with.
+function runSettingsForCompare(config) {
+    const copy = JSON.parse(JSON.stringify(config || {}));
+    if (copy.constellation && copy.constellation.live) delete copy.constellation.live.saved_tles;
+    return stableJson(copy);
+}
+
+/**
+ * What a save of a bound run writes as its configuration: the run's own
+ * settings, with the live TLEs captured during the run (from the form) when
+ * the run was a live one. null when the run's settings are not known.
+ */
+function runConfigForSave(formData) {
+    const runConfig = window.currentProjectRunConfig;
+    if (!runConfig) return null;
+    const config = JSON.parse(JSON.stringify(runConfig));
+    const savedTles = formData?.constellation?.live?.saved_tles;
+    if (config.constellation?.live) {
+        delete config.constellation.live.saved_tles;
+        if (config.constellation.mode === 'live' && formData?.constellation?.mode === 'live' && savedTles) {
+            config.constellation.live.saved_tles = savedTles;
+        }
+    }
+    return config;
+}
 
 /**
  * Check if we should use saved TLEs for simulation
@@ -3268,7 +3428,7 @@ function loadFootprintReplay(projectName) {
     .then(data => {
         if (data.success) {
             console.log(`[ProjectManager] Loaded ${data.num_timesteps} footprint replay timesteps`);
-            window.open('/footprint?replay_mode=1', '_blank');
+            window.open(`/footprint?replay_mode=1${runTokenQuery('&')}`, '_blank');
         } else {
             alert('Failed to load footprint replay: ' + (data.error || 'Unknown error'));
         }

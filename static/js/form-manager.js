@@ -3034,7 +3034,8 @@ if (runBtn) {
                         params.set('lon', pointCtx.lon ?? document.querySelector('[name="point_lon"]')?.value ?? '0');
                         params.set('min_el_deg', pointCtx.min_el ?? document.querySelector('[name="point_min_el"]')?.value ?? '10');
                     }
-                    window.open(replayRoute + '?' + params.toString(), '_blank');
+                    const replayToken = typeof window.runTokenQuery === 'function' ? window.runTokenQuery('&') : '';
+                    window.open(replayRoute + '?' + params.toString() + replayToken, '_blank');
                 })
                 .catch(err => {
                     console.error('[Form Manager] Failed to load replay data:', err);
@@ -3065,7 +3066,8 @@ if (runBtn) {
                         return;
                     }
                     console.log(`[Form Manager] Loaded ${data.num_timesteps} footprint replay timesteps, opening viewer...`);
-                    window.open('/footprint?replay_mode=1', '_blank');
+                    const footprintToken = typeof window.runTokenQuery === 'function' ? window.runTokenQuery('&') : '';
+                    window.open('/footprint?replay_mode=1' + footprintToken, '_blank');
                 })
                 .catch(err => {
                     console.error('[Form Manager] Failed to load footprint replay:', err);
@@ -3380,7 +3382,12 @@ function openViewerWithConfig(route, params) {
     const configData = collectFormData();
     // A save during this preparation must not reuse a previous viewer's output.
     window.currentProjectRunId = null;
-    params.set('run_token', `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+    // The run_token pairs the viewer's run with the settings it is started
+    // with, so a later save stores the run's results with them.
+    const runToken = typeof window.rememberRunConfig === 'function'
+        ? window.rememberRunConfig(configData)
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    params.set('run_token', runToken);
     // Clear user's Current folder of old CSV/JSON files before running
     return fetch('/clear_current', { method: 'POST' })
         .then(r => r.json())

@@ -9,6 +9,7 @@ during repair must not fail the run, and a cut-off row must be rewritten.
 import csv
 import json
 import re
+import shutil
 import sqlite3
 import time
 
@@ -380,6 +381,19 @@ def test_the_runs_next_request_heals_a_failed_manifest_write(client, tmp_path, m
     assert len(_csv_rows(tmp_path)) == 2
 
 
+def _stub_save_thread(copied, tmp_path):
+    """Stands in for the save thread: records the CSV's row count, then removes
+    the private copy of the run's exports the route handed it, as the real
+    thread does."""
+
+    def stub(data, user_id=None, run_binding=None):
+        copied.append(len(_csv_rows(tmp_path)))
+        if run_binding and run_binding.get("exports_dir"):
+            shutil.rmtree(run_binding["exports_dir"], ignore_errors=True)
+
+    return stub
+
+
 def test_save_project_repairs_the_runs_csv_before_copying_it(client, tmp_path, monkeypatch):  # noqa: F811
     run_id = _start_live_point_run()
     _fail_csv_on_second_poll(client, tmp_path, monkeypatch, run_id)
@@ -387,7 +401,7 @@ def test_save_project_repairs_the_runs_csv_before_copying_it(client, tmp_path, m
     monkeypatch.setattr(sp, "PROJECTS_DIR", project_root)
     monkeypatch.setattr(sp, "get_project_dir", lambda name, user_id=None: project_root / name)
     copied = []
-    monkeypatch.setattr(sp, "_do_save_project", lambda data, user_id=None: copied.append(len(_csv_rows(tmp_path))))
+    monkeypatch.setattr(sp, "_do_save_project", _stub_save_thread(copied, tmp_path))
 
     response = client.post(
         "/save_project",
@@ -462,7 +476,7 @@ def test_save_project_is_refused_while_the_repair_cannot_finish(client, tmp_path
     monkeypatch.setattr(sp, "PROJECTS_DIR", project_root)
     monkeypatch.setattr(sp, "get_project_dir", lambda name, user_id=None: project_root / name)
     copied = []
-    monkeypatch.setattr(sp, "_do_save_project", lambda data, user_id=None: copied.append(len(_csv_rows(tmp_path))))
+    monkeypatch.setattr(sp, "_do_save_project", _stub_save_thread(copied, tmp_path))
     real_repair = sp._repair_point_csv_projection
     _lock_repair(monkeypatch)
     payload = {"name": "saved-point-run", "run_id": run_id, "rf": {"rf_schema_version": 1, "clutter_mode": "disabled"}}
