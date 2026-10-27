@@ -762,7 +762,7 @@
             </div>
 
             <!-- Section 2: Transmitter -->
-            <div class="section-header">Transmitter</div>
+            <div class="section-header">Satellite Transmitter</div>
             <div class="form-grid form-grid-3">
                 <div class="field" id="clutter-mode-field">
                     <label>TX Power (dBW)</label>
@@ -780,8 +780,87 @@
                 </div>
             </div>
 
-            <!-- Section 3: Receiver -->
-            <div class="section-header">Receiver</div>
+            <!-- Section 3: Antenna Pattern -->
+            <div class="section-header">Transmitter Antenna Pattern</div>
+            <div class="form-grid form-grid-3">
+                <div class="field">
+                    <label>Antenna Model</label>
+                    <select name="antenna_model" id="antenna_model">
+                        <option value="gaussian" selected>Gaussian</option>
+                        <option value="bessel">Bessel (TR 38.811)</option>
+                        <option value="itu_s672">ITU-R S.672 (FSS)</option>
+                        <option value="phased_array">Phased Array (URA)</option>
+                        <option value="custom">Custom Pattern</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label>Number of Beams</label>
+                    <div class="readonly-value">1</div>
+                    <input type="hidden" name="num_beams" value="1">
+                </div>
+                <div class="field">
+                    <label>Antenna Pointing</label>
+                    <div class="readonly-value">Nadir</div>
+                    <input type="hidden" name="antenna_pointing" value="Nadir">
+                </div>
+                <div class="field" id="beamwidth-field">
+                    <label>3 dB Beamwidth (deg)</label>
+                        <input type="number" name="beamwidth_deg" value="4.5" min="0.1" max="45" step="any" required>
+                </div>
+                <div class="field" id="aperture-field" style="display: none;">
+                    <label>Aperture Radius (wl)</label>
+                        <input type="number" name="aperture_radius_wl" value="10" min="1" max="100" step="any" required>
+                </div>
+                <div class="field" id="ln-field" style="display: none;">
+                    <label>Sidelobe Level LN</label>
+                    <select name="ln_db">
+                        <option value="-20" selected>-20 dB</option>
+                        <option value="-25">-25 dB</option>
+                    </select>
+                </div>
+                <div class="field" id="ellipticity-field" style="display: none;">
+                    <label>Ellipticity Ratio z</label>
+                        <input type="number" name="ellipticity_ratio" value="1.0" min="1.0" max="3.0" step="any" required>
+                </div>
+                <div class="field" id="elements-x-field" style="display: none;">
+                    <label>Elements X (along-track)</label>
+                        <input type="number" name="num_elements_x" value="8" min="1" max="64" step="1" required>
+                </div>
+                <div class="field" id="elements-y-field" style="display: none;">
+                    <label>Elements Y (cross-track)</label>
+                        <input type="number" name="num_elements_y" value="8" min="1" max="64" step="1" required>
+                </div>
+                <div class="field" id="spacing-field" style="display: none;">
+                    <label>Element Spacing (λ)</label>
+                        <input type="number" name="spacing_wl" value="0.5" min="0.1" max="2.0" step="any" required>
+                </div>
+                <div class="field" id="element-exponent-field" style="display: none;">
+                    <label>Element Exponent</label>
+                        <input type="number" name="element_exponent" value="1.3" min="0.0" max="3.0" step="any" required>
+                </div>
+                <div class="field" id="custom-model-note" style="display: none;">
+                    <label>Custom Pattern</label>
+                    <div class="field-hint">Load a custom .csv or .ffd pattern with a complete rectangular psi/phi grid.</div>
+                </div>
+                <div class="field" id="custom-upload-field" style="display: none;">
+                    <label>Pattern File</label>
+                    <input type="file" id="custom_pattern_file" class="custom-pattern-file-input" accept=".csv,.ffd,text/csv,text/plain">
+                    <div class="custom-pattern-actions">
+                        <button type="button" id="custom_pattern_upload_btn" class="custom-pattern-btn custom-pattern-btn-primary">Upload</button>
+                        <button type="button" id="custom_pattern_clear_btn" class="custom-pattern-btn custom-pattern-btn-secondary">Clear</button>
+                    </div>
+                    <div id="custom-upload-status" class="field-hint">No valid custom pattern loaded yet.</div>
+                </div>
+                <div class="field">
+                    <label>&nbsp;</label>
+                    <button type="button" onclick="openPatternViewer()"
+                        style="padding: 10px 16px; background: linear-gradient(135deg, #26c6da, #00acc1); color: #fff; border: none; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 500;">View
+                        Pattern</button>
+                </div>
+            </div>
+
+            <!-- Section 4: Receiver -->
+            <div class="section-header">Ground Receiver</div>
             <div class="form-grid form-grid-3">
                 <div class="field">
                     <label>RX Gain (dBi)</label>
@@ -879,85 +958,6 @@
                 </div>
             </div>
 
-            <!-- Section 4: Antenna Pattern -->
-            <div class="section-header">Antenna Pattern</div>
-            <div class="form-grid form-grid-3">
-                <div class="field">
-                    <label>Antenna Model</label>
-                    <select name="antenna_model" id="antenna_model">
-                        <option value="gaussian" selected>Gaussian</option>
-                        <option value="bessel">Bessel (TR 38.811)</option>
-                        <option value="itu_s672">ITU-R S.672 (FSS)</option>
-                        <option value="phased_array">Phased Array (URA)</option>
-                        <option value="custom">Custom Pattern</option>
-                    </select>
-                </div>
-                <div class="field">
-                    <label>Number of Beams</label>
-                    <div class="readonly-value">1</div>
-                    <input type="hidden" name="num_beams" value="1">
-                </div>
-                <div class="field">
-                    <label>Antenna Pointing</label>
-                    <div class="readonly-value">Nadir</div>
-                    <input type="hidden" name="antenna_pointing" value="Nadir">
-                </div>
-                <div class="field" id="beamwidth-field">
-                    <label>3 dB Beamwidth (deg)</label>
-                        <input type="number" name="beamwidth_deg" value="4.5" min="0.1" max="45" step="any" required>
-                </div>
-                <div class="field" id="aperture-field" style="display: none;">
-                    <label>Aperture Radius (wl)</label>
-                        <input type="number" name="aperture_radius_wl" value="10" min="1" max="100" step="any" required>
-                </div>
-                <div class="field" id="ln-field" style="display: none;">
-                    <label>Sidelobe Level LN</label>
-                    <select name="ln_db">
-                        <option value="-20" selected>-20 dB</option>
-                        <option value="-25">-25 dB</option>
-                    </select>
-                </div>
-                <div class="field" id="ellipticity-field" style="display: none;">
-                    <label>Ellipticity Ratio z</label>
-                        <input type="number" name="ellipticity_ratio" value="1.0" min="1.0" max="3.0" step="any" required>
-                </div>
-                <div class="field" id="elements-x-field" style="display: none;">
-                    <label>Elements X (along-track)</label>
-                        <input type="number" name="num_elements_x" value="8" min="1" max="64" step="1" required>
-                </div>
-                <div class="field" id="elements-y-field" style="display: none;">
-                    <label>Elements Y (cross-track)</label>
-                        <input type="number" name="num_elements_y" value="8" min="1" max="64" step="1" required>
-                </div>
-                <div class="field" id="spacing-field" style="display: none;">
-                    <label>Element Spacing (λ)</label>
-                        <input type="number" name="spacing_wl" value="0.5" min="0.1" max="2.0" step="any" required>
-                </div>
-                <div class="field" id="element-exponent-field" style="display: none;">
-                    <label>Element Exponent</label>
-                        <input type="number" name="element_exponent" value="1.3" min="0.0" max="3.0" step="any" required>
-                </div>
-                <div class="field" id="custom-model-note" style="display: none;">
-                    <label>Custom Pattern</label>
-                    <div class="field-hint">Load a custom .csv or .ffd pattern with a complete rectangular psi/phi grid.</div>
-                </div>
-                <div class="field" id="custom-upload-field" style="display: none;">
-                    <label>Pattern File</label>
-                    <input type="file" id="custom_pattern_file" class="custom-pattern-file-input" accept=".csv,.ffd,text/csv,text/plain">
-                    <div class="custom-pattern-actions">
-                        <button type="button" id="custom_pattern_upload_btn" class="custom-pattern-btn custom-pattern-btn-primary">Upload</button>
-                        <button type="button" id="custom_pattern_clear_btn" class="custom-pattern-btn custom-pattern-btn-secondary">Clear</button>
-                    </div>
-                    <div id="custom-upload-status" class="field-hint">No valid custom pattern loaded yet.</div>
-                </div>
-                <div class="field">
-                    <label>&nbsp;</label>
-                    <button type="button" onclick="openPatternViewer()"
-                        style="padding: 10px 16px; background: linear-gradient(135deg, #26c6da, #00acc1); color: #fff; border: none; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 500;">View
-                        Pattern</button>
-                </div>
-            </div>
-
             <!-- Section 5: Propagation & Losses -->
             <div class="section-header">Propagation & Losses</div>
             <div style="font-size: 10px; color: #5a6478; margin-bottom: 8px;">
@@ -979,6 +979,23 @@
                         value="50" min="0.001" max="99.999" step="any">
                     <div class="field-hint">Percent of locations, separate from atmospheric availability.</div>
                 </div>
+            </div>
+            <div class="field" id="clutter-routing-section">
+                <details id="clutter-routing-details">
+                    <summary>Clutter Class Routing</summary>
+                    <table class="clutter-table">
+                        <thead><tr><th>Land Cover Class</th><th>Model</th></tr></thead>
+                        <tbody>
+                            {% for row in config.CLUTTER_ROUTING_ROWS %}
+                            <tr><td>{{ row.class_label }} ({{ row.class_id }})</td><td>{{ row.model }}</td></tr>
+                            {% endfor %}
+                            <tr><td>Fallback (no data or tile)</td><td>None (0 dB)</td></tr>
+                        </tbody>
+                    </table>
+                </details>
+            </div>
+            <div id="clutter-notice-band" class="field-hint" role="status" aria-live="polite" hidden></div>
+            <div class="form-grid form-grid-2" style="margin-top: 12px;">
                 <div class="field">
                     <label>Atmospheric Mode</label>
                     <select name="atmospheric_mode" id="atmospheric_mode">
@@ -988,19 +1005,6 @@
                     <div class="field-hint">Rain and gaseous attenuation</div>
                 </div>
             </div>
-            <div class="field" id="clutter-routing-section">
-                <label>Clutter Class Routing</label>
-                <table class="clutter-table">
-                    <thead><tr><th>Land Cover Class</th><th>Model</th></tr></thead>
-                    <tbody>
-                        {% for row in config.CLUTTER_ROUTING_ROWS %}
-                        <tr><td>{{ row.class_label }} ({{ row.class_id }})</td><td>{{ row.model }}</td></tr>
-                        {% endfor %}
-                        <tr><td>Fallback (no data or tile)</td><td>None (0 dB)</td></tr>
-                    </tbody>
-                </table>
-            </div>
-            <div id="clutter-notice-band" class="field-hint" role="status" aria-live="polite" hidden></div>
             <script>
                 const RF_LOSS_LIMITS = {{ config.RF_LOSS_LIMITS | tojson }};
                 const CLUTTER_NOTICE_TEXTS = {{ config.CLUTTER_NOTICE_TEXTS | tojson }};
