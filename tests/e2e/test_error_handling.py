@@ -8,7 +8,7 @@ Tests invalid parameters, edge cases, and browser console error detection.
 import pytest
 from playwright.sync_api import Page
 
-from .helpers import run_synthetic_coverage, run_synthetic_point_analysis
+from .helpers import run_synthetic_coverage, run_synthetic_point_analysis, select_city_preset
 
 
 @pytest.mark.e2e
@@ -109,7 +109,7 @@ class TestCoverageEdgeCases:
     """Test coverage prediction edge cases."""
 
     def test_small_coverage_side_length(self, page: Page, base_url: str):
-        """Test very small coverage side length (20 km)."""
+        """Test a very small coverage area (Nagoya city preset, ~27 km across)."""
         page.goto(base_url)
 
         # Navigate to constellation tab first
@@ -121,14 +121,9 @@ class TestCoverageEdgeCases:
         page.click("button[data-tab='analysis']")
         page.click("label.mode-option:has-text('Coverage Prediction')")
 
-        # Select Custom Area to make lat/lon/side length fields visible
-        page.select_option("select[name='country_preset']", "")
+        select_city_preset(page, "japan/Nagoya_city")
         page.wait_for_timeout(300)
 
-        # Use custom preset for small area
-        page.fill("input[name='coverage_lat']", "35.6")
-        page.fill("input[name='coverage_lon']", "139.6")
-        page.fill("input[name='coverage_side_km']", "20")  # Very small (minimum)
         page.fill("input[name='grid_granularity_km']", "5")
         page.fill("input[name='coverage_duration_h']", "0.05")
         page.fill("input[name='coverage_step_s']", "60")

@@ -26,6 +26,8 @@ import pytest
 from PIL import Image
 from playwright.sync_api import Page
 
+from .helpers import select_city_preset
+
 
 def compare_images(
     baseline_path: Path, current_bytes: bytes, tolerance: float = 0.01
@@ -108,8 +110,7 @@ class TestBesselFixedSatellite:
         - Satellite Position: 12.97°N, 77.59°E (Bangalore)
         - Satellite Altitude: 500 km
         - Analysis Mode: Coverage Prediction
-        - Coverage Center: 12.97°N, 77.59°E (Bangalore)
-        - Coverage Area: 150 km x 150 km (custom)
+        - Coverage Area: Bengaluru city preset (~60 km x 70 km, centered ~12.95°N, 77.57°E)
         - Grid Spacing: 2 km (fine grid to show sidelobes)
         - Antenna Pattern: Bessel
 
@@ -137,20 +138,16 @@ class TestBesselFixedSatellite:
         page.fill("input[name='fixed_sat_lon']", "77.59")
         page.fill("input[name='fixed_sat_alt_km']", "500")
 
-        # 3. Analysis tab: Set coverage with custom area
+        # 3. Analysis tab: Set coverage to the Bengaluru city preset
         page.click("button[data-tab='analysis']")
         page.wait_for_timeout(300)
 
         page.click("label.mode-option:has-text('Coverage Prediction')")
         page.wait_for_timeout(300)
 
-        page.select_option("select[name='country_preset']", "")
+        select_city_preset(page, "india/bengaluru")
         page.wait_for_timeout(300)
 
-        # Fill in coverage area parameters (centered on Bangalore)
-        page.fill("input[name='coverage_lat']", "12.97")
-        page.fill("input[name='coverage_lon']", "77.59")
-        page.fill("input[name='coverage_side_km']", "150")
         page.fill("input[name='grid_granularity_km']", "2")
 
         # 4. RF tab: Set Bessel antenna pattern and disable clutter

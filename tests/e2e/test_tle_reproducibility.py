@@ -19,6 +19,8 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Page, expect
 
+from .helpers import select_state_preset
+
 # Test configuration
 TEST_PROJECT_NAME = "test_tle_reproducibility"
 MAX_SATS = "50"  # More satellites for better coverage
@@ -308,11 +310,8 @@ class TestTLEReproducibilityCoverage:
         page.click("label.mode-option:has-text('Coverage Prediction')")
         expect(page.locator("input[name='analysis_mode'][value='coverage']")).to_be_checked()
 
-        # Use custom area (smaller for faster test)
-        page.select_option("select[name='country_preset']", "")  # Custom
-        page.fill("input[name='coverage_lat']", "20.5")
-        page.fill("input[name='coverage_lon']", "78.9")
-        page.fill("input[name='coverage_side_km']", "300")
+        # Use a mid-size state preset (Punjab, ~320km × 360km bbox) for a faster test
+        select_state_preset(page, "india", "punjab")
         page.fill("input[name='grid_granularity_km']", "50")
         page.fill("input[name='live_recording_duration_h']", RECORDING_DURATION)
 

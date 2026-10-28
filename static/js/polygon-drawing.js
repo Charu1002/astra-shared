@@ -1308,7 +1308,7 @@
             setImportStatus('Cleared.');
         });
 
-        // Draw Polygon / Import Polygon / Manual Coordinates toggle
+        // Draw Polygon / Import Polygon toggle
         document.querySelectorAll('input[name="polygon_source"]').forEach((radio) => {
             radio.addEventListener('change', async (e) => {
                 const source = e.target.value;

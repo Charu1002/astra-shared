@@ -73,10 +73,10 @@ class TestPolygonSourceToggle:
         expect(page.locator("#polygon-import-fields")).to_have_class("polygon-source-sub-fields active")
         expect(page.locator("#polygonImportFile")).to_be_visible()
 
-    def test_manual_coordinates_option_is_disabled(self, page: Page, base_url: str):
+    def test_manual_coordinates_option_is_removed(self, page: Page, base_url: str):
         _open_polygon_aoi(page, base_url)
-        manual_radio = page.locator('input[name="polygon_source"][value="manual"]')
-        expect(manual_radio).to_be_disabled()
+        expect(page.locator('input[name="polygon_source"][value="manual"]')).to_have_count(0)
+        expect(page.locator("label.polygon-source-option")).to_have_count(2)
 
     def test_chosen_file_and_status_clear_on_switch(self, page: Page, base_url: str, tmp_path):
         # Regression: <input type="file"> keeps its selection until explicitly

@@ -10,9 +10,8 @@ identical CSV output. This is a deterministic test (no live API calls) that vali
 
 Test Parameters (designed for speed while maintaining coverage):
 - 12 satellites (3 planes × 4 sats)
-- 200km × 200km grid with 25km step = ~64 grid points
+- Manipur state preset (~200km × 225km bbox) with 25km step, masked to the boundary
 - 15 min simulation with 1-min steps = 15 timesteps
-- Expected ~960 rows in CSV
 """
 
 import csv
@@ -24,7 +23,7 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Page, expect
 
-from .helpers import select_country_preset
+from .helpers import select_state_preset
 
 # Test configuration - designed for determinism and speed
 TEST_PROJECT_NAME = "test_synthetic_coverage_repro"
@@ -36,14 +35,12 @@ SATS_PER_PLANE = "10"
 ALTITUDE_KM = "550"
 INCLINATION_DEG = "53"
 
-# Coverage area: 200km × 200km grid, 25km step = ~64 points
-COVERAGE_LAT = "20.5"
-COVERAGE_LON = "78.9"
-COVERAGE_SIDE_KM = "200"
+# Coverage area: Manipur state preset (~200km × 225km bbox), 25km step
+COVERAGE_COUNTRY = "india"
+COVERAGE_STATE = "manipur"
 COVERAGE_STEP_KM = "25"
 
 # Time: 15 min with 1-min steps = 15 timesteps
-# Expected rows: ~64 × 15 = 960
 DURATION_H = "0.25"
 STEP_S = "60"
 
@@ -217,14 +214,8 @@ def fill_synthetic_coverage_form(page: Page, base_url: str) -> None:
     page.click("label.mode-option:has-text('Coverage Prediction')")
     expect(page.locator("input[name='analysis_mode'][value='coverage']")).to_be_checked()
 
-    # Use custom area (no preset) for exact coordinates
-    select_country_preset(page, "")  # Custom
-    page.wait_for_timeout(300)
-
-    # Fill coverage area parameters
-    page.fill("input[name='coverage_lat']", COVERAGE_LAT)
-    page.fill("input[name='coverage_lon']", COVERAGE_LON)
-    page.fill("input[name='coverage_side_km']", COVERAGE_SIDE_KM)
+    # Fixed state preset; fill the grid step after the preset fetches finish
+    select_state_preset(page, COVERAGE_COUNTRY, COVERAGE_STATE)
     page.fill("input[name='grid_granularity_km']", COVERAGE_STEP_KM)
 
     # === RF tab - disable clutter for pure determinism ===
@@ -475,10 +466,7 @@ class TestSyntheticCoverageReproducibility:
 
         page2.click("button[data-tab='analysis']")
         page2.click("label.mode-option:has-text('Coverage Prediction')")
-        page2.select_option("select[name='country_preset']", "")
-        page2.fill("input[name='coverage_lat']", COVERAGE_LAT)
-        page2.fill("input[name='coverage_lon']", COVERAGE_LON)
-        page2.fill("input[name='coverage_side_km']", COVERAGE_SIDE_KM)
+        select_state_preset(page2, COVERAGE_COUNTRY, COVERAGE_STATE)
         page2.fill("input[name='grid_granularity_km']", COVERAGE_STEP_KM)
 
         page2.click("button[data-tab='rf']")
