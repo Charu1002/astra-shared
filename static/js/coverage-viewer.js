@@ -1531,6 +1531,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         const elapsedTimeEl = document.getElementById('elapsed-time');
         const totalDurationEl = document.getElementById('total-duration');
         const finalTimeEl = document.getElementById('final-time');
+        const stoppedMessageEl = document.getElementById('stopped-message');
 
         if (constMode === 'live' && recordingPanel) {
             recordingPanel.style.display = 'block';
@@ -1552,11 +1553,15 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             }
         };
 
-        function showStopped(finalTime) {
+        function showStopped(finalTime, message = '') {
             if (recordingPanel) recordingPanel.style.display = 'none';
             if (stoppedPanel) {
                 stoppedPanel.style.display = 'block';
                 if (finalTimeEl) finalTimeEl.textContent = finalTime;
+                if (stoppedMessageEl) {
+                    stoppedMessageEl.textContent = message;
+                    stoppedMessageEl.style.display = message ? 'block' : 'none';
+                }
             }
         }
 
@@ -1633,7 +1638,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 // Check for errors (e.g., CSV locked)
                 if (pollData.error) {
                     console.error('Poll error:', pollData.error);
-                    showStopped(formatElapsed(pollData.elapsed_seconds || 0));
+                    showStopped(formatElapsed(pollData.elapsed_seconds || 0), pollData.error);
                     sessionActive = false;
                 }
             } catch (e) {

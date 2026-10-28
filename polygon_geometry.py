@@ -12,14 +12,18 @@ Coordinates are (lon, lat) tuples throughout, matching GeoJSON convention.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 
 import numpy as np
-from shapely import contains_xy, make_valid
+from shapely import contains_xy, make_valid, prepare
 from shapely.geometry import LinearRing, MultiPolygon, Polygon
+from shapely.geometry import shape as geojson_to_shape
 from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
+
+LOGGER = logging.getLogger(__name__)
 
 MIN_VERTICES = 3
 
@@ -956,6 +960,147 @@ def filter_points_to_shape(
     except Exception:
         return points
     return [pt for pt, keep in zip(points, inside) if keep]
+
+
+# Below this many inside points a preset's CSV is effectively empty, so the
+# run warns and suggests a finer granularity (PR #101 review, P2-2).
+PRESET_MIN_INSIDE_POINTS = 3
+
+
+class PresetBoundaryFilterError(RuntimeError):
+    """Raised when a preset CSV cannot be safely boundary-filtered."""
+
+
+def _boundary_features(boundary: dict) -> list[dict]:
+    """The features of a loaded preset boundary. load_country_boundary()
+    always returns a FeatureCollection, but a single Feature or a bare
+    geometry is accepted too rather than being silently skipped."""
+    boundary_type = boundary.get("type")
+    if boundary_type == "FeatureCollection":
+        return [f for f in boundary.get("features") or [] if isinstance(f, dict)]
+    if boundary_type == "Feature":
+        return [boundary]
+    if "coordinates" in boundary:
+        return [{"type": "Feature", "properties": {}, "geometry": boundary}]
+    return []
+
+
+def preset_boundary_shape(boundary: dict | None):
+    """Build the prepared, boundary-inclusive shape a country/state/city
+    preset's CSV rows are filtered against, or None if no usable shape can be
+    built from `boundary`.
+
+    Unlike _multipart_shape(), which skips any part that is not valid, every
+    feature goes through shapely's make_valid() first. The preset boundary
+    files are raw source data that never pass through the polygon-import
+    repair step, and several of them have self-intersecting parts that cover
+    real land (38% of Mizoram, 24% of London); skipping those parts dropped
+    the grid points inside them. _multipart_shape() itself is left alone
+    because polygon mode relies on its behaviour.
+
+    The union is buffered by 1e-9 so points on the border count as inside
+    (same rule as buffered_multipart_shape(), CODE-07), then prepared and
+    queried once so its lazy point-in-area index is built before the shape is
+    shared between requests.
+    """
+    if not boundary or not isinstance(boundary, dict):
+        return None
+    geometries = []
+    for feature_index, feature in enumerate(_boundary_features(boundary)):
+        geometry = feature.get("geometry")
+        if not geometry:
+            LOGGER.warning("Skipping unusable boundary feature %d: missing geometry", feature_index)
+            continue
+        try:
+            geometries.append(make_valid(geojson_to_shape(geometry)))
+        except Exception as exc:
+            LOGGER.warning("Skipping unusable boundary feature %d: %s", feature_index, exc)
+            continue
+    if not geometries:
+        return None
+    try:
+        merged = unary_union(geometries)
+        if merged.is_empty:
+            return None
+        shape = merged.buffer(1e-9)
+        if shape.is_empty:
+            return None
+        prepare(shape)
+        point = shape.representative_point()
+        contains_xy(shape, point.x, point.y)
+    except Exception:
+        return None
+    return shape
+
+
+def points_inside_preset_shape(points: list[dict], shape) -> list[dict]:
+    """The points of `points` that fall inside `shape` (from
+    preset_boundary_shape()). Unlike filter_points_to_shape(), a GEOS error is
+    raised to the caller instead of returning the points unfiltered, so the
+    caller can tell the user that the filter was not applied."""
+    if not points:
+        return []
+    lons = np.array([p.get("lon") for p in points], dtype=float)
+    lats = np.array([p.get("lat") for p in points], dtype=float)
+    inside = contains_xy(shape, lons, lats)
+    return [pt for pt, keep in zip(points, inside) if keep]
+
+
+def filter_preset_csv_timesteps(
+    timesteps: list[dict],
+    shape,
+    *,
+    label: str = "preset",
+    step_km: float | None = None,
+    warn=None,
+    fail_open: bool = True,
+) -> tuple[list[dict], int]:
+    """Turn a preset run's timesteps into the timesteps its CSV is written
+    from: each timestep is copied with "grid" cut down to the points inside
+    `shape`. The input timesteps are not modified, because the viewer and
+    replay.json need the full row-major grid.
+
+    Shared by the web app and the CLI so both write the same rows.
+
+    Returns (csv_timesteps, rows), rows being the number of grid rows the
+    CSV gets. `warn` (a progress callback) is told when:
+      * `shape` is None or the containment test fails: by default the
+        timesteps come back unfiltered, so the CSV holds the full bounding
+        box (P2-3). When `fail_open` is false, a
+        `PresetBoundaryFilterError` is raised instead;
+      * a timestep that had grid points keeps fewer than
+        PRESET_MIN_INSIDE_POINTS of them (P2-2).
+    """
+    notify = warn or (lambda _msg: None)
+    if shape is None:
+        message = f"Boundary filter could not be applied for {label}; recording stopped."
+        if not fail_open:
+            raise PresetBoundaryFilterError(message)
+        notify(f"Warning: boundary filter could not be applied for {label}; the CSV contains the full bounding box.")
+        return timesteps, sum(len(ts.get("grid") or []) for ts in timesteps)
+    csv_timesteps = []
+    smallest = None
+    try:
+        for timestep in timesteps:
+            grid = timestep.get("grid") or []
+            kept = points_inside_preset_shape(grid, shape)
+            if grid and (smallest is None or len(kept) < smallest[0]):
+                smallest = (len(kept), len(grid))
+            csv_timesteps.append({**timestep, "grid": kept})
+    except Exception as exc:
+        if not fail_open:
+            raise PresetBoundaryFilterError(
+                f"Boundary filter could not be applied for {label}; recording stopped."
+            ) from exc
+        notify(f"Warning: boundary filter could not be applied for {label}; the CSV contains the full bounding box.")
+        return timesteps, sum(len(ts.get("grid") or []) for ts in timesteps)
+    if smallest is not None and smallest[0] < PRESET_MIN_INSIDE_POINTS:
+        spacing = f" at {step_km:g} km granularity" if step_km else ""
+        notify(
+            f"Warning: only {smallest[0]} of {smallest[1]} grid points fall inside the {label} boundary"
+            f"{spacing}, so the CSV has {smallest[0]} row(s) per timestep. Use a finer granularity for this preset."
+        )
+    return csv_timesteps, sum(len(ts["grid"]) for ts in csv_timesteps)
 
 
 _UUID_LIKE_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")

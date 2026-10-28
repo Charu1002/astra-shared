@@ -116,6 +116,7 @@ class UserState:
     live_session_start: _dt.datetime | None = None
     live_session_duration: float = 0.0
     live_session_timesteps: list = field(default_factory=list)
+    live_session_boundary_warning_sent: bool = False
 
     # Point analysis
     point_analysis_session_active: bool = False

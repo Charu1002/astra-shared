@@ -30,10 +30,10 @@ jobs:
           repository: NetsimAstra/astra-data
           path: astra-data
 
-      - name: Copy city boundary data
+      - name: Copy boundary data
         run: |
           mkdir -p data/boundaries
-          cp -r astra-data/data/boundaries/cities data/boundaries/
+          cp -r astra-data/data/boundaries/. data/boundaries/
 
       - uses: actions/setup-python@v5
         with:

@@ -220,6 +220,7 @@ from polygon_geometry import (
     MAX_POLYGON_LIST_SIZE,
     MIN_GRANULARITY_KM,
     MIN_POLYGON_AREA_KM2,
+    PresetBoundaryFilterError,
     aggregate_polygon_stats,
     area_km2_multipart,
     buffered_multipart_shape,
@@ -230,10 +231,13 @@ from polygon_geometry import (
     dedupe_polygon_name,
     estimate_point_count,
     filter_points_to_shape,
+    filter_preset_csv_timesteps,
     find_all_overlapping_polygon_ids,
     find_overlapping_polygon,
     fix_winding_order_multipart,
     is_safe_polygon_filename_component,
+    points_inside_preset_shape,
+    preset_boundary_shape,
     refine_for_min_points,
     repair_self_intersections_multipart,
     sanitize_imported_polygon_name,
@@ -2989,6 +2993,7 @@ _COVERAGE_RUN_STATE_FIELDS = (
     "live_session_start",
     "live_session_duration",
     "live_session_timesteps",
+    "live_session_boundary_warning_sent",
     "cached_polling_interval",
     "precomputed_timesteps",
 )
@@ -4051,6 +4056,124 @@ def _extract_satellite_rx_map(columns: list[str] | None, rows: list[list] | None
         if rx is not None:
             rx_map[sat_id] = rx
     return rx_map
+
+
+def _filter_country_grid_points(grid: list[dict], boundary: dict | None) -> list[dict]:
+    """Keep rectangular country/city grid samples inside the loaded boundary.
+
+    Builds the shape from `boundary` on every call, so it is for one-off use
+    (tests, sweep_presets.py). Run code goes through _preset_csv_timesteps(),
+    which builds the shape once per preset. Returns the grid unchanged when no
+    shape can be built or the containment test fails.
+    """
+    if not boundary or not grid:
+        return grid
+    shape = preset_boundary_shape(boundary)
+    if shape is None:
+        return grid
+    try:
+        return points_inside_preset_shape(grid, shape)
+    except Exception:
+        return grid
+
+
+# Prepared preset shapes, keyed by boundaries dir + preset. The boundary files
+# do not change while the process runs, and building a shape costs up to ~3 s
+# (London), so /globe and /poll build each preset's shape once instead of once
+# per timestep or per poll (PR #101 review, P2-1). Bounded because a large
+# state's shape holds its whole boundary.
+_PRESET_SHAPE_CACHE: OrderedDict[tuple, object] = OrderedDict()
+_PRESET_SHAPE_CACHE_LOCK = threading.Lock()
+_PRESET_SHAPE_CACHE_MAX = 16
+
+
+def _preset_key(preset_type: str | None, country: str | None, state: str | None, city: str | None) -> tuple | None:
+    """The preset that load_city_boundary()/load_country_boundary() is asked
+    for, in the same form and with the same precedence as /globe and /poll
+    (a city preset needs a city; otherwise the country/state is used); None
+    when the run has no preset boundary."""
+    if str(preset_type or "country").lower() == "city" and city:
+        return ("city", str(city))
+    if not country:
+        return None
+    return ("country", str(country), str(state) if state else "")
+
+
+def _preset_label(preset_type: str | None, country: str | None, state: str | None, city: str | None) -> str:
+    key = _preset_key(preset_type, country, state, city)
+    if key is None:
+        return "preset"
+    if key[0] == "city":
+        return _city_preset_label(key[1]) or key[1]
+    name = COUNTRY_DISPLAY_NAMES.get(key[1], key[1].replace("_", " ").title())
+    return f"{key[2].replace('_', ' ').title()}, {name}" if key[2] else name
+
+
+def _load_preset_boundary(preset_type, country, state, city) -> dict | None:
+    key = _preset_key(preset_type, country, state, city)
+    if key is None:
+        return None
+    if key[0] == "city":
+        return load_city_boundary(key[1], BOUNDARIES_DIR, lambda _msg: None)
+    return load_country_boundary(key[1], BOUNDARIES_DIR, lambda _msg: None, state_code=key[2] or None)
+
+
+def _preset_boundary_shape(preset_type, country, state, city, boundary: dict | None = None):
+    """The cached prepared shape for a preset, or None if the preset has no
+    boundary or no usable shape. `boundary` is the already-loaded boundary
+    when the caller has one; on a cache miss without it the file is loaded
+    here. Never raises."""
+    key = _preset_key(preset_type, country, state, city)
+    if key is None:
+        return None
+    cache_key = (str(BOUNDARIES_DIR), *key)
+    with _PRESET_SHAPE_CACHE_LOCK:
+        if cache_key in _PRESET_SHAPE_CACHE:
+            _PRESET_SHAPE_CACHE.move_to_end(cache_key)
+            return _PRESET_SHAPE_CACHE[cache_key]
+    try:
+        if boundary is None:
+            boundary = _load_preset_boundary(preset_type, country, state, city)
+        shape = preset_boundary_shape(boundary)
+    except Exception:
+        APP.logger.exception("Could not build the boundary shape for preset %s", key)
+        return None
+    if shape is not None:
+        with _PRESET_SHAPE_CACHE_LOCK:
+            _PRESET_SHAPE_CACHE[cache_key] = shape
+            _PRESET_SHAPE_CACHE.move_to_end(cache_key)
+            while len(_PRESET_SHAPE_CACHE) > _PRESET_SHAPE_CACHE_MAX:
+                _PRESET_SHAPE_CACHE.popitem(last=False)
+    return shape
+
+
+def _preset_csv_timesteps(
+    timesteps: list[dict],
+    boundary: dict | None,
+    preset: tuple,
+    *,
+    step_km: float | None = None,
+    warn=None,
+) -> tuple[list[dict], int]:
+    """The timesteps a country/state/city preset run writes to its CSV, and
+    the number of rows they hold.
+
+    Only the CSV copy is filtered to the boundary; the timesteps passed in
+    keep the full row-major grid that the heatmap, /timestep/<idx> and
+    replay.json need. With no boundary (polygon mode, or no preset) the
+    timesteps are returned as they are. `preset` is
+    (preset_type, country, state, city).
+    """
+    if not boundary:
+        return timesteps, sum(len(ts.get("grid") or []) for ts in timesteps)
+    shape = _preset_boundary_shape(*preset, boundary=boundary)
+    return filter_preset_csv_timesteps(
+        timesteps,
+        shape,
+        label=_preset_label(*preset),
+        step_km=step_km,
+        warn=warn,
+    )
 
 
 def compute_temporal_coverage_grid(
@@ -7539,6 +7662,7 @@ def globe():
             us.live_session_duration = duration_h * 3600.0  # Convert hours to seconds
             # Clear previous session data and cache settings for replay
             us.live_session_timesteps = []
+            us.live_session_boundary_warning_sent = False
             us.cached_polling_interval = refresh_sec  # In /globe, polling interval is stored in refresh_sec
             us.cached_rf_params = {
                 **_clutter_fields(clutter_mode, clutter_percentile),
@@ -7678,8 +7802,16 @@ def globe():
             # Write CSV
             now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             out_dir = resolve_output_dir()
+            multibeam_csv_timesteps, multibeam_rows = _preset_csv_timesteps(
+                [{"grid": grid}],
+                boundary,
+                (preset_type, country, state, city),
+                step_km=step_km,
+                warn=us.progress.add_message,
+            )
+            multibeam_csv_grid = multibeam_csv_timesteps[0]["grid"]
             write_multibeam_cinr_csv(
-                grid,
+                multibeam_csv_grid,
                 now_iso,
                 sat,
                 multibeam_beams,
@@ -7694,7 +7826,7 @@ def globe():
                     _get_coverage_run_clutter_tally(us.progress, coverage_run_id),
                 ),
             )
-            us.progress.add_message("Wrote multibeam_cinr.csv")
+            us.progress.add_message(f"Wrote multibeam_cinr.csv ({multibeam_rows:,} rows)")
             _publish_prepared_exports_to_run(coverage_run_id, "multibeam_cinr.csv")
 
             # Build payload (static single-timestep, like fixed mode)
@@ -7863,9 +7995,16 @@ def globe():
             # Write single timestep to CSV
             now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             timesteps = [{"time_iso": now_iso, "grid": grid}]
+            csv_timesteps, csv_rows = _preset_csv_timesteps(
+                timesteps,
+                boundary,
+                (preset_type, country, state, city),
+                step_km=step_km,
+                warn=us.progress.add_message,
+            )
             out_dir = resolve_output_dir()
             write_coverage_grid_csv(
-                timesteps,
+                csv_timesteps,
                 BASE_DIR / "coverage_grid.csv",
                 include_doppler=True,
                 output_dir=out_dir,
@@ -7876,7 +8015,7 @@ def globe():
                     _get_coverage_run_clutter_tally(us.progress, coverage_run_id),
                 ),
             )
-            us.progress.add_message("Wrote coverage_grid.csv (single snapshot for fixed satellite)")
+            us.progress.add_message(f"Wrote coverage_grid.csv (single snapshot for fixed satellite, {csv_rows:,} rows)")
             _publish_prepared_exports_to_run(coverage_run_id, "coverage_grid.csv")
             if area_mode == "polygon":
                 _mark_polygons_clean(us, polygon_regions)
@@ -7953,9 +8092,16 @@ def globe():
             # Use sim_time for CSV timestamp (matches propagation time for reproducibility)
             sim_time_iso = sim_time.strftime("%Y-%m-%dT%H:%M:%SZ")
             timesteps = [{"time_iso": sim_time_iso, "grid": grid}]
+            csv_timesteps, csv_rows = _preset_csv_timesteps(
+                timesteps,
+                boundary,
+                (preset_type, country, state, city),
+                step_km=step_km,
+                warn=us.progress.add_message,
+            )
             out_dir = resolve_output_dir()
             write_coverage_grid_csv(
-                timesteps,
+                csv_timesteps,
                 BASE_DIR / "coverage_grid.csv",
                 include_doppler=True,
                 output_dir=out_dir,
@@ -7966,7 +8112,7 @@ def globe():
                     _get_coverage_run_clutter_tally(us.progress, coverage_run_id),
                 ),
             )
-            us.progress.add_message("Started coverage_grid.csv (continuous logging enabled)")
+            us.progress.add_message(f"Started coverage_grid.csv ({csv_rows:,} rows, continuous logging enabled)")
             _publish_prepared_exports_to_run(coverage_run_id, "coverage_grid.csv")
             if area_mode == "polygon":
                 _mark_polygons_clean(us, polygon_regions)
@@ -8127,9 +8273,16 @@ def globe():
 
             # Write full temporal CSV
             us.progress.add_message("Writing coverage data to CSV...")
+            csv_timesteps, total_rows = _preset_csv_timesteps(
+                timesteps,
+                boundary,
+                (preset_type, country, state, city),
+                step_km=step_km,
+                warn=us.progress.add_message,
+            )
             out_dir = resolve_output_dir()
             write_coverage_grid_csv(
-                timesteps,
+                csv_timesteps,
                 BASE_DIR / "coverage_grid.csv",
                 output_dir=out_dir,
                 clutter=_run_clutter_envelope_from_tally(
@@ -8139,7 +8292,6 @@ def globe():
                     _get_coverage_run_clutter_tally(us.progress, coverage_run_id),
                 ),
             )
-            total_rows = sum(len(ts.get("grid", [])) for ts in timesteps)
             us.progress.add_message(f"Wrote {len(timesteps)} timesteps ({total_rows:,} rows) to coverage_grid.csv")
             _publish_prepared_exports_to_run(coverage_run_id, "coverage_grid.csv")
 
@@ -8357,6 +8509,18 @@ def poll():
         pfd_l25_dbw_m2 = us.coverage_aoi.get("pfd_l25_dbw_m2")
         if pfd_l25_dbw_m2 is not None:
             pfd_l25_dbw_m2 = float(pfd_l25_dbw_m2)
+
+        # The preset boundary is only needed to filter the rows a recording live
+        # session appends to coverage_grid.csv, so it is resolved there, from
+        # the shape cache, rather than read from disk on every poll (P2-1).
+        preset = None
+        if area_of_interest_mode != "polygon":
+            preset = (
+                str(us.coverage_aoi.get("preset_type") or "country").lower(),
+                us.coverage_aoi.get("country"),
+                us.coverage_aoi.get("state"),
+                us.coverage_aoi.get("city"),
+            )
     except Exception as e:
         print(f"[Poll] Error parsing AOI: {e}")
         return jsonify({"points": [], "grid": [], "bounds": {}})
@@ -8511,29 +8675,55 @@ def poll():
     if const_mode == "live" and us.live_session_active:
         sim_time_iso = sim_time.strftime("%Y-%m-%dT%H:%M:%SZ")
         timestep = {"time_iso": sim_time_iso, "grid": grid}
-        try:
-            out_dir = resolve_run_output_dir(run_id)
-            write_coverage_grid_csv(
-                [timestep],
-                BASE_DIR / "coverage_grid.csv",
-                append=True,
-                include_doppler=True,
-                output_dir=out_dir,
-                clutter=_run_clutter_envelope_from_tally(
-                    us.coverage_aoi.get("clutter_mode", CLUTTER_MODE_DISABLED),
-                    us.coverage_aoi.get("clutter_percentile"),
-                    us.coverage_aoi.get("frequency_hz", 0.0),
-                    _get_coverage_run_clutter_tally(us.progress, run_id),
-                ),
-            )
-        except (OSError, PermissionError) as e:
-            # File locked (e.g., opened in Excel) - stop session
-            us.live_session_active = False
-            write_error = f"Cannot write to CSV (file may be open in another application): {e}"
-            print(f"[Poll] Write error, session stopped: {e}")
-        else:
-            if area_of_interest_mode == "polygon":
-                _mark_polygons_clean(us, polygon_regions)
+        if preset is not None and _preset_key(*preset) is not None:
+            try:
+                def live_boundary_warning(message):
+                    if not us.live_session_boundary_warning_sent:
+                        us.progress.add_message(message)
+                        us.live_session_boundary_warning_sent = True
+
+                csv_timesteps, _rows = filter_preset_csv_timesteps(
+                    [timestep],
+                    _preset_boundary_shape(*preset),
+                    label=_preset_label(*preset),
+                    warn=live_boundary_warning,
+                    fail_open=False,
+                )
+                timestep = csv_timesteps[0]
+            except PresetBoundaryFilterError as e:
+                us.live_session_active = False
+                write_error = str(e)
+                print(f"[Poll] Boundary filter failed, session stopped: {e}")
+            except Exception:
+                us.live_session_active = False
+                write_error = f"Boundary filter could not be applied for {_preset_label(*preset)}; recording stopped."
+                APP.logger.exception("Boundary filter failed during live recording for preset %s", preset)
+                print(f"[Poll] {write_error}")
+
+        if write_error is None:
+            try:
+                out_dir = resolve_run_output_dir(run_id)
+                write_coverage_grid_csv(
+                    [timestep],
+                    BASE_DIR / "coverage_grid.csv",
+                    append=True,
+                    include_doppler=True,
+                    output_dir=out_dir,
+                    clutter=_run_clutter_envelope_from_tally(
+                        us.coverage_aoi.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                        us.coverage_aoi.get("clutter_percentile"),
+                        us.coverage_aoi.get("frequency_hz", 0.0),
+                        _get_coverage_run_clutter_tally(us.progress, run_id),
+                    ),
+                )
+            except (OSError, PermissionError) as e:
+                # File locked (e.g., opened in Excel) - stop session
+                us.live_session_active = False
+                write_error = f"Cannot write to CSV (file may be open in another application): {e}"
+                print(f"[Poll] Write error, session stopped: {e}")
+            else:
+                if area_of_interest_mode == "polygon":
+                    _mark_polygons_clean(us, polygon_regions)
 
         # Accumulate timestep for replay (use /timestep field names for compatibility)
         # Note: 'satellites' matches /timestep/<idx> response format, 'points' is /poll format
