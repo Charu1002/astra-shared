@@ -1,9 +1,11 @@
 import datetime as dt
 import json
+import logging
 
 import pytest
 
 import csv_writers
+import polygon_geometry
 import satellite_planner as sp
 from polygon_geometry import preset_boundary_shape
 
@@ -172,6 +174,22 @@ def test_bare_geometry_boundary_is_filtered_not_skipped():
 
     assert preset_boundary_shape(geometry) is not None
     assert _points(sp._filter_country_grid_points(_bbox_grid(), geometry)) == INSIDE
+
+
+def test_preset_boundary_shape_warns_when_a_feature_cannot_be_built(caplog):
+    boundary = {
+        "type": "FeatureCollection",
+        "features": [
+            SQUARE["features"][0],
+            {"type": "Feature", "properties": {}, "geometry": {"type": "NotAGeometry"}},
+        ],
+    }
+
+    with caplog.at_level(logging.WARNING, logger="polygon_geometry"):
+        shape = preset_boundary_shape(boundary)
+
+    assert shape is not None
+    assert "Skipping unusable boundary feature 1" in caplog.text
 
 
 def _bbox_grid():
@@ -520,6 +538,63 @@ def test_live_poll_that_is_not_recording_does_not_load_the_boundary(monkeypatch,
 
     assert response.status_code == 200
     assert len(response.get_json()["grid"]) == 16
+
+
+def test_live_poll_stops_without_appending_when_boundary_shape_fails(monkeypatch, poll_client):
+    _start_live(active=True)
+    _stub_poll_engine(monkeypatch)
+    _stub_boundary(monkeypatch, SQUARE)
+    appended = []
+    monkeypatch.setattr(sp, "_preset_boundary_shape", lambda *a, **k: None)
+    monkeypatch.setattr(sp, "write_coverage_grid_csv", lambda timesteps, *a, **k: appended.extend(timesteps))
+
+    response = poll_client.get("/poll")
+    body = response.get_json()
+
+    assert response.status_code == 200
+    assert appended == []
+    assert body["session_active"] is False
+    assert "Boundary filter could not be applied for Japan" in body["error"]
+    assert len(body["grid"]) == 16
+
+
+def test_live_poll_stops_without_appending_when_boundary_contains_fails(monkeypatch, poll_client):
+    _start_live(active=True)
+    _stub_poll_engine(monkeypatch)
+    _stub_boundary(monkeypatch, SQUARE)
+    appended = []
+    monkeypatch.setattr(
+        polygon_geometry,
+        "points_inside_preset_shape",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("GEOS failure")),
+    )
+    monkeypatch.setattr(sp, "write_coverage_grid_csv", lambda timesteps, *a, **k: appended.extend(timesteps))
+
+    response = poll_client.get("/poll")
+    body = response.get_json()
+
+    assert response.status_code == 200
+    assert appended == []
+    assert body["session_active"] is False
+    assert "Boundary filter could not be applied for Japan" in body["error"]
+    assert len(body["grid"]) == 16
+
+
+def test_live_poll_warns_once_when_boundary_has_too_few_points(monkeypatch, poll_client):
+    us = _start_live(active=True)
+    _stub_poll_engine(monkeypatch)
+    _stub_boundary(monkeypatch, SLIVER)
+    appended = []
+    monkeypatch.setattr(sp, "write_coverage_grid_csv", lambda timesteps, *a, **k: appended.extend(timesteps))
+
+    first = poll_client.get("/poll")
+    second = poll_client.get("/poll")
+
+    assert first.status_code == 200 and second.status_code == 200
+    assert len(appended) == 2
+    warnings = [message for message in us.progress.messages if message.startswith("Warning:")]
+    assert len(warnings) == 1
+    assert "finer granularity" in warnings[0]
 
 
 @pytest.mark.parametrize("const_mode", ["geo", "synthetic"])

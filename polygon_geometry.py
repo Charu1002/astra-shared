@@ -12,6 +12,7 @@ Coordinates are (lon, lat) tuples throughout, matching GeoJSON convention.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 
@@ -21,6 +22,8 @@ from shapely.geometry import LinearRing, MultiPolygon, Polygon
 from shapely.geometry import shape as geojson_to_shape
 from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
+
+LOGGER = logging.getLogger(__name__)
 
 MIN_VERTICES = 3
 
@@ -964,6 +967,10 @@ def filter_points_to_shape(
 PRESET_MIN_INSIDE_POINTS = 3
 
 
+class PresetBoundaryFilterError(RuntimeError):
+    """Raised when a preset CSV cannot be safely boundary-filtered."""
+
+
 def _boundary_features(boundary: dict) -> list[dict]:
     """The features of a loaded preset boundary. load_country_boundary()
     always returns a FeatureCollection, but a single Feature or a bare
@@ -999,13 +1006,15 @@ def preset_boundary_shape(boundary: dict | None):
     if not boundary or not isinstance(boundary, dict):
         return None
     geometries = []
-    for feature in _boundary_features(boundary):
+    for feature_index, feature in enumerate(_boundary_features(boundary)):
         geometry = feature.get("geometry")
         if not geometry:
+            LOGGER.warning("Skipping unusable boundary feature %d: missing geometry", feature_index)
             continue
         try:
             geometries.append(make_valid(geojson_to_shape(geometry)))
-        except Exception:
+        except Exception as exc:
+            LOGGER.warning("Skipping unusable boundary feature %d: %s", feature_index, exc)
             continue
     if not geometries:
         return None
@@ -1044,6 +1053,7 @@ def filter_preset_csv_timesteps(
     label: str = "preset",
     step_km: float | None = None,
     warn=None,
+    fail_open: bool = True,
 ) -> tuple[list[dict], int]:
     """Turn a preset run's timesteps into the timesteps its CSV is written
     from: each timestep is copied with "grid" cut down to the points inside
@@ -1054,13 +1064,18 @@ def filter_preset_csv_timesteps(
 
     Returns (csv_timesteps, rows), rows being the number of grid rows the
     CSV gets. `warn` (a progress callback) is told when:
-      * `shape` is None or the containment test fails: the timesteps come
-        back unfiltered, so the CSV holds the full bounding box (P2-3);
+      * `shape` is None or the containment test fails: by default the
+        timesteps come back unfiltered, so the CSV holds the full bounding
+        box (P2-3). When `fail_open` is false, a
+        `PresetBoundaryFilterError` is raised instead;
       * a timestep that had grid points keeps fewer than
         PRESET_MIN_INSIDE_POINTS of them (P2-2).
     """
     notify = warn or (lambda _msg: None)
     if shape is None:
+        message = f"Boundary filter could not be applied for {label}; recording stopped."
+        if not fail_open:
+            raise PresetBoundaryFilterError(message)
         notify(f"Warning: boundary filter could not be applied for {label}; the CSV contains the full bounding box.")
         return timesteps, sum(len(ts.get("grid") or []) for ts in timesteps)
     csv_timesteps = []
@@ -1072,7 +1087,11 @@ def filter_preset_csv_timesteps(
             if grid and (smallest is None or len(kept) < smallest[0]):
                 smallest = (len(kept), len(grid))
             csv_timesteps.append({**timestep, "grid": kept})
-    except Exception:
+    except Exception as exc:
+        if not fail_open:
+            raise PresetBoundaryFilterError(
+                f"Boundary filter could not be applied for {label}; recording stopped."
+            ) from exc
         notify(f"Warning: boundary filter could not be applied for {label}; the CSV contains the full bounding box.")
         return timesteps, sum(len(ts.get("grid") or []) for ts in timesteps)
     if smallest is not None and smallest[0] < PRESET_MIN_INSIDE_POINTS:
