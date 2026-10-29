@@ -73,7 +73,7 @@ def invalid_parts(parts):
     return bad, bad_area
 
 
-presets = [("country", c, None, None) for c in ("japan", "india", "usa")]
+presets = [("country", c, None, None) for c in ("japan", "india", "usa", "chile", "indonesia", "philippines")]
 presets += [("state", "india", s, None) for s in INDIA_STATES]
 presets += [("state", "usa", s, None) for s in USA_STATES]
 presets += [("city", None, None, c) for c in CITY_PRESETS]

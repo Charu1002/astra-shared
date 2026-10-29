@@ -163,6 +163,24 @@ COUNTRY_PRESETS: dict[str, dict] = {
         "radius_km": 2500,
         "step_km": 50,
     },
+    "chile": {
+        "lat": -35.6751,
+        "lon": -71.5430,
+        "radius_km": 2200,
+        "step_km": 25,
+    },
+    "indonesia": {
+        "lat": -0.7893,
+        "lon": 113.9213,
+        "radius_km": 2600,
+        "step_km": 25,
+    },
+    "philippines": {
+        "lat": 12.8797,
+        "lon": 121.7740,
+        "radius_km": 950,
+        "step_km": 25,
+    },
 }
 
 # =============================================================================

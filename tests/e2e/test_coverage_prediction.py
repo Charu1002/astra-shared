@@ -27,7 +27,14 @@ class TestCoverageForm:
 
         # "Custom Area" was removed; only named country presets remain.
         options = page.locator("select[name='country_preset'] option")
-        assert options.evaluate_all("opts => opts.map(o => o.value)") == ["japan", "india", "usa"]
+        assert options.evaluate_all("opts => opts.map(o => o.value)") == [
+            "japan",
+            "india",
+            "usa",
+            "chile",
+            "indonesia",
+            "philippines",
+        ]
 
         # Center lat/lon are hidden inputs filled from the selected preset.
         expect(page.locator("input[name='coverage_lat']")).to_be_hidden()
