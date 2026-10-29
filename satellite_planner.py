@@ -11225,9 +11225,9 @@ def poll():
     write_error = None
     live_poll_committed = False
     if const_mode == "live" and us.live_session_active:
+        # sim_time_iso is already normalised for Earth-Fixed runs (above); the
+        # CSV timestep keeps the bounds and the Earth-Fixed coverage metadata.
         timestep = {"time_iso": sim_time_iso, "grid": grid, "bounds": bounds, **coverage_metadata}
-        sim_time_iso = sim_time.strftime("%Y-%m-%dT%H:%M:%SZ")
-        timestep = {"time_iso": sim_time_iso, "grid": grid}
         if preset is not None and _preset_key(*preset) is not None:
             try:
                 def live_boundary_warning(message):
@@ -11252,31 +11252,7 @@ def poll():
                 write_error = f"Boundary filter could not be applied for {_preset_label(*preset)}; recording stopped."
                 APP.logger.exception("Boundary filter failed during live recording for preset %s", preset)
                 print(f"[Poll] {write_error}")
-
-        if write_error is None:
-            try:
-                out_dir = resolve_run_output_dir(run_id)
-                write_coverage_grid_csv(
-                    [timestep],
-                    BASE_DIR / "coverage_grid.csv",
-                    append=True,
-                    include_doppler=True,
-                    output_dir=out_dir,
-                    clutter=_run_clutter_envelope_from_tally(
-                        us.coverage_aoi.get("clutter_mode", CLUTTER_MODE_DISABLED),
-                        us.coverage_aoi.get("clutter_percentile"),
-                        us.coverage_aoi.get("frequency_hz", 0.0),
-                        _get_coverage_run_clutter_tally(us.progress, run_id),
-                    ),
-                )
-            except (OSError, PermissionError) as e:
-                # File locked (e.g., opened in Excel) - stop session
-                us.live_session_active = False
-                write_error = f"Cannot write to CSV (file may be open in another application): {e}"
-                print(f"[Poll] Write error, session stopped: {e}")
-            else:
-                if area_of_interest_mode == "polygon":
-                    _mark_polygons_clean(us, polygon_regions)
+        # The CSV row is written once, after the timestep is committed below.
 
         # Accumulate timestep for replay (use /timestep field names for compatibility)
         # Note: 'satellites' matches /timestep/<idx> response format, 'points' is /poll format
@@ -11318,29 +11294,33 @@ def poll():
             del us.live_session_timesteps[previous_timestep_count:]
             raise
 
-        try:
-            out_dir = resolve_run_output_dir(run_id)
-            write_coverage_grid_csv(
-                [timestep],
-                BASE_DIR / "coverage_grid.csv",
-                append=True,
-                include_doppler=True,
-                output_dir=out_dir,
-                clutter=_run_clutter_envelope_from_tally(
-                    us.coverage_aoi.get("clutter_mode", CLUTTER_MODE_DISABLED),
-                    us.coverage_aoi.get("clutter_percentile"),
-                    us.coverage_aoi.get("frequency_hz", 0.0),
-                    _get_coverage_run_clutter_tally(us.progress, run_id),
-                ),
-            )
-        except (OSError, PermissionError) as e:
-            # File locked (e.g., opened in Excel) - stop session
-            us.live_session_active = False
-            write_error = f"Cannot write to CSV (file may be open in another application): {e}"
-            print(f"[Poll] Write error, session stopped: {e}")
-        else:
-            if area_of_interest_mode == "polygon":
-                _mark_polygons_clean(us, polygon_regions)
+        # One CSV append per poll, after the commit, and only when the preset
+        # boundary filter succeeded: a failed filter stops the recording
+        # without writing the unfiltered bounding-box rows (#101).
+        if write_error is None:
+            try:
+                out_dir = resolve_run_output_dir(run_id)
+                write_coverage_grid_csv(
+                    [timestep],
+                    BASE_DIR / "coverage_grid.csv",
+                    append=True,
+                    include_doppler=True,
+                    output_dir=out_dir,
+                    clutter=_run_clutter_envelope_from_tally(
+                        us.coverage_aoi.get("clutter_mode", CLUTTER_MODE_DISABLED),
+                        us.coverage_aoi.get("clutter_percentile"),
+                        us.coverage_aoi.get("frequency_hz", 0.0),
+                        _get_coverage_run_clutter_tally(us.progress, run_id),
+                    ),
+                )
+            except (OSError, PermissionError) as e:
+                # File locked (e.g., opened in Excel) - stop session
+                us.live_session_active = False
+                write_error = f"Cannot write to CSV (file may be open in another application): {e}"
+                print(f"[Poll] Write error, session stopped: {e}")
+            else:
+                if area_of_interest_mode == "polygon":
+                    _mark_polygons_clean(us, polygon_regions)
 
     params_payload = _run_params_payload(run)
     if params_payload[0] is not None and not live_poll_committed:
