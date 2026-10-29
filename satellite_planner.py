@@ -2384,12 +2384,18 @@ COUNTRY_PRESETS = {
     "japan": {"lat": 36.2, "lon": 138.2, "step_km": 25},
     "india": {"lat": 20.5937, "lon": 78.9629, "step_km": 25},
     "usa": {"lat": 39.8283, "lon": -98.5795, "step_km": 50},
+    "chile": {"lat": -35.6751, "lon": -71.5430, "step_km": 25},
+    "indonesia": {"lat": -0.7893, "lon": 113.9213, "step_km": 25},
+    "philippines": {"lat": 12.8797, "lon": 121.7740, "step_km": 25},
 }
 
 COUNTRY_DISPLAY_NAMES = {
     "japan": "Japan",
     "india": "India",
     "usa": "USA",
+    "chile": "Chile",
+    "indonesia": "Indonesia",
+    "philippines": "Philippines",
 }
 
 
