@@ -264,22 +264,36 @@ def test_saved_project_download_delivers_the_csv_and_its_sidecar_together(tmp_pa
     )
     csv_writers.write_export_manifest(current / "coverage_grid.csv", envelope)
 
+    settings = {
+        "constellation": {"mode": "synthetic"},
+        "analysis": {"mode": "point"},
+        "rf": {
+            "rf_schema_version": 1,
+            "clutter_mode": "worldcover_p2108_p833",
+            "clutter_percentile": 80.0,
+        },
+    }
+    # The save binds to a run the server knows, with the inputs its loading
+    # route recorded (R6-01/R6-02).
+    from progress_state import RunExecution, UserState
+
+    us = sp.get_user_state(user)
+    execution = RunExecution(run_id="delivery-run", user_id=user, analysis_mode="point", state=UserState())
+    execution.run_inputs = {
+        "schema": "run_inputs_v1", "run_id": "delivery-run", "user_id": user, "analysis_mode": "point",
+        "params": {"analysis_mode": "point"},
+    }
+    with us.run_registry_lock:
+        us.run_registry["delivery-run"] = execution
+    sp._record_run_settings_for_run(user, "delivery-run", settings)
+
     with sp.APP.test_client() as client:
         with client.session_transaction() as session:
             session["user"] = {"sub": user}
 
         saved = client.post(
             "/save_project",
-            json={
-                "name": "DeliveryCheck",
-                "run_id": "delivery-run",
-                "constellation": {"mode": "synthetic"},
-                "rf": {
-                    "rf_schema_version": 1,
-                    "clutter_mode": "worldcover_p2108_p833",
-                    "clutter_percentile": 80.0,
-                },
-            },
+            json={"name": "DeliveryCheck", "run_id": "delivery-run", **settings},
         )
         assert saved.status_code == 200, saved.get_json()
         # The save runs in a background thread; wait for its progress response.

@@ -87,6 +87,9 @@ class RunExecution:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     radio_engine_jobs: set[str] = field(default_factory=set)
     prepared_config: dict | None = None
+    # The run's inputs as its loading route recorded them (R6-01); also
+    # written to run_inputs.json in the run folder.
+    run_inputs: dict | None = None
     lock: threading.RLock = field(default_factory=threading.RLock)
     compute_in_flight: bool = False
     state_version: int = 0

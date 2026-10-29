@@ -79,6 +79,7 @@ from flask import (
 )
 from flask_compress import Compress
 from markupsafe import Markup
+from werkzeug.datastructures import ImmutableMultiDict
 
 from server_common import (
     _BROWSER_GRID_FIELDS,
@@ -1077,6 +1078,9 @@ def _reserve_execution_run(us: UserState, analysis_mode: str) -> RunExecution:
         state=_new_run_state(us),
         durable_failure=request.args.get("const_mode") == "live",
     )
+    # The viewer's URL carries the run_token its page posted the run's settings
+    # under; link the two so a save of this run writes those settings (R6-01).
+    _link_run_token(execution.user_id, execution.run_id, request.args.get("run_token"))
     _share_user_progress_registries(execution.progress, us.progress)
     with us.run_registry_lock:
         us.run_registry[execution.run_id] = execution
@@ -1174,6 +1178,9 @@ def _bind_user_state_run(us: UserState, run_id: str, analysis_mode: str) -> RunE
     # Marks a main-style run: its state lives in the store/user state, not in
     # an isolated Earth-fixed reservation.
     execution.user_state_run = True
+    if has_request_context():
+        # As for a reserved run, the page's run_token names this run's settings.
+        _link_run_token(execution.user_id, run_id, request.args.get("run_token"))
     base.current_run_id = run_id
     bind_engine_cancel_event(execution.cancel_event)
     _activate_execution_run(execution)
@@ -1334,6 +1341,36 @@ def _record_run_failure(execution, exc: BaseException, analysis_mode: str, us: U
             execution.lifecycle_state = current.get("_lifecycle_state", execution.lifecycle_state)
 
 
+# The query keys a run's prepare/ready request adds to the run's own inputs.
+_RUN_REQUEST_CONTROL_KEYS = ("run_id", "prepare", "ready")
+
+
+def _pin_run_request_to_recorded_inputs(execution: RunExecution | None) -> None:
+    """Make a run's prepare and ready requests compute from the inputs its
+    loading route recorded (R6-01), not from their own query string.
+
+    The loading page requests the run's target URL, which carries the same
+    parameters the loading route recorded; this keeps a request whose query
+    was changed after the run started (by hand or otherwise) from computing a
+    run that its recorded inputs, and so a saved project, do not describe.
+    Only the control keys come from the request itself. A run with no recorded
+    inputs is left as it is: a save of it is refused anyway.
+    """
+    if execution is None:
+        return
+    args = request.args
+    if args.get("prepare") != "1" and args.get("ready") != "1":
+        return
+    record, _ = _read_run_inputs(execution.run_id, execution)
+    if not isinstance(record, dict) or str(record.get("run_id")) != str(execution.run_id):
+        return
+    pinned = {str(key): value for key, value in record["params"].items()}
+    for key in _RUN_REQUEST_CONTROL_KEYS:
+        if key in args:
+            pinned[key] = args.get(key)
+    request.args = ImmutableMultiDict(pinned)
+
+
 def _run_compute_guard(analysis_mode: str):
     """Serialize one run's compute phase while allowing stop/cancel requests through."""
     def decorator(handler):
@@ -1347,6 +1384,8 @@ def _run_compute_guard(analysis_mode: str):
                 # No run id: main's per-user semantics on the user-wide state;
                 # a prepare request mints its run id from this execution.
                 execution = _bind_user_state_run(us, uuid.uuid4().hex, analysis_mode)
+            if run_id:
+                _pin_run_request_to_recorded_inputs(execution)
             while True:
                 with execution.lock:
                     stored = live_source_store.retrieve_run(execution.run_id) if execution.persisted else None
@@ -2639,6 +2678,7 @@ def _capture_point_live_session(us: UserState, run_id: str) -> None:
         "point_handover_state": copy.deepcopy(us.point_handover_state),
         "last_point_analysis_instant_ms": us.last_point_analysis_instant_ms,
         "last_point_analysis_semantic_hash": us.last_point_analysis_semantic_hash,
+        "cached_polling_interval": us.cached_polling_interval,
     }
     while len(us.point_live_sessions_by_run) > 5:
         us.point_live_sessions_by_run.pop(next(iter(us.point_live_sessions_by_run)))
@@ -2670,6 +2710,7 @@ def _restore_point_live_session(us: UserState, run_id: str) -> bool:
     us.point_handover_state = copy.deepcopy(snapshot.get("point_handover_state", {}))
     us.last_point_analysis_instant_ms = snapshot.get("last_point_analysis_instant_ms")
     us.last_point_analysis_semantic_hash = snapshot.get("last_point_analysis_semantic_hash")
+    us.cached_polling_interval = snapshot.get("cached_polling_interval", us.cached_polling_interval)
     return True
 
 
@@ -4580,50 +4621,140 @@ def _point_projection_rows(run_id: str, time_iso: str, rf_params: dict, result: 
     return records
 
 
+# Transition decoration and merge-local fields are not Point semantic content
+# (plan §2.8, the same set as the radio engine's point_semantic_content_v1): a
+# retry computed after its own commit advanced the handover state must still
+# match, so these are left out of every comparison.
+_POINT_SEMANTIC_EXCLUDED_COLUMNS = frozenset(
+    {
+        "timestamp",
+        "time_iso",
+        "assignment_index",
+        "assignment_changed",
+        "previous_serving_target_id",
+        "previous_serving_target",
+        "transition_type",
+        "assignment_reason",
+    }
+)
+
+
+def _canonical_point_semantic_value(value):
+    """Canonical form of one Point cell for semantic comparison (as the engine's
+    point_semantic_content_v1): numbers, and numeric text as the live CSV
+    formats them, compare at 12 significant digits with -0.0 == 0.0 and stable
+    non-finite tokens; other text compares as written."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        lowered = text.lower()
+        if lowered in {"true", "false"}:
+            return lowered == "true"
+        try:
+            number = float(text)
+        except ValueError:
+            return text
+    else:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return str(value)
+    if math.isnan(number):
+        return "nan"
+    if math.isinf(number):
+        return "inf" if number > 0 else "-inf"
+    if number == 0.0:
+        return 0.0
+    return float(format(number, ".12g"))
+
+
+def _point_semantic_record(columns: list, row: list) -> dict:
+    """The semantic content of one per-satellite Point row."""
+    return {
+        str(column): _canonical_point_semantic_value(row[index] if index < len(row) else None)
+        for index, column in enumerate(columns)
+        if str(column) not in _POINT_SEMANTIC_EXCLUDED_COLUMNS
+    }
+
+
+def _point_semantic_records(run_id: str, time_iso: str, rf_params: dict, result: dict) -> dict[str, dict]:
+    """Per-satellite records of one Point sample, keyed by the four-part durable
+    projection key (run, instant, sat_id, pointing config) -- the identity the
+    R6-08 retry/collision decision is made on."""
+    return {
+        record["key"]: _point_semantic_record(record["columns"], record["row"])
+        for record in _point_projection_rows(run_id, time_iso, rf_params, result or {})
+    }
+
+
 def _point_semantic_content_hash(result: dict) -> str | None:
-    """Hash the semantic content of a Point sample (per-satellite serving state +
-    key RF), independent of transport/timestamp, so an exact same-millisecond
-    retry can be told from a genuine collision carrying different content."""
+    """Hash of a Point sample's full per-satellite semantic content (every
+    column except transition decoration, canonicalized), independent of
+    transport and timestamp. None for an empty sample."""
     columns = (result or {}).get("columns") or []
     rows = (result or {}).get("rows") or []
-    if not columns or not rows:
+    if not columns or not rows or "sat_id" not in columns:
         return None
-    idx = {name: i for i, name in enumerate(columns)}
-    # Include the physically-distinguishing state (geometry, target, gates) and
-    # the link outputs, not just serving id / power — otherwise two physically
-    # different same-millisecond samples hash equal and a real collision is
-    # silently accepted as an exact retry.
-    _round3 = {
-        "sat_lat", "sat_lon", "sat_alt_km", "elevation_deg", "azimuth_deg",
-        "distance_km", "off_axis_deg", "target_lat", "target_lon", "target_alt_km",
-        "steering_deg", "target_elevation_deg", "received_power_dbm", "cn0_db_hz",
-        "cn_db", "doppler_hz", "eb_n0_db",
-    }
-    candidate_fields = (
-        "sat_id", "serving_target_id", "serving_target_index", "beam_idle",
-        "in_field_of_regard", "beam_idle_reason",
-        "sat_lat", "sat_lon", "sat_alt_km", "elevation_deg", "azimuth_deg",
-        "distance_km", "off_axis_deg", "target_lat", "target_lon", "target_alt_km",
-        "steering_deg", "target_elevation_deg", "received_power_dbm", "cn0_db_hz",
-        "cn_db", "doppler_hz", "eb_n0_db",
+    sat_index = columns.index("sat_id")
+    records = sorted(
+        (str(row[sat_index]).strip() if sat_index < len(row) else "", _point_semantic_record(columns, row))
+        for row in rows
     )
-    fields = [f for f in candidate_fields if f in idx]
-    if "sat_id" not in idx:
-        return None
-    items = []
-    for row in rows:
-        rec = []
-        for f in fields:
-            j = idx[f]
-            v = row[j] if j < len(row) else None
-            if f in _round3 and isinstance(v, (int, float)) and not isinstance(v, bool):
-                v = round(float(v), 3)
-            rec.append((f, v))
-        items.append(rec)
-    items.sort(key=lambda rec: str(rec[0][1]))  # by sat_id
     return hashlib.sha256(
-        json.dumps(items, sort_keys=True, default=str, separators=(",", ":")).encode()
+        json.dumps(records, sort_keys=True, default=str, separators=(",", ":")).encode()
     ).hexdigest()
+
+
+def _stored_point_semantic_records(us, run_id: str, time_iso: str, rf_params: dict) -> tuple[dict[str, dict], bool]:
+    """The per-satellite Point records already accepted for this run at this
+    millisecond: the durable projection rows when the run has them, and the
+    rows this process accepted. Returns (records, known): known is False only
+    when the durable store could not be read and this process holds no sample
+    at the instant, so the caller falls back to the run's semantic hash."""
+    key_time = normalize_simulation_time(time_iso)[0] or time_iso
+    prefix = f"{run_id}:{key_time}:"
+    records: dict[str, dict] = {}
+    known = False
+    if run_id:
+        try:
+            durable = live_source_store.retrieve_point_projection_rows(run_id)
+        except Exception as exc:  # pragma: no cover - logged and degraded
+            APP.logger.warning("Point retry check could not read run %s: %s", run_id, exc)
+            durable = None
+        if durable is not None:
+            known = True
+            for record in durable:
+                key = record.get("key") if isinstance(record, dict) else None
+                if isinstance(key, str) and key.startswith(prefix):
+                    records[key] = _point_semantic_record(record.get("columns") or [], record.get("row") or [])
+    for sample in us.live_point_analysis_csv_rows or []:
+        sample_time = normalize_simulation_time(sample.get("time_iso"))[0]
+        if sample_time != key_time:
+            continue
+        known = True
+        for key, record in _point_semantic_records(run_id, sample["time_iso"], rf_params, sample).items():
+            records.setdefault(key, record)
+    # An accepted empty sample leaves no rows, so a readable store with no row
+    # at this instant is itself the record of an empty sample.
+    return records, known
+
+
+def _classify_point_same_instant(us, run_id: str, time_iso: str, rf_params: dict, result: dict) -> str:
+    """'retry' or 'collision' for a Point sample at the instant of the last
+    accepted one (plan §6.5 rule 3), decided per satellite (R6-08): an exact
+    retry has the same four-part keys with the same semantic content; any key
+    added, missing or different is a collision."""
+    current = _point_semantic_records(run_id, time_iso, rf_params, result)
+    stored, known = _stored_point_semantic_records(us, run_id, time_iso, rf_params)
+    if not known:
+        current_hash = _point_semantic_content_hash(result) if result else None
+        return "retry" if current_hash == us.last_point_analysis_semantic_hash else "collision"
+    if current.keys() != stored.keys():
+        return "collision"
+    return "retry" if all(current[key] == stored[key] for key in current) else "collision"
 
 
 def _build_point_handover_context(result: dict) -> dict:
@@ -4975,35 +5106,18 @@ POINT_CSV_REPAIR_PENDING_MESSAGE = (
 )
 
 
-def _repair_point_csv_before_read(run_id: str) -> bool:
-    """Before anything reads a run's Point CSV (a report, the CSV or manifest
-    download, a project save), rebuild rows SQLite holds but the CSV lacks (after
-    a CSV write failure stopped the session, or after a restart) and heal its
-    manifest. The user's own stored Point runs only, and serialized with live
-    polls so a repair never interleaves with a poll's own write.
-
-    Returns True when the files can be read: the repair succeeded, or the run is
-    not one of the user's stored Point runs (nothing to repair). Returns False
-    when the repair could not finish, or when the run's record could not be read
-    at all; the caller must then not serve or copy the files, which may be
-    incomplete, and the run stays marked for repair."""
-    try:
-        # The lock is taken before the run is read, so the rows and the manifest
-        # are rebuilt from one committed generation (a poll commits under it).
-        with get_user_state().point_live_session_lock:
-            if _repair_point_run_locked(run_id):
-                return True
-    except Exception as exc:
-        APP.logger.warning("Point CSV repair before read for %s failed: %s", run_id, exc)
-    _mark_point_csv_repair_pending(run_id)
-    return False
-
-
 def _repair_point_run_locked(run_id: str) -> bool:
-    """The repair of _repair_point_csv_before_read; the caller holds
-    point_live_session_lock, so no poll can commit between the read of the run
-    and the rewrite of its CSV and manifest. Raises when the run's record cannot
-    be read."""
+    """Before anything reads a run's Point CSV (a report, the CSV or manifest
+    download, a project save -- all through _snapshot_run_exports), rebuild rows
+    SQLite holds but the CSV lacks (after a CSV write failure stopped the
+    session, or after a restart) and heal its manifest. The user's own stored
+    Point runs only.
+
+    The caller holds point_live_session_lock, so no poll can commit between the
+    read of the run and the rewrite of its CSV and manifest. Returns True when
+    the files can be read (repaired, or not one of the user's stored Point runs)
+    and False when the repair could not finish; raises when the run's record
+    cannot be read."""
     # Read the store directly, not through _retrieve_live_run, which turns a
     # store error into "no such run": a run whose record cannot be read must
     # not be served as if it had nothing to repair.
@@ -5707,6 +5821,17 @@ _COVERAGE_COVERED_SERVING_KEYS = (
     "sat_id", "serving_target_id", "serving_target", "serving_target_index", "target_lat", "target_lon",
     "target_alt_km", "steering_deg", "target_elevation_deg",
 )
+# Every field the engine (rf_vectorized.build_coverage_grid_multi_sat) nulls on
+# a cell with no serving satellite: the satellite, the serving target and every
+# link/PFD value. A stored or merged no-serving cell must carry none of them.
+_COVERAGE_NO_SERVING_NULL_KEYS = (
+    "sat_id", "sat_lat", "sat_lon", "sat_alt", "distance_km", "elevation_deg", "azimuth_deg", "off_axis_deg",
+    "fspl", "pattern_db", "rx_dbm", "cn0_db_hz", "cn_db", "eb_n0_db", "ber", "ber_coded", "doppler_hz",
+    "atm_total_db", "atm_rain_db", "atm_gas_db", "atm_cloud_db", "atm_scint_db", "serving_sat_pfd_dbw_m2",
+    "pfd_atm_dbw_m2", "pfd_ref_dbw_m2", "pfd_limit_dbw_m2", "pfd_margin_db", "serving_target_id",
+    "serving_target", "serving_target_index", "target_lat", "target_lon", "target_alt_km", "steering_deg",
+    "target_elevation_deg", "in_field_of_regard",
+)
 _COVERAGE_GEO_FIELDS = frozenset(
     {"lat", "lon", "grid_lat", "grid_lon", "sat_lat", "sat_lon", "target_lat", "target_lon", "west", "south",
      "east", "north", "latStep", "lonStep", "effectiveLatStepDeg", "effectiveLonStepDeg"}
@@ -5835,6 +5960,10 @@ def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, l
                 return None, ["conflicting_coverage_assignment_chunk"]
             if not _valid_coverage_assignment_record(record, mode):
                 return None, ["conflicting_coverage_assignment_chunk"]
+            try:
+                _coverage_merge_equality_value(None, record)
+            except _NonFiniteMergeValue:
+                return None, ["conflicting_coverage_assignment_chunk"]
             assignment_instant, assignment_error = parse_simulation_time_instant(record.get("time"))
             if assignment_error or assignment_instant != instant:
                 return None, ["coverage_time_invalid" if assignment_error else "conflicting_coverage_assignment_chunk"]
@@ -5870,6 +5999,14 @@ def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, l
         for point in points or []:
             if not isinstance(point, dict):
                 return None, ["conflicting_coverage_assignment_chunk"]
+            # Older point rows omit pointing_mode; the envelope already fixes
+            # the mode for those rows. If the row carries it, it must agree.
+            if point.get("pointing_mode") not in (None, mode):
+                return None, ["conflicting_coverage_assignment_chunk"]
+            try:
+                _coverage_merge_equality_value(None, point)
+            except _NonFiniteMergeValue:
+                return None, ["conflicting_coverage_assignment_chunk"]
             # A grid point carrying its own time must agree with the chunk's
             # canonical instant before it is overwritten (plan §2.8 rule 6).
             if point.get("time") not in (None, ""):
@@ -5902,11 +6039,9 @@ def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, l
                     return None, ["conflicting_coverage_assignment_chunk"]
                 if point.get("no_coverage_reason") not in {"no_visible_satellite", "beam_idle", "no_finite_link"}:
                     return None, ["conflicting_coverage_assignment_chunk"]
-                if any(point.get(key) not in (None, "") for key in (
-                    "sat_id", "sat_lat", "sat_lon", "sat_alt", "serving_target_id", "serving_target",
-                    "serving_target_index", "target_lat", "target_lon", "target_alt_km", "steering_deg",
-                    "target_elevation_deg",
-                )):
+                # A cell nobody serves carries no serving satellite, target or
+                # link value: every field the engine nulls must be null (R6-07).
+                if any(point.get(key) not in (None, "") for key in _COVERAGE_NO_SERVING_NULL_KEYS):
                     return None, ["conflicting_coverage_assignment_chunk"]
             row = dict(point)
             row["time"] = canonical_time
@@ -6889,6 +7024,8 @@ def _new_live_run_record(
         # The replay cadence Save Project writes as step_s for this run.
         "cached_polling_interval": us.cached_polling_interval,
         "session_tles": _jsonable(us.session_tles),
+        # The settings the run was started with, which Save Project writes.
+        "run_settings": _run_settings_for(get_user_id(), run_id),
     }
 
 
@@ -7125,6 +7262,9 @@ def _restore_new_live_run_from_request(
         if cached_rf else {}
     )
     us.session_tles = run.get("session_tles")
+    if isinstance(run.get("run_settings"), dict) and _run_settings_for(get_user_id(), run_id) is None:
+        # Records rebuilt from the restored run keep its settings (R6-01).
+        _record_run_settings_for_run(get_user_id(), run_id, run["run_settings"])
 
     if expected_analysis in {None, "point"}:
         point = run.get("point_analysis") or {}
@@ -8562,6 +8702,7 @@ def view_loading():
 
     params = _slim_loading_query_params(_upgrade_legacy_rf_settings_for_read(request.args.to_dict()))
     execution.prepared_config = dict(params)
+    _record_run_inputs(execution, params, us)
     # One run id for both the Earth-fixed run registry and the per-run
     # preparation status, so progress and prepare refer to the same run.
     run_id = execution.run_id
@@ -11601,6 +11742,13 @@ def get_trajectories():
 def reset_timesteps():
     """Reset pre-computed and live session timesteps (for testing purposes)."""
     us = get_user_state()
+    us.live_point_analysis_timesteps = []
+    us.precomputed_point_analysis_timesteps = []
+    us.live_point_analysis_csv_rows = []
+    us.live_point_analysis_projection_keys = set()
+    us.point_handover_state = {}
+    us.last_point_analysis_instant_ms = None
+    us.last_point_analysis_semantic_hash = None
     us.precomputed_timesteps = []
     us.live_session_timesteps = []
     us.live_coverage_result_id = None
@@ -11744,14 +11892,18 @@ def view_poll():
             write=False,
             handover_context_by_sat_id=_hc,
         )
-        _current_hash = _point_semantic_content_hash(retry_result) if retry_result else None
-        # An exact retry is proven-identical content at the same millisecond: the
-        # two semantic hashes are EQUAL. A deterministically-empty result hashes
-        # to None on both sides (None == None) and is a legitimate idempotent
-        # retry, NOT a collision; only genuinely different content (or empty-vs-
-        # nonempty) differs and is the point_time_collision case below. This
-        # mutates no stored state.
-        _is_exact_retry = _current_hash == us.last_point_analysis_semantic_hash
+        # An exact retry is proven-identical content at the same millisecond,
+        # decided per satellite against the records already accepted for this
+        # instant (R6-08): the same four-part keys, each with the same semantic
+        # content. Two empty samples are an idempotent retry; anything added,
+        # missing or different is the point_time_collision below. This mutates
+        # no stored state.
+        _is_exact_retry = (
+            _classify_point_same_instant(
+                us, run_id, now.isoformat().replace("+00:00", "Z"), us.point_analysis_rf_params, retry_result or {}
+            )
+            == "retry"
+        )
         if not _is_exact_retry:
             return jsonify({
                 "error": "point_time_collision",
@@ -12182,6 +12334,7 @@ def globe_loading():
     # Store params in query string for the actual globe request
     params = _slim_loading_query_params(request.args)
     execution.prepared_config = dict(params)
+    _record_run_inputs(execution, params, us)
     # One run id for the run registry and the per-run preparation status.
     params["run_id"] = execution.run_id
     _register_coverage_preparation(us, params["run_id"])
@@ -13446,6 +13599,61 @@ SAVE_RUN_EXPIRED_WARNING = (
 SAVE_OVERWRITE_RESULTS_REMOVED_WARNING = (
     "Warning: this save has no run results, so the existing project's saved results were removed."
 )
+SAVE_RUN_TLES_UNAVAILABLE_WARNING = (
+    "Warning: this run's TLEs are no longer available, so the project was saved without them."
+)
+
+# The project settings each run was started with (R6-01). The page that starts
+# a run posts its settings under the run_token it puts in the viewer's URL; the
+# run reserved from that URL is linked to the token, so a save of the run writes
+# the run's own settings and never the form or TLEs the page holds at save
+# time. Bounded per user (as the page keeps its last RUN_CONFIGS_KEPT); a
+# persisted run also keeps them in its record.
+_RUN_SETTINGS_KEPT_PER_USER = 20
+_RUN_TOKENS_KEPT_PER_USER = 50
+_RUN_SETTINGS_LOCK = threading.Lock()
+_RUN_SETTINGS_BY_TOKEN: dict[str, OrderedDict[str, dict]] = {}
+_RUN_TOKEN_BY_RUN: dict[str, OrderedDict[str, str]] = {}
+_RUN_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _keep_bounded(stores: dict, user_id: str, key: str, value, limit: int) -> None:
+    store = stores.setdefault(str(user_id), OrderedDict())
+    store[key] = value
+    store.move_to_end(key)
+    while len(store) > limit:
+        store.popitem(last=False)
+
+
+def _remember_run_settings(user_id: str, run_token: str, settings: dict) -> None:
+    with _RUN_SETTINGS_LOCK:
+        _keep_bounded(
+            _RUN_SETTINGS_BY_TOKEN, user_id, str(run_token), copy.deepcopy(settings), _RUN_SETTINGS_KEPT_PER_USER
+        )
+
+
+def _link_run_token(user_id: str, run_id: str, run_token) -> None:
+    if not isinstance(run_token, str) or not _RUN_TOKEN_RE.fullmatch(run_token):
+        return
+    with _RUN_SETTINGS_LOCK:
+        _keep_bounded(_RUN_TOKEN_BY_RUN, user_id, str(run_id), run_token, _RUN_TOKENS_KEPT_PER_USER)
+
+
+def _record_run_settings_for_run(user_id: str, run_id: str, settings: dict) -> None:
+    """Keep settings for a run id directly: a persisted run's recorded settings
+    after a restart, so records rebuilt from the restored run keep them."""
+    token = f"run-{run_id}"[:64]
+    _remember_run_settings(user_id, token, settings)
+    _link_run_token(user_id, run_id, token)
+
+
+def _run_settings_for(user_id: str | None, run_id: str | None) -> dict | None:
+    if not user_id or not run_id:
+        return None
+    with _RUN_SETTINGS_LOCK:
+        token = _RUN_TOKEN_BY_RUN.get(str(user_id), {}).get(str(run_id))
+        settings = _RUN_SETTINGS_BY_TOKEN.get(str(user_id), {}).get(token) if token else None
+        return copy.deepcopy(settings) if settings is not None else None
 
 
 class SaveRunRejected(Exception):
@@ -13485,6 +13693,8 @@ def _save_replay_from_state(state: UserState, analysis_mode: str) -> dict:
         "footprint_polling_interval": state.cached_footprint_polling_interval,
         "footprint_rx_power_threshold": state.footprint_rx_power_threshold,
         "footprint_rf_params": copy.deepcopy(state.footprint_rf_params),
+        # The TLEs this run used, which a live save writes as saved_tles (R6-01).
+        "session_tles": copy.deepcopy(state.session_tles),
     }
 
 
@@ -13520,6 +13730,22 @@ def _save_replay_from_record(run: dict, analysis_mode: str, execution: RunExecut
             float(footprint_threshold) if footprint_threshold is not None else _field_default("footprint_rx_power_threshold")
         ),
         "footprint_rf_params": copy.deepcopy(footprint.get("rf_params") or {}),
+        "session_tles": copy.deepcopy(run.get("session_tles")) or _record_session_tles(run),
+        # A persisted run keeps the settings it was started with in its record,
+        # so a save after a restart still has them (R6-01).
+        "run_settings": copy.deepcopy(run.get("run_settings")),
+    }
+
+
+def _record_session_tles(run: dict) -> dict | None:
+    """The TLEs of a live record that predates its session_tles field."""
+    if not run.get("satellites"):
+        return None
+    return {
+        "provider": run.get("provider"),
+        "source": run.get("live_source"),
+        "tle_source": run.get("live_source"),
+        "satellites": copy.deepcopy(run.get("satellites")),
     }
 
 
@@ -13537,9 +13763,9 @@ def _resolve_save_run_replay(us: UserState, run_id: str, analysis_mode: str) -> 
 
     In order: a reserved run this process holds (its isolated state); a
     persisted live run (its record; exact owner); main's per-user live session
-    (the user's own state); a run whose output folder alone remains (files
-    only). Anything else, another user's run, or a run of another analysis
-    mode is refused -- the save never falls back to another run's data.
+    (the user's own state). Anything else, another user's run, or a run of
+    another analysis mode is refused -- the save never falls back to another
+    run's data.
     """
     user_id = get_user_id()
     base = _user_wide_state(us)
@@ -13575,13 +13801,375 @@ def _resolve_save_run_replay(us: UserState, run_id: str, analysis_mode: str) -> 
         )
         replay["constellation_epoch"] = session.get("constellation_epoch")
         replay["cached_rf_params"] = copy.deepcopy(session.get("cached_rf_params") or {})
+        replay["polling_interval"] = session.get("cached_polling_interval", replay["polling_interval"])
+        replay["session_tles"] = copy.deepcopy(session.get("session_tles"))
         return replay, []
-    run_dir = resolve_run_output_dir(run_id, create=False)
-    if run_dir is not None and run_dir.is_dir():
-        # The user's own run folder (it can only be under their Current), whose
-        # in-memory run has been reaped: its files are still this run's.
-        return None, [SAVE_RUN_EXPIRED_WARNING]
+    # A run whose output folder alone remains is refused too: files cannot
+    # prove the run's mode, cadence or settings (R6-02).
     raise SaveRunRejected(404, SAVE_RUN_UNAVAILABLE_MESSAGE, "save_run_unavailable")
+
+
+SAVE_RUN_INPUTS_UNAVAILABLE_MESSAGE = (
+    "The inputs the run you last opened was started with are not known (it was not started "
+    "from this server's Run Simulation page), so its results cannot be saved with them. "
+    "Save the configuration alone, or run it again."
+)
+
+# ---------------------------------------------------------------------------
+# R6-01: the run's own inputs, owned by the server.
+#
+# The loading route that reserves a run (/view_loading, /globe_loading,
+# /footprint_loading) receives every run-dependent form value as a query
+# parameter; that request IS what the run computes from. It is recorded here,
+# at the run's start, beside the run's outputs (run_inputs.json in the run
+# folder, which only the server writes), together with what the run reads
+# from server-side stores rather than the query: the custom antenna pattern
+# behind custom_pattern_id and the coverage polygons' geometry. Save Project
+# writes every run-dependent field of config.json from this record; the page's
+# own copy of the form supplies only the fields no run reads.
+# ---------------------------------------------------------------------------
+RUN_INPUTS_FILENAME = "run_inputs.json"
+RUN_INPUTS_POLYGON_DIRNAME = "run_inputs_polygons"
+_RUN_INPUTS_SCHEMA = "run_inputs_v1"
+_RUN_INPUTS_DROPPED_KEYS = frozenset({"run_token", "run_id", "prepare", "ready"})
+
+
+def _atomic_write_json(path: Path, payload) -> None:
+    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    tmp_path.replace(path)
+
+
+def _snapshot_run_polygons(us: UserState, run_dir: Path, user_id: str | None) -> list[dict]:
+    """The coverage polygons a run starts with: their metadata, and a copy of
+    each polygon's geometry in the run folder (the Current files may be edited
+    or deleted after the run)."""
+    polygon_dir = run_dir / RUN_INPUTS_POLYGON_DIRNAME
+    polygon_dir.mkdir(parents=True, exist_ok=True)
+    entries = []
+    for entry in us.coverage_polygons or []:
+        poly_id = entry.get("id") if isinstance(entry, dict) else None
+        if not is_safe_polygon_filename_component(poly_id):
+            continue
+        geojson = load_polygon_geojson(Path(entry["geojson_file"]).stem, user_id=user_id) if entry.get("geojson_file") else None
+        if geojson is not None:
+            _atomic_write_json(polygon_dir / f"{poly_id}.geojson", geojson)
+        entries.append(_polygon_entry_public(entry))
+    return entries
+
+
+def _record_run_inputs(execution: RunExecution, params: dict, us: UserState) -> None:
+    """Record a run's inputs as its loading route starts it (see above). The
+    record is kept on the execution as well, so a run whose folder cannot be
+    written in this process can still be saved while the process holds it."""
+    record = {
+        "schema": _RUN_INPUTS_SCHEMA,
+        "run_id": execution.run_id,
+        "user_id": execution.user_id,
+        "analysis_mode": execution.analysis_mode,
+        "params": {str(k): v for k, v in params.items() if k not in _RUN_INPUTS_DROPPED_KEYS},
+    }
+    try:
+        custom_antenna = _get_custom_antenna_viewer_payload(params.get("custom_pattern_id"))
+        if custom_antenna is not None:
+            record["custom_antenna"] = custom_antenna
+        run_dir = resolve_run_output_dir(execution.run_id)
+        if run_dir is not None:
+            if execution.analysis_mode == "coverage" and record["params"].get("area_of_interest_mode") == "polygon":
+                record["polygons"] = _snapshot_run_polygons(us, run_dir, execution.user_id)
+            _atomic_write_json(run_dir / RUN_INPUTS_FILENAME, record)
+    except Exception as exc:  # noqa: BLE001 - a failed record only blocks a later run-bound save
+        APP.logger.warning("Could not record the inputs of run %s: %s", execution.run_id, exc)
+    execution.run_inputs = record
+
+
+def _read_run_inputs(run_id: str, execution: RunExecution | None = None) -> tuple[dict | None, Path | None]:
+    """The inputs recorded for one of the caller's runs, and the folder its
+    polygon geometry was copied to. (None, None) when nothing is recorded."""
+    run_dir = resolve_run_output_dir(run_id, create=False)
+    if run_dir is not None:
+        try:
+            record = json.loads((run_dir / RUN_INPUTS_FILENAME).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            record = None
+        if (
+            isinstance(record, dict)
+            and record.get("schema") == _RUN_INPUTS_SCHEMA
+            and str(record.get("run_id")) == str(run_id)
+            and record.get("user_id") == get_user_id()
+            and isinstance(record.get("params"), dict)
+        ):
+            return record, run_dir / RUN_INPUTS_POLYGON_DIRNAME
+    record = getattr(execution, "run_inputs", None) if execution is not None else None
+    if isinstance(record, dict) and record.get("user_id") == get_user_id() and isinstance(record.get("params"), dict):
+        return copy.deepcopy(record), (run_dir / RUN_INPUTS_POLYGON_DIRNAME) if run_dir is not None else None
+    return None, None
+
+
+def _input_number(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(str(value).strip())
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _input_int(value):
+    number = _input_number(value)
+    return int(number) if number is not None else None
+
+
+def _input_text(value):
+    if value is None:
+        return None
+    text = str(value)
+    return text if text.strip() != "" else None
+
+
+def _input_flag(value, true_values=("1", "true")):
+    if value is None or str(value).strip() == "":
+        return None
+    return str(value).strip().lower() in true_values
+
+
+def _input_json(value):
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _set_config_value(config: dict, path: tuple[str, ...], value) -> None:
+    node = config
+    for key in path[:-1]:
+        child = node.get(key)
+        if not isinstance(child, dict):
+            child = {}
+            node[key] = child
+        node = child
+    node[path[-1]] = value
+
+
+# Query parameter -> config.json path and type, for the values every analysis
+# mode sends (form-manager.js runSimBtn handler -> collectFormData's paths).
+_RUN_INPUT_RF_FIELDS = (
+    ("eirp", ("rf", "eirp_dbw"), _input_number),
+    ("rx_gain", ("rf", "rx_gain_dbi"), _input_number),
+    ("frequency_ghz", ("rf", "frequency_ghz"), _input_number),
+    ("antenna_model", ("rf", "antenna_model"), _input_text),
+    ("pointing_mode", ("rf", "pointing_mode"), _input_text),
+    ("beamwidth_deg", ("rf", "beamwidth_deg"), _input_number),
+    ("aperture_radius_wl", ("rf", "aperture_radius_wl"), _input_number),
+    ("max_gain_dbi", ("rf", "max_gain_dbi"), _input_number),
+    ("ln_db", ("rf", "ln_db"), _input_number),
+    ("ellipticity_ratio", ("rf", "ellipticity_ratio"), _input_number),
+    ("num_elements_x", ("rf", "num_elements_x"), _input_int),
+    ("num_elements_y", ("rf", "num_elements_y"), _input_int),
+    ("spacing_wl", ("rf", "spacing_wl"), _input_number),
+    ("element_exponent", ("rf", "element_exponent"), _input_number),
+    ("availability_percent", ("rf", "availability_percent"), _input_number),
+    ("additional_losses_db", ("rf", "additional_losses_db"), _input_number),
+    ("polarization_loss_db", ("rf", "polarization_loss_db"), _input_number),
+)
+# Sent only when the pointing mode is earth_fixed.
+_RUN_INPUT_EARTH_FIXED_FIELDS = (
+    ("assignment_rule", ("rf", "assignment_rule"), _input_text),
+    ("max_steer_deg", ("rf", "max_steer_deg"), _input_number),
+    ("min_elevation_deg", ("rf", "min_elevation_deg"), _input_number),
+    ("targets_json", ("rf", "targets"), _input_json),
+)
+# Sent for every analysis except Footprint (its link-quality block).
+_RUN_INPUT_LINK_FIELDS = (
+    ("system_noise_temp_k", ("rf", "system_noise_temp_k"), _input_number),
+    ("modulation", ("rf", "modulation"), _input_text),
+    ("compute_pfd", ("rf", "compute_pfd"), lambda v: _input_flag(v, ("true", "1"))),
+    ("pfd_ref_bw_hz", ("rf", "pfd_ref_bw_hz"), _input_number),
+)
+_RUN_INPUT_CONSTELLATION_FIELDS = {
+    "synthetic": (
+        ("num_planes", ("constellation", "synthetic", "num_planes"), _input_int),
+        ("sats_per_plane", ("constellation", "synthetic", "sats_per_plane"), _input_int),
+        ("altitude_km", ("constellation", "synthetic", "altitude_km"), _input_number),
+        ("inclination_deg", ("constellation", "synthetic", "inclination_deg"), _input_number),
+        ("raan_spacing", ("constellation", "synthetic", "raan_spacing"), _input_number),
+        ("phase_offset", ("constellation", "synthetic", "phase_offset"), _input_number),
+        ("constellation_pattern", ("constellation", "synthetic", "pattern"), _input_text),
+        ("duration_h", ("constellation", "synthetic", "duration_h"), _input_number),
+        ("step_s", ("constellation", "synthetic", "step_s"), _input_number),
+        ("epoch", ("constellation", "synthetic", "epoch"), _input_text),
+    ),
+    "live": (
+        ("live_constellation", ("constellation", "live", "constellation"), _input_int),
+        ("tle_source", ("constellation", "live", "tle_source"), _input_text),
+        ("max_sats", ("constellation", "live", "max_sats"), _input_int),
+        ("polling_interval_s", ("constellation", "live", "polling_interval_s"), _input_number),
+    ),
+    "fixed": (
+        ("fixed_sat_lat", ("constellation", "fixed", "lat"), _input_number),
+        ("fixed_sat_lon", ("constellation", "fixed", "lon"), _input_number),
+        ("fixed_sat_alt_km", ("constellation", "fixed", "alt_km"), _input_number),
+    ),
+    "geo": (
+        ("geo_source", ("constellation", "geo", "source"), _input_text),
+        ("geo_satellites_json", ("constellation", "geo", "satellites"), _input_json),
+        ("geo_preset", ("constellation", "geo", "preset"), _input_text),
+        ("geo_category", ("constellation", "geo", "category"), _input_int),
+        ("max_geo_sats", ("constellation", "geo", "max_sats"), _input_int),
+        ("multibeam_enabled", ("constellation", "geo", "multibeam_enabled"), _input_flag),
+        ("multibeam_bandwidth_mhz", ("constellation", "geo", "multibeam_bandwidth_mhz"), _input_number),
+        ("freq_reuse_factor", ("constellation", "geo", "freq_reuse_factor"), _input_int),
+        ("cinr_floor_db", ("constellation", "geo", "cinr_floor_db"), _input_number),
+        ("multibeam_json", ("constellation", "geo", "beams"), _input_json),
+        # The Coverage copies of the multibeam settings (collectFormData keeps both).
+        ("multibeam_enabled", ("analysis", "coverage", "multibeam_enabled"), _input_flag),
+        ("multibeam_bandwidth_mhz", ("analysis", "coverage", "multibeam_bandwidth_mhz"), _input_number),
+        ("freq_reuse_factor", ("analysis", "coverage", "freq_reuse_factor"), _input_int),
+        ("cinr_floor_db", ("analysis", "coverage", "cinr_floor_db"), _input_number),
+        ("multibeam_json", ("analysis", "coverage", "beams"), _input_json),
+    ),
+}
+_RUN_INPUT_ANALYSIS_FIELDS = {
+    "point": (
+        ("lat", ("analysis", "point", "lat"), _input_number),
+        ("lon", ("analysis", "point", "lon"), _input_number),
+        ("min_el_deg", ("analysis", "point", "min_el"), _input_number),
+        ("live_recording_duration_h", ("analysis", "point", "recording_duration_h"), _input_number),
+    ),
+    "coverage": (
+        ("cov_lat", ("analysis", "coverage", "lat"), _input_number),
+        ("cov_lon", ("analysis", "coverage", "lon"), _input_number),
+        ("cov_side", ("analysis", "coverage", "side_length_km"), _input_number),
+        ("grid_granularity", ("analysis", "coverage", "granularity_km"), _input_number),
+        ("min_el_deg", ("analysis", "coverage", "min_el"), _input_number),
+        ("time_mult", ("analysis", "coverage", "time_multiplier"), _input_number),
+        ("refresh_sec", ("analysis", "coverage", "refresh_sec"), _input_number),
+        ("coverage_duration_h", ("analysis", "coverage", "duration_h"), _input_number),
+        ("coverage_step_s", ("analysis", "coverage", "step_s"), _input_number),
+        ("live_recording_duration_h", ("analysis", "coverage", "recording_duration_h"), _input_number),
+        ("preset_type", ("analysis", "coverage", "preset_type"), _input_text),
+        ("city", ("analysis", "coverage", "city_preset"), _input_text),
+        ("country", ("analysis", "coverage", "country_preset"), _input_text),
+        ("state", ("analysis", "coverage", "state_preset"), _input_text),
+    ),
+    "footprint": (
+        ("rx_power_threshold_dbm", ("analysis", "footprint", "rx_power_threshold_dbm"), _input_number),
+        ("rx_power_threshold_explicit", ("analysis", "footprint", "rx_power_threshold_user_set"), _input_flag),
+        ("footprint_duration_h", ("analysis", "footprint", "duration_h"), _input_number),
+        ("footprint_step_s", ("analysis", "footprint", "step_s"), _input_number),
+        ("live_recording_duration_h", ("analysis", "footprint", "recording_duration_h"), _input_number),
+    ),
+}
+
+
+def _config_from_run_inputs(base: dict, record: dict) -> dict:
+    """config.json for a run-bound save (R6-01): every run-dependent field is
+    the value the run was started with (the server's run_inputs record); the
+    rest of `base` (the page's form) supplies only fields no run reads, such
+    as other modes' settings and UI choices. A parameter the run did not
+    receive leaves the base's value."""
+    config = copy.deepcopy(base) if isinstance(base, dict) else {}
+    params = record.get("params") or {}
+    const_mode = _input_text(params.get("const_mode"))
+    analysis_mode = _input_text(params.get("analysis_mode")) or record.get("analysis_mode")
+
+    def apply(fields) -> None:
+        for name, path, convert in fields:
+            if name in params:
+                value = convert(params[name])
+                if value is not None:
+                    _set_config_value(config, path, value)
+
+    if const_mode:
+        _set_config_value(config, ("constellation", "mode"), const_mode)
+    if analysis_mode:
+        _set_config_value(config, ("analysis", "mode"), analysis_mode)
+
+    constellation_fields = list(_RUN_INPUT_CONSTELLATION_FIELDS.get(const_mode, ()))
+    if const_mode == "geo":
+        # GEO duration/step: the Coverage form sends its own duration_h/step_s
+        # in their place (form-manager.js), the other analyses the GEO ones.
+        target = ("analysis", "coverage") if analysis_mode == "coverage" else ("constellation", "geo")
+        constellation_fields += [
+            ("duration_h", (*target, "duration_h"), _input_number),
+            ("step_s", (*target, "step_s"), _input_number),
+        ]
+    apply(constellation_fields)
+    if const_mode == "live":
+        # A non-category live source sends live_source and drops max_sats.
+        _set_config_value(config, ("constellation", "live", "source"), _input_text(params.get("live_source")) or "category")
+
+    apply(_RUN_INPUT_RF_FIELDS)
+    if params.get("pointing_mode") == "earth_fixed":
+        apply(_RUN_INPUT_EARTH_FIXED_FIELDS)
+        if "min_elevation_deg" in params and _input_number(params["min_elevation_deg"]) is None:
+            # Sent empty: the run used the automatic minimum elevation.
+            _set_config_value(config, ("rf", "min_elevation_user_set"), False)
+    if "modulation" in params:
+        apply(_RUN_INPUT_LINK_FIELDS)
+        bandwidth_hz = _input_number(params.get("bandwidth_hz"))
+        if bandwidth_hz is not None:
+            _set_config_value(config, ("rf", "bandwidth_mhz"), bandwidth_hz / 1e6)
+        # Sent only when set; a run without them ran without them. A data rate
+        # is what turns the digital link on (a loaded project derives
+        # compute_mcs from it); without one the run's code rate is a fixed 1.0
+        # the user never chose, so the form's choice stays.
+        data_rate = _input_number(params.get("data_rate_bps"))
+        _set_config_value(config, ("rf", "data_rate_bps"), data_rate)
+        code_rate = _input_number(params.get("code_rate"))
+        if data_rate is not None and code_rate is not None:
+            _set_config_value(config, ("rf", "code_rate"), code_rate)
+        for name in ("pfd_l0_dbw_m2", "pfd_l25_dbw_m2"):
+            _set_config_value(config, ("rf", name), _input_number(params.get(name)))
+        band = _input_text(params.get("pfd_limit_band"))
+        if band is not None:
+            _set_config_value(config, ("rf", "pfd_limit_band"), None if band == "none" else band)
+    if analysis_mode != "footprint":
+        # Footprint sends clutter and atmosphere forced off; those are not the
+        # user's settings, so the base keeps them.
+        mode = _input_text(params.get("clutter_mode"))
+        if mode is not None:
+            percentile = _input_number(params.get("clutter_percentile"))
+            _set_config_value(config, ("rf", "clutter_mode"), mode)
+            _set_config_value(config, ("clutter", "mode"), mode)
+            if percentile is not None:
+                _set_config_value(config, ("rf", "clutter_percentile"), percentile)
+                _set_config_value(config, ("clutter", "percentile"), percentile)
+        atmospheric = _input_text(params.get("atmospheric_mode"))
+        if atmospheric is not None:
+            _set_config_value(config, ("rf", "atmospheric_mode"), atmospheric)
+    # The form derives EIRP from TX power and peak gain (and a loaded project
+    # recomputes it that way), so TX power is what reproduces the run's EIRP.
+    eirp, peak = _input_number(params.get("eirp")), _input_number(params.get("max_gain_dbi"))
+    if eirp is not None and peak is not None:
+        _set_config_value(config, ("rf", "tx_power_dbw"), eirp - peak)
+    if params.get("antenna_model") == "custom" and isinstance(record.get("custom_antenna"), dict):
+        _set_config_value(config, ("rf", "custom_antenna"), copy.deepcopy(record["custom_antenna"]))
+
+    apply(_RUN_INPUT_ANALYSIS_FIELDS.get(analysis_mode, ()))
+    if analysis_mode == "coverage":
+        aoi_mode = _input_text(params.get("area_of_interest_mode"))
+        current = _nested_config_value(config, ("analysis", "coverage", "area_of_interest_mode"))
+        # The form sends polygon or country_preset; it maps its other area
+        # modes onto country_preset, so only a change to or from polygon is a
+        # change of the run's area.
+        if aoi_mode == "polygon" or (aoi_mode and current == "polygon"):
+            _set_config_value(config, ("analysis", "coverage", "area_of_interest_mode"), aoi_mode)
+        if aoi_mode == "polygon" and isinstance(record.get("polygons"), list):
+            _set_config_value(config, ("analysis", "coverage", "polygons"), copy.deepcopy(record["polygons"]))
+    return config
+
+
+def _nested_config_value(container, path):
+    for key in path:
+        if not isinstance(container, dict) or key not in container:
+            return None
+        container = container[key]
+    return container
 
 
 def _bind_save_run(us: UserState, run_id, analysis_mode: str) -> dict:
@@ -13590,18 +14178,103 @@ def _bind_save_run(us: UserState, run_id, analysis_mode: str) -> dict:
     Returns an immutable snapshot of that run: its replay inputs and a private
     copy of its exports (CSVs, manifests, run windows), all taken under
     point_live_session_lock so a poll cannot commit between them (R5-01,
-    R5-02). Raises SaveRunRejected for a malformed, unknown, foreign or
-    mode-mismatched run id, or when the run's files cannot be repaired.
+    R5-02), and the inputs the run was started with, as the server recorded
+    them (R6-01). Raises SaveRunRejected for a malformed, unknown, foreign or
+    mode-mismatched run id, a run whose inputs are not recorded, or when the
+    run's files cannot be repaired.
     """
     if not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run_id):
         raise SaveRunRejected(400, "Invalid run id.", "save_run_invalid")
+    base = _user_wide_state(us)
+    with base.run_registry_lock:
+        execution = base.run_registry.get(run_id)
     with get_user_state().point_live_session_lock:
         replay, warnings = _resolve_save_run_replay(us, run_id, analysis_mode)
+        inputs, polygon_dir = _read_run_inputs(run_id, execution)
+        if inputs is None:
+            # Without the run's own inputs the save would pair its results with
+            # whatever the page holds: refuse, and let the user save the
+            # configuration alone.
+            raise SaveRunRejected(404, SAVE_RUN_INPUTS_UNAVAILABLE_MESSAGE, "save_run_unavailable")
+        run_mode = inputs.get("analysis_mode") or (inputs.get("params") or {}).get("analysis_mode")
+        if run_mode != analysis_mode:
+            raise _save_run_mismatch(str(run_mode), analysis_mode)
         repaired, exports_dir = _snapshot_run_exports(run_id, RUN_SCOPED_EXPORT_NAMES)
+        if repaired and exports_dir is not None and polygon_dir is not None and Path(polygon_dir).is_dir():
+            # The run's polygon geometry, copied with the exports, so the save
+            # thread writes the polygons the run used.
+            shutil.copytree(polygon_dir, Path(exports_dir) / RUN_INPUTS_POLYGON_DIRNAME, dirs_exist_ok=True)
     if not repaired:
         # Do not save a copy of an incomplete CSV or stale manifest.
         raise SaveRunRejected(503, POINT_CSV_REPAIR_PENDING_MESSAGE)
-    return {"run_id": run_id, "replay": replay, "exports_dir": exports_dir, "warnings": warnings}
+    # The page's copy of the form at the run's start, when it reached the
+    # server; it supplies only the fields no run reads (see
+    # _config_from_run_inputs). The page's form at save time stands in for it.
+    polygons = inputs.get("polygons")
+    run_state = getattr(execution, "state", None) if execution is not None else None
+    if isinstance(polygons, list) and run_state is not None:
+        # The granularity the run's grid was built at, set on the run's own
+        # polygon entries as it ran.
+        built = {p.get("id"): p for p in getattr(run_state, "coverage_polygons", None) or []}
+        for poly in polygons:
+            if isinstance(poly, dict) and poly.get("id") in built:
+                poly["effective_granularity_km"] = built[poly["id"]].get("effective_granularity_km")
+    settings = (replay or {}).get("run_settings") or _run_settings_for(get_user_id(), run_id)
+    if not isinstance(settings, dict) or (settings.get("analysis") or {}).get("mode") != analysis_mode:
+        settings = None
+    return {
+        "run_id": run_id,
+        "replay": replay,
+        "exports_dir": exports_dir,
+        "warnings": warnings,
+        "settings": copy.deepcopy(settings),
+        "inputs": inputs,
+    }
+
+
+# Keys of a saved_tles block that describe the user's live-source input rather
+# than the TLEs themselves; a run-bound save keeps them from the page's copy.
+_SAVED_TLES_INPUT_KEYS = ("validation_summary", "ambiguity_decisions", "input_text", "input_key")
+_SAVE_CONTROL_KEYS = ("name", "overwrite", "run_id")
+
+
+def _run_bound_project_data(data: dict, run_binding: dict, save_tles: bool) -> dict:
+    """The project a run-bound save writes (R6-01): every run-dependent field
+    from the inputs the server recorded at the run's start, the run's own
+    TLEs, and only the save controls (name, overwrite) from the request. The
+    page's form -- its copy from the run's start when the server has it, else
+    the form sent now -- fills in only the fields no run reads."""
+    base = run_binding.get("settings") if isinstance(run_binding.get("settings"), dict) else {
+        key: value for key, value in data.items() if key not in _SAVE_CONTROL_KEYS
+    }
+    project = _config_from_run_inputs(base, run_binding["inputs"])
+    for key in _SAVE_CONTROL_KEYS:
+        if key in data:
+            project[key] = data[key]
+    constellation = project.get("constellation")
+    live = constellation.get("live") if isinstance(constellation, dict) else None
+    if not isinstance(live, dict) or constellation.get("mode") != "live":
+        # Not a live run: its config has no run TLEs to bind.
+        return project
+    # The TLEs in the page's copy are whatever the page held, not what the run
+    # used; the run's own copy replaces them.
+    started_tles = live.pop("saved_tles", None)
+    if not save_tles:
+        return project
+    replay = run_binding.get("replay") or {}
+    run_tles = replay.get("session_tles")
+    if not isinstance(run_tles, dict) or not run_tles.get("satellites"):
+        run_binding["warnings"].append(SAVE_RUN_TLES_UNAVAILABLE_WARNING)
+        return project
+    started_tles = started_tles if isinstance(started_tles, dict) else {}
+    saved_tles = {key: started_tles[key] for key in _SAVED_TLES_INPUT_KEYS if key in started_tles}
+    saved_tles["source"] = live.get("source")
+    saved_tles.update(copy.deepcopy(run_tles))
+    epoch = replay.get("constellation_epoch")
+    if not saved_tles.get("scenario_epoch") and isinstance(epoch, _dt.datetime):
+        saved_tles["scenario_epoch"] = _dt_to_z(epoch)
+    live["saved_tles"] = saved_tles
+    return project
 
 
 def _project_has_saved_results(project_dir: Path) -> bool:
@@ -13855,6 +14528,12 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
         # (get_polygon_geojson_path, already id-keyed) or destination.
         server_polygons_by_id = {p["id"]: p for p in us.coverage_polygons}
         polygons_meta = data.get("analysis", {}).get("coverage", {}).get("polygons", [])
+        # R6-01: a run-bound save writes the polygons the run used, from the
+        # copy taken when the run started, not the Current files (which may
+        # have been edited or deleted since).
+        run_polygon_dir = None
+        if run_exports_dir is not None and isinstance(((run_binding or {}).get("inputs") or {}).get("polygons"), list):
+            run_polygon_dir = Path(run_exports_dir) / RUN_INPUTS_POLYGON_DIRNAME
         for poly in polygons_meta:
             poly_id = poly.get("id")
             if not is_safe_polygon_filename_component(poly_id):
@@ -13871,7 +14550,10 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
             # in-memory polygon list happened to submit, which may be stale
             # if the form tab hasn't refreshed its list since the last run.
             server_entry = server_polygons_by_id.get(poly_id)
-            if server_entry is not None:
+            if run_polygon_dir is not None:
+                # The run's own polygon: its metadata came from the run's record.
+                server_entry = None
+            elif server_entry is not None:
                 poly["effective_granularity_km"] = server_entry.get("effective_granularity_km")
             # veeresh (2026-09-30): Current/'s live file is now named after
             # the polygon's own (server-sanitized, never client-submitted)
@@ -13883,7 +14565,10 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
             # existing id-only validation never needs to trust a name-shaped
             # string at all.
             src_geojson = None
-            if server_entry is not None and server_entry.get("geojson_file"):
+            if run_polygon_dir is not None:
+                if (run_polygon_dir / geojson_name).is_file():
+                    src_geojson = run_polygon_dir / geojson_name
+            elif server_entry is not None and server_entry.get("geojson_file"):
                 candidate = get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id) / server_entry["geojson_file"]
                 if candidate.exists():
                     src_geojson = candidate
@@ -13904,7 +14589,7 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
         # matches the configuration now being saved alongside it. Warn rather
         # than block: this is the same non-blocking pattern C1/H4's overlap
         # warnings already use.
-        if "coverage_grid.csv" in csv_files_copied:
+        if "coverage_grid.csv" in csv_files_copied and run_polygon_dir is None:
             stale_names = [p["name"] for p in us.coverage_polygons if p.get("results_stale")]
             if stale_names:
                 update_progress(
@@ -13992,6 +14677,22 @@ def save_progress():
         return jsonify(us.save_progress.copy())
 
 
+@APP.route("/remember_run_settings", methods=["POST"])
+@login_required
+def remember_run_settings():
+    """Keep the project settings a run is about to start with, by the run_token
+    the page puts in the viewer's URL (R6-01). A save of that run writes them."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "No data provided"}), 400
+    run_token = data.get("run_token")
+    settings = data.get("settings")
+    if not isinstance(run_token, str) or not _RUN_TOKEN_RE.fullmatch(run_token) or not isinstance(settings, dict):
+        return jsonify({"error": "A run_token and a settings object are required."}), 400
+    _remember_run_settings(get_user_id(), run_token, settings)
+    return jsonify({"success": True})
+
+
 @APP.route("/save_run_config", methods=["POST"])
 @login_required
 def save_run_config():
@@ -14056,6 +14757,12 @@ def save_project():
     data = request.get_json()
     if not data:
         return jsonify({"error": "No data provided"}), 400
+    # Whether the user asked to keep the run's TLEs (the save TLEs checkbox).
+    # A page without the field asks for them by sending saved_tles.
+    save_tles = data.pop("save_tles", None)
+    if not isinstance(save_tles, bool):
+        live = (data.get("constellation") or {}).get("live") if isinstance(data.get("constellation"), dict) else None
+        save_tles = isinstance(live, dict) and bool(live.get("saved_tles"))
     _normalize_project_custom_antenna_payload(data)
     try:
         _validate_project_rf_on_write(data)
@@ -14160,6 +14867,16 @@ def save_project():
             run_binding = _bind_save_run(us, save_run_id, analysis_mode)
         except SaveRunRejected as exc:
             return exc.response()
+        # The project is the run's own settings and TLEs, not the form sent now
+        # (R6-01); they were recorded before the run, so check them again here.
+        data = _run_bound_project_data(data, run_binding, save_tles)
+        _normalize_project_custom_antenna_payload(data)
+        try:
+            _validate_project_rf_on_write(data)
+        except ClutterConfigError as exc:
+            if run_binding.get("exports_dir") is not None:
+                shutil.rmtree(run_binding["exports_dir"], ignore_errors=True)
+            return jsonify({"error": str(exc)}), 422
 
     def _release_run_binding():
         if run_binding is not None and run_binding.get("exports_dir") is not None:
@@ -15444,6 +16161,7 @@ def footprint_loading():
     # Store params in query string for the actual footprint request
     params = _slim_loading_query_params(request.args)
     execution.prepared_config = dict(params)
+    _record_run_inputs(execution, params, us)
     # One run id for the run registry and the per-run preparation status.
     params["run_id"] = execution.run_id
     params["prepare"] = "1"  # Add prepare flag

@@ -41,6 +41,8 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(sp, "BASE_DIR", base_dir)
     sp.APP.config["TESTING"] = True
     sp._USER_STATES.pop(USER, None)
+    sp._RUN_SETTINGS_BY_TOKEN.clear()
+    sp._RUN_TOKEN_BY_RUN.clear()
     with sp.APP.test_client() as client:
         with client.session_transaction() as sess:
             sess["user"] = {"sub": USER}
@@ -88,11 +90,45 @@ def _run_state(tag: str, epoch: dt.datetime, step: float, eirp: float) -> UserSt
     return state
 
 
-def _reserve(run_id: str, mode: str, state: UserState, user_id: str = USER) -> RunExecution:
+def _settings(mode: str = "point", **extra) -> dict:
+    """The project settings a page records for a run as it starts it."""
+    settings = {"constellation": {"mode": "live"}, "analysis": {"mode": mode}, "rf": dict(RF)}
+    settings.update(extra)
+    return settings
+
+
+def _inputs(run_id: str, mode: str = "point", user_id: str = USER, **params) -> dict:
+    """The run_inputs record a loading route writes for a run as it starts it."""
+    return {
+        "schema": "run_inputs_v1",
+        "run_id": run_id,
+        "user_id": user_id,
+        "analysis_mode": mode,
+        "params": {"analysis_mode": mode, **params},
+    }
+
+
+def _write_inputs(record: dict) -> Path:
+    folder = sp.PROJECTS_DIR / record["user_id"] / sp.CURRENT_PROJECT_FOLDER / "runs" / record["run_id"]
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / sp.RUN_INPUTS_FILENAME).write_text(json.dumps(record), encoding="utf-8")
+    return folder
+
+
+def _reserve(
+    run_id: str,
+    mode: str,
+    state: UserState,
+    user_id: str = USER,
+    settings: dict | None = None,
+    inputs: dict | None = None,
+) -> RunExecution:
     base = _base()
     execution = RunExecution(run_id=run_id, user_id=user_id, analysis_mode=mode, state=state)
+    execution.run_inputs = inputs if inputs is not None else _inputs(run_id, mode, user_id)
     with base.run_registry_lock:
         base.run_registry[run_id] = execution
+    sp._record_run_settings_for_run(user_id, run_id, settings if settings is not None else _settings(mode))
     return execution
 
 
@@ -185,7 +221,7 @@ def test_saving_run_a_while_run_b_is_current_saves_only_run_as_artifacts(env, mo
         assert not (project / "footprint_replay.json").exists()
 
 
-def _store(run_id: str, *, user_id=USER, mode="point", lifecycle="active", with_interval=True) -> None:
+def _store(run_id: str, *, user_id=USER, mode="point", lifecycle="active", with_interval=True, inputs=None) -> None:
     record = {
         "kind": "live_source_selection_v2",
         "analysis_mode": mode,
@@ -202,12 +238,15 @@ def _store(run_id: str, *, user_id=USER, mode="point", lifecycle="active", with_
             "polling_interval": 11,
         },
         "_lifecycle_state": lifecycle,
+        "run_settings": _settings(mode),
     }
     if user_id is not None:
         record["user_id"] = user_id
     if with_interval:
         record["cached_polling_interval"] = 7
     live_source_store.store_run(record, run_id=run_id)
+    if user_id is not None:
+        _write_inputs(inputs if inputs is not None else _inputs(run_id, mode, user_id))
 
 
 @pytest.mark.parametrize("lifecycle", ["active", "closed", "failed"])
@@ -260,6 +299,34 @@ def test_a_record_without_a_stored_cadence_uses_the_runs_state_then_the_default(
     response, _ = _save(client, _payload("old-state", run_id="oldRow"))
     assert response.status_code == 200, response.get_json()
     assert _json(_project(tmp_path, "old-state") / "replay.json")["step_s"] == 3.0
+
+
+def test_an_old_live_session_saves_its_own_cadence_not_a_newer_runs(env):
+    # R6-02: a Point live session saved after a newer run changed the user-wide
+    # cadence keeps the step it was recorded at.
+    client, tmp_path = env
+    _populate_user_wide_state_and_current(tmp_path)  # the newer run B: 9 s cadence
+    _run_folder(tmp_path, "oldSession", "S")
+    _write_inputs(_inputs("oldSession"))
+    base = _base()
+    base.point_live_sessions_by_run["oldSession"] = {
+        "live_point_analysis_timesteps": [{"tag": "session"}],
+        "constellation_epoch": EPOCH_A,
+        "cached_rf_params": {"eirp_dbw": 41.0, "antenna_model": "model-session"},
+        "cached_polling_interval": 3.0,
+    }
+    assert base.cached_polling_interval == 9.0
+
+    response, _ = _save(client, _payload("old-session", run_id="oldSession"))
+    assert response.status_code == 200, response.get_json()
+
+    project = _project(tmp_path, "old-session")
+    replay = _json(project / "replay.json")
+    assert replay["step_s"] == 3.0  # the session's, not the newer run's 9.0
+    assert replay["timesteps"] == [{"tag": "session"}]
+    assert replay["epoch_iso"] == EPOCH_A.isoformat()
+    assert replay["rf_settings"]["eirp_dbw"] == 41.0
+    assert (project / "point_analysis.csv").read_text(encoding="utf-8") == POINT_CSV.format(tag="S")
 
 
 def _setup_unavailable(case: str, tmp_path: Path) -> None:
@@ -322,20 +389,20 @@ def test_a_run_store_error_fails_closed(env, monkeypatch):
     assert not _project(tmp_path, "store-error").exists()
 
 
-def test_a_reaped_run_whose_folder_remains_saves_its_files_only(env):
+@pytest.mark.parametrize("folder_mode", ["point", "coverage"])
+def test_a_reaped_run_whose_folder_alone_remains_is_refused(env, folder_mode):
+    # Files alone cannot prove the run's mode, cadence or settings (R6-02): a
+    # retained Coverage folder must not be saved into a Point project either.
     client, tmp_path = env
     _populate_user_wide_state_and_current(tmp_path)
-    _run_folder(tmp_path, "reaped", "R")
+    folder = _run_folder(tmp_path, "reaped", "R")
+    if folder_mode == "coverage":
+        (folder / "coverage_grid.csv").write_text("scope\nR\n", encoding="utf-8")
 
-    response, progress = _save(client, _payload("reaped-project", run_id="reaped"))
-    assert response.status_code == 200, response.get_json()
-
-    project = _project(tmp_path, "reaped-project")
-    assert (project / "point_analysis.csv").read_text(encoding="utf-8") == POINT_CSV.format(tag="R")
-    # Its replay is gone with the run: none is written, and none from another run.
-    assert not (project / "replay.json").exists()
-    assert _json(project / "config.json")["has_replay"] is False
-    assert sp.SAVE_RUN_EXPIRED_WARNING in progress["messages"]
+    response, _ = _save(client, _payload("reaped-project", run_id="reaped"))
+    assert response.status_code == 404
+    assert response.get_json()["code"] == "save_run_unavailable"
+    assert not _project(tmp_path, "reaped-project").exists()
 
 
 def test_a_configuration_only_save_copies_nothing_of_any_run(env):
@@ -653,3 +720,504 @@ def test_the_frontend_pairs_a_run_with_its_start_settings_and_warns_on_overwrite
     script = root / "tests" / "js" / "test_project_save_run_settings.js"
     result = subprocess.run(["node", str(script)], cwd=root, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+# R6-01: the saved configuration and TLEs are the run's own, not the form's or
+# the browser's last-fetched TLEs, which another viewer or a reload can change.
+
+TLES_A = [{"satname": "SAT-A", "line1": "1 A", "line2": "2 A"}]
+TLES_B = [{"satname": "SAT-B", "line1": "1 B", "line2": "2 B"}]
+
+
+def _live_run_settings(eirp: float) -> dict:
+    return _settings(
+        rf={**RF, "eirp_dbw": eirp},
+        constellation={
+            "mode": "live",
+            "live": {
+                "source": "tle_list",
+                "max_sats": 10,
+                # What the page held when the run started: input metadata is
+                # kept, its TLEs are replaced by the run's own.
+                "saved_tles": {"satellites": TLES_B, "input_text": "input of A", "input_key": "key-A"},
+            },
+        },
+        analysis={"mode": "point", "point": {"lat": 12.5, "lon": 77.5}},
+    )
+
+
+def _late_tle_form(eirp: float) -> dict:
+    """The form at save time: edited since the run, with run B's TLEs."""
+    return {
+        "constellation": {"mode": "live", "live": {"source": "category", "saved_tles": {"satellites": TLES_B}}},
+        "analysis": {"mode": "point", "point": {"lat": -1.0, "lon": -1.0}},
+        "rf": {**RF, "eirp_dbw": eirp},
+    }
+
+
+def test_a_run_bound_save_writes_the_runs_own_settings_and_tles(env):
+    client, tmp_path = env
+    _run_folder(tmp_path, "runA", "A")
+    state = _run_state("A", EPOCH_A, 3.0, 41.0)
+    state.session_tles = {"provider": "user_tle", "source": "tle_list", "satellites": TLES_A}
+    _reserve("runA", "point", state, settings=_live_run_settings(41.0))
+
+    response, _ = _save(client, _payload("bound", run_id="runA", save_tles=True, **_late_tle_form(99.0)))
+    assert response.status_code == 200, response.get_json()
+
+    config = _json(_project(tmp_path, "bound") / "config.json")
+    assert config["rf"]["eirp_dbw"] == 41.0
+    assert config["analysis"]["point"] == {"lat": 12.5, "lon": 77.5}
+    live = config["constellation"]["live"]
+    assert live["source"] == "tle_list" and live["max_sats"] == 10
+    saved = live["saved_tles"]
+    assert saved["satellites"] == TLES_A
+    assert saved["provider"] == "user_tle" and saved["source"] == "tle_list"
+    assert saved["input_text"] == "input of A" and saved["input_key"] == "key-A"
+    assert saved["scenario_epoch"] == "2026-10-05T04:30:00Z"
+    assert "save_tles" not in config
+    # replay.json's analysis context is the run's too.
+    assert _json(_project(tmp_path, "bound") / "replay.json")["analysis_context"]["point"] == {"lat": 12.5, "lon": 77.5}
+
+
+def test_a_run_bound_save_without_the_tles_option_saves_no_tles(env):
+    client, tmp_path = env
+    _run_folder(tmp_path, "runA", "A")
+    state = _run_state("A", EPOCH_A, 3.0, 41.0)
+    state.session_tles = {"satellites": TLES_A}
+    _reserve("runA", "point", state, settings=_live_run_settings(41.0))
+
+    response, _ = _save(client, _payload("no-tles", run_id="runA", save_tles=False, **_late_tle_form(99.0)))
+    assert response.status_code == 200, response.get_json()
+    assert "saved_tles" not in _json(_project(tmp_path, "no-tles") / "config.json")["constellation"]["live"]
+
+
+def test_a_run_bound_save_whose_run_has_no_tles_saves_none_and_warns(env):
+    client, tmp_path = env
+    _run_folder(tmp_path, "runA", "A")
+    _reserve("runA", "point", _run_state("A", EPOCH_A, 3.0, 41.0), settings=_live_run_settings(41.0))
+
+    response, progress = _save(client, _payload("tles-gone", run_id="runA", save_tles=True, **_late_tle_form(99.0)))
+    assert response.status_code == 200, response.get_json()
+    assert "saved_tles" not in _json(_project(tmp_path, "tles-gone") / "config.json")["constellation"]["live"]
+    assert sp.SAVE_RUN_TLES_UNAVAILABLE_WARNING in progress["messages"]
+
+
+def test_a_persisted_run_saves_the_settings_in_its_record_after_a_restart(env):
+    client, tmp_path = env
+    _run_folder(tmp_path, "liveA", "A")
+    _store("liveA")
+    sp._RUN_SETTINGS_BY_TOKEN.clear()  # a restart: nothing in memory
+    sp._RUN_TOKEN_BY_RUN.clear()
+
+    response, _ = _save(client, _payload("restarted", run_id="liveA", rf={**RF, "eirp_dbw": 99.0}))
+    assert response.status_code == 200, response.get_json()
+    saved_rf = _json(_project(tmp_path, "restarted") / "config.json")["rf"]
+    assert "eirp_dbw" not in saved_rf  # the record's settings, not the form's 99.0
+    assert {key: saved_rf[key] for key in RF} == RF
+
+
+def test_the_page_records_a_runs_settings_by_its_token(env):
+    client, tmp_path = env
+    _run_folder(tmp_path, "runT", "T")
+    response = client.post("/remember_run_settings", json={"run_token": "tok-1", "settings": _live_run_settings(47.0)})
+    assert response.status_code == 200
+    # Reserving the run from the viewer URL that carries the token links them.
+    with sp.APP.test_request_context("/view_loading?run_token=tok-1"):
+        sp._link_run_token(USER, "runT", sp.request.args.get("run_token"))
+    base = _base()
+    execution = RunExecution(run_id="runT", user_id=USER, analysis_mode="point", state=_run_state("T", EPOCH_A, 3.0, 47.0))
+    execution.run_inputs = _inputs("runT")  # no EIRP sent: the recorded settings supply it
+    with base.run_registry_lock:
+        base.run_registry["runT"] = execution
+
+    response, _ = _save(client, _payload("by-token", run_id="runT", rf={**RF, "eirp_dbw": 1.0}))
+    assert response.status_code == 200, response.get_json()
+    assert _json(_project(tmp_path, "by-token") / "config.json")["rf"]["eirp_dbw"] == 47.0
+    # Another user's identical token names nothing of theirs.
+    assert sp._run_settings_for(OTHER, "runT") is None
+
+
+@pytest.mark.parametrize(
+    "body", [{}, {"run_token": "bad token", "settings": {}}, {"run_token": "t", "settings": []}, {"settings": {}}]
+)
+def test_recording_run_settings_needs_a_token_and_an_object(env, body):
+    client, _ = env
+    assert client.post("/remember_run_settings", json=body).status_code == 400
+
+
+def test_one_users_runs_do_not_evict_another_users_run_settings(env):
+    sp._record_run_settings_for_run(USER, "mine", _settings())
+    for index in range(sp._RUN_TOKENS_KEPT_PER_USER + 5):
+        sp._record_run_settings_for_run(OTHER, f"theirs{index}", _settings())
+    assert sp._run_settings_for(USER, "mine") == _settings()
+    assert sp._run_settings_for(OTHER, "theirs0") is None  # their own oldest went
+
+
+
+
+# R6-01: every run-dependent field of a run-bound save is the value the run was
+# started with, as the server recorded it from the loading route's request
+# (run_inputs.json), whatever the page sends or recorded.
+
+
+def _live_point_params(**extra) -> dict:
+    """What form-manager.js sends to /view for a live Point run (strings, as a query)."""
+    params = {
+        "const_mode": "live",
+        "analysis_mode": "point",
+        "live_constellation": "7",
+        "tle_source": "celestrak",
+        "max_sats": "25",
+        "polling_interval_s": "10",
+        "live_source": "tle_list",
+        "eirp": "41.5",
+        "rx_gain": "2",
+        "frequency_ghz": "11.7",
+        "antenna_model": "parabolic",
+        "pointing_mode": "nadir",
+        "beamwidth_deg": "",
+        "max_gain_dbi": "35.5",
+        "num_elements_x": "8",
+        "system_noise_temp_k": "290",
+        "bandwidth_hz": "36000000",
+        "modulation": "QPSK",
+        "code_rate": "1.0",
+        "compute_pfd": "true",
+        "pfd_limit_band": "none",
+        "pfd_ref_bw_hz": "4000",
+        "clutter_mode": "worldcover_p2108_p833",
+        "clutter_percentile": "50",
+        "atmospheric_mode": "enable",
+        "availability_percent": "99.5",
+        "lat": "28.6",
+        "lon": "77.2",
+        "min_el_deg": "10",
+        "live_recording_duration_h": "0.5",
+    }
+    params.update(extra)
+    return params
+
+
+def _edited_form() -> dict:
+    """The page at save time: everything edited since the run started."""
+    return {
+        "constellation": {
+            "mode": "live",
+            "live": {"source": "category", "constellation": 1, "max_sats": 999, "polling_interval_s": 1},
+            "synthetic": {"num_planes": 4, "note": "form-only"},
+        },
+        "analysis": {"mode": "point", "point": {"lat": -1.0, "lon": -1.0, "min_el": 0, "recording_duration_h": 9}},
+        "rf": {
+            **RF,
+            "eirp_dbw": 99.0,
+            "tx_power_dbw": 1.0,
+            "frequency_ghz": 30.0,
+            "max_gain_dbi": 10.0,
+            "data_rate_bps": 5e6,
+            "pfd_l0_dbw_m2": -150.0,
+            "pfd_limit_band": "ka",
+            "atmospheric_mode": "disable",
+            "code_rate": 0.25,
+        },
+        "clutter": {"mode": "disabled", "percentile": None},
+        "ui": {"theme": "dark"},
+    }
+
+
+def test_a_run_bound_save_writes_every_run_input_the_server_recorded(env):
+    client, tmp_path = env
+    _run_folder(tmp_path, "runA", "A")
+    inputs = _inputs("runA", **_live_point_params())
+    # The page's copy of the form never reached the server (or was edited): it
+    # has no say in any run-dependent field.
+    _reserve("runA", "point", _run_state("A", EPOCH_A, 3.0, 41.5), settings=_edited_form(), inputs=inputs)
+
+    response, _ = _save(client, _payload("all-inputs", run_id="runA", **_edited_form()))
+    assert response.status_code == 200, response.get_json()
+    config = _json(_project(tmp_path, "all-inputs") / "config.json")
+
+    live = config["constellation"]["live"]
+    assert (live["source"], live["constellation"], live["tle_source"]) == ("tle_list", 7, "celestrak")
+    assert (live["max_sats"], live["polling_interval_s"]) == (25, 10.0)
+    rf = config["rf"]
+    assert (rf["eirp_dbw"], rf["rx_gain_dbi"], rf["frequency_ghz"], rf["max_gain_dbi"]) == (41.5, 2.0, 11.7, 35.5)
+    assert rf["tx_power_dbw"] == pytest.approx(6.0)  # what reproduces the run's EIRP on load
+    assert rf["num_elements_x"] == 8 and rf["bandwidth_mhz"] == 36.0 and rf["modulation"] == "QPSK"
+    assert rf["code_rate"] == 0.25  # the run had no data rate: its fixed 1.0 is not the user's choice
+    assert rf["compute_pfd"] is True and rf["pfd_ref_bw_hz"] == 4000.0
+    # Sent only when set: the run had none, whatever the form holds now.
+    assert rf["data_rate_bps"] is None and rf["pfd_l0_dbw_m2"] is None and rf["pfd_limit_band"] is None
+    assert (rf["clutter_mode"], rf["clutter_percentile"]) == ("worldcover_p2108_p833", 50.0)
+    assert config["clutter"] == {"mode": "worldcover_p2108_p833", "percentile": 50.0}
+    assert rf["atmospheric_mode"] == "enable" and rf["availability_percent"] == 99.5
+    assert config["analysis"]["point"] == {"lat": 28.6, "lon": 77.2, "min_el": 10.0, "recording_duration_h": 0.5}
+    # Fields no run reads keep the page's values.
+    assert config["constellation"]["synthetic"] == {"num_planes": 4, "note": "form-only"}
+    assert config["ui"] == {"theme": "dark"}
+    assert _json(_project(tmp_path, "all-inputs") / "replay.json")["analysis_context"]["point"]["lat"] == 28.6
+
+
+def test_without_the_pages_copy_the_form_sent_now_supplies_only_the_other_fields(env):
+    # The /remember_run_settings POST never arrived (closed tab, network): the
+    # run's inputs still decide every run-dependent field.
+    client, tmp_path = env
+    _run_folder(tmp_path, "runA", "A")
+    execution = _reserve("runA", "point", _run_state("A", EPOCH_A, 3.0, 41.5), inputs=_inputs("runA", **_live_point_params()))
+    sp._RUN_SETTINGS_BY_TOKEN.clear()
+    sp._RUN_TOKEN_BY_RUN.clear()
+    assert execution.run_inputs is not None
+
+    response, _ = _save(client, _payload("no-copy", run_id="runA", **_edited_form()))
+    assert response.status_code == 200, response.get_json()
+    config = _json(_project(tmp_path, "no-copy") / "config.json")
+    assert config["rf"]["eirp_dbw"] == 41.5 and config["analysis"]["point"]["lat"] == 28.6
+    assert config["ui"] == {"theme": "dark"}
+
+
+def test_a_run_whose_inputs_are_not_recorded_is_refused(env):
+    client, tmp_path = env
+    _run_folder(tmp_path, "runA", "A")
+    execution = _reserve("runA", "point", _run_state("A", EPOCH_A, 3.0, 41.0))
+    execution.run_inputs = None
+
+    response, _ = _save(client, _payload("unknown-inputs", run_id="runA"))
+    assert response.status_code == 404
+    assert response.get_json() == {"error": sp.SAVE_RUN_INPUTS_UNAVAILABLE_MESSAGE, "code": "save_run_unavailable"}
+    assert not _project(tmp_path, "unknown-inputs").exists()
+
+
+@pytest.mark.parametrize("field, value", [("run_id", "runB"), ("user_id", OTHER), ("schema", "other")])
+def test_a_run_inputs_file_of_another_run_or_user_is_not_the_runs(env, field, value):
+    client, tmp_path = env
+    _run_folder(tmp_path, "runA", "A")
+    execution = _reserve("runA", "point", _run_state("A", EPOCH_A, 3.0, 41.0))
+    execution.run_inputs = None
+    record = _inputs("runA", eirp="1")
+    record[field] = value
+    folder = _current(tmp_path) / "runs" / "runA"
+    (folder / sp.RUN_INPUTS_FILENAME).write_text(json.dumps(record), encoding="utf-8")
+
+    response, _ = _save(client, _payload("foreign-inputs", run_id="runA"))
+    assert response.status_code == 404
+    assert response.get_json()["code"] == "save_run_unavailable"
+
+
+def test_inputs_of_another_analysis_mode_are_refused(env):
+    client, tmp_path = env
+    _run_folder(tmp_path, "runA", "A")
+    _reserve("runA", "point", _run_state("A", EPOCH_A, 3.0, 41.0), inputs=_inputs("runA", "coverage"))
+
+    response, _ = _save(client, _payload("wrong-inputs", run_id="runA"))
+    assert response.status_code == 409
+    assert response.get_json()["code"] == "save_run_mismatch"
+    assert not _project(tmp_path, "wrong-inputs").exists()
+
+
+def test_a_pages_copy_of_another_analysis_mode_is_not_used(env):
+    client, tmp_path = env
+    _run_folder(tmp_path, "runA", "A")
+    _reserve("runA", "point", _run_state("A", EPOCH_A, 3.0, 41.0), settings=_settings("coverage", ui={"from": "copy"}))
+
+    response, _ = _save(client, _payload("other-copy", run_id="runA", ui={"from": "form"}))
+    assert response.status_code == 200, response.get_json()
+    assert _json(_project(tmp_path, "other-copy") / "config.json")["ui"] == {"from": "form"}
+
+
+def test_a_persisted_run_saves_its_recorded_inputs_after_a_restart(env):
+    client, tmp_path = env
+    _run_folder(tmp_path, "liveA", "A")
+    _store("liveA", inputs=_inputs("liveA", **_live_point_params()))
+    # A restart: nothing of the run in memory, its page's copy gone with it.
+    sp._RUN_SETTINGS_BY_TOKEN.clear()
+    sp._RUN_TOKEN_BY_RUN.clear()
+    with _base().run_registry_lock:
+        _base().run_registry.clear()
+
+    response, _ = _save(client, _payload("restarted-inputs", run_id="liveA", **_edited_form()))
+    assert response.status_code == 200, response.get_json()
+    config = _json(_project(tmp_path, "restarted-inputs") / "config.json")
+    assert config["rf"]["eirp_dbw"] == 41.5
+    assert config["constellation"]["live"]["max_sats"] == 25
+    assert config["analysis"]["point"]["lat"] == 28.6
+
+
+def test_a_non_live_run_keeps_the_forms_live_block_untouched(env):
+    # The live block of a Synthetic project is no run's input: it is the form's,
+    # saved TLEs included.
+    client, tmp_path = env
+    _run_folder(tmp_path, "synA", "A")
+    params = {
+        "const_mode": "synthetic", "num_planes": "6", "sats_per_plane": "11", "altitude_km": "550",
+        "inclination_deg": "53", "raan_spacing": "60", "phase_offset": "1", "constellation_pattern": "walker_delta",
+        "duration_h": "2", "step_s": "30", "epoch": "2026-10-05T04:30:00Z", "lat": "1", "lon": "2",
+    }
+    _reserve("synA", "point", _run_state("A", EPOCH_A, 3.0, 41.0), settings={}, inputs=_inputs("synA", **params))
+    form = _payload(
+        "synthetic",
+        run_id="synA",
+        save_tles=True,
+        constellation={"mode": "synthetic", "live": {"source": "tle_list", "saved_tles": {"satellites": TLES_B}}},
+    )
+
+    response, _ = _save(client, form)
+    assert response.status_code == 200, response.get_json()
+    constellation = _json(_project(tmp_path, "synthetic") / "config.json")["constellation"]
+    assert constellation["live"]["saved_tles"] == {"satellites": TLES_B}
+    assert constellation["synthetic"] == {
+        "num_planes": 6, "sats_per_plane": 11, "altitude_km": 550.0, "inclination_deg": 53.0, "raan_spacing": 60.0,
+        "phase_offset": 1.0, "pattern": "walker_delta", "duration_h": 2.0, "step_s": 30.0, "epoch": "2026-10-05T04:30:00Z",
+    }
+
+
+def test_geo_footprint_and_coverage_map_their_duration_and_keep_the_users_clutter():
+    base = {"rf": {"clutter_mode": "worldcover_p2108_p833", "clutter_percentile": 50, "atmospheric_mode": "enable"}}
+    geo = {
+        "const_mode": "geo", "geo_source": "preset", "geo_preset": "intelsat", "multibeam_enabled": "1",
+        "multibeam_json": '[{"lat": 1, "lon": 2}]', "freq_reuse_factor": "4", "duration_h": "6", "step_s": "60",
+    }
+    footprint = sp._config_from_run_inputs(base, _inputs("f", "footprint", **geo, **{
+        "clutter_mode": "disabled", "clutter_percentile": "", "atmospheric_mode": "disable",
+        "rx_power_threshold_dbm": "-110", "rx_power_threshold_explicit": "1",
+        "footprint_duration_h": "3", "footprint_step_s": "20",
+    }))
+    assert footprint["constellation"]["geo"]["duration_h"] == 6.0 and footprint["constellation"]["geo"]["step_s"] == 60.0
+    assert footprint["constellation"]["geo"]["beams"] == [{"lat": 1, "lon": 2}]
+    assert footprint["constellation"]["geo"]["multibeam_enabled"] is True
+    # Footprint's forced-off clutter and atmosphere are not the user's settings.
+    assert footprint["rf"] == base["rf"] and "clutter" not in footprint
+    assert footprint["analysis"]["footprint"] == {
+        "rx_power_threshold_dbm": -110.0, "rx_power_threshold_user_set": True, "duration_h": 3.0, "step_s": 20.0,
+    }
+
+    coverage = sp._config_from_run_inputs({}, _inputs("c", "coverage", **geo, **{
+        "cov_lat": "10", "cov_lon": "20", "cov_side": "500", "grid_granularity": "25", "time_mult": "60",
+        "refresh_sec": "2", "area_of_interest_mode": "country_preset", "preset_type": "country", "country": "India",
+    }))
+    # The Coverage form sends its own duration/step in GEO's place.
+    assert "duration_h" not in coverage["constellation"]["geo"]
+    cov = coverage["analysis"]["coverage"]
+    assert (cov["duration_h"], cov["step_s"], cov["beams"], cov["freq_reuse_factor"]) == (6.0, 60.0, [{"lat": 1, "lon": 2}], 4)
+    assert (cov["lat"], cov["lon"], cov["side_length_km"], cov["granularity_km"]) == (10.0, 20.0, 500.0, 25.0)
+    assert (cov["preset_type"], cov["country_preset"]) == ("country", "India")
+    assert "area_of_interest_mode" not in cov  # the form's other area modes travel as country_preset
+
+
+def test_a_run_input_mapping_covers_earth_fixed_and_custom_antennas():
+    record = _inputs(
+        "ef", "point", eirp="50", max_gain_dbi="40", antenna_model="custom", pointing_mode="earth_fixed",
+        assignment_rule="nearest", max_steer_deg="45", min_elevation_deg="", targets_json='[{"lat": 1, "lon": 2}]',
+    )
+    record["custom_antenna"] = {"pattern": [1, 2, 3]}
+    config = sp._config_from_run_inputs({"rf": {"min_elevation_deg": 5}}, record)
+    rf = config["rf"]
+    assert rf["custom_antenna"] == {"pattern": [1, 2, 3]} and rf["targets"] == [{"lat": 1, "lon": 2}]
+    assert (rf["assignment_rule"], rf["max_steer_deg"], rf["min_elevation_deg"]) == ("nearest", 45.0, 5)
+    assert rf["min_elevation_user_set"] is False  # sent empty: the run's minimum was automatic
+    digital = sp._config_from_run_inputs({}, _inputs("d", modulation="8PSK", data_rate_bps="2e6", code_rate="0.75"))
+    assert (digital["rf"]["data_rate_bps"], digital["rf"]["code_rate"]) == (2e6, 0.75)
+    assert rf["tx_power_dbw"] == 10.0
+    # A nadir run sends none of the Earth-fixed fields: the form's stay.
+    nadir = sp._config_from_run_inputs({"rf": {"assignment_rule": "x"}}, _inputs("n", pointing_mode="nadir", assignment_rule="y"))
+    assert nadir["rf"]["assignment_rule"] == "x"
+
+
+def _login(client):
+    with client.session_transaction() as sess:
+        sess["user"] = {"sub": USER}
+
+
+def test_the_loading_route_records_the_runs_inputs_beside_its_outputs(env, monkeypatch):
+    client, tmp_path = env
+    monkeypatch.setattr(sp, "_get_custom_antenna_viewer_payload", lambda handle: {"handle": handle} if handle else None)
+    query = {**_live_point_params(), "antenna_model": "custom", "custom_pattern_id": "h1", "run_token": "tok", "custom_antenna": "x"}
+    response = client.get("/view_loading", query_string=query)
+    assert response.status_code == 200
+
+    base = _base()
+    with base.run_registry_lock:
+        (execution,) = [e for e in base.run_registry.values() if e.analysis_mode == "point"]
+    record = _json(_current(tmp_path) / "runs" / execution.run_id / sp.RUN_INPUTS_FILENAME)
+    assert record["run_id"] == execution.run_id and record["user_id"] == USER and record["analysis_mode"] == "point"
+    assert record["params"]["eirp"] == "41.5" and record["params"]["lat"] == "28.6"
+    assert "run_token" not in record["params"] and "custom_antenna" not in record["params"]
+    assert record["custom_antenna"] == {"handle": "h1"}
+    assert execution.run_inputs == record
+
+
+POLYGON_ID = "0b6f8a2e-4c1d-4f7a-9e2b-1a2b3c4d5e6f"
+
+
+def _polygon_geojson(x: float) -> dict:
+    ring = [[x, 0.0], [x + 1, 0.0], [x + 1, 1.0], [x, 0.0]]
+    return {"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [ring]}, "properties": {}}
+
+
+def test_a_polygon_coverage_run_saves_the_polygons_it_ran_with(env):
+    client, tmp_path = env
+    current = _current(tmp_path)
+    (current / "Area.geojson").write_text(json.dumps(_polygon_geojson(10.0)), encoding="utf-8")
+    entry = {"id": POLYGON_ID, "name": "Area", "source": "drawn", "geojson_file": "Area.geojson", "granularity_km": 5}
+    state = _run_state("C", EPOCH_A, 3.0, 41.0)
+    state.coverage_polygons = [dict(entry)]
+    execution = _reserve("covP", "coverage", state)
+    folder = _run_folder(tmp_path, "covP", "P")
+    (folder / "coverage_grid.csv").write_text("scope\nP\n", encoding="utf-8")
+    params = {"analysis_mode": "coverage", "area_of_interest_mode": "polygon", "const_mode": "synthetic"}
+    with sp.APP.test_request_context("/globe_loading"):
+        sp.session["user"] = {"sub": USER}
+        sp._record_run_inputs(execution, params, state)
+    # Ran at a coarser step than asked.
+    state.coverage_polygons[0]["effective_granularity_km"] = 8
+    # After the run: the polygon is redrawn and renamed in the form, and gone
+    # from the user's list.
+    (current / "Area.geojson").write_text(json.dumps(_polygon_geojson(50.0)), encoding="utf-8")
+    _base().coverage_polygons = []
+    form_polygons = [{"id": POLYGON_ID, "name": "Renamed", "geojson_file": "Area.geojson"}]
+
+    body = _payload("polygons", "coverage", run_id="covP", analysis={
+        "mode": "coverage", "coverage": {"area_of_interest_mode": "polygon", "polygons": form_polygons},
+    })
+    response, progress = _save(client, body)
+    assert response.status_code == 200, response.get_json()
+    project = _project(tmp_path, "polygons")
+    (saved,) = _json(project / "config.json")["analysis"]["coverage"]["polygons"]
+    assert (saved["name"], saved["effective_granularity_km"], saved["geojson_file"]) == ("Area", 8, f"{POLYGON_ID}.geojson")
+    assert _json(project / f"{POLYGON_ID}.geojson") == _polygon_geojson(10.0)
+    assert not any("may not reflect" in message for message in progress["messages"])
+
+
+def _guarded_args(url: str) -> dict:
+    """The query a run's compute route sees once its guard has bound the run."""
+    seen = {}
+
+    @sp._run_compute_guard("point")
+    def handler():
+        seen.update(sp.request.args.to_dict())
+        return "ok"
+
+    with sp.APP.test_request_context(url):
+        sp.session["user"] = {"sub": USER}
+        handler()
+    return seen
+
+
+@pytest.mark.parametrize("control", ["prepare=1", "ready=1"])
+def test_a_runs_prepare_and_ready_requests_compute_from_its_recorded_inputs(env, control):
+    # A query changed after the run started (by hand or otherwise) must not
+    # compute a run its recorded inputs, and so its saved project, do not describe.
+    _reserve("runP", "point", _run_state("P", EPOCH_A, 3.0, 41.0), inputs=_inputs("runP", eirp="41", lat="28.6"))
+
+    seen = _guarded_args(f"/view?run_id=runP&{control}&eirp=99&lat=0&max_sats=1")
+    key, value = control.split("=")
+    assert seen == {"analysis_mode": "point", "eirp": "41", "lat": "28.6", "run_id": "runP", key: value}
+
+
+def test_other_requests_and_runs_without_recorded_inputs_keep_their_query(env):
+    _reserve("runQ", "point", _run_state("Q", EPOCH_A, 3.0, 41.0), inputs=_inputs("runQ", eirp="41"))
+    # A poll of the run is not its compute request.
+    assert _guarded_args("/view?run_id=runQ&eirp=99")["eirp"] == "99"
+
+    execution = _reserve("runR", "point", _run_state("R", EPOCH_A, 3.0, 41.0))
+    execution.run_inputs = None
+    assert _guarded_args("/view?run_id=runR&prepare=1&eirp=99")["eirp"] == "99"

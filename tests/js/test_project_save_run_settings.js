@@ -187,6 +187,47 @@ function settings(eirp, extra = {}) {
     assert.strictEqual(requests[2].body.config_only, true);
     assert.strictEqual(requests[2].body.overwrite, true);
 
+    // 9. The settings a run starts with are also sent to the server under the
+    //    run's token, so a save does not depend on this page still holding them.
+    reset();
+    form = settings(80);
+    const tokenF = context.rememberRunConfig(context.collectFormData());
+    await settle();
+    assert.strictEqual(requests.length, 1);
+    assert.strictEqual(requests[0].url, '/remember_run_settings');
+    assert.strictEqual(requests[0].body.run_token, tokenF);
+    assert.strictEqual(requests[0].body.settings.rf.eirp_dbw, 80);
+
+    // 10. The viewer is opened only once that POST has reached the server (or
+    //     failed), so the run is reserved after its token is known; a server
+    //     that never answers delays it by the bounded wait, not forever.
+    const realFetch = context.fetch;
+    let answer;
+    context.fetch = () => new Promise(resolve => { answer = resolve; });
+    const tokenG = context.rememberRunConfig(context.collectFormData());
+    let recorded = false;
+    context.whenRunSettingsRecorded(tokenG).then(() => { recorded = true; });
+    await settle();
+    assert.strictEqual(recorded, false);
+    answer({ status: 200, json: () => Promise.resolve({}) });
+    await settle();
+    assert.strictEqual(recorded, true);
+
+    context.fetch = () => new Promise(() => {});
+    const tokenH = context.rememberRunConfig(context.collectFormData());
+    let timedOut = false;
+    context.whenRunSettingsRecorded(tokenH, 20).then(() => { timedOut = true; });
+    await settle();
+    assert.strictEqual(timedOut, false);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.strictEqual(timedOut, true);
+
+    context.fetch = () => Promise.reject(new Error('offline'));
+    const tokenI = context.rememberRunConfig(context.collectFormData());
+    await context.whenRunSettingsRecorded(tokenI);  // a failed POST does not reject
+    await context.whenRunSettingsRecorded('unknown-token');
+    context.fetch = realFetch;
+
     console.log('ok');
 })().catch(err => {
     console.error(err);

@@ -3388,8 +3388,13 @@ function openViewerWithConfig(route, params) {
         ? window.rememberRunConfig(configData)
         : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     params.set('run_token', runToken);
+    // The run's settings reach the server before its viewer starts the run, so
+    // the run is linked to them when it is reserved (never rejects; bounded).
+    const settingsRecorded = typeof window.whenRunSettingsRecorded === 'function'
+        ? window.whenRunSettingsRecorded(runToken)
+        : Promise.resolve();
     // Clear user's Current folder of old CSV/JSON files before running
-    return fetch('/clear_current', { method: 'POST' })
+    const cleared = fetch('/clear_current', { method: 'POST' })
         .then(r => r.json())
         .then(data => {
             if (data && data.success) {
@@ -3398,7 +3403,8 @@ function openViewerWithConfig(route, params) {
                 console.warn('[Form Manager] clear_current returned error:', data && data.error);
             }
         })
-        .catch(err => console.warn('[Form Manager] Failed to clear Current folder:', err))
+        .catch(err => console.warn('[Form Manager] Failed to clear Current folder:', err));
+    return Promise.all([cleared, settingsRecorded])
         .finally(() => {
             // Fire-and-forget auto-save of form config, then open viewer immediately.
             fetch('/save_run_config', {

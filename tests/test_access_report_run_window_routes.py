@@ -99,6 +99,15 @@ def _gaps(page: str) -> list:
     return json.loads(html.unescape(re.search(r"data-gaps='(.*?)'", page).group(1)))
 
 
+# The project settings the page records for each run it starts (R6-01); a
+# save of the run writes these, not the form sent with the save.
+_RUN_SETTINGS = {
+    "constellation": {"mode": "synthetic"},
+    "analysis": {"mode": "point"},
+    "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": 50},
+}
+
+
 def _prepare(client, **overrides) -> str:
     body = client.get("/view", query_string={**_params(**overrides), "prepare": "1"}).get_json()
     assert body.get("ready") is True, body
@@ -190,6 +199,22 @@ def test_no_run_id_report_ignores_base_dir_csv_for_a_logged_in_user(env):
 
 def _save(client, name, run_id, overwrite=False):
     import time
+
+    from progress_state import RunExecution
+
+    # A save binds to a run the server knows, with the inputs its loading
+    # route recorded (R6-01/R6-02); register this prepared run as reserved.
+    user = str(sp.DEV_BYPASS_USER["sub"])
+    us = sp.get_user_state(user)
+    with us.run_registry_lock:
+        execution = us.run_registry.setdefault(
+            run_id, RunExecution(run_id=run_id, user_id=user, analysis_mode="point", state=us)
+        )
+    execution.run_inputs = {
+        "schema": "run_inputs_v1", "run_id": run_id, "user_id": user, "analysis_mode": "point",
+        "params": {"analysis_mode": "point"},
+    }
+    sp._record_run_settings_for_run(user, run_id, _RUN_SETTINGS)
 
     response = client.post(
         "/save_project",

@@ -394,8 +394,37 @@ def _stub_save_thread(copied, tmp_path):
     return stub
 
 
+# The settings the page records for a run as it starts it (R6-01).
+_POINT_RUN_SETTINGS = {
+    "constellation": {"mode": "live"},
+    "analysis": {"mode": "point"},
+    "rf": {"rf_schema_version": 1, "clutter_mode": "disabled"},
+}
+
+
+def test_a_live_runs_record_keeps_the_settings_it_was_started_with(client, tmp_path):  # noqa: F811
+    # The durable record carries them, so a save after a restart writes them,
+    # and a restored run puts them back for the records rebuilt from it.
+    run_id = _start_live_point_run()
+    sp._record_run_settings_for_run(USER_ID, run_id, _POINT_RUN_SETTINGS)
+    assert client.get(f"/view_poll?run_id={run_id}").status_code == 200
+    assert live_source_store.retrieve_run(run_id)["run_settings"] == _POINT_RUN_SETTINGS
+
+    # A restart: nothing of the run in memory, then a poll restores it.
+    sp._RUN_SETTINGS_BY_TOKEN.clear()
+    sp._RUN_TOKEN_BY_RUN.clear()
+    us = sp.get_user_state(USER_ID)
+    with us.run_registry_lock:
+        us.run_registry.pop(run_id, None)
+    time.sleep(0.01)  # a distinct millisecond, so the poll is a new sample
+    assert client.get(f"/view_poll?run_id={run_id}").status_code == 200
+    assert sp._run_settings_for(USER_ID, run_id) == _POINT_RUN_SETTINGS
+    assert live_source_store.retrieve_run(run_id)["run_settings"] == _POINT_RUN_SETTINGS
+
+
 def test_save_project_repairs_the_runs_csv_before_copying_it(client, tmp_path, monkeypatch):  # noqa: F811
     run_id = _start_live_point_run()
+    sp._record_run_settings_for_run(USER_ID, run_id, _POINT_RUN_SETTINGS)
     _fail_csv_on_second_poll(client, tmp_path, monkeypatch, run_id)
     project_root = tmp_path / "projects"
     monkeypatch.setattr(sp, "PROJECTS_DIR", project_root)
@@ -471,6 +500,7 @@ def test_a_reader_refuses_while_the_repair_cannot_finish(client, tmp_path, monke
 
 def test_save_project_is_refused_while_the_repair_cannot_finish(client, tmp_path, monkeypatch):  # noqa: F811
     run_id = _start_live_point_run()
+    sp._record_run_settings_for_run(USER_ID, run_id, _POINT_RUN_SETTINGS)
     _fail_csv_on_second_poll(client, tmp_path, monkeypatch, run_id)
     project_root = tmp_path / "projects"
     monkeypatch.setattr(sp, "PROJECTS_DIR", project_root)
@@ -548,11 +578,13 @@ def test_a_run_whose_record_cannot_be_read_is_not_served(client, tmp_path, monke
     monkeypatch.setattr(sp.live_source_store, "retrieve_run", store_unreadable)
     with sp.APP.test_request_context("/"):
         session["user"] = {"sub": USER_ID}
-        assert sp._repair_point_csv_before_read(run_id) is False
+        assert sp._snapshot_run_exports(run_id, ("point_analysis.csv",)) == (False, None)
     assert _execution(run_id).point_projection_repaired is False
 
     # A run the store does not hold has nothing to repair and is still served.
     monkeypatch.setattr(sp.live_source_store, "retrieve_run", lambda _run_id: None)
     with sp.APP.test_request_context("/"):
         session["user"] = {"sub": USER_ID}
-        assert sp._repair_point_csv_before_read(run_id) is True
+        repaired, snapshot_dir = sp._snapshot_run_exports(run_id, ("point_analysis.csv",))
+        assert repaired is True
+        shutil.rmtree(snapshot_dir, ignore_errors=True)

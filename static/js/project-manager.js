@@ -1502,6 +1502,8 @@ function saveProject(name, overwrite = false, options = {}) {
         }
     }
     formData.name = name;
+    // A run-bound save writes the run's own TLEs when the user asked for them.
+    formData.save_tles = !!document.getElementById('save_tles_checkbox')?.checked;
     if (options.configOnly) formData.config_only = true;
     else if (window.currentProjectRunId) formData.run_id = window.currentProjectRunId;
     if (overwrite) formData.overwrite = true;
@@ -3201,6 +3203,9 @@ window.storeFetchedTles = function(tles, source) {
 const runConfigsByToken = new Map();
 const RUN_CONFIGS_KEPT = 20;
 let latestRunToken = null;
+// The pending /remember_run_settings POST of each token, so the caller can let
+// it reach the server before the viewer starts the run.
+const runSettingsPosts = new Map();
 
 /**
  * Record the settings a run is about to start with and return its run_token,
@@ -3222,7 +3227,36 @@ window.rememberRunConfig = function(config) {
     latestRunToken = runToken;
     window.currentProjectRunId = null;
     window.currentProjectRunConfig = null;
+    // The server keeps them too, by the same token, and a save of the run
+    // writes its copy: the browser's may be lost to a reload or overtaken by
+    // another viewer before the save.
+    if (snapshot && typeof fetch === 'function') {
+        let request;
+        try {
+            request = fetch('/remember_run_settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ run_token: runToken, settings: snapshot })
+            });
+        } catch (err) {
+            request = Promise.reject(err);
+        }
+        const post = Promise.resolve(request)
+            .catch(err => console.warn('[ProjectManager] Could not record the run settings on the server:', err))
+            .finally(() => runSettingsPosts.delete(runToken));
+        runSettingsPosts.set(runToken, post);
+    }
     return runToken;
+};
+
+/**
+ * Resolves once the settings recorded for runToken have reached the server
+ * (or failed to), or after timeoutMs, whichever is first; never rejects.
+ */
+window.whenRunSettingsRecorded = function(runToken, timeoutMs = 3000) {
+    const post = runSettingsPosts.get(runToken);
+    if (!post) return Promise.resolve();
+    return Promise.race([post, new Promise(resolve => setTimeout(resolve, timeoutMs))]);
 };
 
 window.storeCurrentRunId = function(runId, runToken) {
