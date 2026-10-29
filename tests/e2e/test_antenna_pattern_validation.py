@@ -75,11 +75,12 @@ def compute_bessel_pattern_reference(
     """
     Compute expected Bessel pattern value for a single off-axis angle.
 
-    Formula: pattern_db = 10*log10(4*(J1(x)/x)^2) with floor at -max_gain_dbi
-
-    Note: The actual implementation applies a dynamic floor based on max_gain_dbi
-    to avoid unrealistically low pattern values at deep nulls.
+    Formula: pattern_db = 10*log10(4*(J1(x)/x)^2), with no floor. Returns the
+    -100 dB guard for |theta| > 90 deg and for a linear gain of 0, as the radio
+    engine does. max_gain_dbi is not used; it stays for the call interface.
     """
+    if abs(off_axis_deg) > 90.0:
+        return -100.0
     if abs(off_axis_deg) < 1e-6:
         return 0.0  # Boresight
 
@@ -93,13 +94,9 @@ def compute_bessel_pattern_reference(
     bessel_term = j1(x) / x
     normalized_gain = 4.0 * (bessel_term**2)
 
-    if normalized_gain > 1e-10:
-        pattern = 10.0 * np.log10(normalized_gain)
-    else:
-        pattern = -max_gain_dbi
-
-    # Apply dynamic floor (matches actual implementation)
-    return max(-max_gain_dbi, pattern)
+    if normalized_gain > 0.0:
+        return 10.0 * np.log10(normalized_gain)
+    return -100.0
 
 
 def compute_itu_s672_pattern_reference(
@@ -282,13 +279,21 @@ class TestBesselPatternValidation:
         Validate Bessel pattern_db in CSV matches formula.
 
         For each row in CSV:
-        1. Read off_axis_deg
-        2. Compute expected pattern using Bessel formula
-        3. Compare against actual pattern_db in CSV
+        1. Read off_axis_deg (the writer rounds it to 0.01 deg)
+        2. Skip the row if the reference at the logged angle is below -50 dB
+        3. Evaluate the reference at 11 angles over the rounding bin
+           [off_axis - 0.005, off_axis + 0.005] deg
+        4. Check that pattern_db lies between the minimum and the maximum of
+           these values, with GAIN_ROUNDING_DB of margin
 
-        Tolerance: 0.5 dB (accounts for coordinate precision)
+        Without the -Gmax floor, rows between -30 and -50 dB sit on the steep
+        flanks of the nulls, where the angle rounding alone moves the gain by
+        more than a fixed tolerance. The end points alone do not give the range,
+        because a bin can contain a null or a peak.
         """
-        TOLERANCE_DB = 0.5
+        ANGLE_ROUNDING_DEG = 0.005
+        BIN_SAMPLES = 11
+        GAIN_ROUNDING_DB = 0.01
 
         # Calculate aperture in meters
         wavelength_m = C / self.FREQ_HZ
@@ -314,19 +319,24 @@ class TestBesselPatternValidation:
             off_axis = row["off_axis_deg"]
             actual_pattern = row["pattern_db"]
 
-            # Compute expected pattern from formula
+            # Compute expected pattern from formula at the logged angle
             expected_pattern = compute_bessel_pattern_reference(off_axis, self.FREQ_HZ, aperture_m)
 
-            # Skip deep nulls (numerical floor differences)
+            # Skip deep nulls; the radio-engine unit tests cover the deep values
             if expected_pattern < -50:
                 continue
 
-            diff = abs(actual_pattern - expected_pattern)
-            if diff > TOLERANCE_DB:
+            # Range of the reference over the 0.01 deg rounding bin of the logged angle
+            bin_values = [
+                compute_bessel_pattern_reference(angle, self.FREQ_HZ, aperture_m)
+                for angle in np.linspace(off_axis - ANGLE_ROUNDING_DEG, off_axis + ANGLE_ROUNDING_DEG, BIN_SAMPLES)
+            ]
+            low = min(bin_values) - GAIN_ROUNDING_DB
+            high = max(bin_values) + GAIN_ROUNDING_DB
+            if not low <= actual_pattern <= high:
                 errors.append(
                     f"Row {idx}: off_axis={off_axis:.2f} deg, "
-                    f"expected={expected_pattern:.2f} dB, actual={actual_pattern:.2f} dB, "
-                    f"diff={diff:.2f} dB"
+                    f"expected {low:.2f} to {high:.2f} dB over the rounding bin, actual={actual_pattern:.2f} dB"
                 )
 
         assert not errors, f"Bessel pattern errors in CSV (aperture={aperture_wl} WL, {len(df)} points):\n" + "\n".join(

@@ -2278,9 +2278,9 @@ function updateFootprintWarnings() {
         lossWarning.style.display = (usesWorldCoverClutter || atmEnabled) ? '' : 'none';
     }
 
-    // Check if antenna model has sidelobes (Bessel, phased_array, itu_s672)
+    // Check if antenna model has nulls (Bessel, phased_array)
     const antennaModel = document.querySelector('[name="antenna_model"]')?.value || 'gaussian';
-    const hasSidelobes = ['bessel', 'phased_array', 'itu_s672'].includes(antennaModel.toLowerCase());
+    const hasSidelobes = ['bessel', 'phased_array'].includes(antennaModel.toLowerCase());
     if (sidelobeWarning) {
         sidelobeWarning.style.display = hasSidelobes ? '' : 'none';
     }
@@ -2541,7 +2541,9 @@ async function openPatternViewer() {
 
     let url = `/antenna_pattern?model=${encodeURIComponent(model)}&beamwidth=${beamwidth}&aperture_wl=${apertureWl}&freq=${freq}`;
     if (model !== 'custom') {
-        // Keep the viewer floor aligned with the TX antenna gain used by the run.
+        // Pass the TX antenna gain used by the run. The engine uses it for the Gaussian
+        // floor and the S.672 pattern; the viewer uses it for the y-axis range of the
+        // Bessel and Phased Array plots.
         url += `&max_gain_dbi=${maxGain}`;
     }
     if (model === 'itu_s672') {

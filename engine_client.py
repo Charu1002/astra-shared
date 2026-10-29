@@ -1373,7 +1373,7 @@ def radio_antenna_pattern(rf_params: dict) -> dict:
     """
     Call POST /utils/antenna-pattern on the radio engine (synchronous).
 
-    Returns gain values at integer angles from -90 to +90 degrees for
+    Returns gain values at 0.1 degree steps from -90 to +90 degrees for
     antenna pattern visualization.
 
     Returns {"angles": [...], "gains": [...]} on success,

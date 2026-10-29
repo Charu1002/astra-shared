@@ -477,7 +477,7 @@ class TestBesselPattern:
         Verify Bessel pattern matches: 10*log10(4*(J1(x)/x)^2)
         where x = k * aperture * sin(off_axis)
 
-        Takes 10 random rows (not at floor) and validates formula.
+        Takes 10 random rows above -30 dB and validates formula.
         """
         from scipy.special import j1
 
@@ -485,7 +485,7 @@ class TestBesselPattern:
         FREQ_GHZ = 12.0
         FREQ_HZ = FREQ_GHZ * 1e9
         c = 299792458.0
-        MAX_GAIN_DBI = 90.0  # High gain to lower floor to -90 dB for testing deep nulls
+        MAX_GAIN_DBI = 90.0  # parse_rf_params limits this to 60 dBi; the Bessel pattern has no floor
 
         # Aperture in meters = wavelengths * wavelength
         wavelength_m = c / FREQ_HZ
@@ -503,8 +503,10 @@ class TestBesselPattern:
             }
         )
 
-        # Filter out floored values (at -max_gain_dbi) and placeholder values
-        df_valid = df[(df["pattern_db"] > -MAX_GAIN_DBI + 0.1) & (df["pattern_db"] < 1)]
+        # Keep rows above -30 dB and drop placeholder values. Below -30 dB the rows sit on
+        # the steep flanks of the nulls, where the 0.01 deg angle rounding moves the gain
+        # by more than the 2 dB tolerance.
+        df_valid = df[(df["pattern_db"] > -30.0) & (df["pattern_db"] < 1)]
 
         if len(df_valid) < 10:
             pytest.skip(f"Not enough valid points ({len(df_valid)})")
