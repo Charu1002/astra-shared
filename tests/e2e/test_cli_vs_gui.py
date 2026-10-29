@@ -23,6 +23,8 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Page
 
+from .helpers import select_city_preset
+
 # Project root for imports
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -55,11 +57,9 @@ INCLINATION_DEG = "53"
 DURATION_H = "0.1"
 STEP_S = "120"
 
-# Coverage grid
-COVERAGE_LAT = "12.97"
-COVERAGE_LON = "77.59"
-COVERAGE_SIDE_KM = "200"
-COVERAGE_STEP_KM = "50"
+# Coverage grid: Bengaluru city preset (~60 km x 70 km bbox), ~6 x 7 points
+COVERAGE_CITY = "india/bengaluru"
+COVERAGE_STEP_KM = "10"
 
 # Point analysis ground station (Bangalore)
 POINT_LAT = "12.97"
@@ -139,11 +139,8 @@ def fill_coverage_form(page: Page, base_url: str) -> None:
     page.click("button[data-tab='analysis']")
     page.wait_for_timeout(300)
     page.click("label.mode-option:has-text('Coverage Prediction')")
-    page.select_option("select[name='country_preset']", "")  # Custom area
+    select_city_preset(page, COVERAGE_CITY)
     page.wait_for_timeout(300)
-    page.fill("input[name='coverage_lat']", COVERAGE_LAT)
-    page.fill("input[name='coverage_lon']", COVERAGE_LON)
-    page.fill("input[name='coverage_side_km']", COVERAGE_SIDE_KM)
     page.fill("input[name='grid_granularity_km']", COVERAGE_STEP_KM)
     page.fill("input[name='coverage_min_el']", "10")
     page.fill("input[name='coverage_duration_h']", DURATION_H)

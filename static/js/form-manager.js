@@ -2587,10 +2587,6 @@ document.getElementById('frequency_band').addEventListener('change', (e) => {
 document.getElementById('country_preset').addEventListener('change', (e) => {
     const stateField = document.getElementById('state-field');
     const stateSelect = document.getElementById('state_preset');
-    const sideLengthField = document.getElementById('side-length-field');
-    const centerLatField = document.getElementById('center-lat-field');
-    const centerLonField = document.getElementById('center-lon-field');
-    const customAreaHint = document.getElementById('custom-area-hint');
 
     // Show/hide state dropdown based on country (supports India and USA)
     if (e.target.value === 'india' || e.target.value === 'usa') {
@@ -2611,20 +2607,6 @@ document.getElementById('country_preset').addEventListener('change', (e) => {
         stateSelect.value = '';
         syncStatePresetPickerFromSelect(stateSelect);
         closeStatePresetPicker();
-    }
-
-    // Show/hide coordinate fields based on country selection
-    // When a country is selected, grid is auto-calculated from boundary bbox
-    if (e.target.value) {
-        sideLengthField.style.display = 'none';
-        centerLatField.style.display = 'none';
-        centerLonField.style.display = 'none';
-        customAreaHint.style.display = 'none';
-    } else {
-        sideLengthField.style.display = '';
-        centerLatField.style.display = '';
-        centerLonField.style.display = '';
-        customAreaHint.style.display = '';
     }
 
     // Update center/step from country preset (radius no longer needed for countries)

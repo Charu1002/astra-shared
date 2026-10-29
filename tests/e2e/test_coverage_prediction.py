@@ -25,13 +25,13 @@ class TestCoverageForm:
         # native select remains hidden for form submission.
         expect(page.locator("#country_preset_picker")).to_be_visible()
 
-        # Select "Custom Area" to make lat/lon fields visible
-        select_country_preset(page, "")
-        page.wait_for_timeout(300)
+        # "Custom Area" was removed; only named country presets remain.
+        options = page.locator("select[name='country_preset'] option")
+        assert options.evaluate_all("opts => opts.map(o => o.value)") == ["japan", "india", "usa"]
 
-        # Now check coverage lat/lon fields are visible
-        expect(page.locator("input[name='coverage_lat']")).to_be_visible()
-        expect(page.locator("input[name='coverage_lon']")).to_be_visible()
+        # Center lat/lon are hidden inputs filled from the selected preset.
+        expect(page.locator("input[name='coverage_lat']")).to_be_hidden()
+        expect(page.locator("input[name='coverage_lon']")).to_be_hidden()
 
     def test_coverage_has_grid_settings(self, page: Page, base_url: str):
         """Verify coverage grid settings are present."""

@@ -32,6 +32,58 @@ def select_country_preset(page, value: str) -> None:
     )
 
 
+def select_city_preset(page, value: str) -> None:
+    """Switch the coverage area to City Preset mode and select ``value``.
+
+    ``value`` is a ``CITY_PRESETS`` key such as ``"india/bengaluru"``. The city
+    boundary's bbox defines the coverage area, so no center/side inputs apply.
+    """
+    page.click("button.aoi-mode-option[data-aoi-mode='city_preset']")
+    page.evaluate(
+        """(value) => {
+            const select = document.querySelector("select[name='city_preset']");
+            if (!select) throw new Error("city_preset select not found");
+            select.value = value;
+            if (select.value !== value) throw new Error("unknown city preset: " + value);
+            select.dispatchEvent(new Event('change', {bubbles: true}));
+            if (typeof window.syncCityPresetPickerFromSelect === 'function') {
+                window.syncCityPresetPickerFromSelect(select);
+            }
+        }""",
+        value,
+    )
+
+
+def select_state_preset(page, country: str, state: str) -> None:
+    """Select a country preset, then one of its states (India or USA).
+
+    Both selections fetch preset data asynchronously and the responses can
+    overwrite ``grid_granularity_km``, so this waits for every fetch to finish.
+    Fill ``grid_granularity_km`` only after calling this.
+    """
+    with page.expect_response(lambda r: "/states/" in r.url), page.expect_response(
+        lambda r: "/country_preset/" in r.url
+    ):
+        select_country_preset(page, country)
+    page.wait_for_function(
+        """(state) => Array.from(document.querySelectorAll("select[name='state_preset'] option"))
+            .some(o => o.value === state)""",
+        arg=state,
+    )
+    with page.expect_response(lambda r: "/state_preset/" in r.url):
+        page.evaluate(
+            """(state) => {
+                const select = document.querySelector("select[name='state_preset']");
+                select.value = state;
+                select.dispatchEvent(new Event('change', {bubbles: true}));
+                if (typeof window.syncStatePresetPickerFromSelect === 'function') {
+                    window.syncStatePresetPickerFromSelect(select);
+                }
+            }""",
+            state,
+        )
+
+
 def verify_csv_structure(filepath: Path, required_columns: list[str]) -> tuple[bool, str]:
     """
     Verify CSV has required columns and at least one data row.

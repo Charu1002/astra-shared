@@ -287,7 +287,7 @@ function collectFormData() {
             },
             coverage: {
                 // Polygon-Based Coverage Prediction: area_of_interest_mode selects
-                // between the legacy country/state/custom-area fields below and the
+                // between the legacy country/state fields below and the
                 // polygons[] list (populated by polygon-drawing.js's hidden
                 // coverage_polygons_json field — each entry is the metadata-only
                 // shape from _polygon_entry_public(), including geojson_file, which
@@ -735,14 +735,14 @@ function populateForm(data) {
         }
     } 
     else if (cov.country_preset !== undefined) {
-        document.getElementById('country_preset').value = cov.country_preset;
-        // Trigger change event to update custom area field visibility
-        document.getElementById('country_preset').dispatchEvent(new Event('change'));
+        // Old projects saved with the removed "Custom Area" option (empty value)
+        // fall back to the first country preset.
+        countryEl.selectedIndex = 0;
+        countryEl.dispatchEvent(new Event('change'));
     }
     if (cov.state_preset !== undefined) {
         // If no country preset but state preset exists, set state directly (some old projects)
         document.getElementById('state_preset').value = cov.state_preset;
-        // Trigger change event to update custom area field visibility
         document.getElementById('state_preset').dispatchEvent(new Event('change'));
     }
     if (cov.side_length_km !== undefined) {
