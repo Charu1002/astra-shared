@@ -402,6 +402,23 @@ _POINT_RUN_SETTINGS = {
 }
 
 
+def _record_point_run_inputs(run_id):
+    """What /view_loading records for a run as it starts it (R6-01): a save of
+    the run's results is refused without it. The runs here are started
+    directly, not through the loading route."""
+    record = {
+        "schema": "run_inputs_v1",
+        "run_id": run_id,
+        "user_id": USER_ID,
+        "analysis_mode": "point",
+        "params": {"analysis_mode": "point", "const_mode": "live", "live_source": "tle_list"},
+    }
+    with sp.APP.test_request_context("/view_loading"):
+        session["user"] = {"sub": USER_ID}
+        run_dir = sp.resolve_run_output_dir(run_id)
+        (run_dir / sp.RUN_INPUTS_FILENAME).write_text(json.dumps(record), encoding="utf-8")
+
+
 def test_a_live_runs_record_keeps_the_settings_it_was_started_with(client, tmp_path):  # noqa: F811
     # The durable record carries them, so a save after a restart writes them,
     # and a restored run puts them back for the records rebuilt from it.
@@ -425,6 +442,7 @@ def test_a_live_runs_record_keeps_the_settings_it_was_started_with(client, tmp_p
 def test_save_project_repairs_the_runs_csv_before_copying_it(client, tmp_path, monkeypatch):  # noqa: F811
     run_id = _start_live_point_run()
     sp._record_run_settings_for_run(USER_ID, run_id, _POINT_RUN_SETTINGS)
+    _record_point_run_inputs(run_id)
     _fail_csv_on_second_poll(client, tmp_path, monkeypatch, run_id)
     project_root = tmp_path / "projects"
     monkeypatch.setattr(sp, "PROJECTS_DIR", project_root)
@@ -501,6 +519,7 @@ def test_a_reader_refuses_while_the_repair_cannot_finish(client, tmp_path, monke
 def test_save_project_is_refused_while_the_repair_cannot_finish(client, tmp_path, monkeypatch):  # noqa: F811
     run_id = _start_live_point_run()
     sp._record_run_settings_for_run(USER_ID, run_id, _POINT_RUN_SETTINGS)
+    _record_point_run_inputs(run_id)
     _fail_csv_on_second_poll(client, tmp_path, monkeypatch, run_id)
     project_root = tmp_path / "projects"
     monkeypatch.setattr(sp, "PROJECTS_DIR", project_root)
