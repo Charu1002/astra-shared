@@ -1182,9 +1182,21 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const resp = await fetch(fetchUrl);
             // A non-OK /timestep (e.g. 400 when the run state is gone, or 409/500)
             // must not be swallowed into a silent frozen frame — raise so the
-            // catch below logs it with the HTTP status instead of returning
-            // undefined and stalling on the prior frame (R8-18).
-            if (!resp.ok) throw new Error(`timestep ${idx} fetch failed: HTTP ${resp.status}`);
+            // catch below halts playback and surfaces it instead of returning
+            // undefined and stalling on the prior frame (R8-18/R9-04). Pull the
+            // structured server error (typed envelope or {error}) so the operator
+            // sees the actual code — e.g. coverage_assignment_merge_failed — not
+            // just the HTTP status (R10-04).
+            if (!resp.ok) {
+                let serverCode = '';
+                try {
+                    const body = await resp.json();
+                    const first = (body && Array.isArray(body.errors)) ? body.errors[0] : null;
+                    serverCode = (first && (first.code || first.message)) || (body && body.error) || '';
+                } catch (_) { /* non-JSON or empty error body */ }
+                const suffix = serverCode ? ` — ${serverCode}` : '';
+                throw new Error(`timestep ${idx} fetch failed: HTTP ${resp.status}${suffix}`);
+            }
             {
                 const data = await resp.json();
                 timestepCache[idx] = data;

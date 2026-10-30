@@ -318,6 +318,25 @@ html, body {
     font-size: 13px;
 }
 
+/* Terminal playback-failure alert (R10-04). Fixed + high z-index like
+   #coverage-grid-notice so it is not clipped below the full-height,
+   overflow:hidden #cesiumContainer; error colours to distinguish it. */
+#coverage-timestep-error {
+    display: none;
+    position: fixed;
+    left: 50%;
+    top: 24px;
+    transform: translateX(-50%);
+    z-index: 1002;
+    max-width: min(560px, calc(100vw - 32px));
+    padding: 9px 13px;
+    border: 1px solid #e06c6c;
+    border-radius: 4px;
+    background: rgba(40, 16, 16, .95);
+    color: #ffd0d0;
+    font-size: 13px;
+}
+
 #coverage-render-toggle {
     top: 108px;
     right: 10px;
