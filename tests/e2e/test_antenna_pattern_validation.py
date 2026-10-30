@@ -19,9 +19,9 @@ Validates:
 3. Pattern values in CSV match expected formulas based on off_axis_deg
 """
 
+import io
 import math
 import socket
-import time
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +32,7 @@ from scipy.special import j1
 
 # Get project root
 PROJECT_ROOT = Path(__file__).parent.parent.parent
+# Legacy app-root location of older servers; csv_cleanup only removes a stale copy.
 CSV_PATH = PROJECT_ROOT / "coverage_grid.csv"
 
 # Server configuration
@@ -56,35 +57,6 @@ def is_server_running() -> bool:
             return s.connect_ex((SERVER_HOST, SERVER_PORT)) == 0
     except Exception:
         return False
-
-
-def coverage_csv_candidates() -> list[Path]:
-    """Return all possible coverage_grid.csv locations, newest first.
-
-    The app writes simulation outputs to the authenticated user's
-    projects/<user>/Current folder and to projects/<user>/Current/runs/<run_id>
-    instead of the app root. Keep the legacy root path as a fallback for older
-    servers. Same lookup as test_coverage_rf_validation.py, plus the runs folders.
-    """
-    candidates = [CSV_PATH]
-    projects_dir = PROJECT_ROOT / "projects"
-    if projects_dir.exists():
-        candidates.extend(projects_dir.glob("*/Current/coverage_grid.csv"))
-        candidates.extend(projects_dir.glob("*/Current/runs/*/coverage_grid.csv"))
-    return sorted((p for p in candidates if p.exists()), key=lambda p: p.stat().st_mtime, reverse=True)
-
-
-def wait_for_csv(since: float, timeout: int = 120) -> Path | None:
-    """Poll until a fresh coverage CSV exists and has content."""
-    start = time.time()
-    while time.time() - start < timeout:
-        for filepath in coverage_csv_candidates():
-            if filepath.stat().st_mtime >= since and filepath.stat().st_size > 100:
-                # Wait a bit more to ensure file is fully written
-                time.sleep(1)
-                return filepath
-        time.sleep(2)
-    return None
 
 
 def compute_bessel_pattern_reference(
@@ -168,17 +140,15 @@ def compute_itu_s672_pattern_reference(
 
 def run_coverage_simulation(params: dict, timeout: int = 180) -> pd.DataFrame:
     """
-    Submit coverage prediction via HTTP and wait for CSV.
+    Submit coverage prediction via HTTP and read back that run's own CSV.
+
+    /globe?prepare=1 computes synchronously and returns the run_id; the run's
+    coverage_grid.csv is then served by /coverage_log?run_id=<run_id>, which
+    never falls back to another run's output. The test does not search the
+    projects folder, so a CSV written by another process cannot supply its data.
 
     Returns DataFrame with coverage grid data.
     """
-    # Clean up any existing CSV
-    if CSV_PATH.exists():
-        try:
-            CSV_PATH.unlink()
-        except PermissionError:
-            pytest.skip("Cannot delete existing CSV (file may be open)")
-
     # Default parameters - use constellation that guarantees coverage
     full_params = {
         "const_mode": "synthetic",
@@ -222,23 +192,26 @@ def run_coverage_simulation(params: dict, timeout: int = 180) -> pd.DataFrame:
 
     # Trigger computation via HTTP
     full_params["prepare"] = "1"
-    url = f"{BASE_URL}/globe"
-    run_started_at = time.time()
 
     try:
-        response = requests.get(url, params=full_params, timeout=timeout)
-        response.raise_for_status()
+        with requests.Session() as session:
+            response = session.get(f"{BASE_URL}/globe", params=full_params, timeout=timeout)
+            response.raise_for_status()
+            payload = response.json()
+            run_id = payload.get("run_id") if isinstance(payload, dict) else None
+            if not run_id or not payload.get("ready"):
+                pytest.fail(f"Coverage preparation did not return a ready run_id: {payload!r}")
 
-        csv_path = wait_for_csv(run_started_at, timeout=60)
-        if csv_path is None:
-            pytest.fail("CSV file not created in app root or any user's Current or Current/runs folder")
-
-    except requests.RequestException as e:
+            csv_response = session.get(f"{BASE_URL}/coverage_log", params={"run_id": run_id}, timeout=60)
+    except (requests.RequestException, ValueError) as e:
         pytest.fail(f"Request failed: {e}")
+
+    if csv_response.status_code != 200:
+        pytest.fail(f"coverage_grid.csv of run {run_id} not available: HTTP {csv_response.status_code}")
 
     # Parse CSV
     try:
-        df = pd.read_csv(csv_path)
+        df = pd.read_csv(io.StringIO(csv_response.text))
         if df.empty:
             pytest.fail("CSV file is empty")
 
@@ -335,6 +308,7 @@ class TestBesselPatternValidation:
 
         # Validate each row in CSV
         errors = []
+        compared = 0
         for idx, row in df.iterrows():
             off_axis = row["off_axis_deg"]
             actual_pattern = row["pattern_db"]
@@ -345,6 +319,7 @@ class TestBesselPatternValidation:
             # Skip deep nulls; the radio-engine unit tests cover the deep values
             if expected_pattern < -50:
                 continue
+            compared += 1
 
             # Range of the reference over the 0.01 deg rounding bin of the logged angle
             bin_values = [
@@ -358,6 +333,12 @@ class TestBesselPatternValidation:
                     f"Row {idx}: off_axis={off_axis:.2f} deg, "
                     f"expected {low:.2f} to {high:.2f} dB over the rounding bin, actual={actual_pattern:.2f} dB"
                 )
+
+        if compared == 0:
+            pytest.skip(
+                f"No row compared at {aperture_wl} WL: all {len(df)} rows are below the -50 dB skip "
+                "(every satellite is far off-axis at this epoch)"
+            )
 
         assert not errors, f"Bessel pattern errors in CSV (aperture={aperture_wl} WL, {len(df)} points):\n" + "\n".join(
             errors[:20]
@@ -615,3 +596,79 @@ class TestITUS672PatternValidation:
         assert abs(actual_mean - expected_floor) < 1.0, (
             f"Far sidelobe pattern in CSV: avg={actual_mean:.1f} dB, expected floor at {expected_floor:.1f} dB"
         )
+
+
+# =============================================================================
+# Run-bound CSV (no server needed)
+# =============================================================================
+
+
+class _FakeResponse:
+    def __init__(self, status_code=200, json_data=None, text=""):
+        self.status_code = status_code
+        self._json = json_data
+        self.text = text
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}")
+
+    def json(self):
+        return self._json
+
+
+class _FakeSession:
+    """Stands in for the UI server: /globe prepares run_id, /coverage_log serves per-run CSVs."""
+
+    def __init__(self, run_id, csvs):
+        self.run_id = run_id
+        self.csvs = csvs  # run_id -> CSV text
+        self.requested_run_ids = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def get(self, url, params=None, timeout=None):
+        if url.endswith("/globe"):
+            return _FakeResponse(json_data={"ready": True, "run_id": self.run_id})
+        self.requested_run_ids.append(params["run_id"])
+        text = self.csvs.get(params["run_id"])
+        return _FakeResponse(404) if text is None else _FakeResponse(text=text)
+
+
+UNRELATED_CSV = "sat_id,off_axis_deg,pattern_db\nPL-1-SAT-1,0.0,0.0\nPL-1-SAT-1,0.0,0.0\n"
+OWN_CSV = "sat_id,off_axis_deg,pattern_db\nPL-2-SAT-2,3.2,-17.5\n"
+
+
+class TestRunBoundCsv:
+    """R2-5: the test must read the CSV of the run it requested, never another run's."""
+
+    @pytest.fixture(autouse=True)
+    def ensure_server_healthy(self):
+        """Override the e2e conftest fixture: these tests use a fake server."""
+        yield
+
+    def test_reads_csv_of_requested_run(self, monkeypatch):
+        fake = _FakeSession("run-mine", {"run-mine": OWN_CSV, "run-other": UNRELATED_CSV})
+        monkeypatch.setattr(requests, "Session", lambda: fake)
+        df = run_coverage_simulation({})
+        assert fake.requested_run_ids == ["run-mine"]
+        assert df["sat_id"].tolist() == ["PL-2-SAT-2"]
+
+    def test_skips_when_no_row_is_compared(self, monkeypatch):
+        """A CSV whose rows all fall below the -50 dB skip must report SKIPPED, not a vacuous PASS."""
+        far_off_axis = "sat_id,off_axis_deg,pattern_db\n" + "PL-1-SAT-1,55.0,-80.0\n" * 5
+        fake = _FakeSession("run-mine", {"run-mine": far_off_axis})
+        monkeypatch.setattr(requests, "Session", lambda: fake)
+        with pytest.raises(pytest.skip.Exception, match="No row compared"):
+            TestBesselPatternValidation().test_bessel_formula_in_csv(None, None, 20.0)
+
+    def test_fails_when_requested_run_has_no_csv_even_if_another_run_does(self, monkeypatch):
+        fake = _FakeSession("run-mine", {"run-other": UNRELATED_CSV})
+        monkeypatch.setattr(requests, "Session", lambda: fake)
+        with pytest.raises(pytest.fail.Exception, match="run-mine"):
+            run_coverage_simulation({})
+        assert fake.requested_run_ids == ["run-mine"]
