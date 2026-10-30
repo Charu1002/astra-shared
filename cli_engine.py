@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from astra_shared.geo_math import ecef_to_geodetic, latlon_to_ecef, teme_to_ecef, teme_vel_to_ecef
+from astra_shared.geo_math import ecef_to_geodetic, latlon_to_ecef, teme_state_to_ecef
 from astra_shared.clutter_config import ClutterTally, build_clutter_envelope
 from astra_shared.param_parsing import _get_float, _get_int
 from sgp4.api import jday
@@ -486,8 +486,8 @@ def propagate_with_velocity(
         if e != 0:
             continue
 
-        xe, ye, ze = teme_to_ecef(r_teme[0], r_teme[1], r_teme[2], jd + fr)
-        vxe, vye, vze = teme_vel_to_ecef(v_teme[0], v_teme[1], v_teme[2], jd + fr)
+        # Earth-relative ECEF velocity (Issue #19): includes the -omega x r term.
+        (xe, ye, ze), (vxe, vye, vze) = teme_state_to_ecef(r_teme, v_teme, jd + fr)
         lat, lon, alt_m = ecef_to_geodetic(xe * 1000, ye * 1000, ze * 1000)
 
         results.append(

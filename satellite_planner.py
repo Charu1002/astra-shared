@@ -164,10 +164,7 @@ from astra_shared.geo_math import (
     ecef_to_geodetic as _ecef_to_geodetic,
 )
 from astra_shared.geo_math import (
-    teme_to_ecef as _teme_to_ecef,
-)
-from astra_shared.geo_math import (
-    teme_vel_to_ecef as _teme_vel_to_ecef,
+    teme_state_to_ecef as _teme_state_to_ecef,
 )
 
 import usage_log
@@ -3308,8 +3305,8 @@ def propagate_satellite_positions(
         if e != 0:
             continue
 
-        xe, ye, ze = _teme_to_ecef(r_teme[0], r_teme[1], r_teme[2], jd + fr)
-        vxe, vye, vze = _teme_vel_to_ecef(v_teme[0], v_teme[1], v_teme[2], jd + fr)
+        # Earth-relative ECEF velocity (Issue #19): includes the -omega x r term.
+        (xe, ye, ze), (vxe, vye, vze) = _teme_state_to_ecef(r_teme, v_teme, jd + fr)
         lat, lon, alt_m = _ecef_to_geodetic(xe * 1000, ye * 1000, ze * 1000)
 
         results.append(
@@ -12595,8 +12592,8 @@ def footprint():
             jd, fr = jday(now.year, now.month, now.day, now.hour, now.minute, now.second + now.microsecond / 1e6)
             error, r, v = satrec.sgp4(jd, fr)
             if error == 0:
-                r_ecef = _teme_to_ecef(r[0], r[1], r[2], jd + fr)
-                v_ecef = _teme_vel_to_ecef(v[0], v[1], v[2], jd + fr)
+                # Earth-relative ECEF state, km and km/s (Issue #19).
+                r_ecef, v_ecef = _teme_state_to_ecef(r, v, jd + fr)
                 # r_ecef is in km, _ecef_to_geodetic expects meters
                 lat, lon, alt_m = _ecef_to_geodetic(r_ecef[0] * 1000, r_ecef[1] * 1000, r_ecef[2] * 1000)
                 satellites.append(
@@ -13355,8 +13352,8 @@ def footprint_poll():
             jd, fr = jday(now.year, now.month, now.day, now.hour, now.minute, now.second + now.microsecond / 1e6)
             error, r, v = satrec.sgp4(jd, fr)
             if error == 0:
-                r_ecef = _teme_to_ecef(r[0], r[1], r[2], jd + fr)
-                v_ecef = _teme_vel_to_ecef(v[0], v[1], v[2], jd + fr)
+                # Earth-relative ECEF state, km and km/s (Issue #19).
+                r_ecef, v_ecef = _teme_state_to_ecef(r, v, jd + fr)
                 # r_ecef is in km, _ecef_to_geodetic expects meters
                 lat, lon, alt_m = _ecef_to_geodetic(r_ecef[0] * 1000, r_ecef[1] * 1000, r_ecef[2] * 1000)
                 satellites.append(
