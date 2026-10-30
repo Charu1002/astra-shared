@@ -85,6 +85,23 @@ def test_viewer_axis_range_mode_and_values(stub_radio, model):
 
 
 @pytest.mark.parametrize("model", FIXED_RANGE_MODELS)
-def test_viewer_axis_range_follows_max_gain(stub_radio, model):
-    _, layout = _render(model, 45)
-    assert layout["yaxis"]["range"] == [-85.0, 5.0]
+@pytest.mark.parametrize(
+    ("max_gain_dbi", "expected_bottom_db"),
+    [
+        (45, -85.0),
+        # astra-shared#82: the TX gain minimum is -10 dBi, so the axis bottom is
+        # -(Gmax + 40) = -30 dB, which is still -40 dBi absolute.
+        (-10, -30.0),
+        (6.6, -46.6),
+        # Below the minimum the viewer clamps to -10 dBi, as the parser does.
+        (-20, -30.0),
+    ],
+)
+def test_viewer_axis_range_follows_max_gain(stub_radio, model, max_gain_dbi, expected_bottom_db):
+    _, layout = _render(model, max_gain_dbi)
+    bottom, top = layout["yaxis"]["range"]
+
+    assert bottom == pytest.approx(expected_bottom_db)
+    assert top == 5.0
+    # The bottom edge is always -40 dBi absolute: the normalized bottom plus Gmax.
+    assert bottom + max(max_gain_dbi, -10.0) == pytest.approx(-40.0)
