@@ -6273,9 +6273,14 @@ def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, l
             seen_sat_ids.add(sat_id.strip())
             if record.get("pointing_mode") != mode:
                 return None, ["conflicting_coverage_assignment_chunk"]
-            if not _valid_coverage_assignment_record(record, mode):
-                return None, ["conflicting_coverage_assignment_chunk"]
+            # Reject giant-integer / non-finite values FIRST: _contains_non_finite
+            # handles an integer beyond the double range, whereas
+            # _valid_coverage_assignment_record's math.isfinite(float(x)) would
+            # raise OverflowError on it and escape the merge's (None, codes)
+            # contract as a 500 (R8-09).
             if _contains_non_finite(record):
+                return None, ["conflicting_coverage_assignment_chunk"]
+            if not _valid_coverage_assignment_record(record, mode):
                 return None, ["conflicting_coverage_assignment_chunk"]
             assignment_instant, assignment_error = parse_simulation_time_instant(record.get("time"))
             if assignment_error or assignment_instant != instant:
@@ -6307,7 +6312,10 @@ def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, l
         # missing edge would silently corrupt the declared coverage area).
         for _edge in ("west", "south", "east", "north"):
             _v = bounds.get(_edge)
-            if not isinstance(_v, (int, float)) or isinstance(_v, bool) or not math.isfinite(float(_v)):
+            # _contains_non_finite covers NaN/inf AND an int beyond the double
+            # range, without the float() that would raise OverflowError on a
+            # giant int and escape as a 500 (R8-09).
+            if not isinstance(_v, (int, float)) or isinstance(_v, bool) or _contains_non_finite(_v):
                 return None, ["conflicting_coverage_assignment_chunk"]
         for point in points or []:
             if not isinstance(point, dict):
@@ -6527,7 +6535,25 @@ COVERAGE_TIMESTEP_ENVELOPE_KEYS = (
 )
 
 
-def _polygon_coverage_envelope(component_sources: list[tuple[str, dict]]) -> dict:
+def _polygon_geometry_digest(polygon_regions) -> str:
+    """A stable digest of the polygon boundaries that define the public filtered
+    grid. Folded into the polygon-run coverage_config_hash so two shapes with
+    the same connected-component bboxes/spacing but different interiors (hence
+    different filtered public cells) get different hashes, as the plan requires
+    output-affecting geometry to (R8-02)."""
+    regions = [
+        {"id": region.get("id"), "step_km": region.get("step_km"), "geojson": region.get("geojson")}
+        for region in (polygon_regions or [])
+    ]
+    return hashlib.sha256(
+        json.dumps(
+            {"schema": "polygon_boundary_v1", "regions": regions},
+            sort_keys=True, separators=(",", ":"), default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _polygon_coverage_envelope(component_sources: list[tuple[str, dict]], polygon_digest: str | None = None) -> dict:
     """One polygon-run v2 envelope for a timestep computed as several grids
     (R7-02): one engine Coverage call per connected component of every
     polygon region, each its own dense grid with its own assignment table
@@ -6592,7 +6618,9 @@ def _polygon_coverage_envelope(component_sources: list[tuple[str, dict]]) -> dic
                 row["assignment_index"] = index_of[local_sat[old_index]]
     config_hash = hashlib.sha256(
         json.dumps(
-            {"schema": "polygon_coverage_config_hash_v1", "components": [chunk["coverage_config_hash"] for chunk in chunks]},
+            {"schema": "polygon_coverage_config_hash_v1",
+             "components": [chunk["coverage_config_hash"] for chunk in chunks],
+             "polygon_boundary": polygon_digest},
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
@@ -9778,7 +9806,10 @@ def _compute_polygon_snapshot(
     if pointing_mode == "earth_fixed":
         # Remaps the shared row objects in place, so flat_grid and every
         # bucket/component grid built above resolve against the one table.
-        envelope = _polygon_coverage_envelope([("engine", result) for result in component_results])
+        envelope = _polygon_coverage_envelope(
+            [("engine", result) for result in component_results],
+            polygon_digest=_polygon_geometry_digest(polygon_regions),
+        )
         if coverage_envelope is not None:
             coverage_envelope.update(envelope)
     aggregate = aggregate_polygon_stats(per_polygon_stats)
@@ -9938,7 +9969,8 @@ def _compute_polygon_coverage(
                 [
                     ("ui_temporal", {key: ts.get(key) for key in (*COVERAGE_TIMESTEP_ENVELOPE_KEYS, "grid", "bounds")})
                     for ts in component_timesteps
-                ]
+                ],
+                polygon_digest=_polygon_geometry_digest(polygon_regions),
             )
 
         polygons_bucket = []

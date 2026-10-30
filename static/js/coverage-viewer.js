@@ -398,7 +398,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         if (statsEl && aggregate) {
             const meanRx = aggregate.mean_rx_dbm !== null && aggregate.mean_rx_dbm !== undefined
                 ? `${aggregate.mean_rx_dbm.toFixed(1)} dBm` : 'n/a';
-            const covPct = aggregate.coverage_percent !== undefined
+            const covPct = Number.isFinite(aggregate.coverage_percent)
                 ? `${aggregate.coverage_percent.toFixed(0)}%` : 'n/a';
             statsEl.textContent =
                 `${aggregate.polygon_count} polygon(s), ${aggregate.total_points.toLocaleString()} points | `
@@ -1049,11 +1049,14 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             addDigitalLinkMetrics(lines, nearest);
         }
 
-        // Optional metrics - only show if defined
-        if (nearest.elevation_deg !== undefined) {
+        // Optional metrics - only show when finite. A no-coverage earth-fixed
+        // cell carries elevation_deg/distance_km = null (not undefined), so a
+        // presence-only guard would let null.toFixed() throw on the common case
+        // of clicking an uncovered cell (R8-16).
+        if (Number.isFinite(nearest.elevation_deg)) {
             lines.push(`<div class="coords">Elevation: ${nearest.elevation_deg.toFixed(1)}\u00B0</div>`);
         }
-        if (nearest.distance_km !== undefined) {
+        if (Number.isFinite(nearest.distance_km)) {
             lines.push(`<div class="coords">Distance: ${nearest.distance_km.toFixed(0)} km</div>`);
         }
         // Loss metrics are RF values too (GA-156) - only show if enabled (value > 0)
@@ -1149,7 +1152,12 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const fetchUrl = `/timestep/${idx}${query ? '?' + query : ''}`;
             const t0 = ANIM_DEBUG ? performance.now() : 0;
             const resp = await fetch(fetchUrl);
-            if (resp.ok) {
+            // A non-OK /timestep (e.g. 400 when the run state is gone, or 409/500)
+            // must not be swallowed into a silent frozen frame — raise so the
+            // catch below logs it with the HTTP status instead of returning
+            // undefined and stalling on the prior frame (R8-18).
+            if (!resp.ok) throw new Error(`timestep ${idx} fetch failed: HTTP ${resp.status}`);
+            {
                 const data = await resp.json();
                 timestepCache[idx] = data;
                 touchCacheEntry(idx);
