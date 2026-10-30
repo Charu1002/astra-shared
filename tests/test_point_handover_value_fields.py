@@ -115,6 +115,16 @@ def test_restore_installs_well_formed_bookkeeping():
         ("last_transition_metadata", {"assignment_changed": "true"}),
         ("last_transition_metadata", {"previous_serving_target_id": 7}),
         ("last_transition_metadata", {"transition_type": None, "assignment_changed": None}),
+        # R9-03: a FULL four-key record is still rejected when a value the
+        # producer always writes is absent/None -- transition_type None, or
+        # assignment_changed non-boolean -- because that combination cannot
+        # describe a real transition.
+        ("last_transition_metadata", {
+            "transition_type": None, "assignment_changed": False,
+            "previous_serving_target_id": "T0", "previous_serving_target": "A"}),
+        ("last_transition_metadata", {
+            "transition_type": "target_changed", "assignment_changed": None,
+            "previous_serving_target_id": "T0", "previous_serving_target": "A"}),
     ],
 )
 def test_restore_refuses_malformed_bookkeeping(field, value):

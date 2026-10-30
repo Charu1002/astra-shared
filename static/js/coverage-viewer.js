@@ -1111,6 +1111,30 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         }
     }
 
+    // A /timestep fetch that fails (non-OK response, or a network/JSON error)
+    // must put playback into a visible, terminal state and STOP the fetch loop,
+    // not be logged and swallowed while the viewer silently re-requests the same
+    // index on every clock tick (R9-04). The R8-18 `throw` alone did not achieve
+    // this: the catch two lines below turned it back into a resolved `undefined`,
+    // which Promise.all reads as success and the display code reads as "no data,
+    // keep the previous frame".
+    let timestepFetchFailed = false;
+    function reportTimestepFetchFailure(idx, err) {
+        timestepFetchFailed = true;
+        // Pause playback so the clock tick stops re-requesting the failed frame.
+        try { if (viewer && viewer.clock) viewer.clock.shouldAnimate = false; } catch (_) { /* no clock */ }
+        let notice = document.getElementById('coverage-timestep-error');
+        if (!notice) {
+            notice = document.createElement('div');
+            notice.id = 'coverage-timestep-error';
+            notice.setAttribute('role', 'alert');
+            document.body.appendChild(notice);
+        }
+        const detail = err && err.message ? err.message : String(err);
+        notice.textContent = `Playback stopped: timestep ${idx} could not be loaded (${detail}). Reload the page to retry.`;
+        notice.style.display = 'block';
+    }
+
     /**
      * Fetch and cache a timestep with race condition prevention
      */
@@ -1120,6 +1144,10 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             touchCacheEntry(idx);   // a hit is an access — keeps hot entries alive
             return timestepCache[idx];
         }
+        // Once a terminal fetch failure has been reported, do not keep issuing
+        // network requests for uncached timesteps — that unbounded refetch is
+        // exactly what R9-04 closes. Return the (absent) cache entry, no fetch.
+        if (timestepFetchFailed) return timestepCache[idx];
         // Return the in-progress promise so callers can await the same fetch — not stale undefined
         if (pendingFetches.has(idx)) {
             return pendingFetches.get(idx);
@@ -1182,6 +1210,9 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             }
         } catch (e) {
             console.error('[fetchAndCacheTimestep] Error:', e);
+            // Surface the failure and halt playback/refetch instead of resolving
+            // undefined as if the fetch had succeeded (R9-04).
+            reportTimestepFetchFailure(idx, e);
         } finally {
             pendingFetches.delete(idx);
         }

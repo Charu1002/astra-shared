@@ -4994,15 +4994,20 @@ def _valid_point_transition_metadata(metadata) -> bool:
     # silent nulls for the missing fields (R8-05).
     if not isinstance(metadata, dict) or set(metadata) != set(_POINT_TRANSITION_METADATA_FIELDS):
         return False
-    transition_type = metadata.get("transition_type")
-    if transition_type is not None and transition_type not in _POINT_TRANSITION_TYPES:
+    # The producer always writes a real transition enum and a real boolean for
+    # every row (_point_handover_value_by_sat_id stores None only when ALL four
+    # values are None, which this four-key record is not). A restored record
+    # with transition_type absent/None or assignment_changed non-boolean is
+    # therefore semantically impossible; reject it rather than overlay a
+    # half-specified transition onto an exact retry (R9-03).
+    if metadata.get("transition_type") not in _POINT_TRANSITION_TYPES:
         return False
-    if not isinstance(metadata.get("assignment_changed"), (bool, type(None))):
+    if not isinstance(metadata.get("assignment_changed"), bool):
         return False
     for field in ("previous_serving_target_id", "previous_serving_target"):
         if not isinstance(metadata.get(field), (str, type(None))):
             return False
-    return any(value is not None for value in metadata.values())
+    return True
 
 
 def _overlay_persisted_transition_metadata(result: dict | None, state: dict, scope: tuple[str, str, str], time_iso: str) -> None:
