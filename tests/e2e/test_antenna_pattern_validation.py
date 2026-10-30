@@ -58,15 +58,33 @@ def is_server_running() -> bool:
         return False
 
 
-def wait_for_csv(filepath: Path, timeout: int = 120) -> bool:
-    """Poll until CSV file exists and has content."""
+def coverage_csv_candidates() -> list[Path]:
+    """Return all possible coverage_grid.csv locations, newest first.
+
+    The app writes simulation outputs to the authenticated user's
+    projects/<user>/Current folder and to projects/<user>/Current/runs/<run_id>
+    instead of the app root. Keep the legacy root path as a fallback for older
+    servers. Same lookup as test_coverage_rf_validation.py, plus the runs folders.
+    """
+    candidates = [CSV_PATH]
+    projects_dir = PROJECT_ROOT / "projects"
+    if projects_dir.exists():
+        candidates.extend(projects_dir.glob("*/Current/coverage_grid.csv"))
+        candidates.extend(projects_dir.glob("*/Current/runs/*/coverage_grid.csv"))
+    return sorted((p for p in candidates if p.exists()), key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def wait_for_csv(since: float, timeout: int = 120) -> Path | None:
+    """Poll until a fresh coverage CSV exists and has content."""
     start = time.time()
     while time.time() - start < timeout:
-        if filepath.exists() and filepath.stat().st_size > 100:
-            time.sleep(1)
-            return True
+        for filepath in coverage_csv_candidates():
+            if filepath.stat().st_mtime >= since and filepath.stat().st_size > 100:
+                # Wait a bit more to ensure file is fully written
+                time.sleep(1)
+                return filepath
         time.sleep(2)
-    return False
+    return None
 
 
 def compute_bessel_pattern_reference(
@@ -205,20 +223,22 @@ def run_coverage_simulation(params: dict, timeout: int = 180) -> pd.DataFrame:
     # Trigger computation via HTTP
     full_params["prepare"] = "1"
     url = f"{BASE_URL}/globe"
+    run_started_at = time.time()
 
     try:
         response = requests.get(url, params=full_params, timeout=timeout)
         response.raise_for_status()
 
-        if not wait_for_csv(CSV_PATH, timeout=60):
-            pytest.fail(f"CSV file not created at {CSV_PATH}")
+        csv_path = wait_for_csv(run_started_at, timeout=60)
+        if csv_path is None:
+            pytest.fail("CSV file not created in app root or any user's Current or Current/runs folder")
 
     except requests.RequestException as e:
         pytest.fail(f"Request failed: {e}")
 
     # Parse CSV
     try:
-        df = pd.read_csv(CSV_PATH)
+        df = pd.read_csv(csv_path)
         if df.empty:
             pytest.fail("CSV file is empty")
 
