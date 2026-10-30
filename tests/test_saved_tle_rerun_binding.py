@@ -83,8 +83,8 @@ MODES = {
 
 
 @pytest.fixture
-def engines(env, monkeypatch):
-    client, tmp_path = env
+def engines(request, monkeypatch):
+    client, tmp_path = request.getfixturevalue("env")
     fetched = {"tles": TLES_A, "calls": 0}
 
     def fetch(*_args, **_kwargs):
