@@ -4908,6 +4908,11 @@ def _point_handover_value_by_sat_id(result: dict, time_iso: str) -> dict:
             metadata[field] = value
         context[sat_id] = {
             **context[sat_id],
+            # Stored as the accepted sample's own time text, matching the
+            # projection rows' time_iso; every reader (the record-key validation
+            # and the exact-retry overlay) normalizes it before comparing, so the
+            # stored spelling need not be pre-canonicalized (R8-05: not a
+            # functional defect — the canonical-equality invariant holds on read).
             "last_time": str(time_iso),
             "last_semantic_content_hash": _point_semantic_content_hash({"columns": columns, "rows": [row]}),
             "last_transition_metadata": metadata if any(v is not None for v in metadata.values()) else None,
@@ -4983,7 +4988,11 @@ def _valid_point_transition_metadata(metadata) -> bool:
     at least one set (an all-None set is stored as None)."""
     if metadata is None:
         return True
-    if not isinstance(metadata, dict) or not metadata or set(metadata) - set(_POINT_TRANSITION_METADATA_FIELDS):
+    # Require exactly the four transition fields (all present), not just a
+    # non-empty subset: the producer always writes all four, and a partial
+    # record would otherwise be installed and overlaid onto an exact retry with
+    # silent nulls for the missing fields (R8-05).
+    if not isinstance(metadata, dict) or set(metadata) != set(_POINT_TRANSITION_METADATA_FIELDS):
         return False
     transition_type = metadata.get("transition_type")
     if transition_type is not None and transition_type not in _POINT_TRANSITION_TYPES:
@@ -6146,6 +6155,13 @@ def adapt_coverage_merge_chunks(sources: list[tuple[str, dict]]) -> list[dict]:
         kind, raw = source
         source_id = raw.get("chunk_id") if isinstance(raw, dict) and isinstance(raw.get("chunk_id"), str) else None
         if kind == "engine":
+            chunk = coverage_merge_chunk_from_engine(raw, source_chunk_id=source_id)
+        elif kind == "replay" and isinstance(raw, dict) and ("points" in raw or "coverage" in raw) and "grid" not in raw:
+            # The plan's adapter table permits a replay row to be in engine-result
+            # shape (top-level points / nested coverage) as well as stored-timestep
+            # shape; dispatch an engine-shaped imported replay to the engine
+            # adapter. A row mixing grid WITH engine aliases still falls to the
+            # timestep adapter, which refuses it as a mixed alias (R8-04).
             chunk = coverage_merge_chunk_from_engine(raw, source_chunk_id=source_id)
         else:
             chunk = coverage_merge_chunk_from_timestep(raw, kind, source_chunk_id=source_id)
@@ -14963,6 +14979,13 @@ def _run_bound_project_data(data: dict, run_binding: dict, save_tles: bool) -> d
         run_binding["warnings"].append(SAVE_RUN_TLES_UNAVAILABLE_WARNING)
         return project
     started_tles = started_tles if isinstance(started_tles, dict) else {}
+    # When the server has no recorded run_settings (settings is None), the page's
+    # saved_tles block is the current form's, not the run's start, and the live
+    # TLE globals it echoes are shared across concurrent viewers — so its
+    # input-echo metadata can belong to another run. Drop those keys in that
+    # case; the run's own TLEs below still populate saved_tles (R8-19).
+    if not isinstance(run_binding.get("settings"), dict):
+        started_tles = {}
     saved_tles = {key: started_tles[key] for key in _SAVED_TLES_INPUT_KEYS if key in started_tles}
     saved_tles["source"] = live.get("source")
     saved_tles.update(copy.deepcopy(run_tles))
