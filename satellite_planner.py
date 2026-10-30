@@ -4572,10 +4572,9 @@ def _render_antenna_pattern(params: dict) -> str:
         go.Scatter(
             x=angles,
             y=gains,
-            mode="lines+markers",
+            mode="lines",
             name="Antenna Pattern",
             line={"color": "#00d4ff"},
-            marker={"size": 4},
         )
     )
 
@@ -4591,6 +4590,11 @@ def _render_antenna_pattern(params: dict) -> str:
         annotation_position="bottom left",
     )
 
+    yaxis_cfg = {"showgrid": True, "dtick": 10}
+    if model in ("bessel", "phased_array"):
+        # Display limit only: -40 dBi absolute.
+        yaxis_cfg["range"] = [-(max_gain_dbi + 40.0), 5.0]
+
     # Layout with dark theme
     fig.update_layout(
         title=f"Antenna Pattern - {model_display}",
@@ -4599,7 +4603,7 @@ def _render_antenna_pattern(params: dict) -> str:
         template="plotly_dark",
         height=600,
         xaxis={"showgrid": True, "dtick": 15},
-        yaxis={"showgrid": True, "dtick": 10},
+        yaxis=yaxis_cfg,
         margin={"l": 60, "r": 20, "t": 60, "b": 60},
     )
 
