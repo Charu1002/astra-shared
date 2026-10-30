@@ -1011,7 +1011,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const iVal = nearest.i_dbm;
             const hasI = iVal !== null && iVal !== undefined && !isNaN(iVal) && iVal > -900;
             lines.push(`<div class="coords">I (interference): ${hasI ? iVal.toFixed(RF_DECIMALS) + ' dBm' : 'None'}</div>`);
-            if (nearest.n_dbm !== undefined) {
+            if (Number.isFinite(nearest.n_dbm)) {
                 lines.push(`<div class="coords">N (noise): ${nearest.n_dbm.toFixed(RF_DECIMALS)} dBm</div>`);
             }
             lines.push(`<div class="coords">Rx Power: ${formatRxPower(rxPowerVal)}</div>`);
