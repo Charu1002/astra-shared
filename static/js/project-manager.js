@@ -490,6 +490,12 @@ function populateForm(data) {
         if (stepInput) stepInput.value = geo.step_s;
     }
 
+    // The saved Coverage analysis settings. Declared here, before their first
+    // use just below: declared further down (with the rest of the Coverage
+    // fields) they were read before initialization, and every project without
+    // constellation.geo.multibeam_enabled (any imported CLI config) failed to load.
+    const cov = data.analysis?.coverage || {};
+
     // Multibeam CINR restoration — check constellation.geo first (GUI saves), then analysis.coverage (CLI configs)
     const multibeamSrc = (geo.multibeam_enabled !== undefined) ? geo : (cov || {});
     if (multibeamSrc.multibeam_enabled !== undefined) {
@@ -724,8 +730,7 @@ function populateForm(data) {
     if (point.min_el !== undefined) document.querySelector('[name="point_min_el"]').value = point.min_el;
     if (point.recording_duration_h !== undefined) document.querySelector('[name="point_recording_duration_h"]').value = point.recording_duration_h;
 
-    // Coverage params
-    const cov = data.analysis?.coverage || {};
+    // Coverage params (cov, declared above)
 
     // Polygon-Based Coverage Prediction: restore Area of Interest mode and the
     // Polygon List display. Note: this only restores list metadata (name,

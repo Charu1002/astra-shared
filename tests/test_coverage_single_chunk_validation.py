@@ -5,7 +5,12 @@ import math
 import pytest
 
 import satellite_planner as sp
-from satellite_planner import merge_coverage_assignment_chunks
+
+
+def _merge_engine_chunks(chunks):
+    """Engine-shaped chunks through the plan's engine adapter (R7-05: the merge
+    helper itself takes only normalized CoverageMergeChunkV2 chunks)."""
+    return sp.merge_coverage_sources([("engine", chunk) for chunk in chunks])
 
 _BOUNDS = {"west": 0, "south": 0, "east": 1, "north": 1, "latSteps": 1, "lonSteps": 1, "latStep": 1, "lonStep": 1}
 _ASSIGNMENT = {
@@ -51,7 +56,7 @@ def _covered_cell(**extra):
 
 
 def test_a_no_serving_cell_with_every_engine_field_null_is_accepted():
-    merged, errors = merge_coverage_assignment_chunks([_chunk(_no_serving_cell(pointing_mode="earth_fixed"))])
+    merged, errors = _merge_engine_chunks([_chunk(_no_serving_cell(pointing_mode="earth_fixed"))])
     assert errors == []
     assert merged is not None
 
@@ -60,7 +65,7 @@ def test_a_no_serving_cell_without_the_null_fields_is_still_accepted():
     # Absent fields are null fields; only a present value is a contradiction.
     cell = {"row": 0, "col": 0, "assignment_index": -1, "serving_satellite_present": False,
             "serving_beam_idle": False, "no_coverage_reason": "beam_idle"}
-    merged, errors = merge_coverage_assignment_chunks([_chunk(cell)])
+    merged, errors = _merge_engine_chunks([_chunk(cell)])
     assert errors == []
 
 
@@ -70,7 +75,7 @@ def test_a_no_serving_cell_without_the_null_fields_is_still_accepted():
      ("distance_km", 900.0), ("in_field_of_regard", True), ("serving_target_id", "T1"), ("sat_id", "SAT-1")],
 )
 def test_a_no_serving_cell_carrying_a_serving_or_link_value_is_rejected(field, value):
-    merged, errors = merge_coverage_assignment_chunks([_chunk(_no_serving_cell(**{field: value}))])
+    merged, errors = _merge_engine_chunks([_chunk(_no_serving_cell(**{field: value}))])
     assert merged is None
     assert errors == ["conflicting_coverage_assignment_chunk"]
 
@@ -78,18 +83,18 @@ def test_a_no_serving_cell_carrying_a_serving_or_link_value_is_rejected(field, v
 @pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
 @pytest.mark.parametrize("field", ["rx_dbm", "cn_db", "pfd_margin_db"])
 def test_a_covered_cell_with_a_non_finite_link_value_is_rejected(field, value):
-    merged, errors = merge_coverage_assignment_chunks([_chunk(_covered_cell(**{field: value}))])
+    merged, errors = _merge_engine_chunks([_chunk(_covered_cell(**{field: value}))])
     assert merged is None
     assert errors == ["conflicting_coverage_assignment_chunk"]
 
 
 def test_a_covered_cell_whose_pointing_mode_disagrees_with_the_chunk_is_rejected():
-    merged, errors = merge_coverage_assignment_chunks([_chunk(_covered_cell(pointing_mode="nadir"))])
+    merged, errors = _merge_engine_chunks([_chunk(_covered_cell(pointing_mode="nadir"))])
     assert merged is None
     assert errors == ["conflicting_coverage_assignment_chunk"]
 
 
 def test_a_valid_covered_cell_is_accepted():
-    merged, errors = merge_coverage_assignment_chunks([_chunk(_covered_cell(pointing_mode="earth_fixed"))])
+    merged, errors = _merge_engine_chunks([_chunk(_covered_cell(pointing_mode="earth_fixed"))])
     assert errors == []
     assert merged is not None

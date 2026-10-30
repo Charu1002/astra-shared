@@ -232,3 +232,37 @@ def test_reset_timesteps_clears_the_point_state():
     assert state.live_point_analysis_csv_rows == [] and state.live_point_analysis_projection_keys == set()
     assert state.point_handover_state == {}
     assert state.last_point_analysis_instant_ms is None and state.last_point_analysis_semantic_hash is None
+
+
+def test_an_exact_retry_renders_the_transition_stored_with_the_sample(client, monkeypatch):
+    # R7-06 / plan §6.5 rule 3: the first poll at this instant was a target
+    # change. Recomputed now (the handover context has moved on to that
+    # sample), the same satellite reads same_target; the retry must show the
+    # stored target_changed, not the recomputation.
+    test_client, engine = client
+    columns = ["sat_id", "sat_name", "rx_power_dbm", "serving_target_id", "serving_target", "beam_idle",
+               "transition_type", "assignment_changed", "previous_serving_target_id", "previous_serving_target"]
+    monkeypatch.setattr(
+        sp, "_radio_point_analysis_bulk",
+        lambda *args, **kwargs: {"columns": list(columns), "rows": [list(row) for row in engine["rows"]]},
+    )
+    rendered = []
+    real_summary = sp.summarize_point_cn_metrics
+
+    def capture(cols, rows):
+        rendered.append({"columns": list(cols or []), "rows": [list(row) for row in rows or []]})
+        return real_summary(cols, rows)
+
+    monkeypatch.setattr(sp, "summarize_point_cn_metrics", capture)
+    run_id = _start_live_point_run()
+    engine["rows"] = [["25544", "ISS", -100.0, "T2", "Delhi", "false", "target_changed", "true", "T1", "Bengaluru"]]
+    assert test_client.get(f"/view_poll?run_id={run_id}").status_code == 200
+    engine["rows"] = [["25544", "ISS", -100.0, "T2", "Delhi", "false", "same_target", "false", "T2", "Delhi"]]
+    retry = test_client.get(f"/view_poll?run_id={run_id}")
+    assert retry.status_code == 200, retry.get_json()
+
+    row = dict(zip(rendered[-1]["columns"], rendered[-1]["rows"][0]))
+    assert (row["transition_type"], row["assignment_changed"]) == ("target_changed", True)
+    assert (row["previous_serving_target_id"], row["previous_serving_target"]) == ("T1", "Bengaluru")
+    # Nothing was committed by the retry.
+    assert len(live_source_store.retrieve_point_projection_rows(run_id)) == 1

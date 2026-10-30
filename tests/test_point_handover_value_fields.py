@@ -5,6 +5,7 @@ record persisted before these fields existed still restores."""
 
 import time
 
+import pytest
 from astra_shared import live_source_store
 
 import satellite_planner as sp
@@ -75,3 +76,66 @@ def test_restore_accepts_legacy_and_extended_values_but_not_unknown_fields():
     )
     assert restored == {(*scope, "LEGACY"): context, (*scope, "NEW"): extended}
     assert sp._point_handover_context_for_scope(restored, scope) == {"LEGACY": context, "NEW": context}
+
+
+_CONTEXT = {"previous_serving_target_id": "T1", "previous_serving_target": "B", "previous_beam_idle": False}
+_HASH = "a" * 64
+_METADATA = {
+    "transition_type": "target_changed",
+    "assignment_changed": True,
+    "previous_serving_target_id": "T0",
+    "previous_serving_target": "A",
+}
+
+
+def _restore_one(state):
+    scope = ("u", "run-1", "hash")
+    record = {"user_or_session_id": "u", "run_id": "run-1", "pointing_config_hash": "hash", "sat_id": "S", "state": state}
+    return sp._restore_point_handover_state([record], scope)
+
+
+def test_restore_installs_well_formed_bookkeeping():
+    state = {**_CONTEXT, "last_time": "2026-01-01T00:00:00.123Z", "last_semantic_content_hash": _HASH,
+             "last_transition_metadata": dict(_METADATA)}
+    assert _restore_one(state) == {("u", "run-1", "hash", "S"): state}
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        # R7-06: right-typed but malformed values are refused, not installed.
+        ("last_time", "yesterday"),
+        ("last_time", ""),
+        ("last_semantic_content_hash", "not-a-hash"),
+        ("last_semantic_content_hash", "A" * 64),
+        ("last_semantic_content_hash", "a" * 63),
+        ("last_transition_metadata", {}),
+        ("last_transition_metadata", {"transition_type": "teleported"}),
+        ("last_transition_metadata", {"transition_type": "initial", "extra": 1}),
+        ("last_transition_metadata", {"assignment_changed": "true"}),
+        ("last_transition_metadata", {"previous_serving_target_id": 7}),
+        ("last_transition_metadata", {"transition_type": None, "assignment_changed": None}),
+    ],
+)
+def test_restore_refuses_malformed_bookkeeping(field, value):
+    state = {**_CONTEXT, "last_time": "2026-01-01T00:00:00.123Z", "last_semantic_content_hash": _HASH,
+             "last_transition_metadata": dict(_METADATA), field: value}
+    assert _restore_one(state) == {}
+
+
+def test_an_accepted_sample_stores_bookkeeping_its_restore_accepts():
+    result = {
+        "columns": list(_COLUMNS),
+        "rows": [["25544", "ISS", -100.0, "42", "Bengaluru", "false", "target_changed", True, 41, "Delhi"]],
+    }
+    value = sp._point_handover_value_by_sat_id(result, "2026-10-05T04:30:00.123456Z")["25544"]
+    assert value["last_time"] == "2026-10-05T04:30:00.123456Z"  # the accepted sample's own time text
+    assert value["last_transition_metadata"] == {
+        "transition_type": "target_changed",
+        "assignment_changed": True,
+        "previous_serving_target_id": "41",
+        "previous_serving_target": "Delhi",
+    }
+    record = {"user_or_session_id": "u", "run_id": "r", "pointing_config_hash": "h", "sat_id": "25544", "state": value}
+    # What a run stores, it restores.
+    assert sp._restore_point_handover_state([record], ("u", "r", "h")) == {("u", "r", "h", "25544"): value}

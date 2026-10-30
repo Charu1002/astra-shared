@@ -7,8 +7,13 @@ import satellite_planner as sp
 from satellite_planner import (
     _repair_point_csv_projection,
     _validate_coverage_propagation_rows,
-    merge_coverage_assignment_chunks,
 )
+
+
+def _merge_engine_chunks(chunks):
+    """Engine-shaped chunks through the plan's engine adapter (R7-05: the merge
+    helper itself takes only normalized CoverageMergeChunkV2 chunks)."""
+    return sp.merge_coverage_sources([("engine", chunk) for chunk in chunks])
 
 
 def test_coverage_merge_rejects_conflicting_same_cell_assignment():
@@ -40,7 +45,7 @@ def test_coverage_merge_rejects_conflicting_same_cell_assignment():
     cell.update({key: assignment[key] for key in sp._COVERAGE_COVERED_SERVING_KEYS})
     first = {**base, "points": [{**cell, "rx_dbm": -80.0}]}
     second = {**base, "points": [{**cell, "rx_dbm": -90.0}]}
-    merged, errors = merge_coverage_assignment_chunks([first, second])
+    merged, errors = _merge_engine_chunks([first, second])
     assert merged is None
     assert errors == ["conflicting_coverage_assignment_chunk"]
 
@@ -67,7 +72,7 @@ def test_coverage_merge_rejects_mixed_series_pointing_mode():
     first = {**base, "coverage_time": "2026-01-01T00:00:00Z", "pointing_mode": "nadir"}
     second = {**base, "coverage_time": "2026-01-01T00:01:00Z", "pointing_mode": "earth_fixed"}
 
-    merged, errors = merge_coverage_assignment_chunks([first, second])
+    merged, errors = _merge_engine_chunks([first, second])
 
     assert merged is None
     assert errors == ["conflicting_coverage_assignment_chunk"]
@@ -104,7 +109,7 @@ def test_nadir_assignment_row_rejects_target_fields():
         "bounds": {"west": 0, "south": 0, "east": 1, "north": 1, "latSteps": 1, "lonSteps": 1, "latStep": 1, "lonStep": 1},
     }
 
-    merged, errors = merge_coverage_assignment_chunks([chunk])
+    merged, errors = _merge_engine_chunks([chunk])
 
     assert merged is None
     assert errors == ["conflicting_coverage_assignment_chunk"]

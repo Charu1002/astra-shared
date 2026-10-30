@@ -17,6 +17,13 @@ USER_ID = "coverage-single-write-user"
 SATS = [{"id": "SAT-1", "name": "SAT-1", "lat": 35.5, "lon": 139.5, "alt_km": 550.0}]
 GRID = [{"lat": 35.0, "lon": 139.0, "rx": -90.0, "sat_id": "SAT-1"}]
 BOUNDS = {"west": 138.0, "east": 140.0, "south": 34.0, "north": 36.0, "latSteps": 1, "lonSteps": 1}
+EF_ASSIGNMENT = {
+    "assignment_index": 0, "sat_id": "SAT-1", "pointing_mode": "earth_fixed", "beam_idle": False,
+    "beam_idle_reason": "", "serving_target_id": "T1", "serving_target": "Target 1", "serving_target_index": 0,
+    "target_lat": 35.0, "target_lon": 139.0, "target_alt_km": 0.0, "target_x_km": 1000.0,
+    "target_y_km": 2000.0, "target_z_km": 3000.0, "steering_deg": 5.0, "target_elevation_deg": 45.0,
+    "in_field_of_regard": True,
+}
 
 
 @pytest.fixture
@@ -45,6 +52,9 @@ def _start_live_recording(pointing_mode="nadir"):
     us.live_session_active = True
     us.live_session_start = dt.datetime.now(dt.timezone.utc)
     us.live_session_duration = 3600.0
+    if pointing_mode == "earth_fixed":
+        # The live session's one result id, set when the session started.
+        us.live_coverage_result_id = "live-session-1"
     return us
 
 
@@ -54,6 +64,14 @@ def _stub_engine(monkeypatch):
     def build(*_a, pointing_mode="nadir", coverage_time=None, coverage_result_id=None, **_k):
         if pointing_mode != "earth_fixed":
             return [dict(p) for p in GRID], dict(BOUNDS)
+        # A complete v2 Earth-fixed result (one covered cell, one assignment
+        # row): every live poll timestep must merge (R7-05).
+        assignment = {**EF_ASSIGNMENT, "time": coverage_time}
+        cell = {
+            **GRID[0], "row": 0, "col": 0, "assignment_index": 0, "pointing_mode": "earth_fixed",
+            "serving_satellite_present": True, "serving_beam_idle": False, "no_coverage_reason": None,
+            "time": coverage_time, **{key: assignment[key] for key in sp._COVERAGE_COVERED_SERVING_KEYS},
+        }
         return {
             "result_schema_version": 2,
             "coverage_config_hash": "hash-1",
@@ -61,9 +79,9 @@ def _stub_engine(monkeypatch):
             "coverage_time": coverage_time,
             "pointing_mode": "earth_fixed",
             "satellite_order": ["SAT-1"],
-            "points": [dict(p) for p in GRID],
+            "points": [cell],
             "bounds": dict(BOUNDS),
-            "coverage": {"assignment_table": [{"satellite_index": 0, "beam_idle": False}]},
+            "coverage": {"assignment_table": [assignment]},
         }
 
     monkeypatch.setattr(sp, "build_coverage_grid", build)
@@ -111,8 +129,8 @@ def test_an_earth_fixed_polls_csv_timestep_keeps_its_normalised_time_and_metadat
     assert timestep["time_iso"].endswith("Z") and "." in timestep["time_iso"]
     assert timestep["bounds"] == BOUNDS
     assert timestep["coverage_time"] == timestep["time_iso"]
-    assert timestep["coverage_config_hash"] == "hash-1" and "coverage_result_id" in timestep
-    assert timestep["assignment_table"] == [{"satellite_index": 0, "beam_idle": False}]
+    assert timestep["coverage_config_hash"] == "hash-1" and timestep["coverage_result_id"] == "live-session-1"
+    assert timestep["assignment_table"] == [{**EF_ASSIGNMENT, "time": timestep["time_iso"]}]
     # The replay copy carries the same normalised time.
     assert us.live_session_timesteps[-1]["time_iso"] == timestep["time_iso"]
 

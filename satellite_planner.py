@@ -1007,11 +1007,15 @@ def _new_run_state(base: UserState) -> UserState:
     # Leave them as the fresh per-run defaults here; _activate_execution_run
     # rebinds them to the owning RunExecution's authoritative objects.
     run_local_fields = {"progress", "engine_cancel_event", "radio_engine_jobs"}
+    # The TLEs a run used are set by the run itself when it builds its
+    # constellation (or restores its record); a copy of the base's would be an
+    # earlier, unrelated run's TLEs that a save then archives as this run's (R7-01).
+    run_owned_fields = {"session_tles"}
     for name in UserState.__dataclass_fields__:
         if name in user_wide_fields:
             setattr(state, name, getattr(base, name))
             continue
-        if name in run_local_fields:
+        if name in run_local_fields or name in run_owned_fields:
             continue
         value = getattr(base, name)
         try:
@@ -1263,7 +1267,9 @@ def _record_run_failure(execution, exc: BaseException, analysis_mode: str, us: U
     # replay it deterministically rather than only a reduced summary.
     error_envelope = None
     exc_payload = exc.args[0] if getattr(exc, "args", None) else None
-    if isinstance(exc_payload, dict) and exc_payload.get("error"):
+    if isinstance(exc, CoverageMergeError):
+        error_envelope = coverage_assignment_merge_error_envelope(exc.codes)
+    elif isinstance(exc_payload, dict) and exc_payload.get("error"):
         error_envelope = exc_payload
     elif getattr(exc, "code", None) is not None:
         try:
@@ -2984,6 +2990,47 @@ def build_coverage_constellation(
     return []
 
 
+def _preloaded_session_tles(tles: list[dict], origin: dict | None) -> dict | None:
+    """The session_tles of a run that starts from TLEs it was handed (a saved
+    project's TLEs or a validated live-source payload) rather than fetched:
+    exactly those TLEs, with the metadata of where they came from (R7-01).
+    Without an origin the run cannot say what the TLEs are, so it has none."""
+    if not isinstance(origin, dict):
+        return None
+    satellites = copy.deepcopy([tle for tle in tles if isinstance(tle, dict)])
+    if not satellites:
+        return None
+    session_tles = {key: copy.deepcopy(value) for key, value in origin.items() if value is not None}
+    session_tles["satellites"] = satellites
+    return session_tles
+
+
+def _saved_project_tles_origin(saved_project_tles: dict | None) -> dict | None:
+    """Where a saved project's TLEs came from, as the run's session_tles record it."""
+    if not isinstance(saved_project_tles, dict):
+        return None
+    tle_source = saved_project_tles.get("tle_source")
+    return {
+        "captured_at": saved_project_tles.get("captured_at"),
+        "provider": tle_source,
+        "source": "category",
+        "tle_source": tle_source,
+        "category_id": saved_project_tles.get("category_id"),
+    }
+
+
+def _live_payload_tles_origin(payload: dict | None, live_source: str) -> dict | None:
+    """Where a validated live-source payload's TLEs came from (the same shape a
+    persisted record's own TLEs are read back with, _record_session_tles)."""
+    if not isinstance(payload, dict):
+        return None
+    return {
+        "provider": payload.get("provider"),
+        "source": live_source,
+        "tle_source": live_source,
+    }
+
+
 def build_live_coverage_constellation(
     category_id: int,
     max_sats: int,
@@ -2991,6 +3038,7 @@ def build_live_coverage_constellation(
     preloaded_tles: list[dict] | None = None,
     saved_epoch: _dt.datetime | None = None,
     user_id: str | None = None,
+    preloaded_origin: dict | None = None,
 ) -> list[dict]:
     """
     Build constellation from live TLEs for coverage mode.
@@ -3003,11 +3051,17 @@ def build_live_coverage_constellation(
         preloaded_tles: Optional pre-loaded TLEs from saved project (skips API fetch)
         saved_epoch: Optional epoch from saved project (for TLE reproducibility).
                     When provided, satellites are propagated to this time instead of now().
+        preloaded_origin: Where preloaded_tles came from; recorded with them as
+                    this run's session_tles.
 
     Returns:
         List of satellite dicts with Satrec objects
     """
     us = get_user_state(user_id)
+    # This run's TLEs are exactly the ones this build uses, set below once they
+    # are known. Never keep a copy an earlier run left in the state (R7-01): a
+    # build that fails or is handed TLEs of unknown origin has none.
+    us.session_tles = None
 
     if not HAS_SGP4:
         us.progress.add_message("SGP4 module not available")
@@ -3052,6 +3106,8 @@ def build_live_coverage_constellation(
             "satellites": tles[:max_sats],  # Store only the TLEs we're using
         }
         us.progress.add_message(f"Stored {len(us.session_tles['satellites'])} TLEs for project reproducibility")
+    else:
+        us.session_tles = _preloaded_session_tles(tles, preloaded_origin)
 
     us.progress.add_message(
         f"{'Using' if preloaded_tles else 'Fetched'} {len(tles)} TLEs, building satellite objects..."
@@ -4817,6 +4873,10 @@ _POINT_TRANSITION_METADATA_FIELDS = (
     "previous_serving_target_id",
     "previous_serving_target",
 )
+# The engine's transition types (radio rf_log); a restored record naming any
+# other is malformed.
+_POINT_TRANSITION_TYPES = frozenset({"initial", "same_target", "target_changed", "became_assigned", "became_idle"})
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _POINT_HANDOVER_KEY_FIELDS = ("user_or_session_id", "run_id", "pointing_config_hash", "sat_id")
 
 
@@ -4842,6 +4902,9 @@ def _point_handover_value_by_sat_id(result: dict, time_iso: str) -> dict:
                 value = str(value).strip().lower() == "true"
             elif value in ("",):
                 value = None
+            elif value is not None:
+                # Ids and labels are text; the restore validation requires it.
+                value = str(value)
             metadata[field] = value
         context[sat_id] = {
             **context[sat_id],
@@ -4901,7 +4964,62 @@ def _point_handover_record_key(record) -> tuple[str, str, str, str] | None:
         return None
     if not all(isinstance(state[field], types) for field, types in _POINT_HANDOVER_VALUE_FIELDS.items() if field in state):
         return None
+    # The §6.5 bookkeeping is checked for what it is, not only its type (R7-06):
+    # a right-typed but malformed value would otherwise be installed and later
+    # decide a retry or render as a transition.
+    if "last_time" in state and normalize_simulation_time(state["last_time"])[0] is None:
+        return None
+    content_hash = state.get("last_semantic_content_hash")
+    if content_hash is not None and not _SHA256_HEX.fullmatch(content_hash):
+        return None
+    if not _valid_point_transition_metadata(state.get("last_transition_metadata")):
+        return None
     return key
+
+
+def _valid_point_transition_metadata(metadata) -> bool:
+    """A stored last_transition_metadata: None, or the per-satellite transition
+    fields _point_handover_value_by_sat_id records, each of its own type, with
+    at least one set (an all-None set is stored as None)."""
+    if metadata is None:
+        return True
+    if not isinstance(metadata, dict) or not metadata or set(metadata) - set(_POINT_TRANSITION_METADATA_FIELDS):
+        return False
+    transition_type = metadata.get("transition_type")
+    if transition_type is not None and transition_type not in _POINT_TRANSITION_TYPES:
+        return False
+    if not isinstance(metadata.get("assignment_changed"), (bool, type(None))):
+        return False
+    for field in ("previous_serving_target_id", "previous_serving_target"):
+        if not isinstance(metadata.get(field), (str, type(None))):
+            return False
+    return any(value is not None for value in metadata.values())
+
+
+def _overlay_persisted_transition_metadata(result: dict | None, state: dict, scope: tuple[str, str, str], time_iso: str) -> None:
+    """Give an exact same-instant retry each satellite's transition as it was
+    stored when the sample was accepted (plan §6.5 rule 3, R7-06), instead of
+    the one recomputed now: the handover context has since moved on to that
+    sample, so a recomputation reads e.g. target_changed as same_target.
+    Only records accepted at this same instant are used."""
+    columns = (result or {}).get("columns") or []
+    if "sat_id" not in columns:
+        return
+    key_time = normalize_simulation_time(time_iso)[0]
+    sat_index = columns.index("sat_id")
+    indices = {field: columns.index(field) for field in _POINT_TRANSITION_METADATA_FIELDS if field in columns}
+    for row in result.get("rows") or []:
+        if sat_index >= len(row):
+            continue
+        record = (state or {}).get((*scope, str(row[sat_index]).strip()))
+        if not isinstance(record, dict) or normalize_simulation_time(record.get("last_time"))[0] != key_time:
+            continue
+        metadata = record.get("last_transition_metadata")
+        if not isinstance(metadata, dict):
+            continue
+        for field, index in indices.items():
+            if index < len(row):
+                row[index] = metadata.get(field)
 
 
 def _restore_point_handover_state(records, scope: tuple[str, str, str]) -> dict:
@@ -5891,49 +6009,246 @@ def _coverage_envelope_identity(raw: dict) -> tuple | None:
     return tuple(normalized)
 
 
+# Plan §5.4 merge-input sources, each with its own named adapter below.
+COVERAGE_CHUNK_SOURCE_KINDS = ("engine", "ui_temporal", "live_poll", "replay")
+# Every key of a normalized CoverageMergeChunkV2 (plan §5.4).
+_COVERAGE_MERGE_CHUNK_KEYS = frozenset(
+    {
+        "source_kind", "chunk_id", "source_chunk_id", "result_schema_version", "coverage_config_hash",
+        "coverage_result_id", "coverage_time", "coverage_time_instant", "pointing_mode", "grid_points",
+        "assignment_table", "bounds", "satellite_order", "envelope_identity", "summary",
+    }
+)
+_COVERAGE_MERGE_SUMMARY_KEYS = ("num_points", "rx_power_min_dbm", "rx_power_max_dbm", "rx_power_mean_dbm")
+
+
+class CoverageMergeError(ValueError):
+    """A Coverage chunk or series that cannot be merged; carries registry codes."""
+
+    def __init__(self, codes: list[str]):
+        super().__init__(codes[0] if codes else "conflicting_coverage_assignment_chunk")
+        self.codes = list(codes) or ["conflicting_coverage_assignment_chunk"]
+
+
+def _merge_chunk_time(raw: dict) -> tuple[str, _dt.datetime]:
+    """A v2 chunk's canonical coverage_time and its millisecond instant. A new
+    v2 chunk must carry coverage_time itself (plan §5.4): time_iso/timestamp
+    are not read in its place."""
+    value = raw.get("coverage_time")
+    instant, error = parse_simulation_time_instant(value)
+    if error or instant is None:
+        raise CoverageMergeError(["coverage_time_invalid"])
+    return normalize_simulation_time(value)[0], instant
+
+
+def _merge_chunk_identity(raw: dict) -> dict:
+    identity = _coverage_envelope_identity(raw)
+    if identity is None:
+        raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+    return dict(identity)
+
+
+def _merge_chunk_list(value) -> list:
+    if not isinstance(value, list):
+        raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+    return value
+
+
+def coverage_merge_chunk_from_engine(raw: dict, *, source_chunk_id: str | None = None) -> dict:
+    """CoverageMergeChunkV2 from a radio /jobs/coverage result (plan §5.4).
+
+    The grid is the top-level `points` (or the nested `coverage.grid_points`;
+    when both are given they must be the same list), the assignment table is
+    `coverage.assignment_table` (or a top-level `assignment_table`; again both
+    must agree), and `satellite_order`, `bounds`, `coverage_time` and the
+    identity come from the top level. A `grid` key is a stored-timestep alias
+    and is refused here rather than guessed at. Container shapes only: the
+    merge validates every row."""
+    if not isinstance(raw, dict) or "grid" in raw:
+        raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+    nested = raw.get("coverage")
+    if nested is not None and not isinstance(nested, dict):
+        raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+    nested = nested or {}
+
+    def _one(top_key: str, nested_key: str):
+        top, inner = raw.get(top_key), nested.get(nested_key)
+        if top is not None and inner is not None and top is not inner and top != inner:
+            raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+        return _merge_chunk_list(top if top is not None else inner)
+
+    canonical_time, instant = _merge_chunk_time(raw)
+    schema_version = raw.get("result_schema_version", nested.get("result_schema_version"))
+    summary_source = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    return {
+        "source_kind": "engine",
+        "chunk_id": None,
+        "source_chunk_id": source_chunk_id,
+        "result_schema_version": schema_version,
+        "coverage_config_hash": raw.get("coverage_config_hash"),
+        "coverage_result_id": raw.get("coverage_result_id"),
+        "coverage_time": canonical_time,
+        "coverage_time_instant": instant,
+        "pointing_mode": raw.get("pointing_mode"),
+        "grid_points": _one("points", "grid_points"),
+        "assignment_table": _one("assignment_table", "assignment_table"),
+        "bounds": raw.get("bounds"),
+        "satellite_order": raw.get("satellite_order"),
+        "envelope_identity": _merge_chunk_identity(raw),
+        "summary": {
+            key: raw[key] if key in raw else summary_source.get(key) for key in _COVERAGE_MERGE_SUMMARY_KEYS
+        },
+    }
+
+
+def coverage_merge_chunk_from_timestep(raw: dict, source_kind: str, *, source_chunk_id: str | None = None) -> dict:
+    """CoverageMergeChunkV2 from a stored Coverage timestep (plan §5.4): a UI
+    temporal timestep, a live poll's accumulated timestep, or a replay /
+    save / load timestep. All three store the grid as top-level `grid` beside
+    `assignment_table`, `satellite_order`, `bounds`, `coverage_time` and the
+    identity; `satellites` stays on the timestep. A top-level `points` (in a
+    browser payload, satellite positions) or a nested engine `coverage`
+    block is a mixed alias and is refused. The count and RF summaries are not
+    stored per timestep, so they are None, never synthesized."""
+    if source_kind not in {"ui_temporal", "live_poll", "replay"}:
+        raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+    if not isinstance(raw, dict) or "points" in raw or "coverage" in raw:
+        raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+    canonical_time, instant = _merge_chunk_time(raw)
+    return {
+        "source_kind": source_kind,
+        "chunk_id": None,
+        "source_chunk_id": source_chunk_id,
+        "result_schema_version": raw.get("result_schema_version"),
+        "coverage_config_hash": raw.get("coverage_config_hash"),
+        "coverage_result_id": raw.get("coverage_result_id"),
+        "coverage_time": canonical_time,
+        "coverage_time_instant": instant,
+        "pointing_mode": raw.get("pointing_mode"),
+        "grid_points": _merge_chunk_list(raw.get("grid")),
+        "assignment_table": _merge_chunk_list(raw.get("assignment_table")),
+        "bounds": raw.get("bounds"),
+        "satellite_order": raw.get("satellite_order"),
+        "envelope_identity": _merge_chunk_identity(raw),
+        "summary": {key: None for key in _COVERAGE_MERGE_SUMMARY_KEYS},
+    }
+
+
+def adapt_coverage_merge_chunks(sources: list[tuple[str, dict]]) -> list[dict]:
+    """Adapt (source_kind, raw) pairs to CoverageMergeChunkV2 and give each a
+    merge-local chunk_id from its position in the input (plan §5.4). A
+    source's own job / poll / segment id is kept only as source_chunk_id:
+    it may be missing or repeated after save/load, so it never keys a remap."""
+    chunks = []
+    for index, source in enumerate(sources or []):
+        if not isinstance(source, (tuple, list)) or len(source) != 2:
+            raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+        kind, raw = source
+        source_id = raw.get("chunk_id") if isinstance(raw, dict) and isinstance(raw.get("chunk_id"), str) else None
+        if kind == "engine":
+            chunk = coverage_merge_chunk_from_engine(raw, source_chunk_id=source_id)
+        else:
+            chunk = coverage_merge_chunk_from_timestep(raw, kind, source_chunk_id=source_id)
+        chunk["chunk_id"] = f"merge-chunk-{index:06d}"
+        chunks.append(chunk)
+    return chunks
+
+
+def merge_coverage_sources(sources: list[tuple[str, dict]]) -> tuple[dict | None, list[str]]:
+    """Adapt each (source_kind, raw) and merge them: the one entry point for
+    callers holding engine results or stored timesteps."""
+    try:
+        chunks = adapt_coverage_merge_chunks(sources)
+    except CoverageMergeError as exc:
+        return None, exc.codes
+    return merge_coverage_assignment_chunks(chunks)
+
+
+def coverage_assignment_merge_error_envelope(codes: list[str]) -> dict:
+    """The stored-result merge failure envelope (plan §5.4), distinct from a
+    request_validation_failed: the stored results disagree, the request did not."""
+    unique = list(dict.fromkeys(codes or ["conflicting_coverage_assignment_chunk"]))
+    return {"error": "coverage_assignment_merge_failed", "errors": [validation_error_detail(code) for code in unique]}
+
+
+@APP.errorhandler(CoverageMergeError)
+def handle_coverage_merge_error(exc):
+    # A producer whose results do not merge (e.g. polygon components that
+    # disagree) answers with the merge envelope, never a partial table.
+    return jsonify(coverage_assignment_merge_error_envelope(exc.codes)), 500
+
+
+def _contains_non_finite(value) -> bool:
+    """Whether a stored row holds a number the merge cannot compare: NaN, an
+    infinity, or an integer beyond the double range. The same values
+    _coverage_merge_equality_value() refuses, found without building the
+    canonical copy it builds (that copy was most of a large merge's time)."""
+    kind = type(value)
+    if kind is float:
+        return not math.isfinite(value)
+    if kind is int:
+        return abs(value) > sys.float_info.max
+    if kind is dict:
+        return any(_contains_non_finite(item) for item in value.values())
+    if kind is list or kind is tuple:
+        return any(_contains_non_finite(item) for item in value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return not math.isfinite(float(value))
+    except OverflowError:
+        return True
+
+
+def _normalized_merge_chunk(chunk) -> bool:
+    return (
+        isinstance(chunk, dict)
+        and set(chunk) == _COVERAGE_MERGE_CHUNK_KEYS
+        and chunk["source_kind"] in COVERAGE_CHUNK_SOURCE_KINDS
+        and isinstance(chunk["chunk_id"], str)
+        and bool(chunk["chunk_id"])
+        and isinstance(chunk["envelope_identity"], dict)
+        and isinstance(chunk["summary"], dict)
+        and set(chunk["summary"]) == set(_COVERAGE_MERGE_SUMMARY_KEYS)
+    )
+
+
 def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, list[str]]:
-    """Normalize and merge v2 Coverage chunks by time, assignment, and grid cell."""
+    """Merge normalized CoverageMergeChunkV2 chunks (plan §5.4) by time,
+    assignment, and grid cell. The only input is the adapters' normalized
+    shape (adapt_coverage_merge_chunks / merge_coverage_sources); a raw engine
+    result or stored timestep is refused, so no source alias is guessed here."""
     if not isinstance(chunks, list) or not chunks:
+        return None, ["conflicting_coverage_assignment_chunk"]
+    if not all(_normalized_merge_chunk(chunk) for chunk in chunks):
+        return None, ["conflicting_coverage_assignment_chunk"]
+    if len({chunk["chunk_id"] for chunk in chunks}) != len(chunks):
         return None, ["conflicting_coverage_assignment_chunk"]
     normalized = []
     identity = None
-    for chunk_index, raw in enumerate(chunks):
-        if not isinstance(raw, dict):
+    for raw in chunks:
+        chunk_id = raw["chunk_id"]
+        points = raw["grid_points"]
+        assignments = raw["assignment_table"]
+        if not isinstance(points, list) or not isinstance(assignments, list):
             return None, ["conflicting_coverage_assignment_chunk"]
-        # A chunk carrying BOTH a top-level `points` and a top-level `grid` is
-        # ambiguous — in a UI browser payload `points` is SATELLITE POSITIONS,
-        # not Coverage cells (plan §7.5) — so reject rather than guess which is
-        # the grid. (Engine results carry `points` only; stored timesteps carry
-        # `grid` only.)
-        if "points" in raw and "grid" in raw:
-            return None, ["conflicting_coverage_assignment_chunk"]
-        points = raw.get("points", raw.get("grid", raw.get("coverage", {}).get("grid_points", [])))
-        nested_points = raw.get("coverage", {}).get("grid_points") if isinstance(raw.get("coverage"), dict) else None
-        if nested_points is not None and points != nested_points:
-            return None, ["conflicting_coverage_assignment_chunk"]
-        assignments = raw.get("assignment_table")
-        if assignments is None and isinstance(raw.get("coverage"), dict):
-            assignments = raw["coverage"].get("assignment_table", [])
-        assignments = assignments or []
-        time_value = raw.get("coverage_time") or raw.get("time_iso") or raw.get("timestamp")
-        instant, time_error = parse_simulation_time_instant(time_value)
+        instant, time_error = parse_simulation_time_instant(raw["coverage_time"])
         if time_error or instant is None:
             return None, ["coverage_time_invalid"]
-        canonical_time = normalize_simulation_time(time_value)[0]
-        config_hash = raw.get("coverage_config_hash")
-        result_id = raw.get("coverage_result_id")
-        mode = raw.get("pointing_mode")
-        order = raw.get("satellite_order")
+        if instant != raw["coverage_time_instant"]:
+            return None, ["conflicting_coverage_assignment_chunk"]
+        canonical_time = normalize_simulation_time(raw["coverage_time"])[0]
+        config_hash = raw["coverage_config_hash"]
+        result_id = raw["coverage_result_id"]
+        mode = raw["pointing_mode"]
+        order = raw["satellite_order"]
         # Require explicit v2 schema on every merge input (plan §5.4): a v1 /
         # missing-schema chunk is not a merge input and must not be upgraded.
-        schema_version = raw.get("result_schema_version")
-        if schema_version is None and isinstance(raw.get("coverage"), dict):
-            schema_version = raw["coverage"].get("result_schema_version")
-        if schema_version != 2:
+        if raw["result_schema_version"] != 2:
             return None, ["conflicting_coverage_assignment_chunk"]
         if not config_hash or not result_id or mode not in {"nadir", "earth_fixed"} or not isinstance(order, list):
             return None, ["conflicting_coverage_assignment_chunk"]
-        envelope_identity = _coverage_envelope_identity(raw)
+        envelope_identity = _coverage_envelope_identity({"envelope_identity": raw["envelope_identity"]})
         if envelope_identity is None:
             return None, ["conflicting_coverage_assignment_chunk"]
         # Allowlisted envelope identity (run_id / project_result_id /
@@ -5960,9 +6275,7 @@ def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, l
                 return None, ["conflicting_coverage_assignment_chunk"]
             if not _valid_coverage_assignment_record(record, mode):
                 return None, ["conflicting_coverage_assignment_chunk"]
-            try:
-                _coverage_merge_equality_value(None, record)
-            except _NonFiniteMergeValue:
+            if _contains_non_finite(record):
                 return None, ["conflicting_coverage_assignment_chunk"]
             assignment_instant, assignment_error = parse_simulation_time_instant(record.get("time"))
             if assignment_error or assignment_instant != instant:
@@ -5975,7 +6288,7 @@ def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, l
         ):
             return None, ["conflicting_coverage_assignment_chunk"]
         cell_rows = []
-        bounds = raw.get("bounds") or {}
+        bounds = raw["bounds"] if raw["bounds"] is not None else {}
         # Validate bounds shape BEFORE any grid row is inspected: a non-dict
         # truthy bounds would otherwise raise AttributeError outside the
         # (None, error_codes) contract, and lat/lon steps must be non-bool
@@ -6003,9 +6316,7 @@ def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, l
             # the mode for those rows. If the row carries it, it must agree.
             if point.get("pointing_mode") not in (None, mode):
                 return None, ["conflicting_coverage_assignment_chunk"]
-            try:
-                _coverage_merge_equality_value(None, point)
-            except _NonFiniteMergeValue:
+            if _contains_non_finite(point):
                 return None, ["conflicting_coverage_assignment_chunk"]
             # A grid point carrying its own time must agree with the chunk's
             # canonical instant before it is overwritten (plan §2.8 rule 6).
@@ -6070,14 +6381,13 @@ def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, l
             or len(unique_cells) != expected_cells
         ):
             return None, ["conflicting_coverage_assignment_chunk"]
-        # A chunk that carries an engine summary.num_points must agree with the
-        # grid length (compared only when present; not synthesized).
-        _summary = raw.get("summary")
-        _summary_np = _summary.get("num_points") if isinstance(_summary, dict) else raw.get("num_points")
+        # A chunk whose adapter mapped an engine num_points must agree with the
+        # grid length (compared only when present; never synthesized).
+        _summary_np = raw["summary"].get("num_points")
         if _summary_np is not None:
             if isinstance(_summary_np, bool) or not isinstance(_summary_np, int) or _summary_np != len(cell_rows):
                 return None, ["conflicting_coverage_assignment_chunk"]
-        normalized.append({"chunk": chunk_index, "time": canonical_time, "instant": instant, "mode": mode, "order": order, "assignments": local_assignments, "cells": cell_rows, "bounds": bounds})
+        normalized.append({"chunk": chunk_id, "time": canonical_time, "instant": instant, "mode": mode, "order": order, "assignments": local_assignments, "cells": cell_rows, "bounds": bounds})
 
     # Every chunk sharing one canonical time must present the identical complete
     # cell set, so a same-time partition cannot merge as a union of subsets.
@@ -6202,6 +6512,229 @@ def merge_coverage_assignment_chunks(chunks: list[dict]) -> tuple[dict | None, l
         "coverage": {"assignment_table": assignments_out, "grid_points": points_out},
     }
     return merged, []
+
+
+# The per-timestep envelope a stored v2 Coverage timestep carries at its top
+# level (UI temporal, live poll, replay; and a polygon timestep's merged one).
+COVERAGE_TIMESTEP_ENVELOPE_KEYS = (
+    "result_schema_version",
+    "coverage_config_hash",
+    "coverage_result_id",
+    "coverage_time",
+    "pointing_mode",
+    "satellite_order",
+    "assignment_table",
+)
+
+
+def _polygon_coverage_envelope(component_sources: list[tuple[str, dict]]) -> dict:
+    """One polygon-run v2 envelope for a timestep computed as several grids
+    (R7-02): one engine Coverage call per connected component of every
+    polygon region, each its own dense grid with its own assignment table
+    and component-local assignment_index values.
+
+    Each component stays an explicit source chunk: it is adapted to
+    CoverageMergeChunkV2 and validated alone (its cells are a different grid
+    from its siblings', so same-time components are never merged into one
+    cell set). Their assignment tables -- one row per satellite, the same
+    satellites and targets at the same instant -- are then merged by sat_id
+    under the run's one coverage_result_id; two components that disagree on a
+    satellite's assignment are a conflict. Every component grid row's
+    assignment_index is remapped IN PLACE to the merged table, so the flat
+    grid, each region's grid and each component's grid (the same row
+    objects) all resolve against the one table the timestep carries. The
+    polygon run's coverage_config_hash is the hash of its components' hashes
+    in region/component order (each covers its own grid), stable across the
+    run's timesteps. Raises CoverageMergeError."""
+    chunks = adapt_coverage_merge_chunks(component_sources)
+    if not chunks:
+        raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+    for chunk in chunks:
+        _merged, errors = merge_coverage_assignment_chunks([chunk])
+        if errors:
+            raise CoverageMergeError(errors)
+    first = chunks[0]
+    shared = ("coverage_result_id", "pointing_mode", "coverage_time_instant", "envelope_identity", "result_schema_version")
+    for chunk in chunks[1:]:
+        if any(chunk[key] != first[key] for key in shared):
+            raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+    canonical_time = first["coverage_time"]
+    order: list[str] = []
+    rows_by_sat: dict[str, dict] = {}
+    try:
+        for chunk in chunks:
+            for sat_id in chunk["satellite_order"]:
+                if sat_id.strip() not in order:
+                    order.append(sat_id.strip())
+            for record in chunk["assignment_table"]:
+                sat_id = record["sat_id"].strip()
+                content = {
+                    key: value for key, value in record.items()
+                    if key not in _COVERAGE_TRANSPORT_FIELDS and key != "assignment_index"
+                }
+                content.update(sat_id=sat_id, time=canonical_time)
+                existing = rows_by_sat.get(sat_id)
+                if existing is None:
+                    rows_by_sat[sat_id] = content
+                elif _coverage_merge_equality_value(None, existing) != _coverage_merge_equality_value(None, content):
+                    raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+    except _NonFiniteMergeValue:
+        raise CoverageMergeError(["conflicting_coverage_assignment_chunk"]) from None
+    if set(order) != set(rows_by_sat):
+        raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+    index_of = {sat_id: index for index, sat_id in enumerate(order)}
+    table = [{**rows_by_sat[sat_id], "assignment_index": index_of[sat_id]} for sat_id in order]
+    for chunk in chunks:
+        local_sat = {record["assignment_index"]: record["sat_id"].strip() for record in chunk["assignment_table"]}
+        for row in chunk["grid_points"]:
+            old_index = row.get("assignment_index", -1)
+            if old_index >= 0:
+                row["assignment_index"] = index_of[local_sat[old_index]]
+    config_hash = hashlib.sha256(
+        json.dumps(
+            {"schema": "polygon_coverage_config_hash_v1", "components": [chunk["coverage_config_hash"] for chunk in chunks]},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    return {
+        "result_schema_version": 2,
+        "coverage_config_hash": config_hash,
+        "coverage_result_id": first["coverage_result_id"],
+        "coverage_time": canonical_time,
+        "pointing_mode": first["pointing_mode"],
+        "satellite_order": order,
+        "assignment_table": table,
+    }
+
+
+def _is_v2_coverage_timestep(ts) -> bool:
+    return isinstance(ts, dict) and (ts.get("result_schema_version") == 2 or ts.get("assignment_table") is not None)
+
+
+def _polygon_component_sources(ts: dict, source_kind: str) -> list[tuple[tuple, tuple[str, dict]]]:
+    """A stored polygon timestep's components as stored-timestep sources, keyed
+    by (polygon id, component index): each component grid with the
+    timestep's polygon-run envelope (R7-02)."""
+    envelope = {key: ts.get(key) for key in COVERAGE_TIMESTEP_ENVELOPE_KEYS}
+    sources = []
+    for polygon in ts.get("polygons") or []:
+        if not isinstance(polygon, dict):
+            raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+        components = polygon.get("components")
+        if not isinstance(components, list) or not components:
+            raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+        for index, component in enumerate(components):
+            if not isinstance(component, dict):
+                raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+            chunk = {**envelope, "grid": component.get("grid"), "bounds": component.get("bounds")}
+            sources.append(((polygon.get("id"), index), (source_kind, chunk)))
+    if not sources:
+        raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+    return sources
+
+
+def _polygon_flat_grid_errors(ts: dict) -> list[str]:
+    """The flattened polygon grid (CSV / aggregate rows) against the timestep's
+    one table: every nonnegative assignment_index resolves, and the row's
+    serving fields are its assignment's."""
+    table = ts.get("assignment_table")
+    if not isinstance(table, list):
+        return ["conflicting_coverage_assignment_chunk"]
+    by_index = {
+        record.get("assignment_index"): record for record in table
+        if isinstance(record, dict) and isinstance(record.get("assignment_index"), int)
+    }
+    try:
+        for point in ts.get("grid") or []:
+            index = point.get("assignment_index", -1) if isinstance(point, dict) else None
+            if isinstance(index, bool) or not isinstance(index, int) or index < -1:
+                return ["conflicting_coverage_assignment_chunk"]
+            if index == -1:
+                continue
+            record = by_index.get(index)
+            if record is None or any(
+                _coverage_merge_equality_value(key, point.get(key)) != _coverage_merge_equality_value(key, record.get(key))
+                for key in _COVERAGE_COVERED_SERVING_KEYS
+            ):
+                return ["conflicting_coverage_assignment_chunk"]
+    except _NonFiniteMergeValue:
+        return ["conflicting_coverage_assignment_chunk"]
+    return []
+
+
+def coverage_series_merge_errors(timesteps: list[dict], source_kind: str) -> list[str]:
+    """Route an assembled Coverage series through the merge (R7-05): every
+    stored v2 timestep adapted to CoverageMergeChunkV2 and merged as one
+    series, so identity, same-time duplicates, assignment completeness and
+    every grid row's assignment_index are checked together. A series with
+    no v2 timestep is legacy (nadir runs) and has nothing to merge; a series
+    mixing legacy and v2 timesteps is a conflict. A polygon series is merged
+    per component across its timesteps (a component's cells are one dense
+    grid at every time; sibling components are different grids), and each
+    timestep's flattened grid is checked against its one table. Returns the
+    merge's registry codes, [] when the series merges."""
+    timesteps = list(timesteps or [])
+    v2_flags = [_is_v2_coverage_timestep(ts) for ts in timesteps]
+    if not any(v2_flags):
+        return []
+    if not all(v2_flags):
+        return ["conflicting_coverage_assignment_chunk"]
+    polygon_flags = [bool(ts.get("polygons")) for ts in timesteps]
+    if not any(polygon_flags):
+        _merged, errors = merge_coverage_sources([(source_kind, ts) for ts in timesteps])
+        return errors
+    if not all(polygon_flags):
+        return ["conflicting_coverage_assignment_chunk"]
+    groups: dict[tuple, list] = {}
+    keys = None
+    try:
+        for ts in timesteps:
+            errors = _polygon_flat_grid_errors(ts)
+            if errors:
+                return errors
+            component_sources = _polygon_component_sources(ts, source_kind)
+            timestep_keys = [key for key, _source in component_sources]
+            if keys is None:
+                keys = timestep_keys
+            elif timestep_keys != keys:
+                return ["conflicting_coverage_assignment_chunk"]
+            for key, source in component_sources:
+                groups.setdefault(key, []).append(source)
+    except CoverageMergeError as exc:
+        return exc.codes
+    for sources in groups.values():
+        _merged, errors = merge_coverage_sources(sources)
+        if errors:
+            return errors
+    return []
+
+
+def _require_coverage_series_merges(timesteps: list[dict], source_kind: str) -> None:
+    """Raise CoverageMergeError when an assembled series does not merge, before
+    any consumer (CSV, viewer payload, replay) is given it."""
+    errors = coverage_series_merge_errors(timesteps, source_kind)
+    if errors:
+        raise CoverageMergeError(errors)
+
+
+def coverage_poll_merge_errors(series: list[dict], timestep: dict) -> list[str]:
+    """The merge check for one more live poll timestep (R7-05) without
+    re-merging the whole session every poll: a timestep at a new instant can
+    only conflict with the series' identity (checked against the first
+    timestep) or with timesteps at its own instant, so it is merged with
+    exactly those."""
+    series = list(series or [])
+    if not series:
+        return coverage_series_merge_errors([timestep], "live_poll")
+    anchors = [series[0]]
+    new_time = normalize_simulation_time((timestep or {}).get("coverage_time"))[0]
+    if new_time is not None:
+        anchors.extend(
+            ts for ts in series[1:]
+            if isinstance(ts, dict) and normalize_simulation_time(ts.get("coverage_time"))[0] == new_time
+        )
+    return coverage_series_merge_errors([*anchors, timestep], "live_poll")
 
 
 def compute_temporal_coverage_grid(
@@ -7837,12 +8370,15 @@ def view():
             # Parse saved epoch for reproducibility
             saved_epoch = None
             preloaded_tles = None
+            preloaded_origin = None
             if new_live_payload is not None:
                 preloaded_tles = new_live_payload.get("satellites")
+                preloaded_origin = _live_payload_tles_origin(new_live_payload, live_source)
                 saved_epoch = _resolve_scenario_epoch(params, new_live_payload)
                 constellation_name = "User TLEs" if live_source == "tle_list" else "Selected satellites"
             elif use_saved_tles:
                 preloaded_tles = us.saved_project_tles.get("satellites")
+                preloaded_origin = _saved_project_tles_origin(us.saved_project_tles)
                 saved_epoch = _resolve_scenario_epoch(params, saved_tles=us.saved_project_tles, is_saved_replay=True)
 
             try:
@@ -7853,6 +8389,7 @@ def view():
                     preloaded_tles=preloaded_tles,
                     saved_epoch=saved_epoch,
                     user_id=user_id,
+                    preloaded_origin=preloaded_origin,
                 )
             except Exception as e:
                 if prepare_mode:
@@ -9101,6 +9638,7 @@ def _compute_polygon_snapshot(
     coverage_time: str | None = None,
     coverage_result_id: str | None = None,
     configured_satellite_manifest: list[dict] | None = None,
+    coverage_envelope: dict | None = None,
 ) -> tuple[list[dict], list[dict], dict]:
     """Single-snapshot (one point in time) per-region grid computation — the
     Fixed/Live/poll() counterpart to _compute_polygon_coverage()'s temporal
@@ -9142,10 +9680,18 @@ def _compute_polygon_snapshot(
     expects — and since each component is now its own independent
     rectangle, there's no cross-component gap for the renderer to
     misinterpret the way a single all-parts bbox grid used to risk.
+
+    Earth-fixed (R7-02): every component's engine result is a v2 envelope
+    with its own assignment table and component-local assignment_index
+    values. They are kept as explicit source chunks and merged into one
+    polygon-run envelope (_polygon_coverage_envelope), which remaps every
+    component row's index to that one table; the caller passes a dict as
+    coverage_envelope to receive it (raises CoverageMergeError on a conflict).
     """
     polygons_bucket: list[dict] = []
     flat_grid: list[dict] = []
     per_polygon_stats: list[dict] = []
+    component_results: list[dict] = []
 
     for region in polygon_regions:
         region_parts = polygon_parts_lonlat(region["geojson"])
@@ -9174,6 +9720,8 @@ def _compute_polygon_snapshot(
                     **grid_kwargs,
                 )
                 grid, bounds, _ = _coverage_result_parts(coverage_result, pointing_mode)
+                if pointing_mode == "earth_fixed":
+                    component_results.append(coverage_result)
             else:
                 grid, bounds = build_na_grid(
                     comp["center_lat"],
@@ -9227,6 +9775,12 @@ def _compute_polygon_snapshot(
             }
         )
 
+    if pointing_mode == "earth_fixed":
+        # Remaps the shared row objects in place, so flat_grid and every
+        # bucket/component grid built above resolve against the one table.
+        envelope = _polygon_coverage_envelope([("engine", result) for result in component_results])
+        if coverage_envelope is not None:
+            coverage_envelope.update(envelope)
     aggregate = aggregate_polygon_stats(per_polygon_stats)
     return polygons_bucket, flat_grid, aggregate
 
@@ -9370,6 +9924,23 @@ def _compute_polygon_coverage(
             )
             region_lookup[region["id"]] = region
 
+        timestep_envelope = {}
+        component_timesteps = [
+            ts_list[i] for _region, _comp, ts_list in per_component_timesteps if i < len(ts_list)
+        ]
+        if any(_is_v2_coverage_timestep(ts) for ts in component_timesteps):
+            # R7-02: the components' v2 envelopes become one polygon-run
+            # envelope for this timestep (their assignment indices remapped in
+            # place to its one table) instead of being dropped.
+            if len(component_timesteps) != len(per_component_timesteps):
+                raise CoverageMergeError(["conflicting_coverage_assignment_chunk"])
+            timestep_envelope = _polygon_coverage_envelope(
+                [
+                    ("ui_temporal", {key: ts.get(key) for key in (*COVERAGE_TIMESTEP_ENVELOPE_KEYS, "grid", "bounds")})
+                    for ts in component_timesteps
+                ]
+            )
+
         polygons_bucket = []
         flat_grid = []
         for region_id, comps in region_components.items():
@@ -9418,6 +9989,9 @@ def _compute_polygon_coverage(
                 "grid": flat_grid,
                 "polygons": polygons_bucket,
                 "satellites": sat_snapshots[i] if i < len(sat_snapshots) else [],
+                # The polygon-run v2 envelope (Earth-fixed), at the top level as
+                # every other stored v2 timestep carries it.
+                **timestep_envelope,
             }
         )
 
@@ -9467,6 +10041,8 @@ def globe():
     if params.get("replay_mode") == "1":
         if not us.precomputed_timesteps:
             return "No replay data loaded. Please load a project with recorded session first.", 400
+        # R7-05: the replayed series merges before the viewer is built from it.
+        _require_coverage_series_merges(us.precomputed_timesteps, "replay")
 
         # Build minimal payload for replay from first timestep
         first_ts = us.precomputed_timesteps[0] if us.precomputed_timesteps else {}
@@ -9496,6 +10072,9 @@ def globe():
             "epoch_iso": epoch_iso,
             "step_s": step_s,
             "num_timesteps": len(us.precomputed_timesteps),
+            # The v2 envelope the first frame's assignment_index values resolve
+            # against, as a live or temporal viewer gets it.
+            **{key: first_ts[key] for key in COVERAGE_TIMESTEP_ENVELOPE_KEYS if key in first_ts},
         }
 
         # Polygon-Based Coverage Prediction: a replayed live session's
@@ -9894,11 +10473,14 @@ def globe():
             # Parse saved epoch for reproducibility
             saved_epoch = None
             preloaded_tles = None
+            preloaded_origin = None
             if new_live_payload is not None:
                 preloaded_tles = new_live_payload.get("satellites")
+                preloaded_origin = _live_payload_tles_origin(new_live_payload, live_source)
                 saved_epoch = _resolve_scenario_epoch(params, new_live_payload)
             elif use_saved_tles:
                 preloaded_tles = us.saved_project_tles.get("satellites")
+                preloaded_origin = _saved_project_tles_origin(us.saved_project_tles)
                 saved_epoch = _resolve_scenario_epoch(params, saved_tles=us.saved_project_tles, is_saved_replay=True)
 
             # Build satellite constellation from TLEs
@@ -9909,6 +10491,7 @@ def globe():
                 preloaded_tles=preloaded_tles,
                 saved_epoch=saved_epoch,
                 user_id=user_id,
+                preloaded_origin=preloaded_origin,
             )
             if not live_sats and not us.constellation_sats:
                 us.progress.error = (
@@ -10449,8 +11032,9 @@ def globe():
                             _configured_coverage_manifest(us, us.constellation_epoch)
                             if rf.get("pointing_mode", "nadir") == "earth_fixed" else None
                         ),
+                        coverage_envelope=coverage_metadata,
                     )
-                except EarthFixedRuntimeError:
+                except (EarthFixedRuntimeError, CoverageMergeError):
                     # Typed Earth-fixed runtime/propagation failures reach the
                     # dedicated 500 error handler as the exact envelope.
                     raise
@@ -10514,6 +11098,11 @@ def globe():
 
             # Write single timestep to CSV
             timesteps = [{"time_iso": now_iso, "grid": grid, "bounds": bounds, **coverage_metadata}]
+            # R7-05: the timestep the CSV and viewer get merges first (a
+            # polygon one with its components).
+            _require_coverage_series_merges(
+                [{**timesteps[0], "polygons": polygons_bucket}] if polygons_bucket else timesteps, "ui_temporal"
+            )
             csv_timesteps, csv_rows = _preset_csv_timesteps(
                 timesteps,
                 boundary,
@@ -10598,8 +11187,9 @@ def globe():
                             us.live_configured_satellite_manifest
                             if rf.get("pointing_mode", "nadir") == "earth_fixed" else None
                         ),
+                        coverage_envelope=coverage_metadata,
                     )
-                except EarthFixedRuntimeError:
+                except (EarthFixedRuntimeError, CoverageMergeError):
                     # Typed Earth-fixed runtime/propagation failures reach the
                     # dedicated 500 error handler as the exact envelope.
                     raise
@@ -10666,6 +11256,11 @@ def globe():
             if rf.get("pointing_mode", "nadir") == "earth_fixed":
                 sim_time_iso = normalize_simulation_time(sim_time_iso)[0] or sim_time_iso
             timesteps = [{"time_iso": sim_time_iso, "grid": grid, "bounds": bounds, **coverage_metadata}]
+            # R7-05: the live session's first timestep merges before the CSV
+            # and the viewer get it (a polygon one with its components).
+            _require_coverage_series_merges(
+                [{**timesteps[0], "polygons": polygons_bucket}] if polygons_bucket else timesteps, "live_poll"
+            )
             csv_timesteps, csv_rows = _preset_csv_timesteps(
                 timesteps,
                 boundary,
@@ -10762,7 +11357,7 @@ def globe():
                     grid_kwargs=grid_kwargs,
                     user_id=user_id,
                 )
-            except EarthFixedRuntimeError:
+            except (EarthFixedRuntimeError, CoverageMergeError):
                 # Typed Earth-fixed runtime/propagation failures reach the
                 # dedicated 500 error handler as the exact envelope.
                 raise
@@ -10773,6 +11368,9 @@ def globe():
             if not timesteps:
                 us.progress.error = "No visible satellites during specified time range"
                 return jsonify({"ready": False, "error": us.progress.error})
+            # R7-05: the assembled polygon series merges (per component, across
+            # its timesteps) before the CSV, the viewer or a replay get it.
+            _require_coverage_series_merges(timesteps, "ui_temporal")
 
             us.progress.add_message("Writing coverage data to CSV...")
             out_dir = resolve_output_dir()
@@ -10801,6 +11399,9 @@ def globe():
             polygons_bucket = first_ts.get("polygons", [])
             grid = polygons_bucket[0]["grid"] if polygons_bucket else []
             bounds = polygons_bucket[0]["bounds"] if polygons_bucket else {}
+            # The polygon-run v2 envelope the viewer resolves every grid row's
+            # assignment_index against (R7-02).
+            coverage_metadata = {key: first_ts[key] for key in COVERAGE_TIMESTEP_ENVELOPE_KEYS if key in first_ts}
 
             us.progress.add_message("Preparing satellite positions...")
             all_sats = propagate_satellite_positions(us.constellation_epoch, user_id=user_id)
@@ -10891,6 +11492,9 @@ def globe():
             if temporal_result_id:
                 us.coverage_aoi["coverage_result_id"] = temporal_result_id
                 us.coverage_aoi["configured_satellite_manifest"] = temporal_manifest or []
+            # R7-05: the assembled series merges before the CSV, the viewer or a
+            # replay get it.
+            _require_coverage_series_merges(timesteps, "ui_temporal")
 
             # Write full temporal CSV
             us.progress.add_message("Writing coverage data to CSV...")
@@ -11295,8 +11899,9 @@ def poll():
                 configured_satellite_manifest=(
                     configured_satellite_manifest if pointing_mode == "earth_fixed" else None
                 ),
+                coverage_envelope=coverage_metadata,
             )
-        except EarthFixedRuntimeError:
+        except (EarthFixedRuntimeError, CoverageMergeError):
             # A typed Earth-fixed runtime/propagation failure must reach the
             # dedicated 500 error handler as the exact envelope, not be
             # downgraded to a 200 with an ad-hoc error string.
@@ -11424,6 +12029,12 @@ def poll():
                 }
                 for p in polygons_bucket
             ]
+        # R7-05: the accumulated live series stays one mergeable series. A poll
+        # whose timestep does not merge with it fails the run before anything
+        # is appended, committed or written to the CSV.
+        merge_errors = coverage_poll_merge_errors(us.live_session_timesteps, live_timestep)
+        if merge_errors:
+            raise CoverageMergeError(merge_errors)
         previous_timestep_count = len(us.live_session_timesteps)
         us.live_session_timesteps.append(live_timestep)
         try:
@@ -11550,8 +12161,11 @@ def get_timestep(index: int):
         return jsonify({"error": f"Index {index} out of range (0-{len(us.precomputed_timesteps) - 1})"}), 400
 
     ts = us.precomputed_timesteps[index]
-    if ts.get("result_schema_version") == 2 or ts.get("assignment_table") is not None:
-        _merged, assignment_errors = merge_coverage_assignment_chunks([ts])
+    if _is_v2_coverage_timestep(ts):
+        # Every stored kind (temporal, stopped live session, loaded replay)
+        # normalizes through the one stored-timestep adapter; a polygon
+        # timestep is checked per component against its polygon-run table.
+        assignment_errors = coverage_series_merge_errors([ts], "ui_temporal")
         if assignment_errors:
             return jsonify(
                 earth_fixed_runtime_error_envelope(
@@ -11909,6 +12523,12 @@ def view_poll():
                 "error": "point_time_collision",
                 "errors": [validation_error_detail("point_time_collision")],
             }), 409
+        _overlay_persisted_transition_metadata(
+            retry_result,
+            us.point_handover_state,
+            _point_handover_scope(run_id, us.point_analysis_rf_params),
+            now.isoformat().replace("+00:00", "Z"),
+        )
         if retry_result:
             cn_metrics = summarize_point_cn_metrics(retry_result.get("columns"), retry_result.get("rows"))
             satellite_rx = _extract_satellite_rx_map(retry_result.get("columns"), retry_result.get("rows"))
@@ -13656,19 +14276,28 @@ def _run_settings_for(user_id: str | None, run_id: str | None) -> dict | None:
         return copy.deepcopy(settings) if settings is not None else None
 
 
+SAVE_RUN_COVERAGE_MERGE_FAILED_MESSAGE = (
+    "The Coverage results of the run you last opened are inconsistent (its timesteps do not merge into one "
+    "series), so they cannot be saved with this project. Save the configuration only, or run it again."
+)
+
+
 class SaveRunRejected(Exception):
     """Save Project refused the run id it was given (R5-01)."""
 
-    def __init__(self, status: int, message: str, code: str | None = None):
+    def __init__(self, status: int, message: str, code: str | None = None, errors: list[dict] | None = None):
         super().__init__(message)
         self.status = status
         self.message = message
         self.code = code
+        self.errors = errors
 
     def response(self):
         body = {"error": self.message}
         if self.code:
             body["code"] = self.code
+        if self.errors:
+            body["errors"] = self.errors
         return jsonify(body), self.status
 
 
@@ -14106,9 +14735,6 @@ def _config_from_run_inputs(base: dict, record: dict) -> dict:
     apply(_RUN_INPUT_RF_FIELDS)
     if params.get("pointing_mode") == "earth_fixed":
         apply(_RUN_INPUT_EARTH_FIXED_FIELDS)
-        if "min_elevation_deg" in params and _input_number(params["min_elevation_deg"]) is None:
-            # Sent empty: the run used the automatic minimum elevation.
-            _set_config_value(config, ("rf", "min_elevation_user_set"), False)
     if "modulation" in params:
         apply(_RUN_INPUT_LINK_FIELDS)
         bandwidth_hz = _input_number(params.get("bandwidth_hz"))
@@ -14151,6 +14777,12 @@ def _config_from_run_inputs(base: dict, record: dict) -> dict:
         _set_config_value(config, ("rf", "custom_antenna"), copy.deepcopy(record["custom_antenna"]))
 
     apply(_RUN_INPUT_ANALYSIS_FIELDS.get(analysis_mode, ()))
+    if params.get("pointing_mode") == "earth_fixed" and "min_elevation_deg" in params:
+        _set_config_value(
+            config,
+            ("rf", "min_elevation_user_set"),
+            _run_min_elevation_user_set(base, params, analysis_mode),
+        )
     if analysis_mode == "coverage":
         aoi_mode = _input_text(params.get("area_of_interest_mode"))
         current = _nested_config_value(config, ("analysis", "coverage", "area_of_interest_mode"))
@@ -14162,6 +14794,28 @@ def _config_from_run_inputs(base: dict, record: dict) -> dict:
         if aoi_mode == "polygon" and isinstance(record.get("polygons"), list):
             _set_config_value(config, ("analysis", "coverage", "polygons"), copy.deepcopy(record["polygons"]))
     return config
+
+
+def _run_min_elevation_user_set(base: dict, params: dict, analysis_mode: str | None) -> bool:
+    """Whether the Earth-fixed minimum elevation a run used is saved as the
+    user's own value (R7-07). A loaded project with the flag false lets the
+    form replace the value with its automatic copy of the analysis minimum
+    elevation, so the flag is set from the run, never left to the base:
+    - sent empty: the run used the automatic value -> False;
+    - a value other than the run's analysis minimum elevation: only a typed
+      value differs from the automatic copy -> True;
+    - the same value: the automatic copy reproduces it either way, so the
+      page's own flag is kept only when the page held this same value."""
+    mask = _input_number(params.get("min_elevation_deg"))
+    if mask is None:
+        return False
+    analysis_min_el = _input_number(params.get("min_el_deg")) if analysis_mode in {"point", "coverage"} else None
+    if analysis_min_el is None or mask != analysis_min_el:
+        return True
+    rf = base.get("rf") if isinstance(base, dict) else None
+    if not isinstance(rf, dict) or rf.get("min_elevation_user_set") is not True:
+        return False
+    return _input_number(rf.get("min_elevation_deg")) == mask
 
 
 def _nested_config_value(container, path):
@@ -14207,6 +14861,16 @@ def _bind_save_run(us: UserState, run_id, analysis_mode: str) -> dict:
     if not repaired:
         # Do not save a copy of an incomplete CSV or stale manifest.
         raise SaveRunRejected(503, POINT_CSV_REPAIR_PENDING_MESSAGE)
+    if analysis_mode == "coverage" and replay:
+        # R7-05: a Coverage replay is saved only as one mergeable series.
+        merge_errors = coverage_series_merge_errors(replay.get("timesteps") or [], "live_poll")
+        if merge_errors:
+            raise SaveRunRejected(
+                409,
+                SAVE_RUN_COVERAGE_MERGE_FAILED_MESSAGE,
+                "coverage_assignment_merge_failed",
+                errors=coverage_assignment_merge_error_envelope(merge_errors)["errors"],
+            )
     # The page's copy of the form at the run's start, when it reached the
     # server; it supplies only the fields no run reads (see
     # _config_from_run_inputs). The page's form at save time stands in for it.
@@ -15968,6 +16632,12 @@ def load_replay(name):
         if run_failure is not None and not replay_timesteps:
             return _earth_fixed_failed_response(run_failure, run_id)
         analysis_type = data.get("analysis_type", "coverage")
+        if analysis_type != "live_point":
+            # R7-05: a loaded Coverage replay is installed only as one
+            # mergeable series; a conflicting one is reported, never shown.
+            merge_errors = coverage_series_merge_errors(replay_timesteps, "replay")
+            if merge_errors:
+                return jsonify(coverage_assignment_merge_error_envelope(merge_errors)), 500
         if analysis_type == "live_point":
             us.precomputed_point_analysis_timesteps = replay_timesteps
         else:
@@ -16432,13 +17102,18 @@ def footprint():
                     tle_source,
                 )
                 use_saved_tles = False
+        # This run's TLEs are exactly the ones it starts from below, never a
+        # copy an earlier run left in the state (R7-01).
+        us.session_tles = None
         if new_live_payload is not None:
             tles = list(new_live_payload.get("satellites", []))
+            us.session_tles = _preloaded_session_tles(tles, _live_payload_tles_origin(new_live_payload, live_source))
             us.constellation_epoch = _resolve_scenario_epoch(params, new_live_payload)
             us.using_saved_epoch = True
             constellation_name = "User TLEs" if live_source == "tle_list" else "Selected satellites"
         elif use_saved_tles and us.saved_project_tles:
             tles = list(us.saved_project_tles.get("satellites", []))
+            us.session_tles = _preloaded_session_tles(tles, _saved_project_tles_origin(us.saved_project_tles))
             us.constellation_epoch = _resolve_scenario_epoch(
                 params, saved_tles=us.saved_project_tles, is_saved_replay=True
             )
