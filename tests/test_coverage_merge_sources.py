@@ -244,11 +244,37 @@ def polygon_engine(monkeypatch):
         return fake_engine_result(bbox, satellites, coverage_time, coverage_result_id, reverse=reverse, steering=steering)
 
     monkeypatch.setattr(sp, "build_coverage_grid", build)
+    _patch_polygon_geometry(monkeypatch)
+    return state
+
+
+def _patch_polygon_geometry(monkeypatch):
     monkeypatch.setattr(sp, "polygon_parts_lonlat", lambda geojson: [[[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)]]])
     monkeypatch.setattr(sp, "filter_points_to_shape", lambda points, parts, shape=None: list(points))
     monkeypatch.setattr(sp, "area_km2_multipart", lambda parts: 1.0)
     monkeypatch.setattr(sp, "buffered_multipart_shape", lambda parts: None)
     monkeypatch.setattr(sp, "load_polygon_geojson", lambda key, user_id=None: REGIONS[0]["geojson"])
+
+
+@pytest.fixture
+def polygon_http_engine(monkeypatch):
+    """The radio engine as the UI sees it over HTTP. Inside the engine
+    `points` and `coverage.grid_points` are one list; the JSON body decodes
+    them into two equal lists. Only the HTTP call is replaced, so the real
+    build_coverage_grid runs."""
+    state = {"calls": []}
+
+    def radio(*_args, satellites=None, bbox=None, coverage_time=None, coverage_result_id=None, **_kwargs):
+        state["calls"].append(bbox)
+        decoded = json.loads(json.dumps(
+            fake_engine_result(bbox, satellites, coverage_time, coverage_result_id, reverse=bbox[0] == 80.0)
+        ))
+        assert decoded["points"] == decoded["coverage"]["grid_points"]
+        assert decoded["points"] is not decoded["coverage"]["grid_points"]
+        return decoded
+
+    monkeypatch.setattr(sp, "_radio_coverage_http", radio)
+    _patch_polygon_geometry(monkeypatch)
     return state
 
 
@@ -277,12 +303,12 @@ def assert_every_index_resolves(ts: dict, table: list[dict] | None = None):
     assert checked > 0
 
 
-def _snapshot(polygon_engine_state, result_id="poly-run-1"):
+def _snapshot(polygon_engine_state, result_id="poly-run-1", grid_kwargs=None):
     envelope: dict = {}
     with sp.APP.test_request_context("/"):
         session["user"] = {"sub": USER}
         bucket, flat, _aggregate = sp._compute_polygon_snapshot(
-            copy.deepcopy(REGIONS), copy.deepcopy(SATS), {}, 10.0, user_id=USER, pointing_mode="earth_fixed",
+            copy.deepcopy(REGIONS), copy.deepcopy(SATS), grid_kwargs or {}, 10.0, user_id=USER, pointing_mode="earth_fixed",
             targets=[], coverage_time=T0, coverage_result_id=result_id, configured_satellite_manifest=[],
             coverage_envelope=envelope,
         )
@@ -301,6 +327,34 @@ def test_a_polygon_snapshot_carries_one_envelope_every_row_resolves_against(poly
     reversed_component = ts["polygons"][0]["components"][1]["grid"]
     assert {row["assignment_index"] for row in reversed_component if row["sat_id"] == "SAT-1"} == {0}
     assert sp.coverage_series_merge_errors([ts], "ui_temporal") == []
+
+
+def test_a_polygon_snapshot_merges_when_the_engine_result_arrives_over_http(polygon_http_engine):
+    """The polygon paths tag every cell of a component's `points` with its
+    polygon id, name and granularity. A decoded engine result also carries the
+    grid as `coverage.grid_points`; if that stayed a separate list it would no
+    longer match `points`, and every Earth-fixed polygon component would be
+    refused as conflicting_coverage_assignment_chunk."""
+    # build_coverage_grid itself runs here, so it needs the RF arguments the
+    # routes pass; the stand-in engine ignores their values.
+    rf = {"eirp_dbw": 40.0, "rx_gain_dbi": 30.0, "beamwidth_deg": 3.0, "frequency_hz": 12.0e9}
+    ts = _snapshot(polygon_http_engine, grid_kwargs=rf)
+    assert len(polygon_http_engine["calls"]) == 3  # one engine call per component
+    assert ts["result_schema_version"] == 2 and ts["pointing_mode"] == "earth_fixed"
+    assert_every_index_resolves(ts)
+    assert sp.coverage_series_merge_errors([ts], "ui_temporal") == []
+
+
+def test_an_engine_result_whose_two_grids_really_differ_is_still_a_conflict():
+    """Only lists that are equal are made one; a real disagreement between
+    `points` and `coverage.grid_points` is left for the merge to refuse."""
+    result = json.loads(json.dumps(
+        fake_engine_result((0.0, 0.0, 1.0, 1.0), SATS, T0, "run-1")
+    ))
+    result["coverage"]["grid_points"][0]["rx_dbm"] = -1.0
+    assert sp._share_engine_grid_points(result)["coverage"]["grid_points"] is not result["points"]
+    _merged, errors = sp.merge_coverage_sources([("engine", result)])
+    assert errors == CONFLICT
 
 
 def test_polygon_components_that_disagree_on_an_assignment_are_a_conflict(polygon_engine):

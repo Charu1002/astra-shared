@@ -4370,7 +4370,7 @@ def build_coverage_grid(
         # envelope or collapsing it to a tuple (which would ValueError on unpack).
         if isinstance(result, dict) and isinstance(result.get("bounds"), dict):
             result["bounds"] = _annotate_requested_spacing(result["bounds"], step_km, requested)
-        return result
+        return _share_engine_grid_points(result) if isinstance(result, dict) else result
     points, bounds = result
     return GridResult(
         points,
@@ -4378,6 +4378,26 @@ def build_coverage_grid(
         getattr(result, "clutter", None),
         getattr(result, "clutter_counts", None),
     )
+
+
+def _share_engine_grid_points(result: dict) -> dict:
+    """Keep one list for the engine envelope's grid.
+
+    The engine reports its grid twice, as top-level ``points`` and as
+    ``coverage.grid_points``: one list inside the engine. Over HTTP the JSON
+    body decodes them into two equal lists, so a caller that adds fields to the
+    ``points`` rows (the polygon paths tag every cell with its polygon) leaves
+    ``coverage.grid_points`` behind, and the merge's "both views must agree"
+    check then refuses every Earth-fixed polygon component. Equal lists are made
+    one list again; lists that already differ are left alone, so the merge still
+    reports that disagreement as a conflict."""
+    coverage = result.get("coverage")
+    points = result.get("points")
+    if isinstance(coverage, dict) and isinstance(points, list):
+        inner = coverage.get("grid_points")
+        if inner is not points and inner == points:
+            coverage["grid_points"] = points
+    return result
 
 
 def _coverage_result_parts(result: tuple[list[dict], dict] | dict, pointing_mode: str) -> tuple[list[dict], dict, dict]:
