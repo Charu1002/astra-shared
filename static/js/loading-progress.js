@@ -8,6 +8,7 @@ const LoadingProgress = {
     progressEndpoint: null,
     lastMsgCount: 0,
     _retryCancelling: false,
+    _redirecting: false,
     completedRunId: '',
 
     /**
@@ -21,6 +22,8 @@ const LoadingProgress = {
         this.progressEndpoint = config.progressEndpoint;
         this.lastMsgCount = 0;
         this._retryCancelling = false;
+        this._redirecting = false;
+        this.completedRunId = '';
         this.completedRunId = config.runId || '';
 
         // Wire up the cancel button
@@ -108,7 +111,7 @@ const LoadingProgress = {
                 if (!result) return;
                 const { ok, status, data } = result;
                 if (!ok || data.error) {
-                    const detail = data.detail || data.error || `Request failed with status ${status}`;
+                    const detail = this.describeError(data) || `Request failed with status ${status}`;
                     const errorEl = document.getElementById('error');
                     if (errorEl) {
                         errorEl.textContent = detail;
@@ -119,12 +122,14 @@ const LoadingProgress = {
                     return;
                 }
                 if (data.ready) {
+                    // Check the run id BEFORE redirecting, so a preparation that
+                    // returns a different run is reported instead of followed.
                     if (this.completedRunId && data.run_id && data.run_id !== this.completedRunId) {
                         this.showError('Preparation returned a different run ID. Please reload the form.');
                         return;
                     }
-                    if (!this.completedRunId && data.run_id) this.completedRunId = data.run_id;
-                    window.location.href = this.readyUrl();
+                    if (data.run_id) this.completedRunId = data.run_id;
+                    this.redirectToReady();
                 }
             })
             .catch((err) => console.error('[Loading] startPreparation error:', err));
@@ -186,6 +191,11 @@ const LoadingProgress = {
         return this.joinUrlParts({ base: parts.base, params, hash: parts.hash });
     },
 
+    redirectToReady() {
+        if (this._redirecting) return;
+        this._redirecting = true;
+        window.location.href = this.readyUrl();
+    },
     showError(message) {
         const error = document.getElementById('error');
         if (error) {
@@ -211,15 +221,15 @@ const LoadingProgress = {
                 }
                 this.updateRetryPanel(data.retry);
                 if (data.error) {
-                    document.getElementById('error').textContent = data.error;
+                    document.getElementById('error').textContent = this.describeError(data);
                     document.getElementById('error').style.display = 'block';
                     document.getElementById('spinner').style.display = 'none';
                 } else if (data.complete) {
-                    if (this.completedRunId && data.run_id !== this.completedRunId) {
+                    if (this.completedRunId && data.run_id && data.run_id !== this.completedRunId) {
                         this.showError('Preparation completed without a matching run ID. Please reload the form.');
                     } else {
                         if (!this.completedRunId && data.run_id) this.completedRunId = data.run_id;
-                        window.location.href = this.readyUrl();
+                        this.redirectToReady();
                     }
                 } else {
                     setTimeout(() => this.updateProgress(), 300);
@@ -233,6 +243,20 @@ const LoadingProgress = {
      * @param {string} text - Text to escape
      * @returns {string} Escaped text
      */
+    /**
+     * Operator-facing text for a failed response: the typed envelope's
+     * errors[0].message and code (names the failing satellite, field, ...) when
+     * present, otherwise the plain detail/error string.
+     */
+    describeError(data) {
+        const first = data && Array.isArray(data.errors) ? data.errors[0] : null;
+        if (first && (first.message || first.code)) {
+            const text = first.message || first.code;
+            return first.code && first.message ? `${text} [${first.code}]` : text;
+        }
+        return (data && (data.detail || data.error)) || '';
+    },
+
     escapeHtml(text) {
         const div = document.createElement('div');
         div.textContent = text;

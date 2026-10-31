@@ -1,9 +1,9 @@
 """
 Pure-I/O CSV writers for NetSim Astra output files.
 
-These functions have **no Flask or project dependencies** — only stdlib (csv, pathlib).
-They can be imported without triggering Flask app creation, making them usable
-from CLI tools, tests, and other non-web contexts.
+These functions have **no Flask dependencies**. They can be imported without
+triggering Flask app creation, making them usable from CLI tools, tests, and
+other non-web contexts.
 
 Extracted from satellite_planner.py.
 """
@@ -15,6 +15,8 @@ import json
 import math
 import os
 from pathlib import Path
+
+from astra_shared.earth_fixed_time import normalize_simulation_time
 
 EXPORT_MANIFEST_SCHEMA_VERSION = 1
 _CLUTTER_UNSET = object()
@@ -161,6 +163,36 @@ def _sanitize_csv_field(value: str) -> str:
     return text
 
 
+# User-supplied text columns in engine Point/RF-log rows (earth-fixed target
+# labels and ids). Numeric cells are never touched: a legitimate "-12.34"
+# must stay a number.
+_POINT_CSV_TEXT_COLUMNS = frozenset(
+    {
+        "sat_id",
+        "sat_name",
+        "serving_target_id",
+        "serving_target",
+        "previous_serving_target_id",
+        "previous_serving_target",
+    }
+)
+
+
+def sanitize_point_csv_rows(columns, rows) -> list:
+    """Return engine Point/RF-log rows with user-text columns formula-escaped."""
+    indexes = [i for i, name in enumerate(columns or []) if name in _POINT_CSV_TEXT_COLUMNS]
+    if not indexes:
+        return list(rows or [])
+    sanitized = []
+    for row in rows or []:
+        row = list(row)
+        for i in indexes:
+            if i < len(row) and isinstance(row[i], str):
+                row[i] = _sanitize_csv_field(row[i])
+        sanitized.append(row)
+    return sanitized
+
+
 def _fmt_or_default(value, default, fmt: str) -> str:
     """Format `value` (falling back to `default` when it's None), same
     contract as the f"{pt.get(key, default):.2f}" pattern this replaces —
@@ -193,7 +225,14 @@ def _format_optional_number(value, fmt: str) -> str:
         return str(value)
     if not math.isfinite(number):
         return ""
+    if fmt == "d":
+        return str(int(number)) if number.is_integer() else ""
     return format(number, fmt)
+
+
+def _normalized_csv_timestamp(value: str) -> str:
+    normalized, error = normalize_simulation_time(value)
+    return normalized if not error and normalized is not None else str(value or "")
 
 
 def _append_digital_link_cells(row: list, data: dict) -> None:
@@ -281,7 +320,7 @@ def _append_footprint_cn_cells(row: list, fp: dict) -> None:
 
 
 def write_coverage_grid_csv(
-    timesteps: list[dict],
+    timesteps: list[dict] | dict,
     out_path: Path,
     append: bool = False,
     include_doppler: bool = True,
@@ -329,9 +368,37 @@ def write_coverage_grid_csv(
         clutter: Run-scoped clutter envelope for the sidecar manifest. Append
                  calls must provide it so an older sidecar cannot be removed.
     """
+    if isinstance(timesteps, dict):
+        result = timesteps
+        points = result.get("points")
+        if points is None and isinstance(result.get("coverage"), dict):
+            points = result["coverage"].get("grid_points", [])
+        points = points or []
+        if result.get("coverage_times"):
+            grouped = {str(value): [] for value in sorted(set(result["coverage_times"]))}
+            for point in points:
+                timestamp = point.get("time")
+                if timestamp is None or str(timestamp) not in grouped:
+                    # Every merged sample must belong to exactly one declared
+                    # canonical time; a stray time is a data error, not a silent
+                    # drop (same rule as the batch CLI writer).
+                    raise ValueError(f"merged coverage point time {timestamp!r} is not in coverage_times")
+                grouped[str(timestamp)].append(point)
+            timesteps = [
+                {"time_iso": timestamp, "coverage_time": timestamp, "grid": grouped[timestamp]}
+                for timestamp in grouped
+            ]
+        else:
+            timestamp = result.get("coverage_time", "")
+            timesteps = [{"time_iso": timestamp, "coverage_time": timestamp, "grid": points}]
     if not timesteps:
         return
 
+    earth_fixed = any(
+        point.get("pointing_mode") == "earth_fixed"
+        for timestep in timesteps
+        for point in timestep.get("grid", [])
+    )
     headers = [
         "timestamp",
         "sat_id",
@@ -360,6 +427,14 @@ def write_coverage_grid_csv(
         "cn_db",
         "g_over_t_db_per_k",
     ]
+    if earth_fixed:
+        insert_at = headers.index("fspl_db")
+        headers[insert_at:insert_at] = [
+            "assignment_index", "pointing_mode", "serving_target_id", "serving_target",
+            "serving_target_index", "target_lat", "target_lon", "target_alt_km",
+            "steering_deg", "target_elevation_deg", "in_for", "serving_satellite_present",
+            "serving_beam_idle", "no_coverage_reason",
+        ]
     if include_doppler:
         headers.append("doppler_hz")
     headers.extend(DIGITAL_LINK_COLUMNS)
@@ -391,18 +466,22 @@ def write_coverage_grid_csv(
 
     def _write_rows(writer: csv.writer) -> None:
         for ts in timesteps:
-            time_iso = ts.get("time_iso", "")
+            # Earth-fixed producers normalize coverage_time before handing
+            # timesteps to this pure-I/O writer, matching Point CSV output.
+            time_iso = _normalized_csv_timestamp(ts.get("coverage_time") or ts.get("time_iso", ""))
             grid = ts.get("grid", [])
 
             for pt in grid:
-                sat_id = pt.get("sat_id", "UNKNOWN")
-                sat_lat = pt.get("sat_lat")
-                sat_lon = pt.get("sat_lon")
-                sat_alt = pt.get("sat_alt")
+                assignment_index = pt.get("assignment_index")
+                no_serving = assignment_index == -1 or pt.get("serving_satellite_present") is False
+                # Canonical id only — never the display name (duplicate names must
+                # not replace stable ids), per §7.4 shared Coverage CSV contract.
+                sat_id = "" if no_serving else _sanitize_csv_field(pt.get("sat_id", ""))
+                sat_lat = "" if no_serving else pt.get("sat_lat", "")
+                sat_lon = "" if no_serving else pt.get("sat_lon", "")
+                sat_alt = "" if no_serving else pt.get("sat_alt", "")
 
-                rx_dbm = pt.get("rx")
-                if rx_dbm is None:
-                    rx_dbm = pt.get("rx_dbm")
+                rx_dbm = pt.get("rx_dbm") if "rx_dbm" in pt else pt.get("rx")
                 cn0_db_hz = pt.get("cn0_db_hz")
                 cn_db = pt.get("cn_db")
                 g_over_t = pt.get("g_over_t_db_per_k")
@@ -417,31 +496,48 @@ def write_coverage_grid_csv(
                     sat_id,
                     _fmt_or_default(lat, 0, ".6f"),
                     _fmt_or_default(lon, 0, ".6f"),
-                    _fmt_or_default(sat_lat, 0.0, ".6f"),
-                    _fmt_or_default(sat_lon, 0.0, ".6f"),
-                    _fmt_or_default(sat_alt, 0.0, ".2f"),
-                    _fmt_or_default(pt.get("distance_km"), 0, ".2f"),
-                    _fmt_or_default(pt.get("elevation_deg"), 0, ".2f"),
-                    _fmt_or_default(pt.get("azimuth_deg"), 0, ".2f"),
-                    _fmt_or_default(pt.get("off_axis_deg"), 0, ".2f"),
-                    _fmt_or_default(pt.get("fspl"), 0, ".2f"),
-                    _fmt_or_default(pt.get("pattern_db"), 0, ".2f"),
-                    _fmt_or_default(pt.get("clutter"), 0, ".2f"),
+                    _format_optional_number(sat_lat, ".6f"),
+                    _format_optional_number(sat_lon, ".6f"),
+                    _format_optional_number(sat_alt, ".2f"),
+                    _format_optional_number(pt.get("distance_km"), ".2f"),
+                    _format_optional_number(pt.get("elevation_deg"), ".2f"),
+                    _format_optional_number(pt.get("azimuth_deg"), ".2f"),
+                    _format_optional_number(pt.get("off_axis_deg"), ".2f"),
+                    _format_optional_number(pt.get("fspl"), ".2f"),
+                    _format_optional_number(pt.get("pattern_db"), ".2f"),
+                    _format_optional_number(pt.get("clutter"), ".2f"),
                     "" if pt.get("clutter_class") is None else str(pt["clutter_class"]),
-                    _fmt_or_default(pt.get("atm_total_db"), 0, ".2f"),
-                    _fmt_or_default(pt.get("atm_rain_db"), 0, ".2f"),
-                    _fmt_or_default(pt.get("atm_gas_db"), 0, ".2f"),
-                    _fmt_or_default(pt.get("atm_cloud_db"), 0, ".2f"),
-                    _fmt_or_default(pt.get("atm_scint_db"), 0, ".2f"),
-                    _fmt_or_default(pt.get("additional_losses_db"), 0, ".2f"),
-                    _fmt_or_default(pt.get("polarization_loss_db"), 0, ".2f"),
-                    _fmt_or_default(rx_dbm, 0, ".2f"),
+                    _format_optional_number(pt.get("atm_total_db"), ".2f"),
+                    _format_optional_number(pt.get("atm_rain_db"), ".2f"),
+                    _format_optional_number(pt.get("atm_gas_db"), ".2f"),
+                    _format_optional_number(pt.get("atm_cloud_db"), ".2f"),
+                    _format_optional_number(pt.get("atm_scint_db"), ".2f"),
+                    _format_optional_number(pt.get("additional_losses_db"), ".2f"),
+                    _format_optional_number(pt.get("polarization_loss_db"), ".2f"),
+                    _format_optional_number(rx_dbm, ".2f"),
                     f"{cn0_db_hz:.3f}" if cn0_db_hz is not None else "",
                     f"{cn_db:.3f}" if cn_db is not None else "",
                     f"{g_over_t:.3f}" if g_over_t is not None else "",
                 ]
+                if earth_fixed:
+                    row[11:11] = [
+                        "-1" if no_serving else ("" if assignment_index is None else str(assignment_index)),
+                        pt.get("pointing_mode", ""),
+                        "" if no_serving else _sanitize_csv_field(pt.get("serving_target_id", "")),
+                        "" if no_serving else _sanitize_csv_field(pt.get("serving_target", "")),
+                        "" if no_serving else _format_optional_number(pt.get("serving_target_index"), "d"),
+                        "" if no_serving else _format_optional_number(pt.get("target_lat"), ".6f"),
+                        "" if no_serving else _format_optional_number(pt.get("target_lon"), ".6f"),
+                        "" if no_serving else _format_optional_number(pt.get("target_alt_km"), ".3f"),
+                        "" if no_serving else _format_optional_number(pt.get("steering_deg"), ".3f"),
+                        "" if no_serving else _format_optional_number(pt.get("target_elevation_deg"), ".3f"),
+                        "" if pt.get("in_field_of_regard") is None else str(bool(pt["in_field_of_regard"])).lower(),
+                        "" if pt.get("serving_satellite_present") is None else str(bool(pt["serving_satellite_present"])).lower(),
+                        "" if pt.get("serving_beam_idle") is None else str(bool(pt["serving_beam_idle"])).lower(),
+                        pt.get("no_coverage_reason", ""),
+                    ]
                 if include_doppler:
-                    row.append(_fmt_or_default(pt.get("doppler_hz"), 0, ".2f"))
+                    row.append(_format_optional_number(pt.get("doppler_hz"), ".2f"))
                 _append_digital_link_cells(row, pt)
                 _append_coverage_pfd_cells(row, pt)
                 # N2/N3: appended at the end (not mid-row) and both fields
@@ -511,8 +607,8 @@ def write_footprint_csv(
         for fp in footprints:
             row = [
                 timestamp_iso,
-                fp["sat_id"],
-                fp["sat_name"],
+                _sanitize_csv_field(fp["sat_id"]),
+                _sanitize_csv_field(fp["sat_name"]),
                 f"{fp['sat_lat']:.6f}",
                 f"{fp['sat_lon']:.6f}",
                 f"{fp['sat_alt_km']:.2f}",
@@ -745,8 +841,8 @@ def write_all_footprints_csv(
             for fp in ts.get("footprints", []):
                 row = [
                     timestamp,
-                    fp["sat_id"],
-                    fp["sat_name"],
+                    _sanitize_csv_field(fp["sat_id"]),
+                    _sanitize_csv_field(fp["sat_name"]),
                     f"{fp['sat_lat']:.6f}",
                     f"{fp['sat_lon']:.6f}",
                     f"{fp['sat_alt_km']:.2f}",

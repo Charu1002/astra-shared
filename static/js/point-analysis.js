@@ -39,8 +39,9 @@ const PointAnalysis = {
         }
         this.updateClutterNotices(this.config.clutter);
         this.updateRunScopedLinks();
-        const runId = new URLSearchParams(window.location.search).get('run_id');
-        if (runId && window.opener?.storeCurrentRunId) window.opener.storeCurrentRunId(runId);
+        const openedParams = new URLSearchParams(window.location.search);
+        const runId = openedParams.get('run_id');
+        if (runId && window.opener?.storeCurrentRunId) window.opener.storeCurrentRunId(runId, openedParams.get('run_token'));
 
         // Set Cesium token
         if (this.config.cesiumToken) {
@@ -235,13 +236,28 @@ const PointAnalysis = {
         return bestRx;
     },
 
+    assignmentLabel(satId) {
+        const assignment = this.config.pointAssignments?.[satId];
+        if (!assignment) return '';
+        const lines = [];
+        if (assignment.serving_target_id) lines.push(`Target ID: ${assignment.serving_target_id}`);
+        if (assignment.serving_target) lines.push(`Target: ${assignment.serving_target}`);
+        if (assignment.steering_deg !== null && assignment.steering_deg !== undefined) lines.push(`Steering: ${Number(assignment.steering_deg).toFixed(2)} deg`);
+        if (assignment.in_field_of_regard !== null && assignment.in_field_of_regard !== undefined) lines.push(`In Field of Regard: ${assignment.in_field_of_regard}`);
+        if (assignment.beam_idle !== null && assignment.beam_idle !== undefined) lines.push(`Beam idle: ${assignment.beam_idle}`);
+        if (assignment.assignment_changed !== null && assignment.assignment_changed !== undefined) lines.push(`Assignment changed: ${assignment.assignment_changed}`);
+        if (assignment.previous_serving_target) lines.push(`Previous target: ${assignment.previous_serving_target}`);
+        if (assignment.assignment_reason) lines.push(`Reason: ${assignment.assignment_reason}`);
+        return lines.join('\n');
+    },
+
     /**
      * Resolve satellite id/name for backend Rx lookup.
      * @param {Object} sat
      * @returns {string}
      */
     resolveSatKey(sat) {
-        return String(sat?.name || sat?.id || '');
+        return String(sat?.id || sat?.name || '');
     },
 
     /**
@@ -268,7 +284,7 @@ const PointAnalysis = {
                 return liveRx;
             }
         } else {
-            const keys = [sat?.name, sat?.id].filter(Boolean).map(String);
+            const keys = [sat?.id, sat?.name].filter(Boolean).map(String);
             for (let i = 0; i < keys.length; i++) {
                 const seriesRx = this.lookupRxPowerDbm(keys[i]);
                 if (seriesRx !== null && seriesRx !== undefined && !isNaN(seriesRx)) {
@@ -582,7 +598,8 @@ const PointAnalysis = {
             this.linkEntity.polyline.positions = [this.groundCart, bestSatPos];
             const midPos = Cesium.Cartesian3.midpoint(this.groundCart, bestSatPos, new Cesium.Cartesian3());
             this.receivedPowerLabelEntity.position = midPos;
-            this.receivedPowerLabelEntity.label.text = `Rx Power: ${bestReceivedPowerDbm.toFixed(1)} dBm`;
+            const assignment = this.assignmentLabel(bestSatEntry.sat.id || bestSatEntry.sat.name);
+            this.receivedPowerLabelEntity.label.text = `Rx Power: ${bestReceivedPowerDbm.toFixed(1)} dBm${assignment ? `\n${assignment}` : ''}`;
         } else {
             this.linkEntity.polyline.positions = [];
             this.receivedPowerLabelEntity.label.text = '';

@@ -220,6 +220,14 @@ function collectFormData() {
             frequency_band: document.querySelector('[name="frequency_band"]')?.value || 'ku',
             frequency_ghz: parseFloat(document.querySelector('[name="frequency_ghz"]')?.value || 17.7),
             antenna_model: antennaModel,
+            pointing_mode: document.querySelector('[name="pointing_mode"]')?.value || 'nadir',
+            assignment_rule: document.querySelector('[name="assignment_rule"]')?.value || 'highest_elevation',
+            max_steer_deg: parseFloat(document.querySelector('[name="max_steer_deg"]')?.value || 60),
+            min_elevation_deg: parseFloat(document.querySelector('[name="min_elevation_deg"]')?.value || 5),
+            // True only if the user typed the earth-fixed min elevation; otherwise
+            // it follows the Point/Coverage min elevation after loading.
+            min_elevation_user_set: document.querySelector('[name="min_elevation_deg"]')?.dataset.userEdited === 'true',
+            targets: typeof window.readEarthFixedTargets === 'function' ? window.readEarthFixedTargets() : [],
             beamwidth_deg: parseFloat(document.querySelector('[name="beamwidth_deg"]')?.value || 3),
             aperture_radius_wl: parseFloat(document.querySelector('[name="aperture_radius_wl"]')?.value || 10),
             // ITU-R S.672 parameters (ln_db and ellipticity_ratio)
@@ -482,6 +490,12 @@ function populateForm(data) {
         if (stepInput) stepInput.value = geo.step_s;
     }
 
+    // The saved Coverage analysis settings. Declared here, before their first
+    // use just below: declared further down (with the rest of the Coverage
+    // fields) they were read before initialization, and every project without
+    // constellation.geo.multibeam_enabled (any imported CLI config) failed to load.
+    const cov = data.analysis?.coverage || {};
+
     // Multibeam CINR restoration — check constellation.geo first (GUI saves), then analysis.coverage (CLI configs)
     const multibeamSrc = (geo.multibeam_enabled !== undefined) ? geo : (cov || {});
     if (multibeamSrc.multibeam_enabled !== undefined) {
@@ -626,6 +640,47 @@ function populateForm(data) {
         }
     }
     if (rf.beamwidth_deg !== undefined) document.querySelector('[name="beamwidth_deg"]').value = rf.beamwidth_deg;
+    let pointingMode = rf.pointing_mode;
+    if (pointingMode === undefined && rf.antenna_pointing !== undefined) {
+        const legacyPointing = String(rf.antenna_pointing).trim().toLowerCase();
+        pointingMode = ['targeted', 'earth-fixed', 'earth_fixed'].includes(legacyPointing) ? 'earth_fixed' : 'nadir';
+    }
+    document.querySelector('[name="pointing_mode"]').value = pointingMode || 'nadir';
+    if (rf.assignment_rule !== undefined) document.querySelector('[name="assignment_rule"]').value = rf.assignment_rule;
+    if (rf.max_steer_deg !== undefined) document.querySelector('[name="max_steer_deg"]').value = rf.max_steer_deg;
+    if (rf.min_elevation_deg !== undefined) document.querySelector('[name="min_elevation_deg"]').value = rf.min_elevation_deg;
+    if (typeof window.setEarthFixedTargets === 'function') {
+        let targets = rf.targets;
+        if (!Array.isArray(targets) && rf.targets_json) {
+            try { targets = JSON.parse(rf.targets_json); } catch (error) { targets = []; }
+        }
+        window.setEarthFixedTargets(targets || []);
+    }
+    const minElevationInput = document.querySelector('[name="min_elevation_deg"]');
+    if (minElevationInput) {
+        // User-set only if the user typed it. Projects saved before the flag
+        // existed: a value equal to the saved Point/Coverage min elevation was
+        // the automatic copy, so it keeps following; any other value was typed.
+        let minElevationUserSet;
+        if (rf.min_elevation_user_set !== undefined) {
+            minElevationUserSet = rf.min_elevation_user_set === true;
+        } else if (rf.min_elevation_deg === undefined) {
+            minElevationUserSet = false;
+        } else {
+            const savedMode = data.analysis?.mode || 'point';
+            const savedAnalysisMinEl = savedMode === 'point'
+                ? data.analysis?.point?.min_el
+                : data.analysis?.coverage?.min_el;
+            minElevationUserSet = savedAnalysisMinEl === undefined
+                || Number(rf.min_elevation_deg) !== Number(savedAnalysisMinEl);
+        }
+        if (minElevationUserSet) {
+            minElevationInput.dataset.userEdited = 'true';
+        } else {
+            delete minElevationInput.dataset.userEdited;
+        }
+    }
+    window.updateEarthFixedControls?.();
     if (rf.aperture_radius_wl !== undefined) document.querySelector('[name="aperture_radius_wl"]').value = rf.aperture_radius_wl;
     // ITU-R S.672 parameters
     if (rf.ln_db !== undefined) document.querySelector('[name="ln_db"]').value = rf.ln_db;
@@ -675,8 +730,7 @@ function populateForm(data) {
     if (point.min_el !== undefined) document.querySelector('[name="point_min_el"]').value = point.min_el;
     if (point.recording_duration_h !== undefined) document.querySelector('[name="point_recording_duration_h"]').value = point.recording_duration_h;
 
-    // Coverage params
-    const cov = data.analysis?.coverage || {};
+    // Coverage params (cov, declared above)
 
     // Polygon-Based Coverage Prediction: restore Area of Interest mode and the
     // Polygon List display. Note: this only restores list metadata (name,
@@ -800,6 +854,10 @@ function populateForm(data) {
         const recDurEl = document.querySelector('[name="footprint_recording_duration_h"]');
         if (recDurEl) recDurEl.value = fp.recording_duration_h;
     }
+
+    // Re-sync the earth-fixed min elevation now that the analysis mode and the
+    // Point/Coverage min elevation are restored (a no-op when the user set it).
+    window.updateEarthFixedControls?.();
 
     updateModeSummary();
     // Update footprint warnings if function exists
@@ -1412,7 +1470,7 @@ function resetFormToDefaults() {
     console.log('[ProjectManager] Form reset to defaults');
 }
 
-function saveProject(name, overwrite = false) {
+function saveProject(name, overwrite = false, options = {}) {
     console.log('[ProjectManager] saveProject called with name:', name);
 
     // Prevent double-clicks
@@ -1433,8 +1491,26 @@ function saveProject(name, overwrite = false) {
         showProjectMessage('Error: ' + err.message, true);
         return;
     }
+    // A configuration-only save names no run; otherwise the save is bound to
+    // the run this page started last, and the server refuses one it cannot bind.
+    // A bound save stores the run's results with the settings that run was
+    // started with; when the form has changed since, the user chooses between
+    // that and saving the current settings without results.
+    if (!options.configOnly && window.currentProjectRunId) {
+        const runConfig = runConfigForSave(formData);
+        if (runConfig) {
+            if (!options.runSettingsChosen && runSettingsForCompare(runConfig) !== runSettingsForCompare(formData)) {
+                chooseSettingsForChangedRun(name, overwrite, options);
+                return;
+            }
+            formData = runConfig;
+        }
+    }
     formData.name = name;
-    if (window.currentProjectRunId) formData.run_id = window.currentProjectRunId;
+    // A run-bound save writes the run's own TLEs when the user asked for them.
+    formData.save_tles = !!document.getElementById('save_tles_checkbox')?.checked;
+    if (options.configOnly) formData.config_only = true;
+    else if (window.currentProjectRunId) formData.run_id = window.currentProjectRunId;
     if (overwrite) formData.overwrite = true;
 
     // Start save operation
@@ -1479,14 +1555,41 @@ function saveProject(name, overwrite = false) {
             const detail = detailLines.length
                 ? '\n\nExisting project:\n' + detailLines.map(l => '  \u2022 ' + l).join('\n')
                 : '';
+            // An overwrite removes the old project folder; a save without run
+            // results then writes only the settings back.
+            const savesRunResults = !options.configOnly && !!window.currentProjectRunId;
+            const resultsWarning = ex.has_results && !savesRunResults
+                ? "\n\nThis save has no run results, so the existing project's saved results will be deleted."
+                : '';
 
             const confirmed = await showConfirm(
                 'Overwrite Project',
-                `"${name}" already exists.${detail}\n\nOverwrite it?`,
+                `"${name}" already exists.${detail}${resultsWarning}\n\nOverwrite it?`,
                 'Overwrite', 'Cancel'
             );
             if (confirmed) {
-                saveProject(name, true);
+                saveProject(name, true, options);
+            }
+            return;
+        }
+
+        if (data.code === 'save_run_unavailable' || data.code === 'save_run_mismatch') {
+            // The run's results cannot be saved with this project: offer to save
+            // the configuration on its own rather than leaving the user stuck.
+            hideSaveOverlay();
+            window.removeEventListener('beforeunload', beforeUnloadHandler);
+            isSaving = false;
+            if (saveBtn) saveBtn.disabled = false;
+            const overwriteWarning = overwrite
+                ? "\n\nThis overwrites the existing project, so its saved results will be deleted."
+                : '';
+            const saveConfigOnly = await showConfirm(
+                'Save Without Results',
+                `${data.error}\n\nSave the project configuration without run results?${overwriteWarning}`,
+                'Save configuration', 'Cancel'
+            );
+            if (saveConfigOnly) {
+                saveProject(name, overwrite, {...options, configOnly: true});
             }
             return;
         }
@@ -1513,6 +1616,30 @@ function saveProject(name, overwrite = false) {
         console.error('[ProjectManager] Save request failed:', err);
         handleSaveError('Save failed: ' + err.message);
     });
+}
+
+async function chooseSettingsForChangedRun(name, overwrite, options) {
+    const withRunSettings = await showConfirm(
+        'Settings Changed Since This Run',
+        'The form has changed since the run you last opened was started. '
+        + "Save the run's results with the settings it ran with?",
+        "Save with run's settings", 'Other options'
+    );
+    if (withRunSettings) {
+        saveProject(name, overwrite, {...options, runSettingsChosen: true});
+        return;
+    }
+    const overwriteWarning = overwrite
+        ? "\n\nThis overwrites the existing project, so its saved results will be deleted."
+        : '';
+    const configOnly = await showConfirm(
+        'Save Without Results',
+        `Save the form's current settings without the run's results?${overwriteWarning}`,
+        'Save settings only', 'Cancel'
+    );
+    if (configOnly) {
+        saveProject(name, overwrite, {...options, configOnly: true});
+    }
 }
 
 // =============== Event Handlers ===============
@@ -3075,10 +3202,135 @@ window.storeFetchedTles = function(tles, source) {
     console.log(`[ProjectManager] Stored ${tles.length} TLEs for project save`);
 };
 
-window.storeCurrentRunId = function(runId) {
-    if (typeof runId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(runId)) return;
-    window.currentProjectRunId = runId;
+// The settings each run was started with, by the run_token of the viewer that
+// runs it, so a save stores a run's results with that run's own settings and
+// not with the form as it is at save time (which may have been edited since).
+const runConfigsByToken = new Map();
+const RUN_CONFIGS_KEPT = 20;
+let latestRunToken = null;
+// The pending /remember_run_settings POST of each token, so the caller can let
+// it reach the server before the viewer starts the run.
+const runSettingsPosts = new Map();
+
+/**
+ * Record the settings a run is about to start with and return its run_token,
+ * which the caller puts in the viewer's URL. The viewer hands the token back
+ * with its run id (storeCurrentRunId), which pairs the two.
+ */
+window.rememberRunConfig = function(config) {
+    const runToken = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    let snapshot = null;
+    try {
+        snapshot = config ? JSON.parse(JSON.stringify(config)) : null;
+    } catch (err) {
+        console.warn('[ProjectManager] Could not record the run settings:', err);
+    }
+    runConfigsByToken.set(runToken, snapshot);
+    while (runConfigsByToken.size > RUN_CONFIGS_KEPT) {
+        runConfigsByToken.delete(runConfigsByToken.keys().next().value);
+    }
+    latestRunToken = runToken;
+    window.currentProjectRunId = null;
+    window.currentProjectRunConfig = null;
+    // The server keeps them too, by the same token, and a save of the run
+    // writes its copy: the browser's may be lost to a reload or overtaken by
+    // another viewer before the save.
+    if (snapshot && typeof fetch === 'function') {
+        let request;
+        try {
+            request = fetch('/remember_run_settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ run_token: runToken, settings: snapshot })
+            });
+        } catch (err) {
+            request = Promise.reject(err);
+        }
+        const post = Promise.resolve(request)
+            .catch(err => console.warn('[ProjectManager] Could not record the run settings on the server:', err))
+            .finally(() => runSettingsPosts.delete(runToken));
+        runSettingsPosts.set(runToken, post);
+    }
+    return runToken;
 };
+
+/**
+ * Resolves once the settings recorded for runToken have reached the server
+ * (or failed to), or after timeoutMs, whichever is first; never rejects.
+ */
+window.whenRunSettingsRecorded = function(runToken, timeoutMs = 3000) {
+    const post = runSettingsPosts.get(runToken);
+    if (!post) return Promise.resolve();
+    return Promise.race([post, new Promise(resolve => setTimeout(resolve, timeoutMs))]);
+};
+
+window.storeCurrentRunId = function(runId, runToken) {
+    if (typeof runId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(runId)) return;
+    if (runToken && latestRunToken !== null) {
+        // Only the run this page started last is the one a save names: a slower
+        // or reloaded viewer of an earlier run must not take its place.
+        if (runToken !== latestRunToken) return;
+        window.currentProjectRunId = runId;
+        window.currentProjectRunConfig = runConfigsByToken.get(runToken) || null;
+        return;
+    }
+    // A viewer this page did not start with a token (or a page reloaded since):
+    // its run is saved as before, with the form's settings.
+    window.currentProjectRunId = runId;
+    window.currentProjectRunConfig = null;
+};
+
+/**
+ * Record the form's settings for a viewer this page opens without
+ * openViewerWithConfig (a replay) and return its run_token as a query
+ * parameter, starting with sep ('?' or '&').
+ */
+function runTokenQuery(sep) {
+    let config = null;
+    try {
+        config = collectFormData();
+    } catch (err) {
+        console.warn('[ProjectManager] Could not read the form for the run settings:', err);
+    }
+    return `${sep}run_token=${encodeURIComponent(window.rememberRunConfig(config))}`;
+}
+window.runTokenQuery = runTokenQuery;
+
+function stableJson(value) {
+    if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+    if (value && typeof value === 'object') {
+        return `{${Object.keys(value).filter(key => value[key] !== undefined).sort()
+            .map(key => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(',')}}`;
+    }
+    return JSON.stringify(value === undefined ? null : value);
+}
+
+// The run's settings for comparison with the form: the live TLEs are captured
+// while the run plays, after it started, so they are not a setting it ran with.
+function runSettingsForCompare(config) {
+    const copy = JSON.parse(JSON.stringify(config || {}));
+    if (copy.constellation && copy.constellation.live) delete copy.constellation.live.saved_tles;
+    return stableJson(copy);
+}
+
+/**
+ * What a save of a bound run writes as its configuration: the run's own
+ * settings, with the live TLEs captured during the run (from the form) when
+ * the run was a live one. null when the run's settings are not known.
+ */
+function runConfigForSave(formData) {
+    const runConfig = window.currentProjectRunConfig;
+    if (!runConfig) return null;
+    const config = JSON.parse(JSON.stringify(runConfig));
+    const savedTles = formData?.constellation?.live?.saved_tles;
+    if (config.constellation?.live) {
+        delete config.constellation.live.saved_tles;
+        if (config.constellation.mode === 'live' && formData?.constellation?.mode === 'live' && savedTles) {
+            config.constellation.live.saved_tles = savedTles;
+        }
+    }
+    return config;
+}
 
 /**
  * Check if we should use saved TLEs for simulation
@@ -3215,7 +3467,7 @@ function loadFootprintReplay(projectName) {
     .then(data => {
         if (data.success) {
             console.log(`[ProjectManager] Loaded ${data.num_timesteps} footprint replay timesteps`);
-            window.open('/footprint?replay_mode=1', '_blank');
+            window.open(`/footprint?replay_mode=1${runTokenQuery('&')}`, '_blank');
         } else {
             alert('Failed to load footprint replay: ' + (data.error || 'Unknown error'));
         }

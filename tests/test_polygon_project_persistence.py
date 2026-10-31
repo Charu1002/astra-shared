@@ -6,6 +6,8 @@ config.json holding only the filename reference (never the geometry blob).
 import json
 import os
 import shutil
+import tempfile
+from pathlib import Path
 
 os.environ["TESTING"] = "1"
 
@@ -147,15 +149,11 @@ class TestResultsStaleSaveWarning:
         assert us.coverage_polygons[0]["results_stale"] is True  # never computed against yet
         _reset_save_progress(us)
 
-        current_dir = sp.get_project_dir(sp.CURRENT_PROJECT_FOLDER, user_id=DEV_USER_ID)
-        current_dir.mkdir(parents=True, exist_ok=True)
-        csv_path = current_dir / "coverage_grid.csv"
-        csv_path.write_text("lat,lon,rx\n", encoding="utf-8")
-        try:
-            sp._do_save_project(dict(_minimal_coverage_config(polygon_entry)), user_id=DEV_USER_ID)
-        finally:
-            if csv_path.exists():
-                csv_path.unlink()
+        # The coverage run's exports, as the save route hands them to the thread.
+        exports_dir = Path(tempfile.mkdtemp(prefix="astra-run-snapshot-"))
+        (exports_dir / "coverage_grid.csv").write_text("lat,lon,rx\n", encoding="utf-8")
+        binding = {"run_id": "coverage-run", "replay": None, "exports_dir": exports_dir, "warnings": []}
+        sp._do_save_project(dict(_minimal_coverage_config(polygon_entry)), user_id=DEV_USER_ID, run_binding=binding)
 
         messages = " ".join(us.save_progress["messages"])
         assert "geometry or grid granularity has changed since the last simulation run" in messages
@@ -176,15 +174,11 @@ class TestResultsStaleSaveWarning:
             put_resp = client.put(f"/polygon/{poly_id}", json={"granularity_km": 2.0})
         polygon_entry = put_resp.get_json()["polygon"]
 
-        current_dir = sp.get_project_dir(sp.CURRENT_PROJECT_FOLDER, user_id=DEV_USER_ID)
-        current_dir.mkdir(parents=True, exist_ok=True)
-        csv_path = current_dir / "coverage_grid.csv"
-        csv_path.write_text("lat,lon,rx\n", encoding="utf-8")
-        try:
-            sp._do_save_project(dict(_minimal_coverage_config(polygon_entry)), user_id=DEV_USER_ID)
-        finally:
-            if csv_path.exists():
-                csv_path.unlink()
+        # The coverage run's exports, as the save route hands them to the thread.
+        exports_dir = Path(tempfile.mkdtemp(prefix="astra-run-snapshot-"))
+        (exports_dir / "coverage_grid.csv").write_text("lat,lon,rx\n", encoding="utf-8")
+        binding = {"run_id": "coverage-run", "replay": None, "exports_dir": exports_dir, "warnings": []}
+        sp._do_save_project(dict(_minimal_coverage_config(polygon_entry)), user_id=DEV_USER_ID, run_binding=binding)
 
         messages = " ".join(us.save_progress["messages"])
         assert "geometry or grid granularity has changed since the last simulation run" in messages
@@ -199,15 +193,11 @@ class TestResultsStaleSaveWarning:
         us.coverage_polygons[0]["results_stale"] = False  # simulate: a run already happened
         _reset_save_progress(us)
 
-        current_dir = sp.get_project_dir(sp.CURRENT_PROJECT_FOLDER, user_id=DEV_USER_ID)
-        current_dir.mkdir(parents=True, exist_ok=True)
-        csv_path = current_dir / "coverage_grid.csv"
-        csv_path.write_text("lat,lon,rx\n", encoding="utf-8")
-        try:
-            sp._do_save_project(dict(_minimal_coverage_config(polygon_entry)), user_id=DEV_USER_ID)
-        finally:
-            if csv_path.exists():
-                csv_path.unlink()
+        # The coverage run's exports, as the save route hands them to the thread.
+        exports_dir = Path(tempfile.mkdtemp(prefix="astra-run-snapshot-"))
+        (exports_dir / "coverage_grid.csv").write_text("lat,lon,rx\n", encoding="utf-8")
+        binding = {"run_id": "coverage-run", "replay": None, "exports_dir": exports_dir, "warnings": []}
+        sp._do_save_project(dict(_minimal_coverage_config(polygon_entry)), user_id=DEV_USER_ID, run_binding=binding)
 
         messages = " ".join(us.save_progress["messages"])
         assert "has changed since the last simulation run" not in messages
@@ -286,15 +276,11 @@ class TestEffectiveGranularityPersistence:
         server_value = us.coverage_polygons[0]["effective_granularity_km"]
 
         _reset_save_progress(us)
-        current_dir = sp.get_project_dir(sp.CURRENT_PROJECT_FOLDER, user_id=DEV_USER_ID)
-        current_dir.mkdir(parents=True, exist_ok=True)
-        csv_path = current_dir / "coverage_grid.csv"
-        csv_path.write_text("lat,lon,rx\n", encoding="utf-8")
-        try:
-            sp._do_save_project(dict(_minimal_coverage_config(polygon_entry)), user_id=DEV_USER_ID)
-        finally:
-            if csv_path.exists():
-                csv_path.unlink()
+        # The coverage run's exports, as the save route hands them to the thread.
+        exports_dir = Path(tempfile.mkdtemp(prefix="astra-run-snapshot-"))
+        (exports_dir / "coverage_grid.csv").write_text("lat,lon,rx\n", encoding="utf-8")
+        binding = {"run_id": "coverage-run", "replay": None, "exports_dir": exports_dir, "warnings": []}
+        sp._do_save_project(dict(_minimal_coverage_config(polygon_entry)), user_id=DEV_USER_ID, run_binding=binding)
 
         with APP.test_client() as client:
             load_resp = client.get(f"/load_project/{TEST_PROJECT_NAME}")

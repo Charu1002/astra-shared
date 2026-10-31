@@ -93,6 +93,24 @@ _BROWSER_GRID_FIELDS = {
     "serving_beam",
     "serving_beam_idx",
     "serving_freq_group",
+    # Earth-fixed Coverage v2 assignment and cell identity
+    "time",
+    "row",
+    "col",
+    "assignment_index",
+    "pointing_mode",
+    "serving_target_id",
+    "serving_target",
+    "serving_target_index",
+    "target_lat",
+    "target_lon",
+    "target_alt_km",
+    "steering_deg",
+    "target_elevation_deg",
+    "in_field_of_regard",
+    "serving_satellite_present",
+    "serving_beam_idle",
+    "no_coverage_reason",
 }
 
 
@@ -115,6 +133,10 @@ def _slim_aoi(aoi: dict | None) -> dict:
         "altitude_km": aoi.get("altitude_km"),
         "refresh_sec": aoi.get("refresh_sec"),
         "const_mode": aoi.get("const_mode"),
+        "pointing_mode": aoi.get("pointing_mode", "nadir"),
+        "assignment_rule": aoi.get("assignment_rule", "highest_elevation"),
+        "max_steer_deg": aoi.get("max_steer_deg", 60.0),
+        "targets": aoi.get("targets", []),
     }
 
 

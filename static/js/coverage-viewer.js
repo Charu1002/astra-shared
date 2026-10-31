@@ -6,8 +6,11 @@
 (function() {
     'use strict';
 
-    const openedRunId = new URLSearchParams(window.location.search).get('run_id');
-    if (openedRunId && window.opener?.storeCurrentRunId) window.opener.storeCurrentRunId(openedRunId);
+    const openedParams = new URLSearchParams(window.location.search);
+    const openedRunId = openedParams.get('run_id');
+    if (openedRunId && window.opener?.storeCurrentRunId) {
+        window.opener.storeCurrentRunId(openedRunId, openedParams.get('run_token'));
+    }
 
     // === Animation Debug Instrumentation ===
     // Activated via ?debug=animation URL parameter. Zero overhead when disabled.
@@ -379,6 +382,38 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         viewer.scene.requestRender();
     }
 
+    // Show the aggregate-stats readout inside #polygon-panel (see
+    // coverage_viewer.html). Informational only — every region already
+    // renders on the globe via renderAllPolygonHeatmaps(), there is nothing to
+    // switch between. Used to also list every region's name, but a multi-part
+    // import (one polygon entry per part, all sharing the same generated
+    // fallback name) could flood that list with dozens of duplicate entries —
+    // removed 2026-08-26 at Veeresh's request.
+    function showPolygonPanel(aggregate) {
+        const panel = document.getElementById('polygon-panel');
+        const statsEl = document.getElementById('polygon-aggregate-stats');
+        if (!panel) return;
+        panel.style.display = '';
+
+        if (statsEl && aggregate) {
+            const meanRx = aggregate.mean_rx_dbm !== null && aggregate.mean_rx_dbm !== undefined
+                ? `${aggregate.mean_rx_dbm.toFixed(1)} dBm` : 'n/a';
+            const covPct = Number.isFinite(aggregate.coverage_percent)
+                ? `${aggregate.coverage_percent.toFixed(0)}%` : 'n/a';
+            statsEl.textContent =
+                `${aggregate.polygon_count} polygon(s), ${aggregate.total_points.toLocaleString()} points | `
+                + `Mean Rx: ${meanRx} | Coverage: ${covPct}`;
+        }
+    }
+    const assignmentTable = data.coverage?.assignment_table || data.assignment_table || [];
+    // The initial coverage render payload sends satellite positions under
+    // `points` (with canonical_sat_id stamped), while /timestep responses use
+    // `satellites`. Fall back to `points` so a single-timestep earth-fixed run
+    // still resolves the serving satellite name on first load.
+    const canonicalSatellites = Array.isArray(data.satellites)
+        ? data.satellites
+        : (Array.isArray(data.points) ? data.points : []);
+
     const epochIso = data.epoch_iso || null;
     const stepS = data.step_s || 60;
     const numTimesteps = data.num_timesteps || 0;
@@ -413,6 +448,19 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const lonSpanKm = (east - west) * 111 * Math.cos(lat * Math.PI / 180);
             sideLengthKm = Math.max(latSpanKm, lonSpanKm, 50);
         }
+    }
+    function resolveAssignment(point) {
+        if (!point) return null;
+        const index = Number(point.assignment_index);
+        return Number.isInteger(index) && index >= 0 ? (assignmentTable[index] || null) : null;
+    }
+
+    function resolveSatellite(point, assignment) {
+        const satId = String(assignment?.sat_id || point?.sat_id || '').trim();
+        if (!satId) return null;
+        const byCanonicalId = canonicalSatellites.find(sat => String(sat?.canonical_sat_id || '').trim() === satId);
+        if (byCanonicalId) return byCanonicalId;
+        return canonicalSatellites.find(sat => !sat?.canonical_sat_id && String(sat?.id || '').trim() === satId) || null;
     }
     // Calculate viewing altitude based on satellite altitude and coverage size
     const altKm = data.altKm || 550;  // Default to 550km if not set
@@ -963,7 +1011,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const iVal = nearest.i_dbm;
             const hasI = iVal !== null && iVal !== undefined && !isNaN(iVal) && iVal > -900;
             lines.push(`<div class="coords">I (interference): ${hasI ? iVal.toFixed(RF_DECIMALS) + ' dBm' : 'None'}</div>`);
-            if (nearest.n_dbm !== undefined) {
+            if (Number.isFinite(nearest.n_dbm)) {
                 lines.push(`<div class="coords">N (noise): ${nearest.n_dbm.toFixed(RF_DECIMALS)} dBm</div>`);
             }
             lines.push(`<div class="coords">Rx Power: ${formatRxPower(rxPowerVal)}</div>`);
@@ -977,9 +1025,23 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const satLabel = isSingleSat ? 'Satellite' : 'Best Sat';
             lines.push(clickInfoHeader(title));
             lines.push(`<div class="coords">Lat: ${nearest.lat.toFixed(4)}, Lon: ${nearest.lon.toFixed(4)}</div>`);
-            if (nearest.sat_id) {
-                lines.push(`<div class="coords">${satLabel}: ${nearest.sat_id}</div>`);
+            // Earth-fixed: resolve the serving assignment/satellite by canonical id and
+            // show the pointing/serving-target metadata. Nadir points lack these fields,
+            // so addTextMetric/addNumberMetric skip them.
+            const assignment = resolveAssignment(nearest) || nearest;
+            const satellite = resolveSatellite(nearest, assignment);
+            const displayedSatId = assignment.sat_id || nearest.sat_id || satellite?.id;
+            if (displayedSatId) {
+                lines.push(`<div class="coords">${satLabel}: ${escapeHtml(String(displayedSatId))}${satellite?.name ? ` (${escapeHtml(String(satellite.name))})` : ''}</div>`);
             }
+            addTextMetric(lines, 'Pointing mode', assignment.pointing_mode);
+            addTextMetric(lines, 'Serving target ID', assignment.serving_target_id);
+            addTextMetric(lines, 'Serving target', assignment.serving_target);
+            addNumberMetric(lines, 'Steering angle', assignment.steering_deg ?? assignment.steering_angle_deg, 2, ' deg');
+            addNumberMetric(lines, 'Target elevation', assignment.target_elevation_deg, 2, ' deg');
+            if (assignment.in_field_of_regard !== undefined && assignment.in_field_of_regard !== null) addTextMetric(lines, 'In Field of Regard', assignment.in_field_of_regard ? 'Yes' : 'No');
+            if (assignment.beam_idle !== undefined) addTextMetric(lines, 'Beam idle', assignment.beam_idle ? 'Yes' : 'No');
+            addTextMetric(lines, 'No coverage reason', assignment.no_coverage_reason || assignment.beam_idle_reason);
             lines.push(`<div class="coords">Rx Power: ${formatRxPower(rxPowerVal)}</div>`);
             const cnVal = nearest.cn_db;
             const hasCn = cnVal !== null && cnVal !== undefined && !isNaN(cnVal);
@@ -987,11 +1049,14 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             addDigitalLinkMetrics(lines, nearest);
         }
 
-        // Optional metrics - only show if defined
-        if (nearest.elevation_deg !== undefined) {
+        // Optional metrics - only show when finite. A no-coverage earth-fixed
+        // cell carries elevation_deg/distance_km = null (not undefined), so a
+        // presence-only guard would let null.toFixed() throw on the common case
+        // of clicking an uncovered cell (R8-16).
+        if (Number.isFinite(nearest.elevation_deg)) {
             lines.push(`<div class="coords">Elevation: ${nearest.elevation_deg.toFixed(1)}\u00B0</div>`);
         }
-        if (nearest.distance_km !== undefined) {
+        if (Number.isFinite(nearest.distance_km)) {
             lines.push(`<div class="coords">Distance: ${nearest.distance_km.toFixed(0)} km</div>`);
         }
         // Loss metrics are RF values too (GA-156) - only show if enabled (value > 0)
@@ -1046,6 +1111,30 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         }
     }
 
+    // A /timestep fetch that fails (non-OK response, or a network/JSON error)
+    // must put playback into a visible, terminal state and STOP the fetch loop,
+    // not be logged and swallowed while the viewer silently re-requests the same
+    // index on every clock tick (R9-04). The R8-18 `throw` alone did not achieve
+    // this: the catch two lines below turned it back into a resolved `undefined`,
+    // which Promise.all reads as success and the display code reads as "no data,
+    // keep the previous frame".
+    let timestepFetchFailed = false;
+    function reportTimestepFetchFailure(idx, err) {
+        timestepFetchFailed = true;
+        // Pause playback so the clock tick stops re-requesting the failed frame.
+        try { if (viewer && viewer.clock) viewer.clock.shouldAnimate = false; } catch (_) { /* no clock */ }
+        let notice = document.getElementById('coverage-timestep-error');
+        if (!notice) {
+            notice = document.createElement('div');
+            notice.id = 'coverage-timestep-error';
+            notice.setAttribute('role', 'alert');
+            document.body.appendChild(notice);
+        }
+        const detail = err && err.message ? err.message : String(err);
+        notice.textContent = `Playback stopped: timestep ${idx} could not be loaded (${detail}). Reload the page to retry.`;
+        notice.style.display = 'block';
+    }
+
     /**
      * Fetch and cache a timestep with race condition prevention
      */
@@ -1055,6 +1144,10 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             touchCacheEntry(idx);   // a hit is an access — keeps hot entries alive
             return timestepCache[idx];
         }
+        // Once a terminal fetch failure has been reported, do not keep issuing
+        // network requests for uncached timesteps — that unbounded refetch is
+        // exactly what R9-04 closes. Return the (absent) cache entry, no fetch.
+        if (timestepFetchFailed) return timestepCache[idx];
         // Return the in-progress promise so callers can await the same fetch — not stale undefined
         if (pendingFetches.has(idx)) {
             return pendingFetches.get(idx);
@@ -1087,7 +1180,24 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const fetchUrl = `/timestep/${idx}${query ? '?' + query : ''}`;
             const t0 = ANIM_DEBUG ? performance.now() : 0;
             const resp = await fetch(fetchUrl);
-            if (resp.ok) {
+            // A non-OK /timestep (e.g. 400 when the run state is gone, or 409/500)
+            // must not be swallowed into a silent frozen frame — raise so the
+            // catch below halts playback and surfaces it instead of returning
+            // undefined and stalling on the prior frame (R8-18/R9-04). Pull the
+            // structured server error (typed envelope or {error}) so the operator
+            // sees the actual code — e.g. coverage_assignment_merge_failed — not
+            // just the HTTP status (R10-04).
+            if (!resp.ok) {
+                let serverCode = '';
+                try {
+                    const body = await resp.json();
+                    const first = (body && Array.isArray(body.errors)) ? body.errors[0] : null;
+                    serverCode = (first && (first.code || first.message)) || (body && body.error) || '';
+                } catch (_) { /* non-JSON or empty error body */ }
+                const suffix = serverCode ? ` — ${serverCode}` : '';
+                throw new Error(`timestep ${idx} fetch failed: HTTP ${resp.status}${suffix}`);
+            }
+            {
                 const data = await resp.json();
                 timestepCache[idx] = data;
                 touchCacheEntry(idx);
@@ -1112,6 +1222,9 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             }
         } catch (e) {
             console.error('[fetchAndCacheTimestep] Error:', e);
+            // Surface the failure and halt playback/refetch instead of resolving
+            // undefined as if the fetch had succeeded (R9-04).
+            reportTimestepFetchFailure(idx, e);
         } finally {
             pendingFetches.delete(idx);
         }
@@ -1191,15 +1304,26 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     // GEO multibeam rendered links to functions that were never defined, and the CSV
     // links that worked before Phase 4 stopped working (PH4-02). Polling and Stop stay
     // mode-specific; these must not.
+    // A reloaded (replay) viewer has no run_id; it carries the saved project's name
+    // instead, so the download is that project's complete CSV, not Current's.
     window.openCoverageLog = function() {
-        const runId = new URLSearchParams(window.location.search).get('run_id');
+        const search = new URLSearchParams(window.location.search);
+        const runId = search.get('run_id');
+        const project = runId ? null : search.get('project');
+        if (project) {
+            window.location.href = '/coverage_log?project=' + encodeURIComponent(project);
+            return;
+        }
         window.location.href = '/coverage_log' + (runId ? '?run_id=' + encodeURIComponent(runId) : '');
     };
 
     window.openCoverageManifest = function() {
-        const runId = new URLSearchParams(window.location.search).get('run_id');
+        const search = new URLSearchParams(window.location.search);
+        const runId = search.get('run_id');
+        const project = runId ? null : search.get('project');
         window.location.href = '/coverage_log?download=manifest'
-            + (runId ? '&run_id=' + encodeURIComponent(runId) : '');
+            + (runId ? '&run_id=' + encodeURIComponent(runId) : '')
+            + (project ? '&project=' + encodeURIComponent(project) : '');
     };
 
     window.openMultibeamLog = function(manifest) {

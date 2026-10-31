@@ -206,7 +206,7 @@ class TestPolygonSatelliteMovement:
     def test_each_polygon_timestep_carries_its_own_satellite_snapshot(self, monkeypatch):
         fake_snapshots = [[{"id": "SAT-1", "lat": 10.0 + i, "lon": 20.0 + i}] for i in range(4)]
 
-        def fake_batch(sim_times, satellites=None, progress_cb=None, user_id=None):
+        def fake_batch(sim_times, satellites=None, progress_cb=None, user_id=None, pointing_mode=None):
             return fake_snapshots[: len(sim_times)]
 
         def fake_temporal_grid(**kwargs):

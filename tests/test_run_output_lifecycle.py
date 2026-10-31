@@ -4,6 +4,7 @@ import ast
 import inspect
 import json
 import os
+import shutil
 import textwrap
 import time
 from pathlib import Path
@@ -24,7 +25,9 @@ def _config(name: str, run_id: str | None = None) -> dict:
     return data
 
 
-def test_live_save_prefers_explicit_run_output_and_preserves_fallbacks(tmp_path, monkeypatch):
+def test_a_bound_save_copies_only_its_runs_exports_never_current(tmp_path, monkeypatch):
+    # R5-01: a save bound to a run copies that run's exports and nothing from
+    # Current or BASE_DIR, which may hold another run's output.
     user_id = "run-output-user"
     project_name = "run-output-project"
     current_dir = tmp_path / user_id / "Current"
@@ -53,7 +56,11 @@ def test_live_save_prefers_explicit_run_output_and_preserves_fallbacks(tmp_path,
     (current_dir / "multibeam_cinr.csv").write_text("scope\nmultibeam-current\n", encoding="utf-8")
     (current_dir / "multibeam_cinr.meta.json").write_text('{"kind": "multibeam"}\n', encoding="utf-8")
 
-    sp._do_save_project(_config(project_name, "live-run-1"), user_id=user_id)
+    # The route binds the run and hands the thread a private copy of its folder.
+    exports_dir = tmp_path / "snapshot"
+    shutil.copytree(run_dir, exports_dir)
+    binding = {"run_id": "live-run-1", "replay": None, "exports_dir": exports_dir, "warnings": []}
+    sp._do_save_project(_config(project_name, "live-run-1"), user_id=user_id, run_binding=binding)
 
     saved_dir = project_dir(project_name, user_id)
     assert (saved_dir / "point_analysis.csv").read_text(encoding="utf-8") == "scope\nrun\n"
@@ -65,17 +72,17 @@ def test_live_save_prefers_explicit_run_output_and_preserves_fallbacks(tmp_path,
             "percentile": 80.0,
         },
     }
-    assert (saved_dir / "coverage_grid.csv").read_text(encoding="utf-8") == "scope\ncoverage-current\n"
-    assert json.loads((saved_dir / "coverage_grid.meta.json").read_text(encoding="utf-8")) == {"kind": "coverage"}
     assert (saved_dir / "satellite_footprint.csv").read_text(encoding="utf-8") == "scope\nfootprint-run\n"
-    assert (saved_dir / "multibeam_cinr.csv").read_text(encoding="utf-8") == "scope\nmultibeam-current\n"
-    assert json.loads((saved_dir / "multibeam_cinr.meta.json").read_text(encoding="utf-8")) == {
-        "kind": "multibeam"
-    }
+    # Current's files belong to no particular run: none is copied.
+    for name in ("coverage_grid.csv", "coverage_grid.meta.json", "multibeam_cinr.csv", "multibeam_cinr.meta.json"):
+        assert not (saved_dir / name).exists(), name
     assert "run_id" not in json.loads((saved_dir / "config.json").read_text(encoding="utf-8"))
+    # The private copy is removed once the save is done.
+    assert not exports_dir.exists()
 
 
-def test_save_without_run_id_uses_current_output(tmp_path, monkeypatch):
+def test_save_without_a_run_saves_the_configuration_only(tmp_path, monkeypatch):
+    # R5-01: no run, no fallback -- Current and BASE_DIR may hold another run's output.
     user_id = "current-output-user"
     project_name = "current-output-project"
 
@@ -88,12 +95,13 @@ def test_save_without_run_id_uses_current_output(tmp_path, monkeypatch):
     current_dir = project_dir("Current", user_id)
     current_dir.mkdir(parents=True)
     (current_dir / "point_analysis.csv").write_text("scope\ncurrent-only\n", encoding="utf-8")
+    (current_dir / "LastRunConfig.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "coverage_grid.csv").write_text("scope\nbase-dir\n", encoding="utf-8")
 
     sp._do_save_project(_config(project_name), user_id=user_id)
 
-    assert (project_dir(project_name, user_id) / "point_analysis.csv").read_text(encoding="utf-8") == (
-        "scope\ncurrent-only\n"
-    )
+    saved = project_dir(project_name, user_id)
+    assert sorted(path.name for path in saved.iterdir()) == ["config.json"]
 
 
 def test_project_overwrite_removes_stale_manifest_when_source_has_none(tmp_path, monkeypatch):
@@ -110,10 +118,13 @@ def test_project_overwrite_removes_stale_manifest_when_source_has_none(tmp_path,
     saved_dir = project_dir(project_name, user_id)
     current_dir.mkdir(parents=True)
     saved_dir.mkdir(parents=True)
-    (current_dir / "coverage_grid.csv").write_text("scope\nnew\n", encoding="utf-8")
+    exports_dir = tmp_path / "snapshot"
+    exports_dir.mkdir()
+    (exports_dir / "coverage_grid.csv").write_text("scope\nnew\n", encoding="utf-8")
     (saved_dir / "coverage_grid.meta.json").write_text('{"stale": true}\n', encoding="utf-8")
 
-    sp._do_save_project(_config(project_name), user_id=user_id)
+    binding = {"run_id": "run-1", "replay": None, "exports_dir": exports_dir, "warnings": []}
+    sp._do_save_project(_config(project_name), user_id=user_id, run_binding=binding)
 
     assert not (saved_dir / "coverage_grid.meta.json").exists()
 

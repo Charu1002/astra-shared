@@ -139,8 +139,9 @@ def test_explicit_none_in_core_numeric_columns_does_not_crash(tmp_path: Path):
     with open(out_path, newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
 
-    assert rows[0]["distance_km"] == "0.00"
-    assert rows[0]["received_power_dbm"] == "0.00"
+    # §7.4: a null measurement is a BLANK cell, not a plausible numeric 0.00.
+    assert rows[0]["distance_km"] == ""
+    assert rows[0]["received_power_dbm"] == ""
 
 
 def test_nan_and_infinity_in_core_numeric_columns_fall_back_to_default(tmp_path: Path):
@@ -168,9 +169,10 @@ def test_nan_and_infinity_in_core_numeric_columns_fall_back_to_default(tmp_path:
     with open(out_path, newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
 
-    assert rows[0]["distance_km"] == "0.00"
-    assert rows[0]["received_power_dbm"] == "0.00"
-    assert rows[0]["sat_alt_km"] == "0.00"
+    # §7.4: non-finite measurements are BLANK cells, never "nan"/"inf"/"0.00".
+    assert rows[0]["distance_km"] == ""
+    assert rows[0]["received_power_dbm"] == ""
+    assert rows[0]["sat_alt_km"] == ""
 
 
 def test_effective_granularity_km_populated_for_polygon_mode_empty_otherwise(tmp_path: Path):

@@ -365,7 +365,10 @@ def test_bulk_delete_resets_active_project_only_after_successful_delete():
 
 def test_loading_progress_preserves_run_id_from_prepare_response():
     assert "this.completedRunId = config.runId || '';" in LOADING_PROGRESS
-    assert "this.completedRunId && data.run_id !== this.completedRunId" in LOADING_PROGRESS
+    assert "this.completedRunId && data.run_id && data.run_id !== this.completedRunId" in LOADING_PROGRESS
+    # The run-id check runs before the redirect, so a mismatch is reported.
+    prepare = LOADING_PROGRESS[LOADING_PROGRESS.index("if (data.ready) {"):]
+    assert prepare.index("data.run_id !== this.completedRunId") < prepare.index("this.redirectToReady()")
     assert "if (this.completedRunId && !this.hasQueryParam(url, 'run_id'))" in LOADING_PROGRESS
     assert "url = this.withQueryParam(url, 'run_id', this.completedRunId);" in LOADING_PROGRESS
     assert "runId: '{{ run_id }}'" in (ROOT / "templates" / "loading.html").read_text(encoding="utf-8")
@@ -373,11 +376,14 @@ def test_loading_progress_preserves_run_id_from_prepare_response():
 
 def test_project_save_carries_the_explicit_viewer_run_id():
     assert "if (window.currentProjectRunId) formData.run_id = window.currentProjectRunId;" in PROJECT_MANAGER
-    assert "window.storeCurrentRunId = function(runId)" in PROJECT_MANAGER
-    assert "window.opener.storeCurrentRunId(runId)" in POINT_ANALYSIS
-    assert "window.opener.storeCurrentRunId(openedRunId)" in COVERAGE_VIEWER
-    assert "window.opener.storeCurrentRunId(openedRunId)" in FOOTPRINT_VIEWER
+    assert "window.storeCurrentRunId = function(runId, runToken)" in PROJECT_MANAGER
+    # Each viewer hands back its run_token too, which pairs its run with the
+    # settings it was started with.
+    assert "window.opener.storeCurrentRunId(runId, openedParams.get('run_token'))" in POINT_ANALYSIS
+    assert "window.opener.storeCurrentRunId(openedRunId, openedParams.get('run_token'))" in COVERAGE_VIEWER
+    assert "window.opener.storeCurrentRunId(openedRunId, openedParams.get('run_token'))" in FOOTPRINT_VIEWER
     assert "window.currentProjectRunId = null;" in FORM_MANAGER
+    assert "window.rememberRunConfig(configData)" in FORM_MANAGER
 
 
 def test_live_viewers_send_run_id_to_followup_routes():

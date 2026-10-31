@@ -325,6 +325,62 @@ class TestCoverageGridCsv:
 
         assert row["serving_sat_pfd_dbw_m2"] == "-95.734"
 
+    def test_coverage_csv_uses_canonical_sat_id_not_display_name(self, tmp_path):
+        # §7.4 shared Coverage CSV contract: the sat_id column carries the
+        # canonical id, never the display name (duplicate names must not replace
+        # stable ids).
+        out_path = tmp_path / "coverage_grid.csv"
+        write_coverage_grid_csv(
+            [
+                {
+                    "time_iso": "2025-01-01T00:00:00Z",
+                    "grid": [
+                        {
+                            "lat": 12.0,
+                            "lon": 77.0,
+                            "sat_id": "walker-plane-3-sat-0",
+                            "sat_name": "PL-4-SAT-1",
+                            "rx_dbm": -88.25,
+                        }
+                    ],
+                }
+            ],
+            out_path,
+            include_doppler=False,
+        )
+
+        with out_path.open(newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            row = next(reader)
+
+        assert reader.fieldnames[1:3] == ["sat_id", "grid_lat"]
+        assert row["sat_id"] == "walker-plane-3-sat-0"
+
+    def test_earth_fixed_coverage_csv_uses_millisecond_timestamp(self, tmp_path):
+        out_path = tmp_path / "coverage_grid.csv"
+        write_coverage_grid_csv(
+            [
+                {
+                    "time_iso": "2026-09-11T04:27:47.000Z",
+                    "grid": [
+                        {
+                            "lat": 12.0,
+                            "lon": 77.0,
+                            "pointing_mode": "earth_fixed",
+                            "rx_dbm": -88.25,
+                        }
+                    ],
+                }
+            ],
+            out_path,
+            include_doppler=False,
+        )
+
+        with out_path.open(newline="", encoding="utf-8") as f:
+            row = next(csv.DictReader(f))
+
+        assert row["timestamp"] == "2026-09-11T04:27:47.000Z"
+
 
 class TestMultibeamCinrCnBlankSentinel:
     """Plan §9: multibeam CSV cn_db cell must be blank (empty string) when None, never 'nan'/'None'/'0.00'."""

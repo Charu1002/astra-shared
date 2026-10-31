@@ -387,6 +387,21 @@ class TestHealthChecks:
             assert is_constellation_available() is False
 
 
+def test_constellation_geo_positions_timeout_is_runtime_failure(monkeypatch):
+    monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+
+    with patch.object(requests.Session, "post", side_effect=requests.Timeout("slow")):
+        with pytest.raises(engine_client.RadioRuntimeError) as exc:
+            engine_client.constellation_geo_positions(
+                [{"name": "GEO", "lon": 0.0}],
+                "2026-01-01T00:00:00Z",
+                ["2026-01-01T00:00:00Z"],
+                client_sat_ids=["geo-slot-0"],
+            )
+
+    assert exc.value.codes == ["coverage_propagation_failed"]
+
+
 # ---------------------------------------------------------------------------
 # Tests: _rf_to_payload key mapping
 # ---------------------------------------------------------------------------
@@ -432,7 +447,8 @@ class TestRfToPayload:
         assert payload["polarization_loss_db"] == 0.5
         assert payload["system_noise_temp_k"] == 333.0
         assert payload["bandwidth_hz"] == 123_000_000.0
-        assert payload["min_el_deg"] == 5.0
+        assert "min_el_deg" not in payload
+        assert "min_elevation_deg" not in payload
 
     def test_rf_to_payload_defaults(self):
         """Versioned rf_params should produce sensible defaults."""

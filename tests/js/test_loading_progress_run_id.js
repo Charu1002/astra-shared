@@ -248,6 +248,31 @@ async function testUrlBuildersPreserveFragmentsAndEncoding() {
     }
 }
 
+async function testFailedPrepareShowsTypedErrorMessageAndCode() {
+    const body = {
+        error: 'earth_fixed_runtime_failed',
+        errors: [{ code: 'coverage_propagation_failed', message: "Propagation omitted configured satellites: ['44741']" }],
+    };
+    const { loading, elements } = setup(url => url.includes('prepare=1')
+        ? Promise.resolve({ ok: false, status: 500, type: 'basic', json: () => Promise.resolve(body) })
+        : response({ messages: [], complete: false, error: null }));
+    loading.init({ targetUrl: '/view?x=1', progressEndpoint: '/view_progress' });
+    await tick();
+    const shown = elements.error.textContent;
+    if (!shown.includes('44741') || !shown.includes('coverage_propagation_failed')) {
+        throw new Error('error line did not show errors[0].message and code: ' + shown);
+    }
+}
+
+async function testFailedPrepareWithoutEnvelopeKeepsPlainError() {
+    const { loading, elements } = setup(url => url.includes('prepare=1')
+        ? Promise.resolve({ ok: false, status: 500, type: 'basic', json: () => Promise.resolve({ error: 'boom' }) })
+        : response({ messages: [], complete: false, error: null }));
+    loading.init({ targetUrl: '/view?x=1', progressEndpoint: '/view_progress' });
+    await tick();
+    if (elements.error.textContent !== 'boom') throw new Error('plain error changed: ' + elements.error.textContent);
+}
+
 (async () => {
     await testProgressFirstRecoversWithItsOwnId();
     await testPrepareFirstRedirectsWithItsOwnId();
@@ -262,6 +287,8 @@ async function testUrlBuildersPreserveFragmentsAndEncoding() {
     await testPrepareRedirectIsNotFollowedBeforeProgressCompletes();
     await testProgressCompleteAdoptsRunIdBeforeRedirect();
     await testUrlBuildersPreserveFragmentsAndEncoding();
+    await testFailedPrepareShowsTypedErrorMessageAndCode();
+    await testFailedPrepareWithoutEnvelopeKeepsPlainError();
     console.log('loading progress run-id checks passed');
 })().catch(error => {
     console.error(error);

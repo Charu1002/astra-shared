@@ -7,9 +7,10 @@ Progress tracking for long-running coverage computation operations.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import datetime as _dt
 import threading
+import time
+from dataclasses import dataclass, field
 
 from astra_shared.clutter_config import ClutterTally
 
@@ -75,6 +76,37 @@ class ProgressState:
 
 
 @dataclass
+class RunExecution:
+    """Process-local execution state for one user-owned preparation run."""
+
+    run_id: str
+    user_id: str
+    analysis_mode: str
+    state: UserState | None = None
+    progress: ProgressState = field(default_factory=ProgressState)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    radio_engine_jobs: set[str] = field(default_factory=set)
+    prepared_config: dict | None = None
+    # The run's inputs as its loading route recorded them (R6-01); also
+    # written to run_inputs.json in the run folder.
+    run_inputs: dict | None = None
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    compute_in_flight: bool = False
+    state_version: int = 0
+    lifecycle_generation: int = 0
+    lifecycle_state: str = "active"
+    failure: dict | None = None
+    snapshot_version: int | None = None
+    snapshot_generation: int | None = None
+    persisted: bool = False
+    durable_failure: bool = False
+    # The Point CSV projection is healed once when a persisted run is first
+    # restored in this process (startup/backstop), not on every poll.
+    point_projection_repaired: bool = False
+    last_touched: float = field(default_factory=time.monotonic)
+
+
+@dataclass
 class UserState:
     # Progress
     progress: ProgressState = field(default_factory=ProgressState)
@@ -86,6 +118,9 @@ class UserState:
 
     engine_cancel_event: threading.Event = field(default_factory=threading.Event)
     radio_engine_jobs: set[str] = field(default_factory=set)
+    run_registry: dict[str, RunExecution] = field(default_factory=dict)
+    run_registry_lock: threading.RLock = field(default_factory=threading.RLock)
+    current_run_id: str | None = None
 
     # Constellation
     constellation_epoch: _dt.datetime | None = None
@@ -117,6 +152,8 @@ class UserState:
     live_session_duration: float = 0.0
     live_session_timesteps: list = field(default_factory=list)
     live_session_boundary_warning_sent: bool = False
+    live_coverage_result_id: str | None = None
+    live_configured_satellite_manifest: list = field(default_factory=list)
 
     # Point analysis
     point_analysis_session_active: bool = False
@@ -130,6 +167,16 @@ class UserState:
     point_analysis_run_window: dict | None = None
     precomputed_point_analysis_timesteps: list = field(default_factory=list)
     live_point_analysis_timesteps: list = field(default_factory=list)
+    live_point_analysis_csv_rows: list = field(default_factory=list)
+    live_point_analysis_projection_keys: set[str] = field(default_factory=set)
+    # Run-local live Point handover state: per-satellite prior accepted serving
+    # context ({sat_id: {previous_serving_target_id, previous_serving_target}})
+    # and the last accepted millisecond instant (for out-of-order rejection).
+    point_handover_state: dict = field(default_factory=dict)
+    last_point_analysis_instant_ms: int | None = None
+    # Semantic-content hash of the last accepted Point sample, to tell an exact
+    # same-millisecond retry from a genuine collision (different content).
+    last_point_analysis_semantic_hash: str | None = None
     point_live_sessions_by_run: dict[str, dict] = field(default_factory=dict)
     point_live_session_lock: threading.RLock = field(default_factory=threading.RLock)
 
