@@ -3028,6 +3028,9 @@ if (runBtn) {
                     const replayRoute = analysisType === 'live_point' ? '/view'
                         : analysisType === 'footprint' ? '/footprint'
                             : '/globe';
+                    // The replay viewer has no run_id; name the project so its CSV download
+                    // is this project's complete file rather than the Current folder's.
+                    if (replayRoute === '/globe') params.set('project', window.currentProjectName);
                     if (analysisType === 'live_point') {
                         const pointCtx = data.analysis_context?.point || window.replayInfo.analysis_context?.point || {};
                         params.set('lat', pointCtx.lat ?? document.querySelector('[name="point_lat"]')?.value ?? '0');

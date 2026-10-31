@@ -142,7 +142,7 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setattr(sp, "_build_satrecs_from_tles", lambda tles: [{"id": "25544", "name": "ISS"}])
     monkeypatch.setattr(
         sp, "propagate_satellite_positions",
-        lambda sim_time, satellites=None, user_id=None: [
+        lambda sim_time, satellites=None, user_id=None, pointing_mode=None: [
             {"id": "25544", "name": "ISS", "lat": 12.0, "lon": 77.0, "alt_km": 420.0, "vel_x": 0.0, "vel_y": 7.6, "vel_z": 0.0}
         ],
     )

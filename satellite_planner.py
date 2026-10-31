@@ -13311,7 +13311,19 @@ def coverage_log():
     candidates = []
     if out_dir is not None:
         candidates.append(out_dir)
-    if run_id:
+    # A reloaded (replay) viewer has no run of its own, so without this the lookup
+    # below would serve whatever coverage_grid.csv sits in the shared Current folder
+    # (often a different, shorter run). It names the saved project it replays, and
+    # that project's own complete CSV is the only file served for it.
+    project = None if run_id else request.args.get("project")
+    if project:
+        if not sanitize_project_name(project):
+            return ("Invalid project name", 400)
+        project_dir = get_project_dir(project, user_id=get_user_id())
+        if not project_dir.resolve().is_relative_to(PROJECTS_DIR.resolve()):
+            return ("Invalid project path", 400)
+        candidates = [project_dir]
+    elif run_id:
         candidates = candidates[:1]
     else:
         if us.active_project_name:

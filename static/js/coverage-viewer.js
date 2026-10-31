@@ -1304,15 +1304,26 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     // GEO multibeam rendered links to functions that were never defined, and the CSV
     // links that worked before Phase 4 stopped working (PH4-02). Polling and Stop stay
     // mode-specific; these must not.
+    // A reloaded (replay) viewer has no run_id; it carries the saved project's name
+    // instead, so the download is that project's complete CSV, not Current's.
     window.openCoverageLog = function() {
-        const runId = new URLSearchParams(window.location.search).get('run_id');
+        const search = new URLSearchParams(window.location.search);
+        const runId = search.get('run_id');
+        const project = runId ? null : search.get('project');
+        if (project) {
+            window.location.href = '/coverage_log?project=' + encodeURIComponent(project);
+            return;
+        }
         window.location.href = '/coverage_log' + (runId ? '?run_id=' + encodeURIComponent(runId) : '');
     };
 
     window.openCoverageManifest = function() {
-        const runId = new URLSearchParams(window.location.search).get('run_id');
+        const search = new URLSearchParams(window.location.search);
+        const runId = search.get('run_id');
+        const project = runId ? null : search.get('project');
         window.location.href = '/coverage_log?download=manifest'
-            + (runId ? '&run_id=' + encodeURIComponent(runId) : '');
+            + (runId ? '&run_id=' + encodeURIComponent(runId) : '')
+            + (project ? '&project=' + encodeURIComponent(project) : '');
     };
 
     window.openMultibeamLog = function(manifest) {

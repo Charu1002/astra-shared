@@ -124,6 +124,55 @@ class TestCSVEndpoints:
         assert filename in resp.headers.get("Content-Disposition", "")
         assert resp.get_data(as_text=True).replace("\r\n", "\n") == content
 
+    @pytest.mark.parametrize(
+        ("download", "filename"),
+        [("", "coverage_grid.csv"), ("&download=manifest", "coverage_grid.meta.json")],
+    )
+    def test_reload_coverage_download_serves_the_saved_projects_complete_file(
+        self, production_client, download, filename
+    ):
+        import satellite_planner as sp
+
+        client, tmp_path = production_client
+        projects = tmp_path / "projects"
+        project_dir = projects / "myproj"
+        project_dir.mkdir(parents=True)
+        # The shared folder holds a shorter, unrelated run; the project holds the full save.
+        (tmp_path / filename).write_text("one step\n", encoding="utf-8")
+        (project_dir / filename).write_text("step 1\nstep 2\nstep 3\n", encoding="utf-8")
+
+        with patch.object(sp, "PROJECTS_DIR", projects), patch.object(
+            sp, "get_project_dir", lambda name, user_id=None: projects / sp.sanitize_project_name(name)
+        ):
+            resp = client.get(f"/coverage_log?project=myproj{download}")
+            missing = client.get(f"/coverage_log?project=otherproj{download}")
+            no_project = client.get(f"/coverage_log?{download.lstrip('&')}")
+
+        assert resp.status_code == 200
+        assert resp.data.decode("utf-8").replace("\r\n", "\n") == "step 1\nstep 2\nstep 3\n"
+        # A named project never falls back to the shared folder's file.
+        assert missing.status_code == 404
+        # Without a project the lookup is unchanged.
+        assert no_project.data.decode("utf-8").replace("\r\n", "\n") == "one step\n"
+
+    def test_run_id_wins_over_project_on_coverage_download(self, production_client):
+        import satellite_planner as sp
+
+        client, tmp_path = production_client
+        run_dir = tmp_path / "runs" / "runabc123"
+        run_dir.mkdir(parents=True)
+        projects = tmp_path / "projects"
+        (projects / "myproj").mkdir(parents=True)
+        (run_dir / "coverage_grid.csv").write_text("run\n", encoding="utf-8")
+        (projects / "myproj" / "coverage_grid.csv").write_text("project\n", encoding="utf-8")
+
+        with patch.object(sp, "resolve_run_output_dir", return_value=run_dir), patch.object(
+            sp, "PROJECTS_DIR", projects
+        ):
+            resp = client.get("/coverage_log?run_id=runabc123&project=myproj")
+
+        assert resp.data.decode("utf-8").replace("\r\n", "\n") == "run\n"
+
     def test_coverage_grid_download_includes_cn_headers(self, production_client):
         client, tmp_path = production_client
         csv_path = tmp_path / "coverage_grid.csv"
