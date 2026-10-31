@@ -829,7 +829,7 @@ class TestPointAnalysisViewPollCnMetrics:
 
         observed = []
 
-        def propagate(_sim_time, user_id=None):
+        def propagate(_sim_time, user_id=None, pointing_mode=None):
             return [{"id": sp.get_user_state(user_id).constellation_sats[0]["id"]}]
 
         def write_live_csv(**kwargs):
@@ -994,7 +994,7 @@ class TestPointAnalysisViewPollCnMetrics:
         b_started = threading.Event()
         observed = []
 
-        def propagate(_sim_time, user_id=None):
+        def propagate(_sim_time, user_id=None, pointing_mode=None):
             state = sp.get_user_state(user_id)
             if state.constellation_sats[0]["id"] == "SAT-A":
                 a_inside.set()

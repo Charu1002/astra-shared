@@ -152,3 +152,154 @@ def test_point_csv_repair_keeps_multiple_satellites_at_one_timestamp(monkeypatch
         ]
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)
+
+
+def _sat_row(sat_id):
+    return {"id": sat_id, "lat": 0.0, "lon": 0.0, "alt_km": 550.0, "vel_x": 1.0, "vel_y": 0.0, "vel_z": 0.0}
+
+
+def test_completeness_check_is_strict_by_default_and_relaxable():
+    rows = [_sat_row("A")]
+
+    with pytest.raises(EarthFixedRuntimeError) as exc:
+        _validate_coverage_propagation_rows(rows, expected_ids=["A", "B"], moving_source=True)
+    assert exc.value.code == "coverage_propagation_failed"
+    assert "B" in str(exc.value)
+
+    kept = _validate_coverage_propagation_rows(rows, expected_ids=["A", "B"], moving_source=True, require_complete=False)
+    assert [row["id"] for row in kept] == ["A"]
+
+
+def test_relaxed_completeness_still_rejects_foreign_and_bad_rows():
+    with pytest.raises(EarthFixedRuntimeError):
+        _validate_coverage_propagation_rows([_sat_row("X")], expected_ids=["A"], moving_source=True, require_complete=False)
+    bad = _sat_row("A")
+    bad["lat"] = float("nan")
+    with pytest.raises(EarthFixedRuntimeError):
+        _validate_coverage_propagation_rows([bad], expected_ids=["A"], moving_source=True, require_complete=False)
+    partial = _sat_row("A")
+    del partial["vel_z"]
+    with pytest.raises(EarthFixedRuntimeError):
+        _validate_coverage_propagation_rows([partial], expected_ids=["A"], moving_source=True, require_complete=False)
+
+
+class _FakeSatrec:
+    def __init__(self, error):
+        self.error = error
+
+    def sgp4(self, jd, fr):
+        if self.error:
+            return self.error, None, None
+        return 0, (7000.0, 0.0, 0.0), (0.0, 7.5, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("pointing_mode", "expect_failure"),
+    [("nadir", False), ("earth_fixed", True), (None, True)],
+)
+def test_sgp4_failed_satellite_fails_only_earth_fixed_runs(monkeypatch, pointing_mode, expect_failure):
+    import datetime as dt
+
+    monkeypatch.setattr(sp, "jday", lambda *a: (2460000.5, 0.0))
+    monkeypatch.setattr(sp, "_teme_state_to_ecef", lambda r, v, jd: ((7000.0, 0.0, 0.0), (0.0, 7.5, 0.0)))
+    monkeypatch.setattr(sp, "_ecef_to_geodetic", lambda x, y, z: (0.0, 0.0, 621_863.0))
+    sats = [
+        {"id": "OK", "canonical_sat_id": "OK", "satrec": _FakeSatrec(0)},
+        {"id": "DECAYED", "canonical_sat_id": "DECAYED", "satrec": _FakeSatrec(6)},
+    ]
+    when = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(sp, "get_user_state", lambda user_id=None: type("US", (), {"constellation_params": None, "constellation_sats": []})())
+
+    if expect_failure:
+        with pytest.raises(EarthFixedRuntimeError) as exc:
+            sp.propagate_satellite_positions(when, satellites=sats, pointing_mode=pointing_mode)
+        assert exc.value.code == "coverage_propagation_failed"
+        assert "DECAYED" in str(exc.value)
+    else:
+        rows = sp.propagate_satellite_positions(when, satellites=sats, pointing_mode=pointing_mode)
+        assert [row["id"] for row in rows] == ["OK"]
+        batch = sp._propagate_satellite_positions_batch([when], satellites=sats, pointing_mode=pointing_mode)
+        assert [[row["id"] for row in step] for step in batch] == [["OK"]]
+
+
+@pytest.mark.parametrize(
+    ("rf_params", "expected_label"),
+    [
+        ({"pointing_mode": "nadir"}, "runtime_failed"),
+        ({"pointing_mode": "earth_fixed"}, "earth_fixed_runtime_failed"),
+        ({}, "earth_fixed_runtime_failed"),
+    ],
+)
+def test_untyped_run_failure_label_follows_pointing_mode(rf_params, expected_label):
+    import threading
+
+    class _State:
+        point_analysis_rf_params = rf_params
+        coverage_aoi = None
+        timesteps = []
+
+    execution = type(
+        "Execution",
+        (),
+        {
+            "state": _State(),
+            "lifecycle_state": "active",
+            "lock": threading.RLock(),
+            "durable_failure": False,
+            "persisted": False,
+            "run_id": "r",
+            "user_id": "u",
+            "failure": None,
+        },
+    )()
+
+    sp._record_run_failure(execution, RuntimeError("boom"), "point", _State())
+
+    assert execution.failure["error_envelope"]["error"] == expected_label
+    assert execution.failure["error_envelope"]["errors"][0]["message"] == "boom"
+
+
+@pytest.mark.parametrize(
+    ("rf_params", "expected_label"),
+    [({"pointing_mode": "nadir"}, "runtime_failed"), ({"pointing_mode": "earth_fixed"}, "earth_fixed_runtime_failed")],
+)
+def test_typed_run_failure_label_follows_pointing_mode(rf_params, expected_label):
+    import threading
+
+    class _State:
+        point_analysis_rf_params = rf_params
+        coverage_aoi = None
+        timesteps = []
+
+    execution = type(
+        "Execution",
+        (),
+        {
+            "state": _State(),
+            "lifecycle_state": "active",
+            "lock": threading.RLock(),
+            "durable_failure": False,
+            "persisted": False,
+            "run_id": "r",
+            "user_id": "u",
+            "failure": None,
+        },
+    )()
+
+    sp._record_run_failure(
+        execution, EarthFixedRuntimeError("coverage_propagation_failed", detail="Propagation omitted configured satellites: ['A']"), "point", _State()
+    )
+
+    envelope = execution.failure["error_envelope"]
+    assert envelope["error"] == expected_label
+    assert envelope["errors"][0]["code"] == "coverage_propagation_failed"
+    assert "omitted configured satellites" in envelope["errors"][0]["message"]
+
+
+@pytest.mark.parametrize(("mode", "expected_label"), [("nadir", "runtime_failed"), ("earth_fixed", "earth_fixed_runtime_failed"), (None, "earth_fixed_runtime_failed")])
+def test_error_handler_label_follows_request_pointing_mode(mode, expected_label):
+    with sp.APP.test_request_context("/"):
+        sp._note_request_pointing_mode(mode)
+        response, status = sp.handle_earth_fixed_runtime_error(EarthFixedRuntimeError("coverage_propagation_failed", detail="x"))
+    assert status == 500
+    assert response.get_json()["error"] == expected_label

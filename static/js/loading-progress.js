@@ -111,7 +111,7 @@ const LoadingProgress = {
                 if (!result) return;
                 const { ok, status, data } = result;
                 if (!ok || data.error) {
-                    const detail = data.detail || data.error || `Request failed with status ${status}`;
+                    const detail = this.describeError(data) || `Request failed with status ${status}`;
                     const errorEl = document.getElementById('error');
                     if (errorEl) {
                         errorEl.textContent = detail;
@@ -221,7 +221,7 @@ const LoadingProgress = {
                 }
                 this.updateRetryPanel(data.retry);
                 if (data.error) {
-                    document.getElementById('error').textContent = data.error;
+                    document.getElementById('error').textContent = this.describeError(data);
                     document.getElementById('error').style.display = 'block';
                     document.getElementById('spinner').style.display = 'none';
                 } else if (data.complete) {
@@ -243,6 +243,20 @@ const LoadingProgress = {
      * @param {string} text - Text to escape
      * @returns {string} Escaped text
      */
+    /**
+     * Operator-facing text for a failed response: the typed envelope's
+     * errors[0].message and code (names the failing satellite, field, ...) when
+     * present, otherwise the plain detail/error string.
+     */
+    describeError(data) {
+        const first = data && Array.isArray(data.errors) ? data.errors[0] : null;
+        if (first && (first.message || first.code)) {
+            const text = first.message || first.code;
+            return first.code && first.message ? `${text} [${first.code}]` : text;
+        }
+        return (data && (data.detail || data.error)) || '';
+    },
+
     escapeHtml(text) {
         const div = document.createElement('div');
         div.textContent = text;

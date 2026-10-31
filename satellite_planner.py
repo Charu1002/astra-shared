@@ -388,7 +388,7 @@ def handle_earth_fixed_runtime_error(exc):
     # UI-owned propagation-completeness and other Earth-fixed runtime failures
     # must reach clients as the exact typed JSON envelope with HTTP 500, the same
     # shape /trajectories and the assignment path already build by hand.
-    return jsonify(earth_fixed_runtime_error_envelope(exc)), 500
+    return jsonify(_envelope_for_pointing_mode(earth_fixed_runtime_error_envelope(exc), _current_pointing_mode())), 500
 
 
 def _earth_fixed_failed_response(run_failure, run_id):
@@ -1250,6 +1250,39 @@ def _failed_timestep_index(exc: BaseException, us: UserState, analysis_mode: str
         return None
 
 
+def _note_request_pointing_mode(pointing_mode: str | None) -> None:
+    """Remember the pointing mode of the request being served (for error labelling)."""
+    if pointing_mode and has_request_context():
+        g.pointing_mode = pointing_mode
+
+
+def _current_pointing_mode() -> str | None:
+    return getattr(g, "pointing_mode", None) if has_request_context() else None
+
+
+def _envelope_for_pointing_mode(envelope: dict, pointing_mode: str | None) -> dict:
+    """Top-level label of a runtime-failure envelope follows the run's pointing
+    mode: an explicitly nadir run reports ``runtime_failed``; Earth-fixed (and an
+    unknown mode) keep ``earth_fixed_runtime_failed``. Only the label changes."""
+    if pointing_mode == "nadir" and isinstance(envelope, dict) and envelope.get("error") == "earth_fixed_runtime_failed":
+        return {**envelope, "error": "runtime_failed"}
+    return envelope
+
+
+def _run_pointing_mode(execution, analysis_mode: str, us: UserState) -> str | None:
+    """Pointing mode of the run being recorded, or None when it is not known."""
+    state = getattr(execution, "state", None) or us
+    try:
+        if analysis_mode == "point":
+            source = getattr(state, "point_analysis_rf_params", None)
+        else:
+            source = getattr(state, "coverage_aoi", None)
+        mode = (source or {}).get("pointing_mode")
+    except Exception:
+        return None
+    return mode if isinstance(mode, str) else None
+
+
 def _record_run_failure(execution, exc: BaseException, analysis_mode: str, us: UserState) -> None:
     """Record `exc` as the run's failure (earth_fixed_run_failure_v1) and move the
     run to the failed state; durable runs persist it. Does nothing when the run is
@@ -1298,6 +1331,10 @@ def _record_run_failure(execution, exc: BaseException, analysis_mode: str, us: U
                     "category": "runtime",
                 }],
             }
+    # Every path above (typed, wrapped, generic) is labelled by the run's mode.
+    error_envelope = _envelope_for_pointing_mode(
+        error_envelope, _run_pointing_mode(execution, analysis_mode, us) or _current_pointing_mode()
+    )
     failure = {
         "schema": "earth_fixed_run_failure_v1",
         "code": failure_code or "run_compute_failed",
@@ -3833,6 +3870,7 @@ def propagate_satellite_positions(
     sim_time: _dt.datetime,
     satellites: list[dict] | None = None,
     user_id: str | None = None,
+    pointing_mode: str | None = None,
 ) -> list[dict]:  # noqa: C901
     """Propagate all constellation satellites to given simulation time.
 
@@ -3840,7 +3878,12 @@ def propagate_satellite_positions(
         sim_time: Target simulation datetime.
         satellites: List of satellite dicts with 'satrec' objects.
             If None, falls back to global CONSTELLATION_SATS.
+        pointing_mode: "nadir" tolerates satellites the engine could not
+            propagate (decayed/bad TLE), as before Earth-fixed existed;
+            "earth_fixed" (or None) requires every configured satellite.
     """
+    require_complete = pointing_mode != "nadir"
+    _note_request_pointing_mode(pointing_mode)
     us = get_user_state(user_id)
     # Synthetic/GEO mode: delegate to constellation engine
     if satellites is None and us.constellation_params is not None:
@@ -3897,7 +3940,9 @@ def propagate_satellite_positions(
                 ]
             else:
                 expected = None
-            return _validate_coverage_propagation_rows(rows, expected_ids=expected, moving_source=p.get("mode") != "geo")
+            return _validate_coverage_propagation_rows(
+                rows, expected_ids=expected, moving_source=p.get("mode") != "geo", require_complete=require_complete
+            )
         if p.get("mode") == "geo" and us.constellation_sats:
             rows = list(us.constellation_sats)
             if any(row.get("motion") != "static_geo" for row in rows):
@@ -3957,7 +4002,9 @@ def propagate_satellite_positions(
         str(sat.get("canonical_sat_id") or sat.get("id") or sat.get("satnum"))
         for sat in sats
     ]
-    return _validate_coverage_propagation_rows(results, expected_ids=expected_ids, moving_source=True)
+    return _validate_coverage_propagation_rows(
+        results, expected_ids=expected_ids, moving_source=True, require_complete=require_complete
+    )
 
 
 def _validate_coverage_propagation_rows(
@@ -3965,8 +4012,14 @@ def _validate_coverage_propagation_rows(
     *,
     expected_ids: list[str] | None,
     moving_source: bool,
+    require_complete: bool = True,
 ) -> list[dict]:
-    """Validate one propagated timestep before it reaches Coverage visibility/RF code."""
+    """Validate one propagated timestep before it reaches Coverage visibility/RF code.
+
+    Identity, coordinate and velocity checks always run. ``require_complete``
+    (Earth-fixed) additionally fails when a configured satellite is missing;
+    nadir passes False and skips such satellites, as it always has.
+    """
     if not isinstance(rows, list):
         raise EarthFixedRuntimeError("coverage_propagation_failed", detail="Propagation returned a non-list result.")
     expected = set(expected_ids or [])
@@ -4012,7 +4065,7 @@ def _validate_coverage_propagation_rows(
         prepared["id"] = sat_id
         prepared["motion"] = motion
         validated.append(prepared)
-    if expected and seen != expected:
+    if require_complete and expected and seen != expected:
         missing = sorted(expected - seen)
         raise EarthFixedRuntimeError("coverage_propagation_failed", detail=f"Propagation omitted configured satellites: {missing}")
     return validated
@@ -4023,9 +4076,12 @@ def _propagate_satellite_positions_batch(
     satellites: list[dict] | None = None,
     progress_cb: callable | None = None,
     user_id: str | None = None,
+    pointing_mode: str | None = None,
 ) -> list[list[dict]]:
     """Propagate all requested timesteps, using engine batch endpoints when available."""
     us = get_user_state(user_id)
+    require_complete = pointing_mode != "nadir"
+    _note_request_pointing_mode(pointing_mode)
     if not sim_times:
         return []
 
@@ -4097,11 +4153,16 @@ def _propagate_satellite_positions_batch(
                     for slot in range(p["sats_per_plane"])
                 ]
             return [
-                _validate_coverage_propagation_rows(result.get(ts_iso, []), expected_ids=expected, moving_source=True)
+                _validate_coverage_propagation_rows(
+                    result.get(ts_iso, []), expected_ids=expected, moving_source=True, require_complete=require_complete
+                )
                 for ts_iso in ts_isos
             ]
 
-    return [propagate_satellite_positions(t, satellites=satellites, user_id=user_id) for t in sim_times]
+    return [
+        propagate_satellite_positions(t, satellites=satellites, user_id=user_id, pointing_mode=pointing_mode)
+        for t in sim_times
+    ]
 
 
 # Keys of the coverage-grid `bounds` schema that carry or depend on its version (GA-016).
@@ -6954,6 +7015,7 @@ def compute_temporal_coverage_grid(
             satellites=satellites,
             progress_cb=lambda msg: _progress(f"Propagating satellite positions: {msg}"),
             user_id=user_id,
+            pointing_mode=pointing_mode,
         )
 
     temporal_result_id = coverage_result_id or str(uuid.uuid4())
@@ -8499,7 +8561,9 @@ def view():
                 print(f"[PrepareView] Using saved epoch for initial propagation: {initial_sim_time.isoformat()}")
             else:
                 initial_sim_time = _dt.datetime.now(_dt.timezone.utc)
-            initial_positions = propagate_satellite_positions(initial_sim_time, user_id=user_id)
+            initial_positions = propagate_satellite_positions(
+                initial_sim_time, user_id=user_id, pointing_mode=rf.get("pointing_mode", "nadir")
+            )
 
             if prepare_mode:
                 us.progress.add_message(f"Fetched {len(satellites)} satellites")
@@ -9923,6 +9987,7 @@ def _compute_polygon_coverage(
         satellites=None,
         progress_cb=lambda msg: us.progress.add_message(f"Propagating satellite positions: {msg}"),
         user_id=user_id,
+        pointing_mode=grid_kwargs.get("pointing_mode"),
     )
 
     # (region, component, ts_list) — one compute call per component, not per
@@ -10824,6 +10889,7 @@ def globe():
             all_sats = propagate_satellite_positions(
                 us.constellation_epoch or _dt.datetime.now(_dt.timezone.utc),
                 user_id=user_id,
+                pointing_mode=rf.get("pointing_mode", "nadir"),
             )
             if not all_sats:
                 us.progress.error = "No satellite position available for multibeam CINR"
@@ -11209,7 +11275,7 @@ def globe():
                 print(f"[PrepareGlobe] Using saved epoch for initial propagation: {sim_time.isoformat()}")
             else:
                 sim_time = _dt.datetime.now(_dt.timezone.utc)
-            all_sats = propagate_satellite_positions(sim_time, user_id=user_id)
+            all_sats = propagate_satellite_positions(sim_time, user_id=user_id, pointing_mode=rf.get("pointing_mode", "nadir"))
             # The configured TLE manifest identifies Earth-fixed coverage results
             # only (every consumer is earth_fixed-gated, as in /poll).
             if rf.get("pointing_mode", "nadir") == "earth_fixed":
@@ -11477,7 +11543,9 @@ def globe():
             coverage_metadata = {key: first_ts[key] for key in COVERAGE_TIMESTEP_ENVELOPE_KEYS if key in first_ts}
 
             us.progress.add_message("Preparing satellite positions...")
-            all_sats = propagate_satellite_positions(us.constellation_epoch, user_id=user_id)
+            all_sats = propagate_satellite_positions(
+                us.constellation_epoch, user_id=user_id, pointing_mode=rf.get("pointing_mode", "nadir")
+            )
 
             us.progress.add_message(
                 f"Grid complete: {total_points_first_ts} points calculated across {len(polygon_regions)} polygon(s) (first timestep)"
@@ -11613,7 +11681,9 @@ def globe():
 
             # Get all satellite positions from first timestep for display
             us.progress.add_message("Preparing satellite positions...")
-            all_sats = propagate_satellite_positions(us.constellation_epoch, user_id=user_id)
+            all_sats = propagate_satellite_positions(
+                us.constellation_epoch, user_id=user_id, pointing_mode=rf.get("pointing_mode", "nadir")
+            )
 
             us.progress.add_message(f"Grid complete: {len(grid)} points calculated (first timestep)")
 
@@ -11860,7 +11930,7 @@ def poll():
         else:
             sim_time = wall_clock_now
             print(f"[Poll] Live mode - Propagated to {sim_time.isoformat()}")
-        all_sats = propagate_satellite_positions(sim_time, user_id=user_id)
+        all_sats = propagate_satellite_positions(sim_time, user_id=user_id, pointing_mode=pointing_mode)
     else:
         # Synthetic mode: calculate accelerated simulation time
         if not us.constellation_epoch:
@@ -11874,7 +11944,7 @@ def poll():
             f"[Poll] Synthetic mode - Real elapsed: {real_elapsed:.1f}s, Sim elapsed: {sim_elapsed:.1f}s ({sim_elapsed / 60:.1f} min)"
         )
 
-        all_sats = propagate_satellite_positions(sim_time, user_id=user_id)
+        all_sats = propagate_satellite_positions(sim_time, user_id=user_id, pointing_mode=pointing_mode)
 
     if not all_sats:
         print(
@@ -12531,7 +12601,9 @@ def view_poll():
     else:
         sim_time = wall_clock_now
 
-    positions = propagate_satellite_positions(sim_time, user_id=user_id)
+    positions = propagate_satellite_positions(
+        sim_time, user_id=user_id, pointing_mode=(us.point_analysis_rf_params or {}).get("pointing_mode", "nadir")
+    )
     now = sim_time  # Use sim_time for timestamps in CSV and response
 
     # Check session status and auto-stop if duration exceeded
