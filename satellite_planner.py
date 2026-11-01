@@ -15272,6 +15272,28 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
         _normalize_project_custom_antenna_payload(data)
 
         overwrite = data.get("overwrite", False)
+        constellation_mode = data.get("constellation", {}).get("mode", "synthetic")
+        analysis_mode = data.get("analysis", {}).get("mode", "point")
+        if analysis_mode == "coverage":
+            timesteps_src = list(us.live_session_timesteps or us.precomputed_timesteps)
+        else:
+            timesteps_src = list(us.live_point_analysis_timesteps or us.precomputed_point_analysis_timesteps)
+        footprints_src = list(us.live_footprint_timesteps or us.precomputed_footprints)
+
+        # Replay data must come from the run-bound snapshot, never from the
+        # user-wide cache. Validate it before removing an existing project so
+        # an invalid replay cannot destroy the previous saved project.
+        replay_src = run_binding.get("replay") if run_binding is not None else None
+        for warning in (run_binding or {}).get("warnings") or []:
+            update_progress(warning)
+        replay_rf_settings = None
+        footprint_replay_rf_settings = None
+        if replay_src and constellation_mode == "live" and replay_src.get("timesteps"):
+            replay_rf_settings = complete_saved_rf_keys(dict(replay_src["cached_rf_params"]))
+        if replay_src and analysis_mode == "footprint" and replay_src.get("footprints"):
+            footprint_replay_rf_settings = complete_saved_rf_keys(
+                dict(replay_src["footprint_rf_params"])
+            )
 
         if overwrite and project_dir.exists():
             update_progress("Overwriting existing project: removing old files...")
@@ -15291,17 +15313,11 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
             data["created_at"] = now
 
         # Save replay only for live constellation mode.
-        constellation_mode = data.get("constellation", {}).get("mode", "synthetic")
-        analysis_mode = data.get("analysis", {}).get("mode", "point")
         replay_path = project_dir / "replay.json"
 
         # The replay comes only from the bound run's own snapshot (its LIVE_*
         # series, else PRECOMPUTED_* once recording was stopped). Without a
-        # bound run the save is configuration only: nothing is read from the
-        # user-wide state, which may hold another run's data (R5-01).
-        replay_src = run_binding.get("replay") if run_binding is not None else None
-        for warning in (run_binding or {}).get("warnings") or []:
-            update_progress(warning)
+        # bound run the save is configuration only.
         timesteps_src = replay_src["timesteps"] if replay_src else []
         if constellation_mode == "live" and timesteps_src:
             num_timesteps = len(timesteps_src)
@@ -15329,7 +15345,7 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
                 },
                 # The cached parser result is the normalized execution record
                 # for both coverage and live-point replays.
-                "rf_settings": complete_saved_rf_keys(dict(replay_rf)),
+                "rf_settings": replay_rf_settings,
             }
             try:
                 with open(replay_path, "w", encoding="utf-8") as f:
@@ -15352,7 +15368,7 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
 
         # From the same snapshot as replay.json; LIVE_* falls back to PRECOMPUTED_*.
         footprints_src = replay_src["footprints"] if replay_src else []
-        if analysis_mode == "footprint" and footprints_src:
+        if analysis_mode == "footprint" and footprints_src and footprint_replay_rf_settings is not None:
             num_fp_timesteps = len(footprints_src)
             update_progress(f"Writing footprint replay data ({num_fp_timesteps} timesteps)...")
             footprint_epoch = replay_src["constellation_epoch"]
@@ -15365,7 +15381,7 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
                 "num_timesteps": num_fp_timesteps,
                 "saved_at": now,
                 "rx_power_threshold_dbm": replay_src["footprint_rx_power_threshold"],
-                "rf_settings": complete_saved_rf_keys(dict(replay_src["footprint_rf_params"])),
+                "rf_settings": footprint_replay_rf_settings,
             }
             try:
                 with open(footprint_replay_path, "w", encoding="utf-8") as f:

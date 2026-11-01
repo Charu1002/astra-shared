@@ -131,6 +131,13 @@ function handleUnavailableLiveSourceV2(live) {
     return false;
 }
 
+function savedNumberOrRaw(input, fallback) {
+    const raw = input?.dataset?.savedRawValue ?? input?.value?.trim() ?? '';
+    if (raw === '') return fallback;
+    const number = Number(raw);
+    return Number.isFinite(number) ? number : raw;
+}
+
 function collectFormData() {
     const epochInput = document.querySelector('[name="epoch"]');
     const epochValue = epochInput?.value?.trim();
@@ -262,13 +269,11 @@ function collectFormData() {
             })(),
             shannon_attenuation_factor: (() => {
                 const input = document.querySelector('[name="shannon_attenuation_factor"]');
-                const raw = input?.dataset?.savedRawValue ?? input?.value?.trim() ?? '';
-                return raw === '' ? 0.6 : raw;
+                return savedNumberOrRaw(input, 0.6);
             })(),
             overhead_percent: (() => {
                 const input = document.querySelector('[name="overhead_percent"]');
-                const raw = input?.dataset?.savedRawValue ?? input?.value?.trim() ?? '';
-                return raw === '' ? 0 : raw;
+                return savedNumberOrRaw(input, 0);
             })(),
             compute_pfd: (document.querySelector('[name="compute_pfd"]')?.value || 'true') !== 'false',
             pfd_limit_band: (() => {
@@ -1191,8 +1196,9 @@ function loadProject(filename) {
             // geometry file) — the polygon list itself also visually flags
             // the affected entries (see polygon-drawing.js), this makes the
             // problem visible even without looking closely at that list.
-            if (data.polygon_restore_warning) {
-                showProjectMessage('Loaded: ' + currentProjectName + ' — ' + data.polygon_restore_warning, true, true);
+            const loadNotices = [data.rf_conversion_notice, data.polygon_restore_warning].filter(Boolean);
+            if (loadNotices.length > 0) {
+                showProjectMessage('Loaded: ' + currentProjectName + ' — ' + loadNotices.join(' — '), true, true);
             } else {
                 showProjectMessage('Loaded: ' + currentProjectName);
             }
@@ -1369,6 +1375,16 @@ function resetFormToDefaults() {
         } else {
             el.value = el.defaultValue;
         }
+    });
+
+    // A failed project load retains raw invalid values for a useful validation
+    // message. A New Project must clear them so they cannot leak into the next
+    // project's save or run.
+    ["mcs_selection", "shannon_attenuation_factor", "overhead_percent"].forEach(name => {
+        const input = document.querySelector(`[name="${name}"]`);
+        if (!input) return;
+        delete input.dataset.savedRawValue;
+        input.setCustomValidity?.('');
     });
 
     if (typeof window.clearGeoSatellites === 'function') {
@@ -2168,7 +2184,8 @@ refreshProjectList();
             }
 
             if (typeof showProjectMessage === "function") {
-                showProjectMessage("Project imported. Run simulation to generate results.");
+                const importNotice = data.rf_conversion_notice ? ` ${data.rf_conversion_notice}` : "";
+                showProjectMessage("Project imported. Run simulation to generate results." + importNotice);
             }
         })
         .catch((err) => {

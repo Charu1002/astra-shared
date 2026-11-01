@@ -70,4 +70,57 @@ load({digital_link: false, mcs_selection: 'adaptive'});
 assert.equal(controls.mcs_selection.value, '');
 assert.equal(controls.mcs_selection.dataset.savedRawValue, 'adaptive');
 
+function extractFunction(name) {
+    const start = source.indexOf(`function ${name}(`);
+    assert.notEqual(start, -1, `${name} must exist`);
+    let depth = 0;
+    let opened = false;
+    for (let index = source.indexOf('{', start); index < source.length; index += 1) {
+        if (source[index] === '{') { depth += 1; opened = true; }
+        if (source[index] === '}') depth -= 1;
+        if (opened && depth === 0) return source.slice(start, index + 1);
+    }
+    throw new Error(`Could not extract ${name}`);
+}
+
+const savedNumberOrRaw = new Function(`${extractFunction('savedNumberOrRaw')}; return savedNumberOrRaw;`)();
+assert.strictEqual(savedNumberOrRaw(element('0.73'), 0.6), 0.73);
+assert.strictEqual(savedNumberOrRaw(element('14'), 0), 14);
+const invalidAlpha = element('0.6');
+invalidAlpha.dataset.savedRawValue = 'abc';
+assert.strictEqual(savedNumberOrRaw(invalidAlpha, 0.6), 'abc');
+
+async function loadedMessage(data) {
+    const messages = [];
+    const projectNameInput = element('');
+    const loadProject = new Function(
+        'fetch', 'document', 'showProjectMessage', 'populateForm', 'collectFormData',
+        'updateProjectDisplay', 'showSaveOverlay', 'hideSaveOverlay', 'console',
+        `let currentProjectName = ''; let savedFormState = ''; ${extractFunction('loadProject')}; return loadProject;`,
+    )(
+        async () => ({ok: true, json: async () => data}),
+        {getElementById: () => projectNameInput},
+        (...args) => messages.push(args),
+        () => {}, () => ({}), () => {}, () => {}, () => {},
+        {log() {}, error() {}},
+    );
+    await loadProject('fixture.json');
+    return messages.at(-1);
+}
+
+(async () => {
+    const converted = await loadedMessage({
+        name: 'Converted',
+        rf_conversion_notice: 'RF configuration converted to Version 2.',
+        polygon_restore_warning: 'One polygon could not be restored.',
+    });
+    assert.match(converted[0], /RF configuration converted to Version 2/);
+    assert.match(converted[0], /One polygon could not be restored/);
+
+    const current = await loadedMessage({name: 'Current'});
+    assert.equal(current[0], 'Loaded: Current');
+
+    console.log('digital link load notices passed');
+})();
+
 console.log('digital link project load behavior passed');

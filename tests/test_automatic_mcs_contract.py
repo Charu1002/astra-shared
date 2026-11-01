@@ -525,6 +525,9 @@ def test_form_has_v2_fixed_auto_contract_and_read_only_table():
     assert "MCS and peak data rate chosen per point from SINR" in template
     assert "Data rate is an output." in template
     assert 'id="mcs-selection-table"' in template
+    assert "MCS index" in template
+    assert "Spectral efficiency" in template
+    assert "SINR threshold (dB)" in template
     assert "data_rate_bps" not in template
 
 
@@ -614,6 +617,53 @@ def test_project_save_load_resave_keeps_all_six_rf_keys(selection, alpha, overhe
         assert saved_again["rf"]["rf_schema_version"] == 2
         assert "data_rate_bps" not in saved_again["rf"]
     finally:
+        if project_dir.exists():
+            shutil.rmtree(project_dir)
+
+
+def test_overwrite_with_invalid_cached_replay_rf_keeps_project_save_ready():
+    """A malformed transient replay cache must not leave an overwrite FAILED."""
+    import shutil
+
+    import satellite_planner as sp
+
+    name = "AutomaticMcsInvalidReplayOverwrite"
+    project_dir = sp.get_project_dir(name, user_id="dev-local-user")
+    if project_dir.exists():
+        shutil.rmtree(project_dir)
+
+    state = sp.get_user_state("dev-local-user")
+    original_timesteps = state.precomputed_timesteps
+    original_cached_rf = state.cached_rf_params
+    try:
+        sp._do_save_project(
+            {
+                "name": name,
+                "constellation": {"mode": "synthetic", "synthetic": {}},
+                "analysis": {"mode": "point", "point": {}},
+                "rf": _v2_rf(),
+            },
+            user_id="dev-local-user",
+        )
+        state.precomputed_timesteps = [{"timestamp": "2026-01-01T00:00:00Z", "grid": []}]
+        state.cached_rf_params = {}
+        sp._do_save_project(
+            {
+                "name": name,
+                "overwrite": True,
+                "constellation": {"mode": "live"},
+                "analysis": {"mode": "coverage", "coverage": {}},
+                "rf": _v2_rf(),
+            },
+            user_id="dev-local-user",
+        )
+        saved = json.loads((project_dir / "config.json").read_text(encoding="utf-8"))
+        assert saved["status"] == "READY"
+        assert saved["has_replay"] is False
+        assert any("Skipping replay data" in message for message in state.save_progress["messages"])
+    finally:
+        state.precomputed_timesteps = original_timesteps
+        state.cached_rf_params = original_cached_rf
         if project_dir.exists():
             shutil.rmtree(project_dir)
 

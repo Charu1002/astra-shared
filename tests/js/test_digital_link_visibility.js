@@ -85,9 +85,11 @@ assert.equal(inputs.overhead_percent.value, '0');
 inputs.shannon_attenuation_factor.value = '0.001';
 context.updateMcsThresholds();
 assert.ok(thresholdCells.every(cell => Number.isFinite(Number(cell.textContent))));
+assert.ok(thresholdCells.every(cell => /^-?\d+\.\d{2}$/.test(cell.textContent)));
 inputs.shannon_attenuation_factor.value = 'invalid';
 context.updateMcsThresholds();
 assert.ok(thresholdCells.every(cell => cell.textContent === ''));
+assert.equal(inputs.shannon_attenuation_factor.validity, 'shannon_attenuation_factor must be in (0, 1]');
 
 console.log('digital link visibility behavior passed');
 

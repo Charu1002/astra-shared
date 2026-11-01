@@ -1906,6 +1906,9 @@ function updateMcsThresholds() {
     const alphaInput = document.querySelector('[name="shannon_attenuation_factor"]');
     const alpha = Number(alphaInput?.value);
     const valid = Number.isFinite(alpha) && alpha > 0 && alpha <= 1;
+    if (alphaInput) {
+        alphaInput.setCustomValidity(valid ? '' : 'shannon_attenuation_factor must be in (0, 1]');
+    }
     const current = document.getElementById('mcs-current-alpha');
     if (current) current.textContent = valid ? String(alpha) : '—';
     document.querySelectorAll('#mcs-selection-table tbody tr').forEach(row => {
@@ -1919,7 +1922,7 @@ function updateMcsThresholds() {
         }
         const x = (qm * r / 1024) / alpha;
         const correction = x > 50 ? 0 : 10 * Math.log10(1 - Math.pow(2, -x));
-        cell.textContent = (10 * Math.LOG10E * Math.LN2 * x + correction).toFixed(3);
+        cell.textContent = (10 * Math.LOG10E * Math.LN2 * x + correction).toFixed(2);
     });
 }
 

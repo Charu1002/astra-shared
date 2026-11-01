@@ -930,6 +930,8 @@
                         <option value="fixed" selected>Fixed</option>
                         <option value="auto">Auto</option>
                     </select>
+                    <div class="field-hint digital-link-fixed" style="display: none;">Modulation and code rate are user inputs</div>
+                    <div class="field-hint digital-link-auto" style="display: none;">MCS and peak data rate chosen per point from SINR</div>
                 </div>
 
                 <div class="field digital-link-dependent digital-link-fixed" style="display: none;">
@@ -943,7 +945,6 @@
                         <option value="64QAM">64QAM</option>
                         <option value="256QAM">256QAM</option>
                     </select>
-                    <div class="field-hint">Modulation and code rate are user inputs</div>
                 </div>
 
                 <div class="field digital-link-dependent digital-link-fixed" style="display: none;">
@@ -978,12 +979,11 @@
             </div>
 
             <div class="digital-link-dependent digital-link-auto" style="display: none;">
-                <div class="field-hint">MCS and peak data rate chosen per point from SINR</div>
                 <details id="mcs-table-details">
                     <summary>SE-to-MCS table: {{ config.MCS_TABLE_VERSION }} (read-only)</summary>
                     <div class="field-hint">SE = α·log₂(1 + SINR); current α: <span id="mcs-current-alpha">0.6</span>. Rows 28–31 are reserved.</div>
                     <table class="clutter-table" id="mcs-selection-table">
-                        <thead><tr><th>MCS</th><th>Modulation</th><th>Code rate × 1024</th><th>SE</th><th>Threshold (dB)</th></tr></thead>
+                        <thead><tr><th>MCS index</th><th>Modulation</th><th>Code rate × 1024</th><th>Spectral efficiency</th><th>SINR threshold (dB)</th></tr></thead>
                         <tbody>
                             {% for row in config.MCS_TABLE %}
                             <tr data-qm="{{ row.qm }}" data-r="{{ row.r_x1024 }}">
