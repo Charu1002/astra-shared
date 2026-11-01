@@ -925,11 +925,14 @@
                 </div>
 
                 <div class="field digital-link-dependent" style="display: none;">
-                    <label>Data Bit Rate (bps)</label>
-                    <input type="number" name="data_rate_bps" value="1000000" min="0.000001" step="any">
+                    <label>MCS Selection</label>
+                    <select name="mcs_selection" id="mcs_selection">
+                        <option value="fixed" selected>Fixed</option>
+                        <option value="auto">Auto</option>
+                    </select>
                 </div>
 
-                <div class="field digital-link-dependent" style="display: none;">
+                <div class="field digital-link-dependent digital-link-fixed" style="display: none;">
                     <label>Modulation</label>
                     <select name="modulation">
                         <option value="QPSK" selected>QPSK</option>
@@ -938,10 +941,12 @@
                         <option value="8PSK">8PSK</option>
                         <option value="16QAM">16QAM</option>
                         <option value="64QAM">64QAM</option>
+                        <option value="256QAM">256QAM</option>
                     </select>
+                    <div class="field-hint">Modulation and code rate are user inputs</div>
                 </div>
 
-                <div class="field digital-link-dependent" style="display: none;">
+                <div class="field digital-link-dependent digital-link-fixed" style="display: none;">
                     <label>FEC Code Rate</label>
                     <select name="code_rate">
                         <option value="1" selected>1 (No Coding)</option>
@@ -958,6 +963,36 @@
                         <option value="0.9">9/10</option>
                     </select>
                 </div>
+
+                <div class="field digital-link-dependent digital-link-auto" style="display: none;">
+                    <label>Shannon Attenuation Factor (α)</label>
+                    <input type="number" name="shannon_attenuation_factor" value="0.6" step="any">
+                    <div class="field-hint">SE = α·log₂(1 + SINR). α = 1 is the Shannon bound. 3GPP TR 36.942: 0.75 (AWGN example), 0.6 (downlink baseline, default).</div>
+                </div>
+
+                <div class="field digital-link-dependent" style="display: none;">
+                    <label>Overhead (%)</label>
+                    <input type="number" name="overhead_percent" value="0" step="any">
+                    <div class="field-hint">Rb = SE(MCS) · B · (1 − OH). Data rate is an output.</div>
+                </div>
+            </div>
+
+            <div class="digital-link-dependent digital-link-auto" style="display: none;">
+                <div class="field-hint">MCS and peak data rate chosen per point from SINR</div>
+                <details id="mcs-table-details">
+                    <summary>SE-to-MCS table: {{ config.MCS_TABLE_VERSION }} (read-only)</summary>
+                    <div class="field-hint">SE = α·log₂(1 + SINR); current α: <span id="mcs-current-alpha">0.6</span>. Rows 28–31 are reserved.</div>
+                    <table class="clutter-table" id="mcs-selection-table">
+                        <thead><tr><th>MCS</th><th>Modulation</th><th>Code rate × 1024</th><th>SE</th><th>Threshold (dB)</th></tr></thead>
+                        <tbody>
+                            {% for row in config.MCS_TABLE %}
+                            <tr data-qm="{{ row.qm }}" data-r="{{ row.r_x1024 }}">
+                                <td>{{ row.index }}</td><td>{{ row.modulation }}</td><td>{{ row.r_x1024 }}</td><td>{{ row.printed_se }}</td><td class="mcs-threshold"></td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </details>
             </div>
 
             <div class="section-header">Flux Density</div>
@@ -1008,7 +1043,7 @@
                         <option value="worldcover_p2108_p833">Enable (ESA WorldCover)</option>
                         <option value="disabled" selected>Disable</option>
                     </select>
-                    <input type="hidden" name="rf_schema_version" value="1">
+                    <input type="hidden" name="rf_schema_version" value="2">
                     <div class="field-hint">Land cover selects the propagation model.</div>
                 </div>
                 <div class="field">

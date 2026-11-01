@@ -238,7 +238,7 @@ function collectFormData() {
             num_elements_y: parseInt(document.querySelector('[name="num_elements_y"]')?.value || 8),
             spacing_wl: parseFloat(document.querySelector('[name="spacing_wl"]')?.value || 0.5),
             element_exponent: parseFloat(document.querySelector('[name="element_exponent"]')?.value || 1.3),
-            rf_schema_version: 1,
+            rf_schema_version: 2,
             clutter_mode: clutterSettings.mode,
             clutter_percentile: clutterSettings.percentile,
             // ITU-R P.618 atmospheric parameters
@@ -250,16 +250,25 @@ function collectFormData() {
                 return Number.isFinite(value) ? value : 2.0;
             })(),
             polarization_loss_db: parseFloat(document.querySelector('[name="polarization_loss_db"]')?.value) || 0.0,
-            modulation: document.querySelector('[name="modulation"]')?.value || 'QPSK',
-            data_rate_bps: (() => {
-                const computeMcs = (document.querySelector('[name="compute_mcs"]')?.value || 'false') === 'true';
-                if (!computeMcs) return null;
-                const raw = document.querySelector('[name="data_rate_bps"]')?.value?.trim() || '';
-                return raw === '' ? 1000000 : parseFloat(raw);
+            digital_link: (document.querySelector('[name="compute_mcs"]')?.value || 'false') === 'true',
+            mcs_selection: (() => {
+                const input = document.querySelector('[name="mcs_selection"]');
+                return input?.dataset?.savedRawValue || input?.value || 'fixed';
             })(),
+            modulation: document.querySelector('[name="modulation"]')?.value || 'QPSK',
             code_rate: (() => {
                 const raw = document.querySelector('[name="code_rate"]')?.value?.trim() || '';
                 return raw === '' ? 1.0 : parseFloat(raw);
+            })(),
+            shannon_attenuation_factor: (() => {
+                const input = document.querySelector('[name="shannon_attenuation_factor"]');
+                const raw = input?.dataset?.savedRawValue ?? input?.value?.trim() ?? '';
+                return raw === '' ? 0.6 : raw;
+            })(),
+            overhead_percent: (() => {
+                const input = document.querySelector('[name="overhead_percent"]');
+                const raw = input?.dataset?.savedRawValue ?? input?.value?.trim() ?? '';
+                return raw === '' ? 0 : raw;
             })(),
             compute_pfd: (document.querySelector('[name="compute_pfd"]')?.value || 'true') !== 'false',
             pfd_limit_band: (() => {
@@ -529,17 +538,8 @@ function populateForm(data) {
 
     // RF params
     const rf = data.rf || {};
-    // Digital Link is enabled only when the saved configuration contains a
-    // usable data rate. Older/new projects may omit the field entirely. Set
-    // the selector from the loaded project instead of inheriting the prior
-    // project's browser state.
     const computeMcsInput = document.querySelector('[name="compute_mcs"]');
-    const savedDataRate = Number(rf.data_rate_bps);
-    const hasUsableDataRate = rf.data_rate_bps !== undefined
-        && rf.data_rate_bps !== null
-        && Number.isFinite(savedDataRate)
-        && savedDataRate > 0;
-    if (computeMcsInput) computeMcsInput.value = hasUsableDataRate ? 'true' : 'false';
+    if (computeMcsInput) computeMcsInput.value = rf.digital_link === true ? 'true' : 'false';
     // Handle new TX Power + Max Gain format
     if (rf.tx_power_dbw !== undefined) {
         document.querySelector('[name="tx_power_dbw"]').value = rf.tx_power_dbw;
@@ -551,8 +551,14 @@ function populateForm(data) {
     const modulationInput = document.querySelector('[name="modulation"]');
     if (modulationInput) modulationInput.value = rf.modulation || 'QPSK';
 
-    const dataRateInput = document.querySelector('[name="data_rate_bps"]');
-    if (dataRateInput) dataRateInput.value = hasUsableDataRate ? String(rf.data_rate_bps) : '1000000';
+    const selectionInput = document.querySelector('[name="mcs_selection"]');
+    if (selectionInput) {
+        const rawSelection = (rf.mcs_selection === undefined || rf.mcs_selection === null || rf.mcs_selection === '')
+            ? 'fixed' : String(rf.mcs_selection);
+        selectionInput.value = rawSelection === 'fixed' || rawSelection === 'auto' ? rawSelection : '';
+        if (selectionInput.value === '') selectionInput.dataset.savedRawValue = rawSelection;
+        else delete selectionInput.dataset.savedRawValue;
+    }
 
     const codeRateInput = document.querySelector('[name="code_rate"]');
     if (codeRateInput) {
@@ -563,6 +569,25 @@ function populateForm(data) {
             ))
             : null;
         codeRateInput.value = matchingOption ? matchingOption.value : '1';
+    }
+
+    const alphaInput = document.querySelector('[name="shannon_attenuation_factor"]');
+    if (alphaInput) {
+        const rawAlpha = (rf.shannon_attenuation_factor === undefined
+            || rf.shannon_attenuation_factor === null
+            || rf.shannon_attenuation_factor === '') ? '0.6' : String(rf.shannon_attenuation_factor);
+        alphaInput.value = rawAlpha;
+        if (alphaInput.value !== rawAlpha) alphaInput.dataset.savedRawValue = rawAlpha;
+        else delete alphaInput.dataset.savedRawValue;
+    }
+    const overheadInput = document.querySelector('[name="overhead_percent"]');
+    if (overheadInput) {
+        const rawOverhead = (rf.overhead_percent === undefined
+            || rf.overhead_percent === null
+            || rf.overhead_percent === '') ? '0' : String(rf.overhead_percent);
+        overheadInput.value = rawOverhead;
+        if (overheadInput.value !== rawOverhead) overheadInput.dataset.savedRawValue = rawOverhead;
+        else delete overheadInput.dataset.savedRawValue;
     }
 
     if (typeof updateDigitalLinkVisibility === 'function') {

@@ -262,22 +262,24 @@ def test_new_project_reset_refreshes_live_source_sections():
 def test_digital_link_state_refreshes_on_reset_and_load_without_erasing_values():
     reset_body = PROJECT_MANAGER.split("function resetFormToDefaults()", 1)[1].split("function saveProject", 1)[0]
     assert "updateDigitalLinkVisibility({resetValues: true});" in reset_body
-    assert "Number.isFinite(savedDataRate)" in PROJECT_MANAGER
-    assert "savedDataRate > 0" in PROJECT_MANAGER
+    assert "rf.digital_link === true" in PROJECT_MANAGER
+    assert "rawSelection" in PROJECT_MANAGER
+    assert "shannon_attenuation_factor" in PROJECT_MANAGER
+    assert "overhead_percent" in PROJECT_MANAGER
     assert "updateDigitalLinkVisibility({resetValues: false});" in PROJECT_MANAGER
     populate_body = PROJECT_MANAGER.split("function populateForm(data)", 1)[1].split(
         "function resetFormToDefaults()", 1
     )[0]
     assert populate_body.count("computeMcsInput.value =") == 1
-    assert "Number.isFinite(savedDataRate)" in populate_body
-    assert "savedDataRate > 0" in populate_body
+    assert "rf.digital_link === true" in populate_body
+    assert "? 'fixed' : String(rf.mcs_selection)" in populate_body
 
     visibility_body = FORM_MANAGER.split("function updateDigitalLinkVisibility({resetValues = false} = {})", 1)[1].split(
         "const PFD_LIMIT_PRESETS", 1
     )[0]
     assert "function updateDigitalLinkVisibility({resetValues = false} = {})" in FORM_MANAGER
-    assert "if (!show && resetValues)" in visibility_body
-    assert "input.disabled = !show;" in visibility_body
+    assert "if (resetValues)" in visibility_body
+    assert "input.disabled = Boolean(" in visibility_body
 
 
 def test_digital_link_visibility_behavior_preserves_values_when_toggled():
@@ -301,7 +303,7 @@ def test_n2yo_operator_geo_categories_are_blocked_in_live_ui():
 
 
 def test_project_save_uses_versioned_clutter_fields():
-    assert "rf_schema_version: 1" in PROJECT_MANAGER
+    assert "rf_schema_version: 2" in PROJECT_MANAGER
     assert "clutter_mode: clutterSettings.mode" in PROJECT_MANAGER
     assert "clutter: { ...clutterSettings }" in PROJECT_MANAGER
     assert "data.clutter?.percentile" in PROJECT_MANAGER

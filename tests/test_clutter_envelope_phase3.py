@@ -35,7 +35,7 @@ def test_ui_aggregates_two_timestep_tallies_before_building_notice():
 
     envelope = _run_clutter_envelope("worldcover_p2108_p833", 50.0, 12e9, progress)
     assert envelope["model"] == "worldcover_p2108_p833"
-    assert envelope["rf_schema_version"] == 1
+    assert envelope["rf_schema_version"] == 2
     assert envelope["percentile"] == 50.0
     assert [(notice["code"], notice["count"], notice["total"]) for notice in envelope["notices"]] == [
         ("clutter.data_unavailable", 2, 4)

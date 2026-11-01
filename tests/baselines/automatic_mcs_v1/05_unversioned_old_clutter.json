@@ -1,0 +1,6 @@
+{
+  "name": "automatic-mcs-unversioned-old-clutter",
+  "constellation": {"mode": "synthetic", "synthetic": {"num_planes": 1, "sats_per_plane": 1, "altitude_km": 550, "inclination_deg": 53, "epoch": "2026-10-01T00:00", "duration_h": 0.02, "step_s": 60}},
+  "rf": {"frequency_ghz": 12, "bandwidth_mhz": 10, "eirp_dbw": 70, "rx_gain_dbi": 0, "antenna_model": "gaussian", "beamwidth_deg": 4.5, "clutter_enable": false, "clutter_percentile": 50, "data_rate_bps": 1000000, "modulation": "QPSK", "code_rate": 0.5},
+  "analysis": {"mode": "point", "point": {"lat": 12.97, "lon": 77.59, "min_el": 10}}
+}

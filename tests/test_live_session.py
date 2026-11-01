@@ -1201,9 +1201,15 @@ class TestNewLiveRunState:
             "footprint": {},
             "cached_rf_params": {
                 "frequency_hz": 12e9,
-                "rf_schema_version": 1,
+                "rf_schema_version": 2,
                 "clutter_mode": "disabled",
                 "clutter_percentile": None,
+                "digital_link": False,
+                "mcs_selection": "fixed",
+                "modulation": "QPSK",
+                "code_rate": 1,
+                "shannon_attenuation_factor": 0.6,
+                "overhead_percent": 0,
             },
             "session_tles": {"source": "tle_list", "satellites": []},
         }

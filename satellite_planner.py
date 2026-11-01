@@ -186,6 +186,12 @@ from astra_shared.geo_math import (
 from astra_shared.geo_math import (
     teme_state_to_ecef as _teme_state_to_ecef,
 )
+from astra_shared.mcs_table import MCS_TABLE, MCS_TABLE_VERSION
+from astra_shared.rf_schema import (
+    RfConfigError,
+    complete_saved_rf_keys,
+    convert_rf_block,
+)
 
 import usage_log
 from cli_config import normalize_config, validate_config
@@ -678,6 +684,11 @@ def login_required(fn):
 @APP.errorhandler(ClutterConfigError)
 def _handle_clutter_config_error(exc):
     return jsonify({"error": "invalid_clutter_config", "detail": str(exc)}), 422
+
+
+@APP.errorhandler(RfConfigError)
+def _handle_rf_config_error(exc):
+    return jsonify({"error": str(exc)}), 422
 
 
 @APP.get("/health")
@@ -1941,7 +1952,7 @@ def _upgrade_legacy_rf_settings_for_read(block: dict | None) -> dict:
     enabled = _legacy_clutter_enabled(upgraded)
     for field in OLD_CLUTTER_FIELDS:
         upgraded.pop(field, None)
-    upgraded["rf_schema_version"] = RF_SCHEMA_VERSION
+    upgraded["rf_schema_version"] = 1
     upgraded["clutter_mode"] = CLUTTER_MODE_WORLDCOVER if enabled else CLUTTER_MODE_DISABLED
     if upgraded.get("clutter_percentile") in (None, ""):
         upgraded["clutter_percentile"] = 50.0
@@ -3398,16 +3409,21 @@ def _load_saved_rf_settings(
     *,
     label: str = "rf_settings",
     upgrade_legacy: bool = False,
-) -> dict:
+    return_conversion: bool = False,
+) -> dict | tuple[dict, object]:
     if not isinstance(block, dict) or not block:
         raise ClutterConfigError(f"{label} must include versioned clutter settings")
     if upgrade_legacy:
         block = _upgrade_legacy_rf_settings_for_read(block)
-    normalized = normalize_clutter_rf(block)
-    restored = dict(block)
+    converted, conversion = convert_rf_block(block)
+    completed = complete_saved_rf_keys(converted)
+    normalized = normalize_clutter_rf(completed)
+    restored = dict(completed)
     restored.update(normalized)
-    if normalized["clutter_mode"] == CLUTTER_MODE_DISABLED and "clutter_percentile" in block:
-        restored["clutter_percentile"] = _restore_disabled_clutter_percentile(block.get("clutter_percentile"))
+    if normalized["clutter_mode"] == CLUTTER_MODE_DISABLED and "clutter_percentile" in completed:
+        restored["clutter_percentile"] = _restore_disabled_clutter_percentile(completed.get("clutter_percentile"))
+    if return_conversion:
+        return restored, conversion
     return restored
 
 
@@ -3438,10 +3454,38 @@ def _validate_project_rf_on_write(data: dict) -> None:
                 _validate_saved_aoi_clutter(block.get("clutter"))
 
 
-def _upgrade_imported_project_rf_settings(data: dict) -> None:
+_STALE_BROWSER_SAVE_ERROR = "This page is from an older Astra version. Reload the page and save again."
+_RF_CONVERSION_NOTICE = (
+    "This project used RF settings version 1. Astra converted it: the data rate now follows the modulation, "
+    "the code rate, and the bandwidth, so Eb/N0 and BER change. Save the project to store it as version 2."
+)
+_RF_IMPORT_NOTICE = _RF_CONVERSION_NOTICE.rsplit("Save the project to store it as version 2.", 1)[0] + (
+    "Astra stored it as version 2."
+)
+
+
+def _complete_browser_saved_rf(data: dict) -> None:
+    rf = data.get("rf")
+    if not isinstance(rf, dict) or not rf:
+        return
+    raw_version = rf.get("rf_schema_version")
+    try:
+        version = int(raw_version)
+    except (TypeError, ValueError):
+        version = None
+    if version == 1:
+        raise RfConfigError(_STALE_BROWSER_SAVE_ERROR)
+    data["rf"] = complete_saved_rf_keys(rf)
+
+
+def _upgrade_imported_project_rf_settings(data: dict):
     rf = data.get("rf")
     if isinstance(rf, dict) and rf:
-        data["rf"] = _upgrade_legacy_rf_settings_for_read(rf)
+        stamped = _upgrade_legacy_rf_settings_for_read(rf)
+        converted, conversion = convert_rf_block(stamped)
+        data["rf"] = complete_saved_rf_keys(converted)
+        return conversion
+    return None
 
 
 def _record_clutter_grid_result(progress, result) -> None:
@@ -4271,9 +4315,12 @@ def build_coverage_grid(
     polarization_loss_db: float = 0.0,
     system_noise_temp_k: float = 290.0,
     bandwidth_hz: float | None = None,
+    digital_link: bool = False,
+    mcs_selection: str = "fixed",
     modulation: str = "QPSK",
-    data_rate_bps: float | None = None,
     code_rate: float = 1.0,
+    shannon_attenuation_factor: float = 0.6,
+    overhead_percent: float = 0.0,
     compute_pfd: bool = True,
     pfd_limit_band: str | None = None,
     pfd_ref_bw_hz: float | None = 1.0e6,
@@ -4355,9 +4402,12 @@ def build_coverage_grid(
         "polarization_loss_db": polarization_loss_db,
         "system_noise_temp_k": system_noise_temp_k,
         "bandwidth_hz": bandwidth_hz,
+        "digital_link": digital_link,
+        "mcs_selection": mcs_selection,
         "modulation": modulation,
-        "data_rate_bps": data_rate_bps,
         "code_rate": code_rate,
+        "shannon_attenuation_factor": shannon_attenuation_factor,
+        "overhead_percent": overhead_percent,
         "compute_pfd": compute_pfd,
         "pfd_limit_band": pfd_limit_band,
         "pfd_ref_bw_hz": pfd_ref_bw_hz,
@@ -5549,6 +5599,18 @@ def _validate_cn_rf_inputs(params: dict) -> list[str]:
         bandwidth_hz = _to_float_or_none(raw_bandwidth_hz)
         if bandwidth_hz is None or bandwidth_hz <= 0.0:
             errors.append("Bandwidth must be greater than 0 MHz.")
+
+    # Existing browser-facing checks own their established wording.  Avoid
+    # calling the shared parser after one fails, otherwise the same malformed
+    # bandwidth is reported twice.
+    if not errors:
+        try:
+            parse_rf_params(params)
+        except ClutterConfigError:
+            # Preserve the existing clutter-specific 422 response path.
+            pass
+        except (RfConfigError, ValueError) as exc:
+            errors.append(str(exc))
 
     return errors
 
@@ -6900,9 +6962,12 @@ def compute_temporal_coverage_grid(
     polarization_loss_db: float = 0.0,
     system_noise_temp_k: float = 290.0,
     bandwidth_hz: float | None = None,
+    digital_link: bool = False,
+    mcs_selection: str = "fixed",
     modulation: str = "QPSK",
-    data_rate_bps: float | None = None,
     code_rate: float = 1.0,
+    shannon_attenuation_factor: float = 0.6,
+    overhead_percent: float = 0.0,
     compute_pfd: bool = True,
     pfd_limit_band: str | None = None,
     pfd_ref_bw_hz: float | None = 1.0e6,
@@ -7099,9 +7164,12 @@ def compute_temporal_coverage_grid(
             polarization_loss_db=polarization_loss_db,
             system_noise_temp_k=system_noise_temp_k,
             bandwidth_hz=bandwidth_hz,
+            digital_link=digital_link,
+            mcs_selection=mcs_selection,
             modulation=modulation,
-            data_rate_bps=data_rate_bps,
             code_rate=code_rate,
+            shannon_attenuation_factor=shannon_attenuation_factor,
+            overhead_percent=overhead_percent,
             compute_pfd=compute_pfd,
             pfd_limit_band=pfd_limit_band,
             pfd_ref_bw_hz=pfd_ref_bw_hz,
@@ -7394,6 +7462,8 @@ def index():
         config={
             "CLUTTER_NOTICE_TEXTS": CLUTTER_NOTICE_TEXTS,
             "CLUTTER_NOTICE_THRESHOLDS_GHZ": CLUTTER_NOTICE_THRESHOLDS_GHZ,
+            "MCS_TABLE": MCS_TABLE,
+            "MCS_TABLE_VERSION": MCS_TABLE_VERSION,
             "CLUTTER_ROUTING_ROWS": [
                 {
                     "class_id": class_id,
@@ -7910,6 +7980,9 @@ def _restore_new_live_run_from_request(
         raise RunBindingError("foreign live run")
     if expected_analysis and run.get("analysis_mode") != expected_analysis:
         raise RunBindingError("run analysis mode mismatch")
+    cached_rf = run.get("cached_rf_params")
+    if isinstance(cached_rf, dict) and str(cached_rf.get("rf_schema_version")) == "1":
+        return run_id, None
     if run.get("_lifecycle_state") == "closed":
         raise RunBindingError("run is closed")
     restored_execution = _bind_execution_run(us, run_id, expected_analysis or str(run.get("analysis_mode") or "point"))
@@ -7922,7 +7995,6 @@ def _restore_new_live_run_from_request(
     coverage_aoi = run.get("coverage_aoi")
     _validate_saved_aoi_clutter(coverage_aoi)
     us.coverage_aoi = coverage_aoi
-    cached_rf = run.get("cached_rf_params")
     us.cached_rf_params = (
         _load_saved_rf_settings(cached_rf, label="cached_rf_params")
         if cached_rf else {}
@@ -8353,9 +8425,12 @@ def view():
     bandwidth_hz = rf["bandwidth_hz"]
     atmospheric_mode = rf.get("atmospheric_mode", "disable")
     availability_percent = rf.get("availability_percent", 99.0)
+    digital_link = rf["digital_link"]
+    mcs_selection = rf["mcs_selection"]
     modulation = rf["modulation"]
-    data_rate_bps = rf["data_rate_bps"]
     code_rate = rf["code_rate"]
+    shannon_attenuation_factor = rf["shannon_attenuation_factor"]
+    overhead_percent = rf["overhead_percent"]
     compute_pfd = rf["compute_pfd"]
     pfd_limit_band = rf["pfd_limit_band"]
     pfd_ref_bw_hz = rf["pfd_ref_bw_hz"]
@@ -8625,9 +8700,12 @@ def view():
                 "polarization_loss_db": polarization_loss_db,
                 "system_noise_temp_k": system_noise_temp_k,
                 "bandwidth_hz": bandwidth_hz,
+                "digital_link": digital_link,
+                "mcs_selection": mcs_selection,
                 "modulation": modulation,
-                "data_rate_bps": data_rate_bps,
                 "code_rate": code_rate,
+                "shannon_attenuation_factor": shannon_attenuation_factor,
+                "overhead_percent": overhead_percent,
                 "compute_pfd": compute_pfd,
                 "pfd_limit_band": pfd_limit_band,
                 "pfd_ref_bw_hz": pfd_ref_bw_hz,
@@ -10520,9 +10598,12 @@ def globe():
         polarization_loss_db = rf["polarization_loss_db"]
         system_noise_temp_k = rf["system_noise_temp_k"]
         bandwidth_hz = rf["bandwidth_hz"]
+        digital_link = rf["digital_link"]
+        mcs_selection = rf["mcs_selection"]
         modulation = rf["modulation"]
-        data_rate_bps = rf["data_rate_bps"]
         code_rate = rf["code_rate"]
+        shannon_attenuation_factor = rf["shannon_attenuation_factor"]
+        overhead_percent = rf["overhead_percent"]
         compute_pfd = rf["compute_pfd"]
         pfd_limit_band = rf["pfd_limit_band"]
         pfd_ref_bw_hz = rf["pfd_ref_bw_hz"]
@@ -10829,9 +10910,12 @@ def globe():
             "polarization_loss_db": polarization_loss_db,
             "system_noise_temp_k": system_noise_temp_k,
             "bandwidth_hz": bandwidth_hz,
+            "digital_link": digital_link,
+            "mcs_selection": mcs_selection,
             "modulation": modulation,
-            "data_rate_bps": data_rate_bps,
             "code_rate": code_rate,
+            "shannon_attenuation_factor": shannon_attenuation_factor,
+            "overhead_percent": overhead_percent,
             "compute_pfd": compute_pfd,
             "pfd_limit_band": pfd_limit_band,
             "pfd_ref_bw_hz": pfd_ref_bw_hz,
@@ -10868,9 +10952,12 @@ def globe():
                 "polarization_loss_db": polarization_loss_db,
                 "system_noise_temp_k": system_noise_temp_k,
                 "bandwidth_hz": bandwidth_hz,
+                "digital_link": digital_link,
+                "mcs_selection": mcs_selection,
                 "modulation": modulation,
-                "data_rate_bps": data_rate_bps,
                 "code_rate": code_rate,
+                "shannon_attenuation_factor": shannon_attenuation_factor,
+                "overhead_percent": overhead_percent,
                 "compute_pfd": compute_pfd,
                 "pfd_limit_band": pfd_limit_band,
                 "pfd_ref_bw_hz": pfd_ref_bw_hz,
@@ -10917,9 +11004,6 @@ def globe():
                 bandwidth_mhz=multibeam_bandwidth_mhz,
                 system_noise_temp_k=system_noise_temp_k,
                 bandwidth_hz=bandwidth_hz,
-                modulation=modulation,
-                data_rate_bps=data_rate_bps,
-                code_rate=code_rate,
                 center_lat=center_lat,
                 center_lon=center_lon,
                 span_km=span_km if not coverage_bbox else None,
@@ -10958,9 +11042,12 @@ def globe():
                     bandwidth_mhz=multibeam_bandwidth_mhz,
                     system_noise_temp_k=system_noise_temp_k,
                     bandwidth_hz=bandwidth_hz,
+                    digital_link=digital_link,
+                    mcs_selection=mcs_selection,
                     modulation=modulation,
-                    data_rate_bps=data_rate_bps,
                     code_rate=code_rate,
+                    shannon_attenuation_factor=shannon_attenuation_factor,
+                    overhead_percent=overhead_percent,
                     center_lat=center_lat,
                     center_lon=center_lon,
                     span_km=span_km if not coverage_bbox else None,
@@ -11123,9 +11210,12 @@ def globe():
             "polarization_loss_db": polarization_loss_db,
             "system_noise_temp_k": system_noise_temp_k,
             "bandwidth_hz": bandwidth_hz,
+            "digital_link": digital_link,
+            "mcs_selection": mcs_selection,
             "modulation": modulation,
-            "data_rate_bps": data_rate_bps,
             "code_rate": code_rate,
+            "shannon_attenuation_factor": shannon_attenuation_factor,
+            "overhead_percent": overhead_percent,
             "compute_pfd": compute_pfd,
             "pfd_limit_band": pfd_limit_band,
             "pfd_ref_bw_hz": pfd_ref_bw_hz,
@@ -11455,9 +11545,12 @@ def globe():
                 "polarization_loss_db": polarization_loss_db,
                 "system_noise_temp_k": system_noise_temp_k,
                 "bandwidth_hz": bandwidth_hz,
+                "digital_link": digital_link,
+                "mcs_selection": mcs_selection,
                 "modulation": modulation,
-                "data_rate_bps": data_rate_bps,
                 "code_rate": code_rate,
+                "shannon_attenuation_factor": shannon_attenuation_factor,
+                "overhead_percent": overhead_percent,
                 "compute_pfd": compute_pfd,
                 "pfd_limit_band": pfd_limit_band,
                 "pfd_ref_bw_hz": pfd_ref_bw_hz,
@@ -11601,9 +11694,12 @@ def globe():
                     polarization_loss_db=polarization_loss_db,
                     system_noise_temp_k=system_noise_temp_k,
                     bandwidth_hz=bandwidth_hz,
+                    digital_link=digital_link,
+                    mcs_selection=mcs_selection,
                     modulation=modulation,
-                    data_rate_bps=data_rate_bps,
                     code_rate=code_rate,
+                    shannon_attenuation_factor=shannon_attenuation_factor,
+                    overhead_percent=overhead_percent,
                     compute_pfd=compute_pfd,
                     pfd_limit_band=pfd_limit_band,
                     pfd_ref_bw_hz=pfd_ref_bw_hz,
@@ -11890,9 +11986,12 @@ def poll():
         bandwidth_hz = us.coverage_aoi.get("bandwidth_hz")
         if bandwidth_hz is not None:
             bandwidth_hz = float(bandwidth_hz)
+        digital_link = bool(us.coverage_aoi.get("digital_link", False))
+        mcs_selection = str(us.coverage_aoi.get("mcs_selection", "fixed"))
         modulation = us.coverage_aoi.get("modulation", "QPSK")
-        data_rate_bps = us.coverage_aoi.get("data_rate_bps")
         code_rate = float(us.coverage_aoi.get("code_rate", 1.0))
+        shannon_attenuation_factor = float(us.coverage_aoi.get("shannon_attenuation_factor", 0.6))
+        overhead_percent = float(us.coverage_aoi.get("overhead_percent", 0.0))
         compute_pfd = bool(us.coverage_aoi.get("compute_pfd", True))
         pfd_limit_band = us.coverage_aoi.get("pfd_limit_band")
         pfd_ref_bw_hz = us.coverage_aoi.get("pfd_ref_bw_hz", 1.0e6)
@@ -12008,9 +12107,12 @@ def poll():
             "polarization_loss_db": polarization_loss_db,
             "system_noise_temp_k": system_noise_temp_k,
             "bandwidth_hz": bandwidth_hz,
+            "digital_link": digital_link,
+            "mcs_selection": mcs_selection,
             "modulation": modulation,
-            "data_rate_bps": data_rate_bps,
             "code_rate": code_rate,
+            "shannon_attenuation_factor": shannon_attenuation_factor,
+            "overhead_percent": overhead_percent,
             "compute_pfd": compute_pfd,
             "pfd_limit_band": pfd_limit_band,
             "pfd_ref_bw_hz": pfd_ref_bw_hz,
@@ -12087,9 +12189,12 @@ def poll():
             polarization_loss_db=polarization_loss_db,
             system_noise_temp_k=system_noise_temp_k,
             bandwidth_hz=bandwidth_hz,
+            digital_link=digital_link,
+            mcs_selection=mcs_selection,
             modulation=modulation,
-            data_rate_bps=data_rate_bps,
             code_rate=code_rate,
+            shannon_attenuation_factor=shannon_attenuation_factor,
+            overhead_percent=overhead_percent,
             compute_pfd=compute_pfd,
             pfd_limit_band=pfd_limit_band,
             pfd_ref_bw_hz=pfd_ref_bw_hz,
@@ -14341,8 +14446,9 @@ def store_last_run_config():
 
     snapshot = _extract_config_snapshot(data) or {}
     try:
+        _complete_browser_saved_rf(snapshot)
         _validate_project_rf_on_write(snapshot)
-    except ClutterConfigError as exc:
+    except (ClutterConfigError, RfConfigError) as exc:
         return jsonify({"error": str(exc)}), 422
 
     payload = {
@@ -15221,31 +15327,9 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
                     "point": data.get("analysis", {}).get("point", {}),
                     "coverage": data.get("analysis", {}).get("coverage", {}),
                 },
-                # Store RF settings used during recording for reference
-                "rf_settings": {
-                    "rf_schema_version": replay_rf.get("rf_schema_version", RF_SCHEMA_VERSION),
-                    "clutter_mode": replay_rf.get("clutter_mode", CLUTTER_MODE_DISABLED),
-                    "clutter_percentile": replay_rf.get("clutter_percentile"),
-                    "atmospheric_mode": replay_rf.get("atmospheric_mode", "disable"),
-                    "antenna_model": replay_rf.get("antenna_model", "gaussian"),
-                    "custom_antenna": replay_rf.get("custom_antenna"),
-                    "frequency_hz": replay_rf.get("frequency_hz") or replay_rf.get("freq_hz"),
-                    "eirp_dbw": replay_rf.get("eirp_dbw"),
-                    "rx_gain_dbi": replay_rf.get("rx_gain_dbi"),
-                    "beamwidth_deg": replay_rf.get("beamwidth_deg"),
-                    "additional_losses_db": replay_rf.get("additional_losses_db"),
-                    "polarization_loss_db": replay_rf.get("polarization_loss_db"),
-                    "system_noise_temp_k": replay_rf.get("system_noise_temp_k"),
-                    "bandwidth_hz": replay_rf.get("bandwidth_hz"),
-                    "modulation": replay_rf.get("modulation", "QPSK"),
-                    "data_rate_bps": replay_rf.get("data_rate_bps"),
-                    "code_rate": replay_rf.get("code_rate", 1.0),
-                    "compute_pfd": replay_rf.get("compute_pfd", True),
-                    "pfd_limit_band": replay_rf.get("pfd_limit_band"),
-                    "pfd_ref_bw_hz": replay_rf.get("pfd_ref_bw_hz"),
-                    "pfd_l0_dbw_m2": replay_rf.get("pfd_l0_dbw_m2"),
-                    "pfd_l25_dbw_m2": replay_rf.get("pfd_l25_dbw_m2"),
-                },
+                # The cached parser result is the normalized execution record
+                # for both coverage and live-point replays.
+                "rf_settings": complete_saved_rf_keys(dict(replay_rf)),
             }
             try:
                 with open(replay_path, "w", encoding="utf-8") as f:
@@ -15281,7 +15365,7 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
                 "num_timesteps": num_fp_timesteps,
                 "saved_at": now,
                 "rx_power_threshold_dbm": replay_src["footprint_rx_power_threshold"],
-                "rf_settings": replay_src["footprint_rf_params"],
+                "rf_settings": complete_saved_rf_keys(dict(replay_src["footprint_rf_params"])),
             }
             try:
                 with open(footprint_replay_path, "w", encoding="utf-8") as f:
@@ -15533,8 +15617,9 @@ def save_run_config():
 
     _normalize_project_custom_antenna_payload(data)
     try:
+        _complete_browser_saved_rf(data)
         _validate_project_rf_on_write(data)
-    except ClutterConfigError as exc:
+    except (ClutterConfigError, RfConfigError) as exc:
         return jsonify({"error": str(exc)}), 422
 
     # Usage logging (best-effort, gated on explicit marker so autosave/manual-save/
@@ -15595,8 +15680,9 @@ def save_project():
         save_tles = isinstance(live, dict) and bool(live.get("saved_tles"))
     _normalize_project_custom_antenna_payload(data)
     try:
+        _complete_browser_saved_rf(data)
         _validate_project_rf_on_write(data)
-    except ClutterConfigError as exc:
+    except (ClutterConfigError, RfConfigError) as exc:
         return jsonify({"error": str(exc)}), 422
 
     project_name = data.get("name", "").strip()
@@ -15860,16 +15946,17 @@ def import_project():
     if not isinstance(payload, dict):
         return jsonify({"error": "Config must be a JSON object"}), 400
 
-    # Normalize GUI/CLI differences then validate schema
-    normalize_config(payload)
-    _upgrade_imported_project_rf_settings(payload)
-    errors = validate_config(payload)
+    # Convert before validation so Version 1 data-rate semantics are retained.
+    conversion = None
+    try:
+        normalize_config(payload)
+        conversion = _upgrade_imported_project_rf_settings(payload)
+        errors = validate_config(payload)
+        _validate_project_rf_on_write(payload)
+    except (ClutterConfigError, RfConfigError) as exc:
+        return jsonify({"error": str(exc)}), 422
     if errors:
         return jsonify({"error": "Invalid config", "messages": errors}), 400
-    try:
-        _validate_project_rf_on_write(payload)
-    except ClutterConfigError as exc:
-        return jsonify({"error": str(exc)}), 422
 
     # Project name extraction + sanitization
     raw_name = str(payload.get("name", "")).strip()
@@ -15954,7 +16041,10 @@ def import_project():
     except OSError as exc:
         return _filesystem_error(f"Failed to create project '{safe_name}'", exc)
 
-    return jsonify({"success": True, "name": safe_name, "geometry_restored": geometry_restored})
+    response = {"success": True, "name": safe_name, "geometry_restored": geometry_restored}
+    if conversion is not None and conversion.converted and conversion.digital_link:
+        response["rf_conversion_notice"] = _RF_IMPORT_NOTICE
+    return jsonify(response)
 
 
 @APP.route("/load_project/<name>")
@@ -15987,7 +16077,12 @@ def load_project(name):
         with open(config_path, encoding="utf-8") as f:
             data = json.load(f)
         try:
-            data["rf"] = _load_saved_rf_settings(data.get("rf", {}), label="rf", upgrade_legacy=True)
+            data["rf"], rf_conversion = _load_saved_rf_settings(
+                data.get("rf", {}),
+                label="rf",
+                upgrade_legacy=True,
+                return_conversion=True,
+            )
             build_clutter_config(data["rf"])
             if "clutter" in data:
                 fields = _load_saved_clutter_fields(data.get("clutter"))
@@ -15995,8 +16090,10 @@ def load_project(name):
                     "mode": fields["clutter_mode"],
                     "percentile": fields["clutter_percentile"],
                 }
-        except ClutterConfigError as exc:
+        except (ClutterConfigError, RfConfigError) as exc:
             return jsonify({"error": str(exc)}), 422
+        if rf_conversion.converted and rf_conversion.digital_link:
+            data["rf_conversion_notice"] = _RF_CONVERSION_NOTICE
         _normalize_project_custom_antenna_payload(data, hydrate=True, project_dir=project_dir)
 
         # Polygon-Based Coverage Prediction: config.json only ever stores each
@@ -16891,6 +16988,8 @@ def load_replay(name):
                 **({"run_failure": run_failure} if run_failure is not None else {}),
             }
         )
+    except RfConfigError as exc:
+        return jsonify({"error": str(exc)}), 422
     except ClutterConfigError as exc:
         return jsonify({"error": "invalid_clutter_config", "detail": str(exc)}), 422
     except json.JSONDecodeError:
@@ -16955,6 +17054,8 @@ def load_footprint_replay(name: str):
             data.get("rf_settings", {}) or {},
             label="rf_settings",
         )
+    except RfConfigError as exc:
+        return jsonify({"error": str(exc)}), 422
     except ClutterConfigError as exc:
         return jsonify({"error": "invalid_clutter_config", "detail": str(exc)}), 422
     us.cached_footprint_polling_interval = data.get("step_s", 5)
@@ -17199,9 +17300,12 @@ def footprint():
         "rf_schema_version": rf["rf_schema_version"],
         "clutter_mode": rf["clutter_mode"],
         "clutter_percentile": rf["clutter_percentile"],
+        "digital_link": rf["digital_link"],
+        "mcs_selection": rf["mcs_selection"],
         "modulation": rf["modulation"],
-        "data_rate_bps": rf["data_rate_bps"],
         "code_rate": rf["code_rate"],
+        "shannon_attenuation_factor": rf["shannon_attenuation_factor"],
+        "overhead_percent": rf["overhead_percent"],
         "compute_pfd": rf["compute_pfd"],
         "pfd_limit_band": rf["pfd_limit_band"],
         "pfd_ref_bw_hz": rf["pfd_ref_bw_hz"],
@@ -17534,7 +17638,9 @@ def footprint():
                     multibeam_beams = _parse_multibeam_beams(params)
 
             if multibeam_enabled and multibeam_beams and satellites:
-                multibeam_bandwidth_mhz = _get_float(params, "multibeam_bandwidth_mhz", 500.0)
+                multibeam_bandwidth_mhz = _get_float(
+                    params, "multibeam_bandwidth_mhz", 500.0, min_val=1.0, max_val=10000.0
+                )
                 freq_reuse_factor = _get_int(params, "freq_reuse_factor", 3, min_val=1, max_val=4)
                 cinr_floor_db = _get_float(params, "cinr_floor_db", -5.0, min_val=-60.0, max_val=0.0)
 
@@ -17601,9 +17707,6 @@ def footprint():
                         bandwidth_mhz=multibeam_bandwidth_mhz,
                         system_noise_temp_k=rf_params.get("system_noise_temp_k", 290.0),
                         bandwidth_hz=rf_params.get("bandwidth_hz"),
-                        modulation=rf_params.get("modulation", "QPSK"),
-                        data_rate_bps=rf_params.get("data_rate_bps"),
-                        code_rate=rf_params.get("code_rate", 1.0),
                         bbox=bbox,
                         step_km=25.0,
                         eirp_dbw=rf_params.get("eirp_dbw", 70.0),
@@ -17642,9 +17745,12 @@ def footprint():
                             bandwidth_mhz=multibeam_bandwidth_mhz,
                             system_noise_temp_k=rf_params.get("system_noise_temp_k", 290.0),
                             bandwidth_hz=rf_params.get("bandwidth_hz"),
+                            digital_link=rf_params.get("digital_link", False),
+                            mcs_selection=rf_params.get("mcs_selection", "fixed"),
                             modulation=rf_params.get("modulation", "QPSK"),
-                            data_rate_bps=rf_params.get("data_rate_bps"),
                             code_rate=rf_params.get("code_rate", 1.0),
+                            shannon_attenuation_factor=rf_params.get("shannon_attenuation_factor", 0.6),
+                            overhead_percent=rf_params.get("overhead_percent", 0.0),
                             bbox=bbox,
                             step_km=25.0,
                             eirp_dbw=rf_params.get("eirp_dbw", 70.0),

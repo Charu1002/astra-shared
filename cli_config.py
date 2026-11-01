@@ -18,6 +18,7 @@ from astra_shared.clutter_config import (
 from astra_shared.custom_antenna_schema import default_custom_antenna, normalize_custom_antenna
 from astra_shared.earth_fixed_validation import validate_earth_fixed_request
 from astra_shared.param_parsing import parse_rf_params
+from astra_shared.rf_schema import convert_rf_block
 from astra_shared.worldcover import get_geojson_bounding_box, load_city_boundary, load_country_boundary
 from config_ui import MAX_GRID_POINTS
 
@@ -73,6 +74,10 @@ def load_config(path: str | Path, overrides: list[str] | None = None) -> dict:
     """
     with open(path, encoding="utf-8") as f:
         config = json.load(f)
+
+    rf = config.get("rf")
+    if isinstance(rf, dict) and rf:
+        config["rf"], _ = convert_rf_block(rf)
 
     # N10: --set overrides must be applied BEFORE anything derives computed
     # state from the config, not after. Both hydration steps below read
@@ -704,16 +709,9 @@ def validate_config(config: dict) -> list[str]:
         elif not math.isfinite(bandwidth_hz) or bandwidth_hz <= 0:
             errors.append(f"rf.bandwidth_hz must be > 0 Hz (got {bandwidth_hz!r})")
     modulation = rf.get("modulation", "QPSK")
-    valid_modulations = {"BPSK", "QPSK", "OQPSK", "8PSK", "16QAM", "64QAM"}
+    valid_modulations = {"BPSK", "QPSK", "OQPSK", "8PSK", "16QAM", "64QAM", "256QAM"}
     if str(modulation).upper() not in valid_modulations:
         errors.append(f"rf.modulation must be one of: {', '.join(sorted(valid_modulations))} (got {modulation!r})")
-
-    data_rate_bps = rf.get("data_rate_bps")
-    if data_rate_bps not in (None, "", "null"):
-        if not isinstance(data_rate_bps, (int, float)):
-            errors.append(f"rf.data_rate_bps must be a number > 0 or null (got {type(data_rate_bps).__name__})")
-        elif not math.isfinite(data_rate_bps) or data_rate_bps <= 0:
-            errors.append(f"rf.data_rate_bps must be > 0 bps (got {data_rate_bps!r})")
 
     code_rate = rf.get("code_rate", 1.0)
     valid_code_rates = (

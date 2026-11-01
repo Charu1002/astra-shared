@@ -52,7 +52,7 @@ def run(
     CONFIG_PATH is a JSON config file (e.g. projects/myproject/config.json).
     """
     from astra_shared.clutter_config import ClutterConfigError
-    from cli_config import load_config, normalize_config, validate_config
+    from cli_config import extract_rf_params, load_config, normalize_config, validate_config
     from cli_engine import run_batch
 
     # Load config
@@ -89,6 +89,12 @@ def run(
         click.echo("Config validation failed:", err=True)
         for err in errors:
             click.echo(f"  - {err}", err=True)
+        sys.exit(EXIT_CONFIG_ERROR)
+
+    try:
+        extract_rf_params(config)
+    except ValueError as exc:
+        click.echo(f"Config error: {exc}", err=True)
         sys.exit(EXIT_CONFIG_ERROR)
 
     # Resolve output directory

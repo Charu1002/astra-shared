@@ -417,15 +417,6 @@ def _mock_multibeam_cinr_http(sat_lat, sat_lon, sat_alt_km, beams, rf_params, **
     return points, bounds
 
 
-def _rf_params_without_multibeam_min_el(config):
-    """Match run_multibeam_cinr's expectation that coverage min_el owns min_el_deg."""
-    from cli_config import extract_rf_params
-
-    rf_params = extract_rf_params(config)
-    rf_params.pop("min_el_deg", None)
-    return rf_params
-
-
 COVERAGE_COLUMNS = [
     "timestamp",
     "sat_id",
@@ -473,6 +464,8 @@ COVERAGE_COLUMNS = [
     # V3-02 (2026-08-28): the step_km this row's polygon was actually
     # sampled at, which can differ from its requested granularity_km.
     "effective_granularity_km",
+    "mcs_index",
+    "peak_data_rate_bps",
 ]
 
 POINT_COLUMNS = [
@@ -954,6 +947,8 @@ MULTIBEAM_CINR_COLUMNS = [
     "pfd_margin_db",
     "serving_beam_pfd_dbw_m2",
     "per_beam_pfd_dbw_m2",
+    "mcs_index",
+    "peak_data_rate_bps",
 ]
 
 
@@ -1094,12 +1089,16 @@ class TestCliMultibeamBatchRun:
         config["analysis"]["coverage"]["min_el"] = 17
         config["rf"].update(
             {
+                "rf_schema_version": 2,
                 "min_el_deg": 42,
                 "clutter_mode": "worldcover_p2108_p833",
                 "clutter_percentile": 73,
+                "digital_link": True,
+                "mcs_selection": "auto",
                 "modulation": "16QAM",
-                "data_rate_bps": 9_876_543,
                 "code_rate": 0.75,
+                "shannon_attenuation_factor": 0.73,
+                "overhead_percent": 17,
             }
         )
         captured = {}
@@ -1118,9 +1117,13 @@ class TestCliMultibeamBatchRun:
         assert captured["min_el_deg"] == 17.0
         assert captured["rf_params"]["clutter_mode"] == "worldcover_p2108_p833"
         assert captured["rf_params"]["clutter_percentile"] == 73.0
+        assert captured["rf_params"]["digital_link"] is True
+        assert captured["rf_params"]["mcs_selection"] == "auto"
         assert captured["rf_params"]["modulation"] == "16QAM"
-        assert captured["rf_params"]["data_rate_bps"] == 9_876_543
         assert captured["rf_params"]["code_rate"] == 0.75
+        assert captured["rf_params"]["shannon_attenuation_factor"] == 0.73
+        assert captured["rf_params"]["overhead_percent"] == 17
+        assert "data_rate_bps" not in captured["rf_params"]
 
     def test_multibeam_cinr_produces_csv(self, tmp_path: Path):
         """Multibeam CINR produces a valid multibeam_cinr.csv."""
@@ -1128,7 +1131,6 @@ class TestCliMultibeamBatchRun:
 
         config = _make_multibeam_config()
         with (
-            patch("cli_engine.extract_rf_params", side_effect=_rf_params_without_multibeam_min_el),
             patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
             patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
         ):
@@ -1154,7 +1156,6 @@ class TestCliMultibeamBatchRun:
 
         config = _make_multibeam_config()
         with (
-            patch("cli_engine.extract_rf_params", side_effect=_rf_params_without_multibeam_min_el),
             patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
             patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
         ):
@@ -1199,7 +1200,6 @@ class TestCliMultibeamBatchRun:
 
         config = _make_multibeam_config()
         with (
-            patch("cli_engine.extract_rf_params", side_effect=_rf_params_without_multibeam_min_el),
             patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
             patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
         ):
@@ -1534,7 +1534,6 @@ class TestCliGuiConfigCompat:
         out_dir = tmp_path / "output"
         runner = CliRunner()
         with (
-            patch("cli_engine.extract_rf_params", side_effect=_rf_params_without_multibeam_min_el),
             patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
             patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
         ):

@@ -255,7 +255,7 @@ def test_saved_project_download_delivers_the_csv_and_its_sidecar_together(tmp_pa
 
     envelope = {
         "model": "worldcover_p2108_p833",
-        "rf_schema_version": 1,
+        "rf_schema_version": 2,
         "percentile": 80.0,
         "notices": [],
     }
@@ -293,7 +293,22 @@ def test_saved_project_download_delivers_the_csv_and_its_sidecar_together(tmp_pa
 
         saved = client.post(
             "/save_project",
-            json={"name": "DeliveryCheck", "run_id": "delivery-run", **settings},
+            json={
+                "name": "DeliveryCheck",
+                "run_id": "delivery-run",
+                "constellation": {"mode": "synthetic"},
+                "rf": {
+                    "rf_schema_version": 2,
+                    "clutter_mode": "worldcover_p2108_p833",
+                    "clutter_percentile": 80.0,
+                    "digital_link": False,
+                    "mcs_selection": "fixed",
+                    "modulation": "QPSK",
+                    "code_rate": 1,
+                    "shannon_attenuation_factor": 0.6,
+                    "overhead_percent": 0,
+                },
+            },
         )
         assert saved.status_code == 200, saved.get_json()
         # The save runs in a background thread; wait for its progress response.
@@ -317,7 +332,7 @@ def test_saved_project_download_delivers_the_csv_and_its_sidecar_together(tmp_pa
         assert sorted(archive.namelist()) == ["coverage_grid.csv", "coverage_grid.meta.json"]
         delivered = json.loads(archive.read("coverage_grid.meta.json").decode("utf-8"))
         assert delivered["clutter"]["model"] == "worldcover_p2108_p833"
-        assert delivered["clutter"]["rf_schema_version"] == 1
+        assert delivered["clutter"]["rf_schema_version"] == 2
         assert delivered["clutter"]["percentile"] == 80.0
         assert archive.read("coverage_grid.csv").decode("utf-8").startswith(
             "time_iso,sat_id,clutter_db"

@@ -130,8 +130,8 @@
 
     function addDigitalLinkMetrics(lines, point) {
         addTextMetric(lines, 'Modulation', point.modulation);
-        if (point.data_rate_bps !== null && point.data_rate_bps !== undefined) {
-            lines.push(`<div class="coords">Data Rate: ${formatRate(point.data_rate_bps, 'bps')}</div>`);
+        if (point.peak_data_rate_bps !== null && point.peak_data_rate_bps !== undefined) {
+            lines.push(`<div class="coords">Data Rate: ${formatRate(point.peak_data_rate_bps, 'bps')}</div>`);
         }
         addNumberMetric(lines, 'Eb/N0', point.eb_n0_db, RF_DECIMALS, ' dB');
     }

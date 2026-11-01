@@ -70,7 +70,7 @@ def _cli_config():
 
 
 def _project_config_with_old_aoi_clutter():
-    config = _cli_config()
+    config = _valid_project_config()
     config["rf"]["clutter_percentile"] = 50
     config["name"] = "Phase3WriteValidationProject"
     config["analysis"] = {
@@ -82,6 +82,17 @@ def _project_config_with_old_aoi_clutter():
 
 def _valid_project_config():
     config = _cli_config()
+    config["rf"].update(
+        {
+            "rf_schema_version": 2,
+            "digital_link": False,
+            "mcs_selection": "fixed",
+            "modulation": "QPSK",
+            "code_rate": 1,
+            "shannon_attenuation_factor": 0.6,
+            "overhead_percent": 0,
+        }
+    )
     config["name"] = "Phase3ValidWriteProject"
     config["rf"]["clutter_percentile"] = 50
     config["analysis"] = {
@@ -213,7 +224,8 @@ def test_load_project_upgrades_legacy_top_level_rf():
             response = client.get(f"/load_project/{project_name}")
         assert response.status_code == 200
         rf = response.get_json()["rf"]
-        assert rf["rf_schema_version"] == 1
+        assert rf["rf_schema_version"] == 2
+        assert rf["digital_link"] is False
         assert rf["clutter_mode"] == "worldcover_p2108_p833"
         assert rf["clutter_percentile"] == 80.0
         assert "clutter_enable" not in rf
@@ -362,7 +374,8 @@ def test_import_project_upgrades_legacy_top_level_rf():
         assert response.status_code == 200
         stored = json.loads((project_dir / "config.json").read_text(encoding="utf-8"))
         rf = stored["rf"]
-        assert rf["rf_schema_version"] == 1
+        assert rf["rf_schema_version"] == 2
+        assert rf["digital_link"] is False
         assert rf["clutter_mode"] == "disabled"
         assert rf["clutter_percentile"] == 50.0
         assert "clutter_values" not in rf
@@ -401,6 +414,6 @@ def test_antenna_pattern_payload_carries_disabled_versioned_clutter(monkeypatch)
     html = sp._render_antenna_pattern({"model": "gaussian", "freq": "12"})
 
     assert "Radio engine unavailable" not in html
-    assert captured["rf_schema_version"] == 1
+    assert captured["rf_schema_version"] == 2
     assert captured["clutter_mode"] == "disabled"
     assert captured["clutter_percentile"] is None

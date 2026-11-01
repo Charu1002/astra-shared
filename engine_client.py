@@ -31,6 +31,7 @@ from typing import Callable
 import requests
 import requests.adapters
 from astra_shared.clutter_config import ClutterConfigError, normalize_clutter_rf
+from astra_shared.rf_schema import RfConfigError, convert_rf_block
 
 logger = logging.getLogger(__name__)
 
@@ -459,6 +460,7 @@ def _post_sync(base_url: str, path: str, payload: dict, timeout: float = ENGINE_
     """POST JSON payload, return parsed response dict. Raises on error."""
     url = f"{base_url}{path}"
     r = _session(base_url).post(url, json=payload, timeout=timeout, headers=_engine_headers())
+    _raise_invalid_rf_config(r)
     if not r.ok:
         _raise_structured_radio_error(r)
     r.raise_for_status()
@@ -488,6 +490,7 @@ def _post_async(
     url = f"{base_url}{path}"
     sess = _session(base_url)
     r = sess.post(url, json=payload, timeout=timeout, headers=_engine_headers())
+    _raise_invalid_rf_config(r)
     if not r.ok:
         _raise_structured_radio_error(r)
     r.raise_for_status()
@@ -685,11 +688,23 @@ def _custom_antenna_is_valid(payload: object) -> bool:
     return isinstance(validation, dict) and validation.get("is_valid") is True
 
 
+def _raise_invalid_rf_config(response) -> None:
+    if response.status_code != 400:
+        return
+    try:
+        body = response.json()
+    except (TypeError, ValueError):
+        return
+    if isinstance(body, dict) and body.get("error") == "invalid_rf_config":
+        raise RfConfigError(str(body.get("detail") or "invalid RF configuration"))
+
+
 def _rf_to_payload(rf_params: dict) -> dict:
     """
     Convert an internal rf_params dict (from parse_rf_params) into a flat
     payload dict that the radio engine endpoints accept.
     """
+    rf_params, _ = convert_rf_block(rf_params)
     antenna_model = str(rf_params.get("antenna_model", "gaussian")).strip().lower()
     custom_antenna = rf_params.get("custom_antenna")
     if antenna_model == "custom" and not _custom_antenna_is_valid(custom_antenna):
@@ -718,9 +733,12 @@ def _rf_to_payload(rf_params: dict) -> dict:
         "system_noise_temp_k": rf_params.get("system_noise_temp_k", 290.0),
         "bandwidth_hz": rf_params.get("bandwidth_hz"),
         **normalize_clutter_rf(rf_params),
+        "digital_link": rf_params.get("digital_link", False),
+        "mcs_selection": rf_params.get("mcs_selection", "fixed"),
         "modulation": rf_params.get("modulation", "QPSK"),
-        "data_rate_bps": rf_params.get("data_rate_bps"),
         "code_rate": rf_params.get("code_rate", 1.0),
+        "shannon_attenuation_factor": rf_params.get("shannon_attenuation_factor", 0.6),
+        "overhead_percent": rf_params.get("overhead_percent", 0.0),
         "compute_pfd": rf_params.get("compute_pfd", True),
         "pfd_limit_band": rf_params.get("pfd_limit_band"),
         "pfd_ref_bw_hz": rf_params.get("pfd_ref_bw_hz", 1.0e6),
@@ -810,7 +828,7 @@ def radio_footprint(
             cancel_event=cancel_event,
             owned_job_ids=owned_job_ids,
         )
-    except ClutterConfigError:
+    except (ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "footprint", exc)
@@ -904,7 +922,7 @@ def radio_multibeam_cinr(
         points = result.get("points", [])
         bounds = result.get("bounds", {})
         return GridResult(points, bounds, result.get("clutter"), result.get("clutter_counts"))
-    except ClutterConfigError:
+    except (ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "multibeam-cinr", exc)
@@ -999,7 +1017,7 @@ def radio_coverage(
         points = result.get("points", [])
         bounds = result.get("bounds", {})
         return GridResult(points, bounds, result.get("clutter"), result.get("clutter_counts"))
-    except (RadioValidationError, RadioRuntimeError, ClutterConfigError):
+    except (RadioValidationError, RadioRuntimeError, ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "coverage", exc)
@@ -1440,7 +1458,7 @@ def radio_point_analysis_bulk(
         if handover_context_by_sat_id:
             payload["handover_context_by_sat_id"] = handover_context_by_sat_id
         return _post_sync(RADIO_ENGINE_URL, "/utils/point-analysis-bulk", payload)
-    except (RadioValidationError, RadioRuntimeError, ClutterConfigError):
+    except (RadioValidationError, RadioRuntimeError, ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "point-analysis-bulk", exc)
@@ -1566,7 +1584,7 @@ def radio_rf_log(
             cancel_event=cancel_event,
             owned_job_ids=owned_job_ids,
         )
-    except (RadioValidationError, RadioRuntimeError, ClutterConfigError):
+    except (RadioValidationError, RadioRuntimeError, ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "rf-log", exc)

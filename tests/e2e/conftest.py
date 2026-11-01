@@ -22,7 +22,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 # Test configuration
 SERVER_HOST = "127.0.0.1"
-SERVER_PORT = 8000
+SERVER_PORT = int(os.environ.get("ASTRA_E2E_PORT", "8000"))
 BASE_URL = f"http://{SERVER_HOST}:{SERVER_PORT}"
 BASELINE_DIR = Path(__file__).parent / "baselines"
 PLAYWRIGHT_AVAILABLE = importlib.util.find_spec("playwright") is not None
@@ -71,6 +71,7 @@ def start_server() -> subprocess.Popen:
     # former TESTING=1, which carried no host restriction at all (SEC-008).
     # This suite connects to 127.0.0.1, so the restriction is satisfied.
     env["DEV_AUTH_BYPASS"] = "1"
+    env["PORT"] = str(SERVER_PORT)
     # DEV_AUTH_BYPASS covers authentication and CSRF but deliberately does not
     # skip rate limiting, so raise the limit rather than adding a fourth bypass
     # condition to the production guard. The knob already exists.

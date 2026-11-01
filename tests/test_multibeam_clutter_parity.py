@@ -42,14 +42,14 @@ def test_client_sends_the_clutter_configuration():
         clutter_percentile=80.0,
     )
     rf = captured["rf_params"]
-    assert rf["rf_schema_version"] == 1
+    assert rf["rf_schema_version"] == 2
     assert rf["clutter_mode"] == "worldcover_p2108_p833"
     assert rf["clutter_percentile"] == 80.0
 
 
 def test_client_defaults_to_clutter_disabled():
     rf = _capture()["rf_params"]
-    assert rf["rf_schema_version"] == 1
+    assert rf["rf_schema_version"] == 2
     assert rf["clutter_mode"] == "disabled"
     assert rf["clutter_percentile"] == 50.0
 
@@ -69,6 +69,6 @@ def test_the_wire_payload_carries_clutter_to_the_engine():
 
     payload = engine_client._rf_to_payload(rf)
 
-    assert payload["rf_schema_version"] == 1
+    assert payload["rf_schema_version"] == 2
     assert payload["clutter_mode"] == "worldcover_p2108_p833"
     assert payload["clutter_percentile"] == 80.0

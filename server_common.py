@@ -66,7 +66,7 @@ _BROWSER_GRID_FIELDS = {
     "pfd_ref_bw_hz",
     "pfd_atm_dbw_m2",
     "modulation",
-    "data_rate_bps",
+    "peak_data_rate_bps",
     "code_rate",
     "eb_n0_db",
     "ber",
