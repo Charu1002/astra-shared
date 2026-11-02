@@ -684,6 +684,7 @@ function populateForm(data) {
     if (rf.aperture_radius_wl !== undefined) document.querySelector('[name="aperture_radius_wl"]').value = rf.aperture_radius_wl;
     // ITU-R S.672 parameters
     if (rf.ln_db !== undefined) document.querySelector('[name="ln_db"]').value = rf.ln_db;
+    if (typeof updateS672SidelobeHint === 'function') updateS672SidelobeHint();
     if (rf.ellipticity_ratio !== undefined) document.querySelector('[name="ellipticity_ratio"]').value = rf.ellipticity_ratio;
     // Phased array parameters
     if (rf.num_elements_x !== undefined) document.querySelector('[name="num_elements_x"]').value = rf.num_elements_x;

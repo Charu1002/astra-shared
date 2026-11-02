@@ -7229,8 +7229,10 @@ def _render_antenna_pattern(params: dict) -> str:
     freq_ghz = max(0.001, float(params.get("freq", 12.0) or 12.0))
     freq_hz = freq_ghz * 1e9
 
-    # ITU-R S.672 parameters
-    max_gain_dbi = _get_float(params, "max_gain_dbi", 30.0, min_val=10.0, max_val=60.0)
+    # ITU-R S.672 parameters. Same limits as astra_shared parse_rf_params: -10 to
+    # 60 dBi, with S.672 keeping its 10 dBi minimum (astra-shared#82).
+    max_gain_min_dbi = 10.0 if model == "itu_s672" else -10.0
+    max_gain_dbi = _get_float(params, "max_gain_dbi", 30.0, min_val=max_gain_min_dbi, max_val=60.0)
     ln_db = float(params.get("ln_db", -20.0) or -20.0)
     ellipticity_ratio = _get_float(params, "ellipticity_ratio", 1.0, min_val=1.0, max_val=3.0)
 

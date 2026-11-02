@@ -1540,13 +1540,17 @@ function validateTotalSatelliteCount() {
     return true;
 }
 
+// ITU-R S.672 keeps the 10 dBi TX gain minimum (astra-shared#82). Keep in sync
+// with astra_shared.param_parsing.S672_MAX_GAIN_DBI_MIN.
+const S672_MAX_GAIN_DBI_MIN = 10;
+
 function setNativeRangeValidationMessage(input) {
     if (!input?.validity) return;
 
     if (!input.validity.rangeUnderflow && !input.validity.rangeOverflow) return;
 
     if (input.name === 'max_gain_dbi') {
-        input.setCustomValidity('TX Antenna Gain must be between 10 and 60 dBi.');
+        input.setCustomValidity('TX Antenna Gain must be between −10 and 60 dBi.');
         return;
     }
 
@@ -1571,11 +1575,22 @@ function setNativeStepValidationMessage(input) {
     }
 }
 
+function setTxGainModelValidationMessage(input) {
+    if (input?.name !== 'max_gain_dbi' || input.validationMessage) return;
+
+    const model = document.getElementById('antenna_model')?.value;
+    const value = parseFloat(input.value);
+    if (model === 'itu_s672' && Number.isFinite(value) && value < S672_MAX_GAIN_DBI_MIN) {
+        input.setCustomValidity('TX Antenna Gain must be between 10 and 60 dBi for the ITU-R S.672 model.');
+    }
+}
+
 function validateNativeInput(input) {
     if (!input) return true;
     input.setCustomValidity('');
     setNativeRangeValidationMessage(input);
     setNativeStepValidationMessage(input);
+    setTxGainModelValidationMessage(input);
     if (input.checkValidity()) return true;
     input.reportValidity();
     input.focus();
@@ -2512,6 +2527,7 @@ function updateAntennaModelFields(model) {
     const customUploadField = document.getElementById('custom-upload-field');
     if (customUploadField) customUploadField.style.display = model === 'custom' ? '' : 'none';
     updateCustomModelStatusNote(model);
+    updateS672SidelobeHint();
     if (model === 'custom') {
         renderCustomAntennaUploadStatus(
             isCustomAntennaReady() ? 'Custom pattern loaded and ready.' : 'No valid custom pattern loaded yet.'
@@ -2519,10 +2535,28 @@ function updateAntennaModelFields(model) {
     }
 }
 
+// Non-blocking note for ITU-R S.672: L_F is fixed at 0 dBi, so the near
+// sidelobes (Gm + LN) fall below the far sidelobes when Gm + LN < 0.
+function updateS672SidelobeHint() {
+    const hint = document.getElementById('s672_sidelobe_hint');
+    if (!hint) return;
+    const model = document.getElementById('antenna_model')?.value;
+    const gain = parseFloat(document.getElementById('max_gain_dbi')?.value);
+    const ln = parseFloat(document.querySelector('[name="ln_db"]')?.value);
+    const nearSidelobeDbi = gain + ln;
+    const show = model === 'itu_s672' && Number.isFinite(nearSidelobeDbi) && nearSidelobeDbi < 0;
+    hint.hidden = !show;
+    hint.textContent = show
+        ? `Near sidelobes (Gm + LN = ${nearSidelobeDbi.toFixed(1)} dBi) are below the 0 dBi far sidelobes.`
+        : '';
+}
+
 // Antenna model toggle
 document.getElementById('antenna_model').addEventListener('change', (e) => {
     updateAntennaModelFields(e.target.value);
 });
+document.getElementById('max_gain_dbi').addEventListener('input', updateS672SidelobeHint);
+document.querySelector('[name="ln_db"]')?.addEventListener('change', updateS672SidelobeHint);
 
 let earthFixedTargets = [];
 const retiredEarthFixedTargetIds = new Set();
