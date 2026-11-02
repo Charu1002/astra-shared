@@ -78,6 +78,16 @@ class RadioValidationError(ValueError):
         super().__init__(", ".join(self.codes) or envelope.get("error", "Radio validation failed"))
 
 
+class EngineInputError(RadioValidationError):
+    """A rejected engine request, not an engine availability failure."""
+
+    def __init__(self, envelope: dict, status_code: int = 400):
+        super().__init__(envelope)
+        self.status_code = status_code
+        self.detail = envelope.get("detail") or envelope.get("error", "Invalid engine input")
+        self.args = (self.detail,)
+
+
 class RadioRuntimeError(RuntimeError):
     """Structured runtime failure returned by the radio engine."""
 
@@ -94,6 +104,14 @@ def _raise_structured_radio_error(response) -> None:
         return
     if not isinstance(body, dict):
         return
+    if getattr(response, "status_code", None) in (400, 422) and body.get("error") in {
+        "invalid_numeric_input",
+        "invalid_custom_antenna",
+        "invalid_rf_config",
+    }:
+        raise EngineInputError(body, response.status_code)
+    if body.get("error") == "invalid_clutter_config":
+        raise ClutterConfigError(body.get("detail") or "Invalid clutter configuration")
     if body.get("error") == "request_validation_failed":
         raise RadioValidationError(body)
     if body.get("error") == "earth_fixed_runtime_failed":
@@ -101,8 +119,6 @@ def _raise_structured_radio_error(response) -> None:
     # The constellation routes now emit the standard request_validation_failed
     # envelope for client_sat_id_invalid (handled above), so no client-side bridge
     # of a flat {error,codes,field} body is needed any more.
-
-
 # ---------------------------------------------------------------------------
 # Engine failure visibility
 #
@@ -947,6 +963,8 @@ def radio_point_analysis(payload: dict) -> dict | None:
         return None
     try:
         return _post_sync(RADIO_ENGINE_URL, "/jobs/point-analysis", payload)
+    except (RadioValidationError, RadioRuntimeError, ClutterConfigError):
+        raise
     except Exception as exc:
         record_engine_failure("radio", "point-analysis", exc)
         return None
@@ -1544,6 +1562,8 @@ def radio_atmospheric_attenuation(
             "antenna_diameter_m": float(antenna_diameter_m),
         }
         return _post_sync(RADIO_ENGINE_URL, "/utils/atmospheric-attenuation", payload)
+    except (RadioValidationError, RadioRuntimeError, ClutterConfigError):
+        raise
     except Exception as exc:
         record_engine_failure("radio", "atmospheric-attenuation", exc)
         return None
@@ -1571,6 +1591,8 @@ def radio_antenna_pattern(rf_params: dict) -> dict:
         }
     try:
         return _post_sync(RADIO_ENGINE_URL, "/utils/antenna-pattern", rf_params)
+    except (RadioValidationError, RadioRuntimeError, ClutterConfigError):
+        raise
     except Exception as exc:
         record_engine_failure("radio", "antenna-pattern", exc)
         return {"error": "Radio engine request failed", "detail": str(exc)}

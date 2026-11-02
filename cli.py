@@ -52,8 +52,11 @@ def run(
     CONFIG_PATH is a JSON config file (e.g. projects/myproject/config.json).
     """
     from astra_shared.clutter_config import ClutterConfigError
+    from astra_shared.param_parsing import RfParamParseError
+
     from cli_config import extract_rf_params, load_config, normalize_config, validate_config
     from cli_engine import run_batch
+    from engine_client import RadioValidationError
 
     # Load config
     try:
@@ -114,7 +117,7 @@ def run(
 
     try:
         result_csv = run_batch(config, out_path, progress_cb=_progress)
-    except ClutterConfigError as exc:
+    except (ClutterConfigError, RfParamParseError, RadioValidationError) as exc:
         click.echo(f"\nConfig error: {exc}", err=True)
         sys.exit(EXIT_CONFIG_ERROR)
     except ConnectionError as exc:
