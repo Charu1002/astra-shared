@@ -394,20 +394,27 @@ def test_footprint_csv_header_is_unchanged(tmp_path: Path):
 
 
 @pytest.mark.parametrize("async_call", [False, True])
-def test_low_level_engine_client_preserves_invalid_rf_detail(monkeypatch, async_call):
-    from astra_shared.rf_schema import RfConfigError
+def test_low_level_engine_client_preserves_typed_rf_validation_detail(monkeypatch, async_call):
+    from engine_client import RadioValidationError
 
-    response = MagicMock(status_code=400)
+    response = MagicMock(status_code=422)
+    response.ok = False
     response.json.return_value = {
-        "error": "invalid_rf_config",
-        "detail": "shannon_attenuation_factor must be in (0, 1]",
+        "error": "request_validation_failed",
+        "errors": [
+            {
+                "code": "shannon_attenuation_factor_invalid",
+                "field": "shannon_attenuation_factor",
+                "message": "shannon_attenuation_factor must be in (0, 1]",
+            }
+        ],
     }
-    response.raise_for_status.side_effect = AssertionError("detail must be decoded first")
+    response.raise_for_status.side_effect = AssertionError("typed response must be decoded first")
     session = MagicMock()
     session.post.return_value = response
     monkeypatch.setattr(engine_client, "_session", lambda _url: session)
 
-    with pytest.raises(RfConfigError, match="shannon_attenuation_factor"):
+    with pytest.raises(RadioValidationError, match="shannon_attenuation_factor"):
         if async_call:
             engine_client._post_async("http://engine", "/jobs/coverage", {})
         else:

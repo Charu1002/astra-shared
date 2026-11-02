@@ -389,7 +389,7 @@ def test_import_project_upgrades_legacy_top_level_rf():
             shutil.rmtree(project_dir)
 
 
-def test_import_project_accepts_old_clutter_fields_for_compatibility():
+def test_import_project_rejects_old_aoi_clutter_fields_on_write():
     payload = _project_config_with_old_aoi_clutter()
     payload["name"] = f"Phase3OldClutterImport-{uuid.uuid4().hex}"
     body = BytesIO(json.dumps(payload).encode("utf-8"))
@@ -403,10 +403,9 @@ def test_import_project_accepts_old_clutter_fields_for_compatibility():
                 content_type="multipart/form-data",
             )
 
-        assert response.status_code == 200
-        stored = json.loads((project_dir / "config.json").read_text(encoding="utf-8"))
-        assert stored["rf"]["rf_schema_version"] == 2
-        assert stored["analysis"]["coverage"]["clutter"]["clutter_enable"] is True
+        assert response.status_code == 422
+        assert "old clutter fields" in response.get_json()["error"]
+        assert not project_dir.exists()
     finally:
         if project_dir.exists():
             import shutil

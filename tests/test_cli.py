@@ -20,10 +20,10 @@ import pytest
 # Ensure project root is importable
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from cli_config import load_config, validate_config
-from engine_client import GridResult
 import cli_engine
+from cli_config import load_config, validate_config
 from csv_writers import export_manifest_path, write_export_manifest
+from engine_client import GridResult
 
 ISS_L1 = "1 25544U 98067A   24168.55834491  .00016717  00000+0  30443-3 0  9998"
 ISS_L2 = "2 25544  51.6416  16.4891 0005051 113.7533  12.0918 15.49515343457566"
@@ -179,11 +179,7 @@ def test_cli_coverage_logs_clutter_notices(monkeypatch, tmp_path: Path):
     assert written["clutter"] is not None
     assert written["clutter"]["model"] == "worldcover_p2108_p833"
     assert written["clutter"]["percentile"] == 50.0
-    notice = next(
-        item
-        for item in written["clutter"]["notices"]
-        if item["code"] == "clutter.data_unavailable"
-    )
+    notice = next(item for item in written["clutter"]["notices"] if item["code"] == "clutter.data_unavailable")
     assert (notice["count"], notice["total"]) == (1, 1)
 
 
@@ -668,6 +664,19 @@ class TestCliConfig:
         errors = validate_config(cfg)
         assert any("bandwidth_hz" in e for e in errors)
 
+    def test_validate_config_reports_each_rf_error_once_with_a_message(self):
+        """CLI validation must not expose raw parser codes or duplicate fields."""
+        cfg = _make_config("coverage")
+        cfg["rf"]["bandwidth_hz"] = -1
+        cfg["rf"]["modulation"] = "not-a-modulation"
+
+        errors = validate_config(cfg)
+
+        assert errors == [
+            "rf.bandwidth_hz: Bandwidth must be a positive finite number.",
+            "rf.modulation: Modulation must be one of BPSK, QPSK, OQPSK, 8PSK, 16QAM, 64QAM or 256QAM.",
+        ]
+
     def test_validate_config_allows_blank_bandwidth(self):
         cfg = _make_config("coverage")
         cfg["rf"]["system_noise_temp_k"] = 290
@@ -735,9 +744,7 @@ class TestCliRunner:
             "properties": {"name": "Spiky"},
             "geometry": {
                 "type": "Polygon",
-                "coordinates": [
-                    [[0, 0], [10, 0], [10, 10], [5, 10], [5, 10.001], [5.001, 10], [0, 10], [0, 0]]
-                ],
+                "coordinates": [[[0, 0], [10, 0], [10, 10], [5, 10], [5, 10.001], [5.001, 10], [0, 10], [0, 0]]],
             },
         }
         (tmp_path / "spiky.geojson").write_text(json.dumps(spike_square), encoding="utf-8")
@@ -1593,17 +1600,13 @@ def test_cli_point_analysis_publishes_its_sidecar(monkeypatch, tmp_path: Path):
         {"model": "disabled", "rf_schema_version": 1, "percentile": None, "notices": []},
     )
 
-    cli_engine.run_point_analysis(
-        _point_state(), {}, _POINT_RF, {"lat": 12.9, "lon": 77.6}, tmp_path
-    )
+    cli_engine.run_point_analysis(_point_state(), {}, _POINT_RF, {"lat": 12.9, "lon": 77.6}, tmp_path)
 
     block = _read_sidecar(out_path)
     assert block is not None, "the CLI point export must carry a sidecar"
     assert block["model"] == "worldcover_p2108_p833"
     assert block["percentile"] == 80.0
-    notice = next(
-        item for item in block["notices"] if item["code"] == "clutter.data_unavailable"
-    )
+    notice = next(item for item in block["notices"] if item["code"] == "clutter.data_unavailable")
     assert (notice["count"], notice["total"]) == (1, 2)
 
 
@@ -1625,9 +1628,7 @@ def test_cli_point_analysis_error_clears_a_stale_sidecar(monkeypatch, tmp_path: 
         },
     )
 
-    cli_engine.run_point_analysis(
-        _point_state(), {}, _POINT_RF, {"lat": 12.9, "lon": 77.6}, tmp_path
-    )
+    cli_engine.run_point_analysis(_point_state(), {}, _POINT_RF, {"lat": 12.9, "lon": 77.6}, tmp_path)
 
     assert "engine unavailable" in out_path.read_text(encoding="utf-8")
     assert _read_sidecar(out_path) is None
@@ -1655,7 +1656,17 @@ def test_cli_polygon_coverage_passes_the_envelope_to_the_writer(monkeypatch, tmp
     monkeypatch.setattr(
         cli_engine,
         "build_polygon_regions",
-        lambda *a, **k: ([{"name": "r1", "components": [[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]], "bbox": (0.0, 0.0, 1.0, 1.0), "step_km": 10.0}], None),
+        lambda *a, **k: (
+            [
+                {
+                    "name": "r1",
+                    "components": [[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]],
+                    "bbox": (0.0, 0.0, 1.0, 1.0),
+                    "step_km": 10.0,
+                }
+            ],
+            None,
+        ),
     )
     captured = _capture_clutter(monkeypatch, "write_coverage_grid_csv")
     rf_params = {
@@ -1707,9 +1718,7 @@ def test_cli_multibeam_cinr_passes_the_envelope_to_the_writer(monkeypatch, tmp_p
         )
 
     monkeypatch.setattr("multibeam_cinr_client.compute_multibeam_cinr_grid", fake_multibeam)
-    monkeypatch.setattr(
-        cli_engine, "_constellation_geo_positions_http", _mock_constellation_geo_positions_http
-    )
+    monkeypatch.setattr(cli_engine, "_constellation_geo_positions_http", _mock_constellation_geo_positions_http)
     monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", capture)
     state = cli_engine.ConstellationState(
         epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
@@ -1739,9 +1748,5 @@ def test_cli_multibeam_cinr_passes_the_envelope_to_the_writer(monkeypatch, tmp_p
 
     assert captured["clutter"] is not None, "multibeam CINR must publish a sidecar"
     assert captured["clutter"]["model"] == "worldcover_p2108_p833"
-    notice = next(
-        item
-        for item in captured["clutter"]["notices"]
-        if item["code"] == "clutter.data_unavailable"
-    )
+    notice = next(item for item in captured["clutter"]["notices"] if item["code"] == "clutter.data_unavailable")
     assert (notice["count"], notice["total"]) == (5, 6)

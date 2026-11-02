@@ -23,7 +23,17 @@ from progress_state import RunExecution, UserState
 
 USER = "save-binding-user"
 OTHER = "save-binding-other"
-RF = {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": None}
+RF = {
+    "rf_schema_version": 2,
+    "digital_link": False,
+    "mcs_selection": "Fixed",
+    "modulation": "QPSK",
+    "code_rate": 0.5,
+    "shannon_attenuation_factor": 1.0,
+    "overhead_percent": 0.0,
+    "clutter_mode": "disabled",
+    "clutter_percentile": None,
+}
 EPOCH_A = dt.datetime(2026, 10, 5, 4, 30, tzinfo=dt.timezone.utc)
 EPOCH_B = dt.datetime(2026, 10, 7, 0, 0, tzinfo=dt.timezone.utc)
 POINT_CSV = "timestamp,sat_id,elevation_deg,received_power_dbm\n2026-10-05T04:30:00Z,{tag},20,-100\n"
@@ -84,8 +94,11 @@ def _run_state(tag: str, epoch: dt.datetime, step: float, eirp: float) -> UserSt
     state.cached_polling_interval = step
     state.cached_footprint_polling_interval = step + 1
     state.footprint_rx_power_threshold = -100.0 - eirp
-    state.footprint_rf_params = {"tag": tag}
-    state.cached_rf_params = {"eirp_dbw": eirp, "antenna_model": f"model-{tag}"}
+    # Replay writers persist a completed Version 2 RF block.  Keep the test
+    # run snapshots realistic so this suite verifies preservation of the
+    # run-bound RF settings rather than an obsolete unversioned placeholder.
+    state.footprint_rf_params = {**RF, "tag": tag}
+    state.cached_rf_params = {**RF, "eirp_dbw": eirp, "antenna_model": f"model-{tag}"}
     state.coverage_aoi = {"city": f"city-{tag}"}
     return state
 
@@ -137,9 +150,16 @@ def _populate_user_wide_state_and_current(tmp_path: Path) -> None:
     base = _base()
     other = _run_state("B", EPOCH_B, 9.0, 99.0)
     for name in (
-        "precomputed_point_analysis_timesteps", "precomputed_timesteps", "precomputed_footprints",
-        "constellation_epoch", "cached_polling_interval", "cached_footprint_polling_interval",
-        "footprint_rx_power_threshold", "footprint_rf_params", "cached_rf_params", "coverage_aoi",
+        "precomputed_point_analysis_timesteps",
+        "precomputed_timesteps",
+        "precomputed_footprints",
+        "constellation_epoch",
+        "cached_polling_interval",
+        "cached_footprint_polling_interval",
+        "footprint_rx_power_threshold",
+        "footprint_rf_params",
+        "cached_rf_params",
+        "coverage_aoi",
     ):
         setattr(base, name, getattr(other, name))
     current = _current(tmp_path)
@@ -174,6 +194,41 @@ def _save(client, body: dict):
 
 def _json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_replay_writer_converts_an_unversioned_legacy_rf_block_to_version_2():
+    """A saved Version 1 replay is persisted with the Version 2 RF contract."""
+    replay_rf = sp._prepare_replay_rf_settings(
+        {
+            "data_rate_bps": 10_000_000,
+            "modulation": "16QAM",
+            "code_rate": 0.75,
+            "clutter_mode": "disabled",
+        }
+    )
+
+    assert replay_rf["rf_schema_version"] == 2
+    assert replay_rf["digital_link"] is True
+    assert replay_rf["mcs_selection"] == "fixed"
+    assert "data_rate_bps" not in replay_rf
+
+
+def test_replay_writer_preserves_unversioned_normalized_version_2_rf():
+    replay_rf = sp._prepare_replay_rf_settings(
+        {
+            "digital_link": True,
+            "mcs_selection": "Auto",
+            "shannon_attenuation_factor": 0.6,
+            "overhead_percent": 14.0,
+            "clutter_mode": "disabled",
+        }
+    )
+
+    assert replay_rf["rf_schema_version"] == 2
+    assert replay_rf["digital_link"] is True
+    assert replay_rf["mcs_selection"] == "Auto"
+    assert replay_rf["shannon_attenuation_factor"] == 0.6
+    assert replay_rf["overhead_percent"] == 14.0
 
 
 @pytest.mark.parametrize("mode", ["point", "coverage", "footprint"])
@@ -215,7 +270,8 @@ def test_saving_run_a_while_run_b_is_current_saves_only_run_as_artifacts(env, mo
         assert footprint["epoch_iso"] == EPOCH_A.isoformat()
         assert footprint["step_s"] == 4.0
         assert footprint["rx_power_threshold_dbm"] == -141.0
-        assert footprint["rf_settings"] == {"tag": "A"}
+        assert footprint["rf_settings"]["tag"] == "A"
+        assert footprint["rf_settings"]["rf_schema_version"] == 2
         assert config["has_footprint_replay"] is True
     else:
         assert not (project / "footprint_replay.json").exists()
@@ -233,7 +289,7 @@ def _store(run_id: str, *, user_id=USER, mode="point", lifecycle="active", with_
         "footprint": {
             "timesteps": [],
             "precomputed_footprints": [{"tag": "row-footprint"}],
-            "rf_params": {"tag": "row"},
+            "rf_params": {**RF, "tag": "row"},
             "rx_power_threshold": -120.0,
             "polling_interval": 11,
         },
@@ -282,7 +338,8 @@ def test_a_persisted_footprint_run_saves_its_footprint_replay_from_the_record(en
     assert replay["timesteps"] == [{"tag": "row-footprint"}]
     assert replay["step_s"] == 11
     assert replay["rx_power_threshold_dbm"] == -120.0
-    assert replay["rf_settings"] == {"tag": "row"}
+    assert replay["rf_settings"]["tag"] == "row"
+    assert replay["rf_settings"]["rf_schema_version"] == 2
 
 
 def test_a_record_without_a_stored_cadence_uses_the_runs_state_then_the_default(env):
@@ -436,6 +493,23 @@ def test_a_save_without_a_run_id_saves_the_configuration_only(env):
     assert sp.SAVE_NO_RUN_MESSAGE in progress["messages"]
 
 
+def test_a_stale_version_1_config_only_save_requires_a_reload_and_writes_nothing(env):
+    client, tmp_path = env
+    stale = _payload("stale-auto")
+    stale["rf"] = {
+        "rf_schema_version": 1,
+        "data_rate_bps": 10_000_000,
+        "modulation": "16QAM",
+        "code_rate": 0.75,
+    }
+
+    response, _ = _save(client, stale)
+
+    assert response.status_code == 422
+    assert response.get_json()["error"] == sp._STALE_BROWSER_SAVE_ERROR
+    assert not _project(tmp_path, "stale-auto").exists()
+
+
 @pytest.mark.parametrize("run_id", [None, ""])
 def test_an_empty_run_id_is_the_same_as_none(env, run_id):
     client, tmp_path = env
@@ -454,7 +528,9 @@ def test_a_poll_after_the_save_is_bound_does_not_reach_the_saved_copy(env, monke
     _reserve("runA", "point", _run_state("A", EPOCH_A, 3.0, 41.0))
     started = []
     real_worker = sp._do_save_project
-    monkeypatch.setattr(sp, "_do_save_project", lambda data, user_id=None, **kwargs: started.append((data, user_id, kwargs)))
+    monkeypatch.setattr(
+        sp, "_do_save_project", lambda data, user_id=None, **kwargs: started.append((data, user_id, kwargs))
+    )
 
     assert client.post("/save_project", json=_payload("snapshot", run_id="runA")).status_code == 200
     deadline = time.time() + 5
@@ -473,6 +549,25 @@ def test_a_poll_after_the_save_is_bound_does_not_reach_the_saved_copy(env, monke
     assert (project / "point_analysis.csv").read_text(encoding="utf-8") == POINT_CSV.format(tag="A")
     assert _json(export_manifest_path(project / "point_analysis.csv")) == {"tag": "A"}
     assert not exports_dir.exists()
+
+
+def test_a_run_bound_save_cleans_its_export_snapshot_when_config_derivation_fails(env, monkeypatch):
+    client, tmp_path = env
+    _run_folder(tmp_path, "runA", "A")
+    _reserve("runA", "point", _run_state("A", EPOCH_A, 3.0, 41.0))
+    captured = {}
+
+    def fail_config_derivation(_data, binding, _save_tles):
+        captured["exports_dir"] = binding["exports_dir"]
+        raise RuntimeError("simulated run-bound config failure")
+
+    monkeypatch.setattr(sp, "_run_bound_project_data", fail_config_derivation)
+
+    with pytest.raises(RuntimeError, match="simulated run-bound config failure"):
+        client.post("/save_project", json=_payload("failed-derived-project", run_id="runA"))
+
+    assert captured["exports_dir"] is not None
+    assert not captured["exports_dir"].exists()
 
 
 _READERS = [
@@ -593,7 +688,8 @@ def test_a_non_live_footprint_run_writes_its_csv_into_its_run_folder(monkeypatch
         sp,
         "_radio_footprint_http",
         lambda satellites, rf_params, threshold_dbm, timestamp_iso, **kwargs: {
-            "footprints": [], "clutter_counts": {"total": 0, "data_unavailable": 0}
+            "footprints": [],
+            "clutter_counts": {"total": 0, "data_unavailable": 0},
         },
     )
     monkeypatch.setattr(
@@ -617,7 +713,9 @@ def test_a_multibeam_footprint_csv_is_published_into_its_run_folder(monkeypatch,
         "const_mode": "geo",
         "analysis_mode": "footprint",
         "geo_source": "manual",
-        "geo_satellites_json": json.dumps([{"id": "GEO-1", "name": "GEO-1", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}]),
+        "geo_satellites_json": json.dumps(
+            [{"id": "GEO-1", "name": "GEO-1", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}]
+        ),
         "multibeam_enabled": "1",
         "multibeam_json": json.dumps([{"label": "B1", "target_lat": 12.0, "target_lon": 77.0}]),
         "freq_reuse_factor": "1",
@@ -634,7 +732,9 @@ def test_a_multibeam_footprint_csv_is_published_into_its_run_folder(monkeypatch,
         sp,
         "_radio_footprint_http",
         lambda *args, **kwargs: {
-            "footprints": [{"sat_id": "GEO-1", "boundary": [[11.0, 76.0], [13.0, 76.0], [12.0, 78.0]], "has_footprint": True}],
+            "footprints": [
+                {"sat_id": "GEO-1", "boundary": [[11.0, 76.0], [13.0, 76.0], [12.0, 78.0]], "has_footprint": True}
+            ],
             "clutter_counts": {"total": 0, "data_unavailable": 0},
         },
     )
@@ -655,6 +755,8 @@ def test_a_multibeam_footprint_csv_is_published_into_its_run_folder(monkeypatch,
     assert response.status_code == 302
     run_id = parse_qs(urlparse(response.headers["Location"]).query)["run_id"][0]
     assert (tmp_path / "runs" / run_id / "multibeam_footprint.csv").read_text(encoding="utf-8") == "beam\nB1\n"
+
+
 # An overwrite without a bound run deletes the old project's results: the
 # overwrite dialog is told whether there are any, and the save says so.
 
@@ -828,7 +930,9 @@ def test_the_page_records_a_runs_settings_by_its_token(env):
     with sp.APP.test_request_context("/view_loading?run_token=tok-1"):
         sp._link_run_token(USER, "runT", sp.request.args.get("run_token"))
     base = _base()
-    execution = RunExecution(run_id="runT", user_id=USER, analysis_mode="point", state=_run_state("T", EPOCH_A, 3.0, 47.0))
+    execution = RunExecution(
+        run_id="runT", user_id=USER, analysis_mode="point", state=_run_state("T", EPOCH_A, 3.0, 47.0)
+    )
     execution.run_inputs = _inputs("runT")  # no EIRP sent: the recorded settings supply it
     with base.run_registry_lock:
         base.run_registry["runT"] = execution
@@ -854,8 +958,6 @@ def test_one_users_runs_do_not_evict_another_users_run_settings(env):
         sp._record_run_settings_for_run(OTHER, f"theirs{index}", _settings())
     assert sp._run_settings_for(USER, "mine") == _settings()
     assert sp._run_settings_for(OTHER, "theirs0") is None  # their own oldest went
-
-
 
 
 # R6-01: every run-dependent field of a run-bound save is the value the run was
@@ -965,7 +1067,9 @@ def test_without_the_pages_copy_the_form_sent_now_supplies_only_the_other_fields
     # run's inputs still decide every run-dependent field.
     client, tmp_path = env
     _run_folder(tmp_path, "runA", "A")
-    execution = _reserve("runA", "point", _run_state("A", EPOCH_A, 3.0, 41.5), inputs=_inputs("runA", **_live_point_params()))
+    execution = _reserve(
+        "runA", "point", _run_state("A", EPOCH_A, 3.0, 41.5), inputs=_inputs("runA", **_live_point_params())
+    )
     sp._RUN_SETTINGS_BY_TOKEN.clear()
     sp._RUN_TOKEN_BY_RUN.clear()
     assert execution.run_inputs is not None
@@ -1050,9 +1154,19 @@ def test_a_non_live_run_keeps_the_forms_live_block_untouched(env):
     client, tmp_path = env
     _run_folder(tmp_path, "synA", "A")
     params = {
-        "const_mode": "synthetic", "num_planes": "6", "sats_per_plane": "11", "altitude_km": "550",
-        "inclination_deg": "53", "raan_spacing": "60", "phase_offset": "1", "constellation_pattern": "walker_delta",
-        "duration_h": "2", "step_s": "30", "epoch": "2026-10-05T04:30:00Z", "lat": "1", "lon": "2",
+        "const_mode": "synthetic",
+        "num_planes": "6",
+        "sats_per_plane": "11",
+        "altitude_km": "550",
+        "inclination_deg": "53",
+        "raan_spacing": "60",
+        "phase_offset": "1",
+        "constellation_pattern": "walker_delta",
+        "duration_h": "2",
+        "step_s": "30",
+        "epoch": "2026-10-05T04:30:00Z",
+        "lat": "1",
+        "lon": "2",
     }
     _reserve("synA", "point", _run_state("A", EPOCH_A, 3.0, 41.0), settings={}, inputs=_inputs("synA", **params))
     form = _payload(
@@ -1067,39 +1181,90 @@ def test_a_non_live_run_keeps_the_forms_live_block_untouched(env):
     constellation = _json(_project(tmp_path, "synthetic") / "config.json")["constellation"]
     assert constellation["live"]["saved_tles"] == {"satellites": TLES_B}
     assert constellation["synthetic"] == {
-        "num_planes": 6, "sats_per_plane": 11, "altitude_km": 550.0, "inclination_deg": 53.0, "raan_spacing": 60.0,
-        "phase_offset": 1.0, "pattern": "walker_delta", "duration_h": 2.0, "step_s": 30.0, "epoch": "2026-10-05T04:30:00Z",
+        "num_planes": 6,
+        "sats_per_plane": 11,
+        "altitude_km": 550.0,
+        "inclination_deg": 53.0,
+        "raan_spacing": 60.0,
+        "phase_offset": 1.0,
+        "pattern": "walker_delta",
+        "duration_h": 2.0,
+        "step_s": 30.0,
+        "epoch": "2026-10-05T04:30:00Z",
     }
 
 
 def test_geo_footprint_and_coverage_map_their_duration_and_keep_the_users_clutter():
     base = {"rf": {"clutter_mode": "worldcover_p2108_p833", "clutter_percentile": 50, "atmospheric_mode": "enable"}}
     geo = {
-        "const_mode": "geo", "geo_source": "preset", "geo_preset": "intelsat", "multibeam_enabled": "1",
-        "multibeam_json": '[{"lat": 1, "lon": 2}]', "freq_reuse_factor": "4", "duration_h": "6", "step_s": "60",
+        "const_mode": "geo",
+        "geo_source": "preset",
+        "geo_preset": "intelsat",
+        "multibeam_enabled": "1",
+        "multibeam_json": '[{"lat": 1, "lon": 2}]',
+        "freq_reuse_factor": "4",
+        "duration_h": "6",
+        "step_s": "60",
     }
-    footprint = sp._config_from_run_inputs(base, _inputs("f", "footprint", **geo, **{
-        "clutter_mode": "disabled", "clutter_percentile": "", "atmospheric_mode": "disable",
-        "rx_power_threshold_dbm": "-110", "rx_power_threshold_explicit": "1",
-        "footprint_duration_h": "3", "footprint_step_s": "20",
-    }))
-    assert footprint["constellation"]["geo"]["duration_h"] == 6.0 and footprint["constellation"]["geo"]["step_s"] == 60.0
+    footprint = sp._config_from_run_inputs(
+        base,
+        _inputs(
+            "f",
+            "footprint",
+            **geo,
+            **{
+                "clutter_mode": "disabled",
+                "clutter_percentile": "",
+                "atmospheric_mode": "disable",
+                "rx_power_threshold_dbm": "-110",
+                "rx_power_threshold_explicit": "1",
+                "footprint_duration_h": "3",
+                "footprint_step_s": "20",
+            },
+        ),
+    )
+    assert (
+        footprint["constellation"]["geo"]["duration_h"] == 6.0 and footprint["constellation"]["geo"]["step_s"] == 60.0
+    )
     assert footprint["constellation"]["geo"]["beams"] == [{"lat": 1, "lon": 2}]
     assert footprint["constellation"]["geo"]["multibeam_enabled"] is True
     # Footprint's forced-off clutter and atmosphere are not the user's settings.
     assert footprint["rf"] == base["rf"] and "clutter" not in footprint
     assert footprint["analysis"]["footprint"] == {
-        "rx_power_threshold_dbm": -110.0, "rx_power_threshold_user_set": True, "duration_h": 3.0, "step_s": 20.0,
+        "rx_power_threshold_dbm": -110.0,
+        "rx_power_threshold_user_set": True,
+        "duration_h": 3.0,
+        "step_s": 20.0,
     }
 
-    coverage = sp._config_from_run_inputs({}, _inputs("c", "coverage", **geo, **{
-        "cov_lat": "10", "cov_lon": "20", "cov_side": "500", "grid_granularity": "25", "time_mult": "60",
-        "refresh_sec": "2", "area_of_interest_mode": "country_preset", "preset_type": "country", "country": "India",
-    }))
+    coverage = sp._config_from_run_inputs(
+        {},
+        _inputs(
+            "c",
+            "coverage",
+            **geo,
+            **{
+                "cov_lat": "10",
+                "cov_lon": "20",
+                "cov_side": "500",
+                "grid_granularity": "25",
+                "time_mult": "60",
+                "refresh_sec": "2",
+                "area_of_interest_mode": "country_preset",
+                "preset_type": "country",
+                "country": "India",
+            },
+        ),
+    )
     # The Coverage form sends its own duration/step in GEO's place.
     assert "duration_h" not in coverage["constellation"]["geo"]
     cov = coverage["analysis"]["coverage"]
-    assert (cov["duration_h"], cov["step_s"], cov["beams"], cov["freq_reuse_factor"]) == (6.0, 60.0, [{"lat": 1, "lon": 2}], 4)
+    assert (cov["duration_h"], cov["step_s"], cov["beams"], cov["freq_reuse_factor"]) == (
+        6.0,
+        60.0,
+        [{"lat": 1, "lon": 2}],
+        4,
+    )
     assert (cov["lat"], cov["lon"], cov["side_length_km"], cov["granularity_km"]) == (10.0, 20.0, 500.0, 25.0)
     assert (cov["preset_type"], cov["country_preset"]) == ("country", "India")
     assert "area_of_interest_mode" not in cov  # the form's other area modes travel as country_preset
@@ -1107,8 +1272,16 @@ def test_geo_footprint_and_coverage_map_their_duration_and_keep_the_users_clutte
 
 def test_a_run_input_mapping_covers_earth_fixed_and_custom_antennas():
     record = _inputs(
-        "ef", "point", eirp="50", max_gain_dbi="40", antenna_model="custom", pointing_mode="earth_fixed",
-        assignment_rule="nearest", max_steer_deg="45", min_elevation_deg="", targets_json='[{"lat": 1, "lon": 2}]',
+        "ef",
+        "point",
+        eirp="50",
+        max_gain_dbi="40",
+        antenna_model="custom",
+        pointing_mode="earth_fixed",
+        assignment_rule="nearest",
+        max_steer_deg="45",
+        min_elevation_deg="",
+        targets_json='[{"lat": 1, "lon": 2}]',
     )
     record["custom_antenna"] = {"pattern": [1, 2, 3]}
     config = sp._config_from_run_inputs({"rf": {"min_elevation_deg": 5}}, record)
@@ -1121,7 +1294,9 @@ def test_a_run_input_mapping_covers_earth_fixed_and_custom_antennas():
     assert (digital["rf"]["modulation"], digital["rf"]["code_rate"]) == ("8PSK", 0.75)
     assert rf["tx_power_dbw"] == 10.0
     # A nadir run sends none of the Earth-fixed fields: the form's stay.
-    nadir = sp._config_from_run_inputs({"rf": {"assignment_rule": "x"}}, _inputs("n", pointing_mode="nadir", assignment_rule="y"))
+    nadir = sp._config_from_run_inputs(
+        {"rf": {"assignment_rule": "x"}}, _inputs("n", pointing_mode="nadir", assignment_rule="y")
+    )
     assert nadir["rf"]["assignment_rule"] == "x"
 
 
@@ -1151,8 +1326,10 @@ def _earth_fixed_mask_record(mask: str, min_el: str = "10", mode: str = "point")
 def test_an_explicit_earth_fixed_mask_is_saved_as_the_users_value(mask, min_el, base_rf, want):
     # R7-07: the flag comes from the run, never left to the page's copy, so a
     # loaded project does not let the automatic value replace the run's mask.
-    record = _earth_fixed_mask_record(mask, min_el) if min_el is not None else _inputs(
-        "ef", "point", pointing_mode="earth_fixed", min_elevation_deg=mask
+    record = (
+        _earth_fixed_mask_record(mask, min_el)
+        if min_el is not None
+        else _inputs("ef", "point", pointing_mode="earth_fixed", min_elevation_deg=mask)
     )
     config = sp._config_from_run_inputs({"rf": dict(base_rf)}, record)
     assert config["rf"]["min_elevation_user_set"] is want
@@ -1193,7 +1370,13 @@ def _login(client):
 def test_the_loading_route_records_the_runs_inputs_beside_its_outputs(env, monkeypatch):
     client, tmp_path = env
     monkeypatch.setattr(sp, "_get_custom_antenna_viewer_payload", lambda handle: {"handle": handle} if handle else None)
-    query = {**_live_point_params(), "antenna_model": "custom", "custom_pattern_id": "h1", "run_token": "tok", "custom_antenna": "x"}
+    query = {
+        **_live_point_params(),
+        "antenna_model": "custom",
+        "custom_pattern_id": "h1",
+        "run_token": "tok",
+        "custom_antenna": "x",
+    }
     response = client.get("/view_loading", query_string=query)
     assert response.status_code == 200
 
@@ -1238,14 +1421,24 @@ def test_a_polygon_coverage_run_saves_the_polygons_it_ran_with(env):
     _base().coverage_polygons = []
     form_polygons = [{"id": POLYGON_ID, "name": "Renamed", "geojson_file": "Area.geojson"}]
 
-    body = _payload("polygons", "coverage", run_id="covP", analysis={
-        "mode": "coverage", "coverage": {"area_of_interest_mode": "polygon", "polygons": form_polygons},
-    })
+    body = _payload(
+        "polygons",
+        "coverage",
+        run_id="covP",
+        analysis={
+            "mode": "coverage",
+            "coverage": {"area_of_interest_mode": "polygon", "polygons": form_polygons},
+        },
+    )
     response, progress = _save(client, body)
     assert response.status_code == 200, response.get_json()
     project = _project(tmp_path, "polygons")
     (saved,) = _json(project / "config.json")["analysis"]["coverage"]["polygons"]
-    assert (saved["name"], saved["effective_granularity_km"], saved["geojson_file"]) == ("Area", 8, f"{POLYGON_ID}.geojson")
+    assert (saved["name"], saved["effective_granularity_km"], saved["geojson_file"]) == (
+        "Area",
+        8,
+        f"{POLYGON_ID}.geojson",
+    )
     assert _json(project / f"{POLYGON_ID}.geojson") == _polygon_geojson(10.0)
     assert not any("may not reflect" in message for message in progress["messages"])
 
