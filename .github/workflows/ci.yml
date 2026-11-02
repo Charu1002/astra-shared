@@ -77,6 +77,7 @@ jobs:
           node tests/js/test_manage_users_render.js
           node tests/js/test_load_keeps_earth_fixed_mask.js
           node tests/js/test_load_imported_cli_project.js
+          node tests/js/test_tx_antenna_gain_validation.js
 
       - name: Run integration tests
         run: python -m pytest tests/integration/ -v 2>/dev/null || echo "No integration tests yet"

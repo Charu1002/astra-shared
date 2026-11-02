@@ -96,11 +96,21 @@ for (const model of ['bessel', 'phased_array', 'custom']) {
     assert.strictEqual(validate(model, '6.6').ok, true, model);
 }
 
-// ITU-R S.672 keeps the 10 dBi minimum.
+// ITU-R S.672 keeps the 10 dBi minimum. Outside the native -10 to 60 dBi range
+// (both bounds) the message still names the S.672 range, not -10 to 60.
 assert.deepStrictEqual(validate('itu_s672', '9.9'), { ok: false, message: S672_MESSAGE, reported: true });
 assert.deepStrictEqual(validate('itu_s672', '-10'), { ok: false, message: S672_MESSAGE, reported: true });
-assert.deepStrictEqual(validate('itu_s672', '-10.1'), { ok: false, message: RANGE_MESSAGE, reported: true });
+assert.deepStrictEqual(validate('itu_s672', '-10.1'), { ok: false, message: S672_MESSAGE, reported: true });
+assert.deepStrictEqual(validate('itu_s672', '60.1'), { ok: false, message: S672_MESSAGE, reported: true });
 assert.deepStrictEqual(validate('itu_s672', '10'), { ok: true, message: '', reported: false });
+assert.deepStrictEqual(validate('itu_s672', '60'), { ok: true, message: '', reported: false });
+// The other models keep the general message at both bounds.
+for (const model of ['bessel', 'phased_array', 'custom']) {
+    assert.strictEqual(validate(model, '-10.1').message, RANGE_MESSAGE, model);
+    assert.strictEqual(validate(model, '60.1').message, RANGE_MESSAGE, model);
+}
+// After an S.672 out-of-range message, a model change brings back the general one.
+assert.deepStrictEqual(validate('gaussian', '60.1'), { ok: false, message: RANGE_MESSAGE, reported: true });
 // The S.672 message clears once the model changes.
 assert.deepStrictEqual(validate('gaussian', '6.6'), { ok: true, message: '', reported: false });
 

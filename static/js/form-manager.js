@@ -1543,6 +1543,8 @@ function validateTotalSatelliteCount() {
 // ITU-R S.672 keeps the 10 dBi TX gain minimum (astra-shared#82). Keep in sync
 // with astra_shared.param_parsing.S672_MAX_GAIN_DBI_MIN.
 const S672_MAX_GAIN_DBI_MIN = 10;
+const TX_GAIN_RANGE_MESSAGE = 'TX Antenna Gain must be between −10 and 60 dBi.';
+const TX_GAIN_S672_RANGE_MESSAGE = 'TX Antenna Gain must be between 10 and 60 dBi for the ITU-R S.672 model.';
 
 function setNativeRangeValidationMessage(input) {
     if (!input?.validity) return;
@@ -1550,7 +1552,10 @@ function setNativeRangeValidationMessage(input) {
     if (!input.validity.rangeUnderflow && !input.validity.rangeOverflow) return;
 
     if (input.name === 'max_gain_dbi') {
-        input.setCustomValidity('TX Antenna Gain must be between −10 and 60 dBi.');
+        // The native min/max is the general −10 to 60 dBi range. For S.672 name
+        // its own range, so the message does not suggest that 0 dBi is allowed.
+        const model = document.getElementById('antenna_model')?.value;
+        input.setCustomValidity(model === 'itu_s672' ? TX_GAIN_S672_RANGE_MESSAGE : TX_GAIN_RANGE_MESSAGE);
         return;
     }
 
@@ -1581,7 +1586,7 @@ function setTxGainModelValidationMessage(input) {
     const model = document.getElementById('antenna_model')?.value;
     const value = parseFloat(input.value);
     if (model === 'itu_s672' && Number.isFinite(value) && value < S672_MAX_GAIN_DBI_MIN) {
-        input.setCustomValidity('TX Antenna Gain must be between 10 and 60 dBi for the ITU-R S.672 model.');
+        input.setCustomValidity(TX_GAIN_S672_RANGE_MESSAGE);
     }
 }
 
