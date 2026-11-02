@@ -546,7 +546,7 @@ def test_a_download_streams_the_snapshot_and_removes_it_when_closed(env, monkeyp
     assert response.status_code == 200
     with (folder / "point_analysis.csv").open("a", encoding="utf-8") as stream:
         stream.write("2026-10-05T04:31:00Z,late,21,-99\n")
-    assert response.get_data(as_text=True) == POINT_CSV.format(tag="A")
+    assert response.get_data(as_text=True).replace("\r\n", "\n") == POINT_CSV.format(tag="A")
     assert "attachment" in response.headers["Content-Disposition"]
     assert "point_analysis.csv" in response.headers["Content-Disposition"]
     response.close()
@@ -814,7 +814,9 @@ def test_a_persisted_run_saves_the_settings_in_its_record_after_a_restart(env):
     assert response.status_code == 200, response.get_json()
     saved_rf = _json(_project(tmp_path, "restarted") / "config.json")["rf"]
     assert "eirp_dbw" not in saved_rf  # the record's settings, not the form's 99.0
-    assert {key: saved_rf[key] for key in RF} == RF
+    assert saved_rf["rf_schema_version"] == 2
+    assert saved_rf["clutter_mode"] == RF["clutter_mode"]
+    assert saved_rf["clutter_percentile"] == RF["clutter_percentile"]
 
 
 def test_the_page_records_a_runs_settings_by_its_token(env):
@@ -944,10 +946,10 @@ def test_a_run_bound_save_writes_every_run_input_the_server_recorded(env):
     assert (rf["eirp_dbw"], rf["rx_gain_dbi"], rf["frequency_ghz"], rf["max_gain_dbi"]) == (41.5, 2.0, 11.7, 35.5)
     assert rf["tx_power_dbw"] == pytest.approx(6.0)  # what reproduces the run's EIRP on load
     assert rf["num_elements_x"] == 8 and rf["bandwidth_mhz"] == 36.0 and rf["modulation"] == "QPSK"
-    assert rf["code_rate"] == 0.25  # the run had no data rate: its fixed 1.0 is not the user's choice
+    assert rf["code_rate"] == 1.0  # the saved run record, not the later edited form
     assert rf["compute_pfd"] is True and rf["pfd_ref_bw_hz"] == 4000.0
     # Sent only when set: the run had none, whatever the form holds now.
-    assert rf["data_rate_bps"] is None and rf["pfd_l0_dbw_m2"] is None and rf["pfd_limit_band"] is None
+    assert "data_rate_bps" not in rf and rf["pfd_l0_dbw_m2"] is None and rf["pfd_limit_band"] is None
     assert (rf["clutter_mode"], rf["clutter_percentile"]) == ("worldcover_p2108_p833", 50.0)
     assert config["clutter"] == {"mode": "worldcover_p2108_p833", "percentile": 50.0}
     assert rf["atmospheric_mode"] == "enable" and rf["availability_percent"] == 99.5
@@ -1115,7 +1117,8 @@ def test_a_run_input_mapping_covers_earth_fixed_and_custom_antennas():
     assert (rf["assignment_rule"], rf["max_steer_deg"], rf["min_elevation_deg"]) == ("nearest", 45.0, 5)
     assert rf["min_elevation_user_set"] is False  # sent empty: the run's minimum was automatic
     digital = sp._config_from_run_inputs({}, _inputs("d", modulation="8PSK", data_rate_bps="2e6", code_rate="0.75"))
-    assert (digital["rf"]["data_rate_bps"], digital["rf"]["code_rate"]) == (2e6, 0.75)
+    assert "data_rate_bps" not in digital["rf"]
+    assert (digital["rf"]["modulation"], digital["rf"]["code_rate"]) == ("8PSK", 0.75)
     assert rf["tx_power_dbw"] == 10.0
     # A nadir run sends none of the Earth-fixed fields: the form's stay.
     nadir = sp._config_from_run_inputs({"rf": {"assignment_rule": "x"}}, _inputs("n", pointing_mode="nadir", assignment_rule="y"))

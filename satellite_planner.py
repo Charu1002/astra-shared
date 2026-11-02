@@ -189,6 +189,7 @@ from astra_shared.geo_math import (
 from astra_shared.mcs_table import MCS_TABLE, MCS_TABLE_VERSION
 from astra_shared.rf_schema import (
     RfConfigError,
+    RfKeyError,
     complete_saved_rf_keys,
     convert_rf_block,
 )
@@ -688,7 +689,19 @@ def _handle_clutter_config_error(exc):
 
 @APP.errorhandler(RfConfigError)
 def _handle_rf_config_error(exc):
-    return jsonify({"error": str(exc)}), 422
+    return jsonify(_rf_error_payload(exc)), 422
+
+
+def _rf_error_payload(exc: RfConfigError) -> dict[str, str]:
+    """Serialize RF validation failures without losing the invalid field."""
+
+    body = {"error": str(exc)}
+    if isinstance(exc, RfKeyError):
+        # Saved projects may contain values accepted by older releases. When
+        # execution later rejects one, identify the exact browser field.
+        body["key"] = exc.key
+        body["error_code"] = exc.codes[0]
+    return body
 
 
 @APP.get("/health")
@@ -3473,7 +3486,12 @@ def _complete_browser_saved_rf(data: dict) -> None:
         version = int(raw_version)
     except (TypeError, ValueError):
         version = None
-    if version == 1:
+    # A run-bound save may originate from an older Version 1 view URL.  Its
+    # RF block is replaced with the server-recorded run inputs immediately
+    # after this check, where it is converted before persistence.  Keep the
+    # stale-page guard for ordinary browser saves, which have no authoritative
+    # run snapshot to repair them.
+    if version == 1 and not data.get("run_id"):
         raise RfConfigError(_STALE_BROWSER_SAVE_ERROR)
     data["rf"] = complete_saved_rf_keys(rf)
 
@@ -3483,9 +3501,30 @@ def _upgrade_imported_project_rf_settings(data: dict):
     if isinstance(rf, dict) and rf:
         stamped = _upgrade_legacy_rf_settings_for_read(rf)
         converted, conversion = convert_rf_block(stamped)
+        # Explicit Version 1 records are also legacy input.  The helper above
+        # only stamps unversioned records, so convert an already-versioned V1
+        # block here before completing the saved Version 2 keys.
+        if conversion.source_version == 1:
+            data["rf"] = complete_saved_rf_keys(converted)
+            return conversion
         data["rf"] = complete_saved_rf_keys(converted)
         return conversion
     return None
+
+
+_DEFERRED_IMPORT_RF_ERROR_CODES = {
+    "shannon_attenuation_factor_invalid",
+    "overhead_percent_invalid",
+}
+
+
+def _import_validation_errors(payload: dict) -> list[str]:
+    """Keep old alpha/overhead values importable; validate them at run start."""
+    return [
+        error
+        for error in validate_config(payload)
+        if error not in _DEFERRED_IMPORT_RF_ERROR_CODES
+    ]
 
 
 def _record_clutter_grid_result(progress, result) -> None:
@@ -5074,6 +5113,22 @@ def _point_handover_context_for_scope(state: dict, scope: tuple[str, str, str]) 
     return context or None
 
 
+def _rekey_point_handover_state_scope(
+    state: dict, old_scope: tuple[str, str, str], new_scope: tuple[str, str, str]
+) -> dict:
+    """Move restored legacy records onto the normalized RF scope.
+
+    Version-1 live recordings were keyed with the Version-1 RF hash.  Loading
+    them converts the RF block to Version 2 before the next poll, so retaining
+    the old hash would make the restored state disappear on that poll.
+    """
+    return {
+        (*new_scope, key[3]): value
+        for key, value in (state or {}).items()
+        if isinstance(key, tuple) and len(key) == 4 and key[:3] == old_scope
+    }
+
+
 def _serialize_point_handover_state(state: dict) -> list[dict]:
     """Persist the tuple-keyed map as a sorted array of records (REV1-02):
     a tuple dict key is not JSON-serializable."""
@@ -5609,7 +5664,7 @@ def _validate_cn_rf_inputs(params: dict) -> list[str]:
         except ClutterConfigError:
             # Preserve the existing clutter-specific 422 response path.
             pass
-        except (RfConfigError, ValueError) as exc:
+        except RfConfigError as exc:
             errors.append(str(exc))
 
     return errors
@@ -6102,6 +6157,7 @@ _COVERAGE_COVERED_SERVING_KEYS = (
 _COVERAGE_NO_SERVING_NULL_KEYS = (
     "sat_id", "sat_lat", "sat_lon", "sat_alt", "distance_km", "elevation_deg", "azimuth_deg", "off_axis_deg",
     "fspl", "pattern_db", "rx_dbm", "cn0_db_hz", "cn_db", "eb_n0_db", "ber", "ber_coded", "doppler_hz",
+    "mcs_index", "peak_data_rate_bps", "modulation", "code_rate", "symbol_rate_baud",
     "atm_total_db", "atm_rain_db", "atm_gas_db", "atm_cloud_db", "atm_scint_db", "serving_sat_pfd_dbw_m2",
     "pfd_atm_dbw_m2", "pfd_ref_dbw_m2", "pfd_limit_dbw_m2", "pfd_margin_db", "serving_target_id",
     "serving_target", "serving_target_index", "target_lat", "target_lon", "target_alt_km", "steering_deg",
@@ -6287,7 +6343,7 @@ def coverage_merge_chunk_from_timestep(raw: dict, source_kind: str, *, source_ch
         "bounds": raw.get("bounds"),
         "satellite_order": raw.get("satellite_order"),
         "envelope_identity": _merge_chunk_identity(raw),
-        "summary": {key: None for key in _COVERAGE_MERGE_SUMMARY_KEYS},
+        "summary": dict.fromkeys(_COVERAGE_MERGE_SUMMARY_KEYS),
     }
 
 
@@ -8012,6 +8068,7 @@ def _restore_new_live_run_from_request(
         ground = point.get("ground")
         us.point_analysis_ground = tuple(ground) if isinstance(ground, list) else ground
         point_rf = point.get("rf_params")
+        raw_point_rf = copy.deepcopy(point_rf) if isinstance(point_rf, dict) else None
         us.point_analysis_rf_params = (
             _load_saved_rf_settings(point_rf, label="point_analysis.rf_params")
             if point_rf else {}
@@ -8032,10 +8089,21 @@ def _restore_new_live_run_from_request(
         us.live_point_analysis_projection_keys = set(point.get("projection_keys") or [])
         # Restore the handover state so transition/collision logic survives a
         # restart (see the matching persist block in _new_live_run_record).
+        current_scope = _point_handover_scope(run_id, us.point_analysis_rf_params)
         us.point_handover_state = _restore_point_handover_state(
-            point.get("handover_state"),
-            _point_handover_scope(run_id, us.point_analysis_rf_params),
+            point.get("handover_state"), current_scope
         )
+        # Version-1 recordings were persisted with a hash of the V1 RF block,
+        # while the loaded run now uses the normalized V2 block.  Restore those
+        # records once and re-key them to the normalized scope so subsequent
+        # polls continue the same handover history.
+        if not us.point_handover_state and raw_point_rf:
+            legacy_scope = _point_handover_scope(run_id, raw_point_rf)
+            if legacy_scope != current_scope:
+                legacy_state = _restore_point_handover_state(point.get("handover_state"), legacy_scope)
+                us.point_handover_state = _rekey_point_handover_state_scope(
+                    legacy_state, legacy_scope, current_scope
+                )
         us.last_point_analysis_instant_ms = point.get("last_instant_ms")
         us.last_point_analysis_semantic_hash = point.get("last_semantic_hash")
         if restored_execution is None or not restored_execution.point_projection_repaired:
@@ -14449,7 +14517,7 @@ def store_last_run_config():
         _complete_browser_saved_rf(snapshot)
         _validate_project_rf_on_write(snapshot)
     except (ClutterConfigError, RfConfigError) as exc:
-        return jsonify({"error": str(exc)}), 422
+        return jsonify(_rf_error_payload(exc)), 422
 
     payload = {
         "saved_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
@@ -14729,18 +14797,44 @@ _RUN_INPUTS_DROPPED_KEYS = frozenset({"run_token", "run_id", "prepare", "ready"}
 
 
 def _atomic_write_json(path: Path, payload) -> None:
-    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    with open(tmp_path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle)
-    tmp_path.replace(path)
+    # Run-scoped folders can be created or replaced while a save/replay is
+    # being recorded.  Recreate the immediate parent at the last possible
+    # moment so the temporary file is never opened below a stale path.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the temporary basename short: nested per-user/run paths can be near
+    # Windows' legacy MAX_PATH limit, and a full UUID appended to the target
+    # filename made the temporary path longer than the final file path.
+    for _ in range(4):
+        tmp_path = path.with_name(f".{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            with open(tmp_path, "x", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+        except FileExistsError:
+            continue
+        try:
+            tmp_path.replace(path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        return
+    raise FileExistsError(f"could not reserve an atomic write path for {path}")
 
 
-def _snapshot_run_polygons(us: UserState, run_dir: Path, user_id: str | None) -> list[dict]:
+def _snapshot_run_polygons(
+    us: UserState,
+    run_dir: Path,
+    user_id: str | None,
+    geometry_out: dict | None = None,
+) -> list[dict]:
     """The coverage polygons a run starts with: their metadata, and a copy of
     each polygon's geometry in the run folder (the Current files may be edited
     or deleted after the run)."""
     polygon_dir = run_dir / RUN_INPUTS_POLYGON_DIRNAME
-    polygon_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        polygon_dir.mkdir(parents=True, exist_ok=True)
+    except FileNotFoundError:
+        # A concurrent run-folder prune can remove the parent after the run
+        # was reserved.  The embedded geometry below remains authoritative.
+        pass
     entries = []
     for entry in us.coverage_polygons or []:
         poly_id = entry.get("id") if isinstance(entry, dict) else None
@@ -14748,7 +14842,14 @@ def _snapshot_run_polygons(us: UserState, run_dir: Path, user_id: str | None) ->
             continue
         geojson = load_polygon_geojson(Path(entry["geojson_file"]).stem, user_id=user_id) if entry.get("geojson_file") else None
         if geojson is not None:
-            _atomic_write_json(polygon_dir / f"{poly_id}.geojson", geojson)
+            if geometry_out is not None:
+                geometry_out[str(poly_id)] = copy.deepcopy(geojson)
+            try:
+                _atomic_write_json(polygon_dir / f"{poly_id}.geojson", geojson)
+            except FileNotFoundError:
+                # Save can use geometry_out even if the volatile run folder
+                # disappears while the run inputs are being recorded.
+                pass
         entries.append(_polygon_entry_public(entry))
     return entries
 
@@ -14771,7 +14872,22 @@ def _record_run_inputs(execution: RunExecution, params: dict, us: UserState) -> 
         run_dir = resolve_run_output_dir(execution.run_id)
         if run_dir is not None:
             if execution.analysis_mode == "coverage" and record["params"].get("area_of_interest_mode") == "polygon":
-                record["polygons"] = _snapshot_run_polygons(us, run_dir, execution.user_id)
+                polygon_geojson = {}
+                try:
+                    record["polygons"] = _snapshot_run_polygons(
+                        us, run_dir, execution.user_id, polygon_geojson
+                    )
+                except FileNotFoundError:
+                    # A concurrent run-output prune/replacement can remove the
+                    # scoped folder between its creation and the polygon copy.
+                    # Recreate the folder and retry once before treating the
+                    # run inputs as unavailable.
+                    run_dir.mkdir(parents=True, exist_ok=True)
+                    record["polygons"] = _snapshot_run_polygons(
+                        us, run_dir, execution.user_id, polygon_geojson
+                    )
+                if polygon_geojson:
+                    record["polygon_geojson"] = polygon_geojson
             _atomic_write_json(run_dir / RUN_INPUTS_FILENAME, record)
     except Exception as exc:  # noqa: BLE001 - a failed record only blocks a later run-bound save
         APP.logger.warning("Could not record the inputs of run %s: %s", execution.run_id, exc)
@@ -14881,6 +14997,9 @@ _RUN_INPUT_EARTH_FIXED_FIELDS = (
 _RUN_INPUT_LINK_FIELDS = (
     ("system_noise_temp_k", ("rf", "system_noise_temp_k"), _input_number),
     ("modulation", ("rf", "modulation"), _input_text),
+    ("code_rate", ("rf", "code_rate"), _input_number),
+    ("shannon_attenuation_factor", ("rf", "shannon_attenuation_factor"), _input_number),
+    ("overhead_percent", ("rf", "overhead_percent"), _input_number),
     ("compute_pfd", ("rf", "compute_pfd"), lambda v: _input_flag(v, ("true", "1"))),
     ("pfd_ref_bw_hz", ("rf", "pfd_ref_bw_hz"), _input_number),
 )
@@ -15000,19 +15119,20 @@ def _config_from_run_inputs(base: dict, record: dict) -> dict:
     apply(_RUN_INPUT_RF_FIELDS)
     if params.get("pointing_mode") == "earth_fixed":
         apply(_RUN_INPUT_EARTH_FIXED_FIELDS)
-    if "modulation" in params:
+    if any(name in params for name, _path, _convert in _RUN_INPUT_LINK_FIELDS) or "code_rate" in params:
         apply(_RUN_INPUT_LINK_FIELDS)
         bandwidth_hz = _input_number(params.get("bandwidth_hz"))
         if bandwidth_hz is not None:
             _set_config_value(config, ("rf", "bandwidth_mhz"), bandwidth_hz / 1e6)
-        # Sent only when set; a run without them ran without them. A data rate
-        # is what turns the digital link on (a loaded project derives
-        # compute_mcs from it); without one the run's code rate is a fixed 1.0
-        # the user never chose, so the form's choice stays.
-        data_rate = _input_number(params.get("data_rate_bps"))
-        _set_config_value(config, ("rf", "data_rate_bps"), data_rate)
+        # Version 2 stores the Digital Link controls, not the legacy
+        # data_rate_bps field.  Do not write a null legacy field when a run
+        # record has no data-rate value: the shared schema rejects the key even
+        # when its value is null.
+        rf_config = config.get("rf")
+        if isinstance(rf_config, dict):
+            rf_config.pop("data_rate_bps", None)
         code_rate = _input_number(params.get("code_rate"))
-        if data_rate is not None and code_rate is not None:
+        if code_rate is not None:
             _set_config_value(config, ("rf", "code_rate"), code_rate)
         for name in ("pfd_l0_dbw_m2", "pfd_l25_dbw_m2"):
             _set_config_value(config, ("rf", name), _input_number(params.get(name)))
@@ -15176,7 +15296,16 @@ def _run_bound_project_data(data: dict, run_binding: dict, save_tles: bool) -> d
     base = run_binding.get("settings") if isinstance(run_binding.get("settings"), dict) else {
         key: value for key, value in data.items() if key not in _SAVE_CONTROL_KEYS
     }
+    # A run started from a Version 1 project still has the legacy RF block in
+    # its recorded settings.  Normalize that block before applying the
+    # run-input overlay so the exporter and the saved project always receive
+    # the Version 2 six-key contract.
+    _upgrade_imported_project_rf_settings(base)
     project = _config_from_run_inputs(base, run_binding["inputs"])
+    # Some legacy run records include data_rate_bps in their input overlay.
+    # Convert once more after applying the overlay so that field cannot leak
+    # back into the persisted/exporter configuration.
+    _upgrade_imported_project_rf_settings(project)
     for key in _SAVE_CONTROL_KEYS:
         if key in data:
             project[key] = data[key]
@@ -15221,6 +15350,25 @@ def _project_has_saved_results(project_dir: Path) -> bool:
         return any((project_dir / name).is_file() for name in names)
     except OSError:
         return False
+
+
+def _prepare_replay_rf_settings(block: dict | None) -> dict | None:
+    """Validate versioned replay RF settings without rejecting legacy metadata.
+
+    ``cached_rf_params`` is an engine execution cache, not always the saved
+    project's RF block.  Older runs can therefore contain only engine fields
+    such as ``eirp_dbw`` and ``antenna_model``.  Those metadata-only records
+    must remain usable.  When the cache carries the RF schema marker, however,
+    it is a saved RF configuration and must be converted/completed before an
+    overwrite can touch an existing project.
+    """
+    if not isinstance(block, dict) or not block:
+        return None
+    prepared = copy.deepcopy(block)
+    if "rf_schema_version" not in prepared:
+        return prepared
+    converted, _conversion = convert_rf_block(prepared)
+    return complete_saved_rf_keys(converted)
 
 
 def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict | None = None) -> None:
@@ -15289,10 +15437,17 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
         replay_rf_settings = None
         footprint_replay_rf_settings = None
         if replay_src and constellation_mode == "live" and replay_src.get("timesteps"):
-            replay_rf_settings = complete_saved_rf_keys(dict(replay_src["cached_rf_params"]))
+            replay_rf_settings = _prepare_replay_rf_settings(
+                replay_src.get("cached_rf_params")
+            )
+        elif constellation_mode == "live" and timesteps_src:
+            # A save without a run binding is configuration-only.  Do not
+            # revive the user-wide replay cache, but make the decision visible
+            # to the caller so a stale transient cache is diagnosable.
+            update_progress("Skipping replay data: no run-bound replay snapshot is available.")
         if replay_src and analysis_mode == "footprint" and replay_src.get("footprints"):
-            footprint_replay_rf_settings = complete_saved_rf_keys(
-                dict(replay_src["footprint_rf_params"])
+            footprint_replay_rf_settings = _prepare_replay_rf_settings(
+                replay_src.get("footprint_rf_params")
             )
 
         if overwrite and project_dir.exists():
@@ -15462,7 +15617,9 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
         # copy taken when the run started, not the Current files (which may
         # have been edited or deleted since).
         run_polygon_dir = None
-        if run_exports_dir is not None and isinstance(((run_binding or {}).get("inputs") or {}).get("polygons"), list):
+        run_inputs = (run_binding or {}).get("inputs") or {}
+        embedded_polygon_geojson = run_inputs.get("polygon_geojson")
+        if run_exports_dir is not None and isinstance(run_inputs.get("polygons"), list):
             run_polygon_dir = Path(run_exports_dir) / RUN_INPUTS_POLYGON_DIRNAME
         for poly in polygons_meta:
             poly_id = poly.get("id")
@@ -15498,6 +15655,14 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
             if run_polygon_dir is not None:
                 if (run_polygon_dir / geojson_name).is_file():
                     src_geojson = run_polygon_dir / geojson_name
+                elif isinstance(embedded_polygon_geojson, dict):
+                    embedded = embedded_polygon_geojson.get(str(poly_id))
+                    if isinstance(embedded, dict):
+                        try:
+                            _atomic_write_json(project_dir / geojson_name, embedded)
+                            src_geojson = project_dir / geojson_name
+                        except OSError as e:
+                            print(f"Warning: Failed to write embedded {geojson_name}: {e}")
             elif server_entry is not None and server_entry.get("geojson_file"):
                 candidate = get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id) / server_entry["geojson_file"]
                 if candidate.exists():
@@ -15633,10 +15798,14 @@ def save_run_config():
 
     _normalize_project_custom_antenna_payload(data)
     try:
-        _complete_browser_saved_rf(data)
-        _validate_project_rf_on_write(data)
+        # A run-bound save is authoritative from the server-side run snapshot;
+        # validate that repaired Version 2 payload after binding below.  The
+        # browser payload may still be a Version 1 view-URL snapshot.
+        if not data.get("run_id"):
+            _complete_browser_saved_rf(data)
+            _validate_project_rf_on_write(data)
     except (ClutterConfigError, RfConfigError) as exc:
-        return jsonify({"error": str(exc)}), 422
+        return jsonify(_rf_error_payload(exc)), 422
 
     # Usage logging (best-effort, gated on explicit marker so autosave/manual-save/
     # replay reuse of this endpoint cannot overcount as runs). pop() keeps the
@@ -15696,10 +15865,24 @@ def save_project():
         save_tles = isinstance(live, dict) and bool(live.get("saved_tles"))
     _normalize_project_custom_antenna_payload(data)
     try:
-        _complete_browser_saved_rf(data)
-        _validate_project_rf_on_write(data)
+        # A run-bound save may carry a Version 1 RF block from an older view
+        # URL.  Its authoritative settings are rebound below and converted
+        # before validation; validating the browser block here would reject it
+        # as Version 2 before the run snapshot can repair it.
+        if not data.get("run_id"):
+            try:
+                _complete_browser_saved_rf(data)
+            except RfConfigError as exc:
+                # A config-only save can legitimately be the first save after
+                # opening an older Version 1 project/view.  Keep the helper's
+                # stale-page guard for direct callers, but convert the payload
+                # at this persistence boundary before validating it.
+                if str(exc) != _STALE_BROWSER_SAVE_ERROR:
+                    raise
+                _upgrade_imported_project_rf_settings(data)
+            _validate_project_rf_on_write(data)
     except (ClutterConfigError, RfConfigError) as exc:
-        return jsonify({"error": str(exc)}), 422
+        return jsonify(_rf_error_payload(exc)), 422
 
     project_name = data.get("name", "").strip()
     if not project_name:
@@ -15805,10 +15988,10 @@ def save_project():
         _normalize_project_custom_antenna_payload(data)
         try:
             _validate_project_rf_on_write(data)
-        except ClutterConfigError as exc:
+        except (ClutterConfigError, RfConfigError) as exc:
             if run_binding.get("exports_dir") is not None:
                 shutil.rmtree(run_binding["exports_dir"], ignore_errors=True)
-            return jsonify({"error": str(exc)}), 422
+            return jsonify(_rf_error_payload(exc)), 422
 
     def _release_run_binding():
         if run_binding is not None and run_binding.get("exports_dir") is not None:
@@ -15967,10 +16150,9 @@ def import_project():
     try:
         normalize_config(payload)
         conversion = _upgrade_imported_project_rf_settings(payload)
-        errors = validate_config(payload)
-        _validate_project_rf_on_write(payload)
+        errors = _import_validation_errors(payload)
     except (ClutterConfigError, RfConfigError) as exc:
-        return jsonify({"error": str(exc)}), 422
+        return jsonify(_rf_error_payload(exc)), 422
     if errors:
         return jsonify({"error": "Invalid config", "messages": errors}), 400
 
@@ -16107,7 +16289,7 @@ def load_project(name):
                     "percentile": fields["clutter_percentile"],
                 }
         except (ClutterConfigError, RfConfigError) as exc:
-            return jsonify({"error": str(exc)}), 422
+            return jsonify(_rf_error_payload(exc)), 422
         if rf_conversion.converted and rf_conversion.digital_link:
             data["rf_conversion_notice"] = _RF_CONVERSION_NOTICE
         _normalize_project_custom_antenna_payload(data, hydrate=True, project_dir=project_dir)
@@ -17005,7 +17187,7 @@ def load_replay(name):
             }
         )
     except RfConfigError as exc:
-        return jsonify({"error": str(exc)}), 422
+        return jsonify(_rf_error_payload(exc)), 422
     except ClutterConfigError as exc:
         return jsonify({"error": "invalid_clutter_config", "detail": str(exc)}), 422
     except json.JSONDecodeError:
@@ -17071,7 +17253,7 @@ def load_footprint_replay(name: str):
             label="rf_settings",
         )
     except RfConfigError as exc:
-        return jsonify({"error": str(exc)}), 422
+        return jsonify(_rf_error_payload(exc)), 422
     except ClutterConfigError as exc:
         return jsonify({"error": "invalid_clutter_config", "detail": str(exc)}), 422
     us.cached_footprint_polling_interval = data.get("step_s", 5)

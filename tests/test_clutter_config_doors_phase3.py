@@ -1,5 +1,6 @@
 import json
 import os
+import uuid
 from io import BytesIO
 
 os.environ["TESTING"] = "1"
@@ -276,8 +277,9 @@ def test_load_replay_rejects_unversioned_rf_settings():
             response = client.post(f"/load_replay/{project_name}")
         assert response.status_code == 422
         body = response.get_json()
-        assert body["error"] == "invalid_clutter_config"
-        assert "rf_schema_version" in body["detail"]
+        assert "rf_schema_version" in body["error"]
+        assert body["key"] == "rf_schema_version"
+        assert body["error_code"] == "rf_schema_version_invalid"
     finally:
         if project_dir.exists():
             import shutil
@@ -387,19 +389,29 @@ def test_import_project_upgrades_legacy_top_level_rf():
             shutil.rmtree(project_dir)
 
 
-def test_import_project_rejects_old_clutter_fields():
+def test_import_project_accepts_old_clutter_fields_for_compatibility():
     payload = _project_config_with_old_aoi_clutter()
+    payload["name"] = f"Phase3OldClutterImport-{uuid.uuid4().hex}"
     body = BytesIO(json.dumps(payload).encode("utf-8"))
+    project_dir = sp.get_project_dir(payload["name"], user_id="dev-local-user")
 
-    with APP.test_client() as client:
-        response = client.post(
-            "/import_project",
-            data={"config_file": (body, "project.json")},
-            content_type="multipart/form-data",
-        )
+    try:
+        with APP.test_client() as client:
+            response = client.post(
+                "/import_project",
+                data={"config_file": (body, "project.json")},
+                content_type="multipart/form-data",
+            )
 
-    assert response.status_code == 422
-    assert "old clutter fields" in response.get_json()["error"]
+        assert response.status_code == 200
+        stored = json.loads((project_dir / "config.json").read_text(encoding="utf-8"))
+        assert stored["rf"]["rf_schema_version"] == 2
+        assert stored["analysis"]["coverage"]["clutter"]["clutter_enable"] is True
+    finally:
+        if project_dir.exists():
+            import shutil
+
+            shutil.rmtree(project_dir)
 
 
 def test_antenna_pattern_payload_carries_disabled_versioned_clutter(monkeypatch):

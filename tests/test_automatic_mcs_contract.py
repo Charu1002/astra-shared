@@ -14,7 +14,6 @@ from cli_config import load_config
 from csv_writers import write_coverage_grid_csv, write_footprint_csv, write_multibeam_cinr_csv
 from server_common import _slim_grid
 
-
 SIX_KEYS = {
     "digital_link": True,
     "mcs_selection": "auto",
@@ -30,26 +29,88 @@ V1_FIXTURES = Path("tests/baselines/automatic_mcs_v1")
 # them explicit: deriving an expected header from csv_writers would allow a
 # future accidental insertion/reordering to make its own regression test pass.
 _COVERAGE_LEGACY_PREFIX = [
-    "timestamp", "sat_id", "grid_lat", "grid_lon", "sat_lat", "sat_lon",
-    "sat_alt_km", "distance_km", "elevation_deg", "azimuth_deg", "off_axis_deg",
-    "fspl_db", "pattern_db", "clutter_db", "clutter_class", "atm_total_db",
-    "atm_rain_db", "atm_gas_db", "atm_cloud_db", "atm_scint_db",
-    "additional_losses_db", "polarization_loss_db", "received_power_dbm",
-    "cn0_db_hz", "cn_db", "g_over_t_db_per_k", "doppler_hz", "modulation",
-    "eb_n0_db", "ber", "ber_coded", "symbol_rate_baud", "pfd_limit_band",
-    "pfd_ref_bw_hz", "serving_sat_pfd_dbw_m2", "pfd_atm_dbw_m2",
-    "pfd_ref_dbw_m2", "pfd_limit_dbw_m2", "pfd_margin_db", "polygon_id",
-    "polygon_name", "effective_granularity_km",
+    "timestamp",
+    "sat_id",
+    "grid_lat",
+    "grid_lon",
+    "sat_lat",
+    "sat_lon",
+    "sat_alt_km",
+    "distance_km",
+    "elevation_deg",
+    "azimuth_deg",
+    "off_axis_deg",
+    "fspl_db",
+    "pattern_db",
+    "clutter_db",
+    "clutter_class",
+    "atm_total_db",
+    "atm_rain_db",
+    "atm_gas_db",
+    "atm_cloud_db",
+    "atm_scint_db",
+    "additional_losses_db",
+    "polarization_loss_db",
+    "received_power_dbm",
+    "cn0_db_hz",
+    "cn_db",
+    "g_over_t_db_per_k",
+    "doppler_hz",
+    "modulation",
+    "eb_n0_db",
+    "ber",
+    "ber_coded",
+    "symbol_rate_baud",
+    "pfd_limit_band",
+    "pfd_ref_bw_hz",
+    "serving_sat_pfd_dbw_m2",
+    "pfd_atm_dbw_m2",
+    "pfd_ref_dbw_m2",
+    "pfd_limit_dbw_m2",
+    "pfd_margin_db",
+    "polygon_id",
+    "polygon_name",
+    "effective_granularity_km",
 ]
 _MULTIBEAM_LEGACY_PREFIX = [
-    "timestamp", "grid_lat", "grid_lon", "sat_lat", "sat_lon", "sat_alt_km",
-    "serving_beam", "serving_freq_group", "distance_km", "elevation_deg",
-    "azimuth_deg", "off_axis_deg", "fspl_db", "pattern_db", "clutter_db",
-    "clutter_class", "c_dbm", "i_dbm", "n_dbm", "cinr_db", "received_power_dbm",
-    "cn0_db_hz", "cn_db", "g_over_t_db_per_k", "modulation", "eb_n0_db", "ber",
-    "ber_coded", "symbol_rate_baud", "pfd_limit_band", "pfd_ref_bw_hz",
-    "pfd_dbw_m2", "pfd_atm_dbw_m2", "pfd_ref_dbw_m2", "pfd_limit_dbw_m2",
-    "pfd_margin_db", "serving_beam_pfd_dbw_m2", "per_beam_pfd_dbw_m2",
+    "timestamp",
+    "grid_lat",
+    "grid_lon",
+    "sat_lat",
+    "sat_lon",
+    "sat_alt_km",
+    "serving_beam",
+    "serving_freq_group",
+    "distance_km",
+    "elevation_deg",
+    "azimuth_deg",
+    "off_axis_deg",
+    "fspl_db",
+    "pattern_db",
+    "clutter_db",
+    "clutter_class",
+    "c_dbm",
+    "i_dbm",
+    "n_dbm",
+    "cinr_db",
+    "received_power_dbm",
+    "cn0_db_hz",
+    "cn_db",
+    "g_over_t_db_per_k",
+    "modulation",
+    "eb_n0_db",
+    "ber",
+    "ber_coded",
+    "symbol_rate_baud",
+    "pfd_limit_band",
+    "pfd_ref_bw_hz",
+    "pfd_dbw_m2",
+    "pfd_atm_dbw_m2",
+    "pfd_ref_dbw_m2",
+    "pfd_limit_dbw_m2",
+    "pfd_margin_db",
+    "serving_beam_pfd_dbw_m2",
+    "per_beam_pfd_dbw_m2",
 ]
 
 
@@ -156,12 +217,8 @@ def test_version_1_regression_fixtures_convert_without_mutation(
 def test_unversioned_old_clutter_fixture_runs_clutter_then_rf_conversion():
     from satellite_planner import _load_saved_rf_settings
 
-    source = json.loads(
-        (V1_FIXTURES / "05_unversioned_old_clutter.json").read_text(encoding="utf-8")
-    )
-    restored, conversion = _load_saved_rf_settings(
-        source["rf"], upgrade_legacy=True, return_conversion=True
-    )
+    source = json.loads((V1_FIXTURES / "05_unversioned_old_clutter.json").read_text(encoding="utf-8"))
+    restored, conversion = _load_saved_rf_settings(source["rf"], upgrade_legacy=True, return_conversion=True)
 
     assert conversion.converted is True
     assert restored["rf_schema_version"] == 2
@@ -182,14 +239,8 @@ def test_project_zip_fixture_contains_unconverted_fixture_1():
 def test_old_replay_fixture_converts_settings_but_keeps_stored_grid_without_rate():
     from satellite_planner import _load_saved_rf_settings
 
-    replay = json.loads(
-        (V1_FIXTURES / "07_live_coverage_replay_v1" / "replay.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    restored, conversion = _load_saved_rf_settings(
-        replay["rf_settings"], return_conversion=True
-    )
+    replay = json.loads((V1_FIXTURES / "07_live_coverage_replay_v1" / "replay.json").read_text(encoding="utf-8"))
+    restored, conversion = _load_saved_rf_settings(replay["rf_settings"], return_conversion=True)
     point = replay["timesteps"][0]["grid"][0]
 
     assert conversion.converted is True
@@ -239,9 +290,7 @@ def test_coverage_csv_appends_only_mcs_result_suffix_after_all_optional_columns(
         (3, 2_000_000.0, ["3", "2000000.0"]),  # Fixed or Auto selected MCS.
     ],
 )
-def test_coverage_csv_keeps_every_legacy_column_in_place_for_result_states(
-    tmp_path: Path, mcs_index, rate, expected
-):
+def test_coverage_csv_keeps_every_legacy_column_in_place_for_result_states(tmp_path: Path, mcs_index, rate, expected):
     path = tmp_path / "coverage.csv"
     point = _coverage_point(mcs_index=mcs_index, peak_data_rate_bps=rate)
     write_coverage_grid_csv([{"time_iso": "2026-01-01T00:00:00Z", "grid": [point]}], path)
@@ -263,9 +312,7 @@ def test_live_coverage_and_polygon_layouts_keep_their_legacy_prefix(tmp_path: Pa
         mcs_index=12,
         peak_data_rate_bps=5_000_000.0,
     )
-    write_coverage_grid_csv(
-        [{"time_iso": "2026-01-01T00:00:00Z", "grid": [point]}], path, include_doppler=False
-    )
+    write_coverage_grid_csv([{"time_iso": "2026-01-01T00:00:00Z", "grid": [point]}], path, include_doppler=False)
     with path.open(newline="", encoding="utf-8") as handle:
         header = next(csv.reader(handle))
     expected = [column for column in _COVERAGE_LEGACY_PREFIX if column != "doppler_hz"]
@@ -455,6 +502,7 @@ def test_saved_v1_rf_converts_once_and_reports_metadata():
 
 def test_browser_save_rejects_stale_v1_without_mutating_payload():
     from astra_shared.rf_schema import RfConfigError
+
     from satellite_planner import _STALE_BROWSER_SAVE_ERROR, _complete_browser_saved_rf
 
     payload = {"rf": {"rf_schema_version": 1, "clutter_mode": "disabled"}}
@@ -512,6 +560,70 @@ def test_import_conversion_stores_all_six_keys_and_keeps_raw_hidden_values():
         "code_rate": 1,
         "shannon_attenuation_factor": "abc",
         "overhead_percent": 60,
+    }
+
+
+@pytest.mark.parametrize(
+    ("invalid_key", "invalid_value", "expected_code"),
+    [
+        ("shannon_attenuation_factor", "1.2", "shannon_attenuation_factor_invalid"),
+        ("overhead_percent", "101", "overhead_percent_invalid"),
+    ],
+)
+def test_import_allows_invalid_saved_rf_but_run_validation_rejects_it(invalid_key, invalid_value, expected_code):
+    """Import preserves old RF values; the run parser reports the exact bad key."""
+    import shutil
+
+    from astra_shared.rf_schema import RfKeyError
+
+    import satellite_planner as sp
+
+    payload = json.loads((V1_FIXTURES / "01_point_fixed_v1.json").read_text(encoding="utf-8"))
+    payload["name"] = f"AutomaticMcsInvalid{invalid_key.title()}Import"
+    payload["rf"] = _v2_rf(mcs_selection="auto", **{invalid_key: invalid_value})
+    project_dir = sp.get_project_dir(payload["name"], user_id="dev-local-user")
+    if project_dir.exists():
+        shutil.rmtree(project_dir)
+    try:
+        with sp.APP.test_client() as client:
+            response = client.post(
+                "/import_project?overwrite=1",
+                data={"config_file": (io.BytesIO(json.dumps(payload).encode("utf-8")), "invalid-rf.json")},
+                content_type="multipart/form-data",
+            )
+        assert response.status_code == 200, response.get_json()
+        saved = json.loads((project_dir / "config.json").read_text(encoding="utf-8"))
+        assert saved["rf"][invalid_key] == invalid_value
+        # Loading preserves legacy saved values. The run parser, which receives
+        # these values from the restored project, is where the active Auto
+        # setting is rejected and identifies the field.
+        with pytest.raises(RfKeyError) as error:
+            sp.parse_rf_params(saved["rf"])
+        assert error.value.key == invalid_key
+        assert error.value.codes == [expected_code]
+    finally:
+        if project_dir.exists():
+            shutil.rmtree(project_dir)
+
+
+def test_rf_key_error_response_identifies_the_invalid_field():
+    from astra_shared.rf_schema import RfKeyError
+
+    import satellite_planner as sp
+
+    with sp.APP.test_request_context("/"):
+        response, status = sp._handle_rf_config_error(
+            RfKeyError(
+                "Invalid Shannon attenuation factor",
+                key="shannon_attenuation_factor",
+                code="shannon_attenuation_factor_invalid",
+            )
+        )
+    assert status == 422
+    assert response.get_json() == {
+        "error": "Invalid Shannon attenuation factor",
+        "key": "shannon_attenuation_factor",
+        "error_code": "shannon_attenuation_factor_invalid",
     }
 
 
@@ -683,7 +795,9 @@ def test_zip_import_converts_v1_and_load_route_returns_notice_and_fixed_values()
         with sp.APP.test_client() as client:
             response = client.post(
                 "/import_project?overwrite=1",
-                data={"config_file": (io.BytesIO((V1_FIXTURES / "06_point_project_v1.zip").read_bytes()), "legacy.zip")},
+                data={
+                    "config_file": (io.BytesIO((V1_FIXTURES / "06_point_project_v1.zip").read_bytes()), "legacy.zip")
+                },
                 content_type="multipart/form-data",
             )
             assert response.status_code == 200, response.get_json()
@@ -720,9 +834,7 @@ def test_live_replay_route_converts_v1_settings_and_keeps_stored_peak_rate():
     if project_dir.exists():
         shutil.rmtree(project_dir)
     project_dir.mkdir(parents=True)
-    replay = json.loads(
-        (V1_FIXTURES / "07_live_coverage_replay_v1" / "replay.json").read_text(encoding="utf-8")
-    )
+    replay = json.loads((V1_FIXTURES / "07_live_coverage_replay_v1" / "replay.json").read_text(encoding="utf-8"))
     replay["timesteps"][0]["grid"][0]["peak_data_rate_bps"] = 8_600_000.0
     (project_dir / "replay.json").write_text(json.dumps(replay), encoding="utf-8")
     try:
