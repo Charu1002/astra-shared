@@ -105,6 +105,35 @@ def test_unknown_http_error_does_not_become_input_validation(monkeypatch):
     failure.assert_called_once()
 
 
+@pytest.mark.parametrize("operation", ["footprint", "multibeam"])
+def test_untyped_failed_job_keeps_fallback_and_failure_record(monkeypatch, operation):
+    posted = Mock(ok=True)
+    posted.json.return_value = {"id": "job-1"}
+    failed = Mock(ok=True)
+    failed.json.return_value = {"status": "FAILED"}
+    session = Mock()
+    session.post.return_value = posted
+    session.get.side_effect = [failed, Mock(ok=True)]
+    monkeypatch.setattr(ec, "_session", lambda base: session)
+    monkeypatch.setattr(ec, "USE_ENGINE_HTTP", True)
+    monkeypatch.setattr(ec, "is_radio_available", lambda: True)
+    monkeypatch.setattr(ec.time, "sleep", lambda _seconds: None)
+    failure = Mock()
+    monkeypatch.setattr(ec, "record_engine_failure", failure)
+
+    if operation == "footprint":
+        result = ec.radio_footprint([], RF, -130, "2026-11-01T00:00:00Z")
+        assert result["error"] == "Radio engine request failed"
+        expected_operation = "footprint"
+    else:
+        result = ec.radio_multibeam_cinr(0, 0, 35786, [], RF)
+        assert result is None
+        expected_operation = "multibeam-cinr"
+
+    failure.assert_called_once()
+    assert failure.call_args.args[:2] == ("radio", expected_operation)
+
+
 @pytest.mark.parametrize("operation", ["coverage", "multibeam", "footprint", "point"])
 def test_earth_fixed_validation_is_not_an_outage(monkeypatch, operation):
     body = {
@@ -174,7 +203,7 @@ def test_real_preparation_route_keeps_typed_input_error(monkeypatch, tmp_path, k
 
 @pytest.mark.parametrize("field", ["eirp_dbw", "rx_gain_dbi", "beamwidth_deg"])
 @pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
-def test_local_rf_parse_errors_return_field_naming_400(monkeypatch, tmp_path, field, value):
+def test_local_rf_parse_errors_return_field_naming_422(monkeypatch, tmp_path, field, value):
     from test_footprint_threshold_route import GEO_MANUAL, _client, _params
 
     monkeypatch.setattr(sp, "USE_ENGINE_HTTP", True)
@@ -183,7 +212,7 @@ def test_local_rf_parse_errors_return_field_naming_400(monkeypatch, tmp_path, fi
     engine = Mock()
     monkeypatch.setattr(sp, "_radio_footprint_http", engine)
     response = _client().get("/footprint", query_string=_params(**GEO_MANUAL, **{field: value}))
-    assert response.status_code == 400, response.get_json()
+    assert response.status_code == 422, response.get_json()
     body = response.get_json()
     assert body["error"] == "request_validation_failed"
     assert any(error["field"] == field for error in body["errors"])
@@ -210,7 +239,7 @@ def test_coverage_preparation_preserves_local_parser_errors(monkeypatch, tmp_pat
         fixed_sat_alt_km="35786",
     )
     response = client.get("/globe", query_string=params)
-    assert response.status_code == 400, response.get_json()
+    assert response.status_code == 422, response.get_json()
     assert any(error["field"] == field for error in response.get_json()["errors"])
 
 
@@ -222,7 +251,11 @@ def test_cli_input_rejection_uses_config_exit(monkeypatch, tmp_path, source):
     import cli
     import cli_config
 
-    monkeypatch.setattr(cli_config, "load_config", lambda *args: {})
+    monkeypatch.setattr(
+        cli_config,
+        "load_config",
+        lambda *args: {"rf": {"rf_schema_version": 2, "clutter_mode": "disabled"}},
+    )
     monkeypatch.setattr(cli_config, "normalize_config", lambda config: None)
     monkeypatch.setattr(cli_config, "validate_config", lambda config: [])
     error = (
