@@ -175,14 +175,14 @@ def test_real_preparation_route_keeps_typed_input_error(monkeypatch, tmp_path, k
 @pytest.mark.parametrize("field", ["eirp_dbw", "rx_gain_dbi", "beamwidth_deg"])
 @pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
 def test_local_rf_parse_errors_return_field_naming_400(monkeypatch, tmp_path, field, value):
-    from test_footprint_threshold_route import _client, _params
+    from test_footprint_threshold_route import GEO_MANUAL, _client, _params
 
     monkeypatch.setattr(sp, "USE_ENGINE_HTTP", True)
     monkeypatch.setattr(sp, "PROJECTS_DIR", tmp_path)
     monkeypatch.setattr(sp, "resolve_output_dir", lambda: tmp_path)
     engine = Mock()
     monkeypatch.setattr(sp, "_radio_footprint_http", engine)
-    response = _client().get("/footprint", query_string=_params(**{field: value}))
+    response = _client().get("/footprint", query_string=_params(**GEO_MANUAL, **{field: value}))
     assert response.status_code == 400, response.get_json()
     body = response.get_json()
     assert body["error"] == "request_validation_failed"
