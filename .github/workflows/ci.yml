@@ -45,7 +45,7 @@ jobs:
           node-version: "20"
 
       - name: Install astra-shared
-        run: pip install "git+https://github.com/thekk34/astra-shared.git@0b9cc8dfe60ca794dd6ca0757f5e8b149bae05ed"
+        run: pip install "git+https://github.com/thekk34/astra-shared.git@01a0312590483985f5ab70f317acaa63b40b6146"
 
       - name: Install dependencies
         run: pip install -r requirements.txt ruff
