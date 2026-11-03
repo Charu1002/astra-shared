@@ -22,6 +22,11 @@ class TestFullWorkflow:
         """Run point analysis with synthetic constellation and verify no crashes."""
         page.goto(base_url)
 
+        # Coverage is the default mode - select Point Analysis first so the
+        # point-only duration/step fields are shown.
+        page.click("button[data-tab='analysis']")
+        page.click("label.mode-option:has-text('Point Analysis')")
+
         # Navigate to constellation tab first
         page.click("button[data-tab='constellation']")
 
@@ -73,6 +78,10 @@ class TestFullWorkflow:
     def test_point_analysis_live(self, page: Page, base_url: str):
         """Run point analysis with live constellation (CelesTrak) and verify no crashes."""
         page.goto(base_url)
+
+        # Coverage is the default mode - select Point Analysis first.
+        page.click("button[data-tab='analysis']")
+        page.click("label.mode-option:has-text('Point Analysis')")
 
         # Navigate to constellation tab first
         page.click("button[data-tab='constellation']")
@@ -412,6 +421,10 @@ class TestSequentialWorkflows:
         """Run point analysis then coverage prediction sequentially."""
         # First: Point Analysis
         page.goto(base_url)
+
+        # Coverage is the default mode - select Point Analysis first.
+        page.click("button[data-tab='analysis']")
+        page.click("label.mode-option:has-text('Point Analysis')")
 
         # Navigate to constellation tab first
         page.click("button[data-tab='constellation']")

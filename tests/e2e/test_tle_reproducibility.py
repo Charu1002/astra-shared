@@ -113,6 +113,10 @@ class TestTLEReproducibilityPointAnalysis:
         page.goto(base_url)
         page.wait_for_load_state("networkidle")
 
+        # Coverage is the default mode - select Point Analysis first.
+        page.click("button[data-tab='analysis']")
+        page.click("label.mode-option:has-text('Point Analysis')")
+
         # Navigate to constellation tab and select Live mode
         page.click("button[data-tab='constellation']")
         page.click("label.mode-option:has-text('TLE-Based Satellites')")

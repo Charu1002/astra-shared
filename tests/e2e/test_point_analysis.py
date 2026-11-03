@@ -46,7 +46,8 @@ class TestPointAnalysisForm:
         page.goto(base_url)
         page.click("button[data-tab='analysis']")
 
-        # Point analysis is default
+        # Coverage is the default mode - select Point Analysis
+        page.click("label.mode-option:has-text('Point Analysis')")
         expect(page.locator("input[name='analysis_mode'][value='point']")).to_be_checked()
         expect(page.locator("input[name='point_lat']")).to_be_visible()
         expect(page.locator("input[name='point_lon']")).to_be_visible()
