@@ -946,12 +946,6 @@ def radio_point_analysis(payload: dict) -> dict | None:
         return None
     try:
         return _post_sync(RADIO_ENGINE_URL, "/jobs/point-analysis", payload)
-    # Typed request errors reach the caller with every code. A runtime engine
-    # failure (RadioRuntimeError) keeps main's behaviour below: it is recorded
-    # for the health indicator and the wrapper returns its usual failure
-    # result, so callers keep their fallback.
-    except (RadioValidationError, ClutterConfigError, RfConfigError):
-        raise
     except Exception as exc:
         record_engine_failure("radio", "point-analysis", exc)
         return None
@@ -1576,12 +1570,6 @@ def radio_antenna_pattern(rf_params: dict) -> dict:
         }
     try:
         return _post_sync(RADIO_ENGINE_URL, "/utils/antenna-pattern", rf_params)
-    # Typed request errors reach the caller with every code. A runtime engine
-    # failure (RadioRuntimeError) keeps main's behaviour below: it is recorded
-    # for the health indicator and the wrapper returns its usual failure
-    # result, so callers keep their fallback.
-    except (RadioValidationError, ClutterConfigError, RfConfigError):
-        raise
     except Exception as exc:
         record_engine_failure("radio", "antenna-pattern", exc)
         return {"error": "Radio engine request failed", "detail": str(exc)}

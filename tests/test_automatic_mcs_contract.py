@@ -494,13 +494,15 @@ def test_runtime_engine_failure_keeps_mains_record_and_fallback(monkeypatch, wra
         assert result is None
 
 
-@pytest.mark.parametrize("wrapper", ["footprint", "multibeam", "point", "antenna_pattern"])
+_VALIDATION_ENVELOPE = {
+    "error": "request_validation_failed",
+    "errors": [{"code": "overhead_percent_invalid", "field": "overhead_percent", "message": "m"}],
+}
+
+
+@pytest.mark.parametrize("wrapper", ["footprint", "multibeam"])
 def test_request_validation_error_still_reaches_the_caller(monkeypatch, wrapper):
-    envelope = {
-        "error": "request_validation_failed",
-        "errors": [{"code": "overhead_percent_invalid", "field": "overhead_percent", "message": "m"}],
-    }
-    _patch_engine_calls(monkeypatch, engine_client.RadioValidationError(envelope))
+    _patch_engine_calls(monkeypatch, engine_client.RadioValidationError(_VALIDATION_ENVELOPE))
     recorded = []
     monkeypatch.setattr(engine_client, "record_engine_failure", lambda *args: recorded.append(args) or "server")
 
@@ -509,6 +511,24 @@ def test_request_validation_error_still_reaches_the_caller(monkeypatch, wrapper)
 
     assert error.value.codes == ["overhead_percent_invalid"]
     assert recorded == []
+
+
+@pytest.mark.parametrize("wrapper", ["point", "antenna_pattern"])
+def test_point_and_antenna_pattern_wrappers_keep_mains_handling(monkeypatch, wrapper):
+    """Plan §2.5: these two are not changed (no production caller / antenna-only
+    payload).  Any failure, typed or not, is recorded and returns main's result,
+    so the antenna-pattern page shows its error page instead of a bare 500."""
+    _patch_engine_calls(monkeypatch, engine_client.RadioValidationError(_VALIDATION_ENVELOPE))
+    recorded = []
+    monkeypatch.setattr(engine_client, "record_engine_failure", lambda *args: recorded.append(args) or "server")
+
+    result = _main_failure_wrappers()[wrapper]()
+
+    assert len(recorded) == 1
+    if wrapper == "antenna_pattern":
+        assert result["error"] == "Radio engine request failed"
+    else:
+        assert result is None
 
 
 def test_cli_rejects_invalid_active_alpha_before_run_batch(tmp_path: Path, monkeypatch):
