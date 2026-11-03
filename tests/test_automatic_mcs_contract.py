@@ -856,3 +856,45 @@ def test_live_replay_route_converts_v1_settings_and_keeps_stored_peak_rate():
     finally:
         if project_dir.exists():
             shutil.rmtree(project_dir)
+
+
+@pytest.mark.parametrize(("lexeme", "stored"), [("1e309", "Infinity"), ("-1e309", "-Infinity")])
+def test_overflowing_imported_alpha_and_overhead_load_as_strict_json_and_stay_invalid(lexeme, stored):
+    """Review R11-U2: JSON has no Infinity; the project must still load and be correctable."""
+    import shutil
+
+    from astra_shared.rf_schema import RfKeyError
+
+    import satellite_planner as sp
+
+    payload = json.loads((V1_FIXTURES / "01_point_fixed_v1.json").read_text(encoding="utf-8"))
+    payload["name"] = "AutomaticMcsOverflowImport"
+    payload["rf"] = _v2_rf(mcs_selection="auto", shannon_attenuation_factor=0.6, overhead_percent=0)
+    text = json.dumps(payload)
+    text = text.replace('"shannon_attenuation_factor": 0.6', f'"shannon_attenuation_factor": {lexeme}')
+    text = text.replace('"overhead_percent": 0', f'"overhead_percent": {lexeme}')
+    assert lexeme in text
+    project_dir = sp.get_project_dir(payload["name"], user_id="dev-local-user")
+    if project_dir.exists():
+        shutil.rmtree(project_dir)
+    try:
+        with sp.APP.test_client() as client:
+            response = client.post(
+                "/import_project?overwrite=1",
+                data={"config_file": (io.BytesIO(text.encode("utf-8")), "overflow-rf.json")},
+                content_type="multipart/form-data",
+            )
+            assert response.status_code == 200, response.get_json()
+            saved_text = (project_dir / "config.json").read_text(encoding="utf-8")
+            assert "Infinity\n" not in saved_text and ": Infinity" not in saved_text
+            loaded = client.get(f"/load_project/{payload['name']}")
+        assert loaded.status_code == 200
+        body = json.loads(loaded.get_data(as_text=True), parse_constant=lambda token: pytest.fail(token))
+        assert body["rf"]["shannon_attenuation_factor"] == stored
+        assert body["rf"]["overhead_percent"] == stored
+        with pytest.raises(RfKeyError) as error:
+            sp.parse_rf_params(body["rf"])
+        assert error.value.key in ("shannon_attenuation_factor", "overhead_percent")
+    finally:
+        if project_dir.exists():
+            shutil.rmtree(project_dir)

@@ -192,6 +192,7 @@ from astra_shared.rf_schema import (
     RfKeyError,
     complete_saved_rf_keys,
     convert_rf_block,
+    parse_bool_value,
 )
 
 import usage_log
@@ -3447,6 +3448,7 @@ def _load_saved_rf_settings(
     restored.update(normalized)
     if normalized["clutter_mode"] == CLUTTER_MODE_DISABLED and "clutter_percentile" in completed:
         restored["clutter_percentile"] = _restore_disabled_clutter_percentile(completed.get("clutter_percentile"))
+    restored = _json_safe_rf_values(restored)
     if return_conversion:
         return restored, conversion
     return restored
@@ -3506,12 +3508,26 @@ def _complete_browser_saved_rf(data: dict) -> None:
     data["rf"] = complete_saved_rf_keys(rf)
 
 
+def _json_safe_rf_values(rf: dict) -> dict:
+    """Replace non-finite RF numbers with their JSON-safe text (review R11-U2).
+
+    JSON has no Infinity/NaN, and the browser cannot parse a response that holds
+    them.  The text form stays invalid for the parser, so a run that uses the
+    value still reports the key, and the user can correct it after loading.
+    """
+    safe = dict(rf)
+    for key, value in rf.items():
+        if isinstance(value, float) and not math.isfinite(value):
+            safe[key] = "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+    return safe
+
+
 def _upgrade_imported_project_rf_settings(data: dict):
     rf = data.get("rf")
     if isinstance(rf, dict) and rf:
         stamped = _upgrade_legacy_rf_settings_for_read(rf)
         converted, conversion = convert_rf_block(stamped)
-        data["rf"] = complete_saved_rf_keys(converted)
+        data["rf"] = _json_safe_rf_values(complete_saved_rf_keys(converted))
         return conversion
     return None
 
@@ -15258,7 +15274,11 @@ _RUN_INPUT_EARTH_FIXED_FIELDS = (
 )
 # Sent for every analysis except Footprint (its link-quality block).
 _RUN_INPUT_LINK_FIELDS = (
-    ("digital_link", ("rf", "digital_link"), lambda v: _input_flag(v, ("true", "1"))),
+    (
+        "digital_link",
+        ("rf", "digital_link"),
+        lambda v: None if v is None or str(v).strip() == "" else parse_bool_value(v, False),
+    ),
     ("mcs_selection", ("rf", "mcs_selection"), _input_text),
     ("system_noise_temp_k", ("rf", "system_noise_temp_k"), _input_number),
     ("modulation", ("rf", "modulation"), _input_text),
@@ -16168,6 +16188,11 @@ def save_project():
         live = (data.get("constellation") or {}).get("live") if isinstance(data.get("constellation"), dict) else None
         save_tles = isinstance(live, dict) and bool(live.get("saved_tles"))
     _normalize_project_custom_antenna_payload(data)
+    # A configuration-only save carries no run results, so a run_id sent with it
+    # is irrelevant; drop it before the checks so the stale-page guard and the
+    # RF validation always apply (review R7-U1).
+    if data.get("config_only") is True:
+        data.pop("run_id", None)
     try:
         # A page opened by an older release must reload before a configuration
         # only save.  Silently converting it here could turn Auto MCS off.

@@ -263,7 +263,7 @@ def test_digital_link_state_refreshes_on_reset_and_load_without_erasing_values()
     reset_body = PROJECT_MANAGER.split("function resetFormToDefaults()", 1)[1].split("function saveProject", 1)[0]
     assert "updateDigitalLinkVisibility({resetValues: true});" in reset_body
     assert "rf.digital_link === true" in PROJECT_MANAGER
-    assert "rawSelection" in PROJECT_MANAGER
+    assert "savedSelection" in PROJECT_MANAGER
     assert "shannon_attenuation_factor" in PROJECT_MANAGER
     assert "overhead_percent" in PROJECT_MANAGER
     assert "updateDigitalLinkVisibility({resetValues: false});" in PROJECT_MANAGER
@@ -272,7 +272,10 @@ def test_digital_link_state_refreshes_on_reset_and_load_without_erasing_values()
     )[0]
     assert populate_body.count("computeMcsInput.value =") == 1
     assert "rf.digital_link === true" in populate_body
-    assert "? 'fixed' : String(rf.mcs_selection)" in populate_body
+    # Review R11-U1: a saved value the control cannot hold is retained verbatim
+    # (no String() coercion), and only exact fixed/auto select the control.
+    assert "String(rf.mcs_selection)" not in populate_body
+    assert "retainSavedRaw(selectionInput, savedSelection)" in populate_body
 
     visibility_body = FORM_MANAGER.split("function updateDigitalLinkVisibility({resetValues = false} = {})", 1)[1].split(
         "const PFD_LIMIT_PRESETS", 1

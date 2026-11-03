@@ -35,11 +35,27 @@ const document = {
         return match ? (controls[match[1]] || element()) : null;
     },
 };
+function extractTopLevel(name) {
+    const start = source.indexOf(`function ${name}(`);
+    assert.notEqual(start, -1, `${name} must exist`);
+    let depth = 0;
+    let opened = false;
+    for (let index = source.indexOf('{', start); index < source.length; index += 1) {
+        if (source[index] === '{') { depth += 1; opened = true; }
+        if (source[index] === '}') depth -= 1;
+        if (opened && depth === 0) return source.slice(start, index + 1);
+    }
+    throw new Error(`Could not extract ${name}`);
+}
+const validNumberLine = source.split(/\r?\n/).find(line => line.startsWith('const VALID_NUMBER_TEXT'));
+const rawHelpers = [validNumberLine, ...['retainSavedRaw', 'clearSavedRaw', 'savedRawOriginal', 'savedNumberOrRaw']
+    .map(extractTopLevel)].join('\n');
 const context = {
     document,
     updateDigitalLinkVisibility() {},
     updatePfdVisibility() {},
 };
+vm.runInNewContext(`${rawHelpers}; this.savedNumberOrRaw = savedNumberOrRaw; this.retainSavedRaw = retainSavedRaw; this.clearSavedRaw = clearSavedRaw; this.savedRawOriginal = savedRawOriginal; this.VALID_NUMBER_TEXT = VALID_NUMBER_TEXT;`, context);
 
 function load(rf) {
     context.data = {rf};
@@ -83,12 +99,35 @@ function extractFunction(name) {
     throw new Error(`Could not extract ${name}`);
 }
 
-const savedNumberOrRaw = new Function(`${extractFunction('savedNumberOrRaw')}; return savedNumberOrRaw;`)();
+const savedNumberOrRaw = context.savedNumberOrRaw;
 assert.strictEqual(savedNumberOrRaw(element('0.73'), 0.6), 0.73);
 assert.strictEqual(savedNumberOrRaw(element('14'), 0), 14);
 const invalidAlpha = element('0.6');
 invalidAlpha.dataset.savedRawValue = 'abc';
 assert.strictEqual(savedNumberOrRaw(invalidAlpha, 0.6), 'abc');
+
+// Review R11-U1: invalid imported values survive load and Save unchanged, with
+// their JSON type, instead of being converted into valid settings.
+for (const [saved, expected] of [['0x1', '0x1'], ['0x10', '0x10'], ['0b1', '0b1'], [' 0.6', ' 0.6'],
+                                  ['Infinity', 'Infinity'], [[0.6], [0.6]], [{a: 1}, {a: 1}], [true, true]]) {
+    load({digital_link: true, mcs_selection: 'auto', shannon_attenuation_factor: saved, overhead_percent: saved});
+    assert.equal(controls.shannon_attenuation_factor.value, '', `alpha ${JSON.stringify(saved)} must not be shown as valid`);
+    // JSON comparison: values built inside the vm context have their own prototypes.
+    assert.equal(JSON.stringify(savedNumberOrRaw(controls.shannon_attenuation_factor, 0.6)), JSON.stringify(expected));
+    assert.equal(JSON.stringify(savedNumberOrRaw(controls.overhead_percent, 0)), JSON.stringify(expected));
+}
+for (const saved of [['auto'], ['fixed'], 'Auto', ' auto', 1, {}]) {
+    load({digital_link: false, mcs_selection: saved});
+    assert.equal(controls.mcs_selection.value, '', `mode ${JSON.stringify(saved)} must not select a valid option`);
+    assert.equal(JSON.stringify(context.savedRawOriginal(controls.mcs_selection)), JSON.stringify(saved));
+}
+// Valid values still load into the controls and clear any retained raw value.
+load({digital_link: true, mcs_selection: 'auto', shannon_attenuation_factor: 1e-3, overhead_percent: '14'});
+assert.equal(controls.shannon_attenuation_factor.value, '0.001');
+assert.equal(controls.overhead_percent.value, '14');
+assert.equal(controls.mcs_selection.value, 'auto');
+assert.equal(controls.shannon_attenuation_factor.dataset.savedRawJson, undefined);
+assert.strictEqual(savedNumberOrRaw(controls.overhead_percent, 0), 14);
 
 async function loadedMessage(data) {
     const messages = [];

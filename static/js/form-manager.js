@@ -666,14 +666,17 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('compute_mcs')?.addEventListener('change', updateDigitalLinkVisibility);
     document.getElementById('mcs_selection')?.addEventListener('change', event => {
         delete event.target.dataset.savedRawValue;
+        delete event.target.dataset.savedRawJson;
         updateDigitalLinkVisibility();
     });
     document.querySelector('[name="shannon_attenuation_factor"]')?.addEventListener('input', event => {
         delete event.target.dataset.savedRawValue;
+        delete event.target.dataset.savedRawJson;
         updateMcsThresholds();
     });
     document.querySelector('[name="overhead_percent"]')?.addEventListener('input', event => {
         delete event.target.dataset.savedRawValue;
+        delete event.target.dataset.savedRawJson;
     });
     updateDigitalLinkVisibility();
     document.getElementById('compute_pfd')?.addEventListener('change', updatePfdVisibility);
@@ -1823,6 +1826,11 @@ function parseDigitalLinkParams() {
     const overheadRaw = overheadInput?.dataset?.savedRawValue ?? overheadInput?.value ?? '';
     const alpha = Number(alphaRaw);
     const overhead = Number(overheadRaw);
+    // A retained raw value is one the number control could not represent, so it
+    // is invalid by construction: block the run when the field is used, instead
+    // of trusting JavaScript's wider numeric grammar (review R11-U1).
+    const alphaRetained = alphaInput?.dataset?.savedRawValue !== undefined;
+    const overheadRetained = overheadInput?.dataset?.savedRawValue !== undefined;
 
     if (digitalLink && selection === 'fixed' && (!Number.isFinite(codeRate) || codeRate <= 0 || codeRate > 1)) {
         if (codeRateInput) {
@@ -1834,7 +1842,7 @@ function parseDigitalLinkParams() {
     }
     if (codeRateInput) codeRateInput.setCustomValidity('');
 
-    if (digitalLink && selection === 'auto' && (String(alphaRaw).trim() === '' || !Number.isFinite(alpha) || alpha <= 0 || alpha > 1)) {
+    if (digitalLink && selection === 'auto' && (alphaRetained || String(alphaRaw).trim() === '' || !Number.isFinite(alpha) || alpha <= 0 || alpha > 1)) {
         if (alphaInput) {
             alphaInput.setCustomValidity('shannon_attenuation_factor must be in (0, 1]');
             alphaInput.reportValidity();
@@ -1844,7 +1852,7 @@ function parseDigitalLinkParams() {
     }
     if (alphaInput) alphaInput.setCustomValidity('');
 
-    if (digitalLink && (String(overheadRaw).trim() === '' || !Number.isFinite(overhead) || overhead < 0 || overhead >= 50)) {
+    if (digitalLink && (overheadRetained || String(overheadRaw).trim() === '' || !Number.isFinite(overhead) || overhead < 0 || overhead >= 50)) {
         if (overheadInput) {
             overheadInput.setCustomValidity('overhead_percent must be in [0, 50)');
             overheadInput.reportValidity();

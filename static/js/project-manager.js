@@ -131,8 +131,40 @@ function handleUnavailableLiveSourceV2(live) {
     return false;
 }
 
+// Review R11-U1: a saved value that its control cannot represent exactly is kept
+// verbatim, with its JSON type, until the user edits the field.  The browser
+// never converts it (JavaScript and the Python parser accept different numeric
+// grammars), so Save writes back exactly what was loaded and the run stays
+// blocked by the same field error.
+function retainSavedRaw(input, original) {
+    input.dataset.savedRawValue = typeof original === 'string' ? original : JSON.stringify(original);
+    input.dataset.savedRawJson = JSON.stringify(original);
+}
+
+// The HTML "valid floating-point number" grammar that a number control accepts.
+const VALID_NUMBER_TEXT = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function clearSavedRaw(input) {
+    delete input.dataset.savedRawValue;
+    delete input.dataset.savedRawJson;
+}
+
+function savedRawOriginal(input) {
+    const json = input?.dataset?.savedRawJson;
+    if (json !== undefined) {
+        try {
+            return JSON.parse(json);
+        } catch (error) {
+            return input.dataset.savedRawValue;
+        }
+    }
+    return input?.dataset?.savedRawValue;
+}
+
 function savedNumberOrRaw(input, fallback) {
-    const raw = input?.dataset?.savedRawValue ?? input?.value?.trim() ?? '';
+    const original = savedRawOriginal(input);
+    if (original !== undefined) return original;
+    const raw = input?.value?.trim() ?? '';
     if (raw === '') return fallback;
     const number = Number(raw);
     return Number.isFinite(number) ? number : raw;
@@ -260,7 +292,8 @@ function collectFormData() {
             digital_link: (document.querySelector('[name="compute_mcs"]')?.value || 'false') === 'true',
             mcs_selection: (() => {
                 const input = document.querySelector('[name="mcs_selection"]');
-                return input?.dataset?.savedRawValue || input?.value || 'fixed';
+                const original = savedRawOriginal(input);
+                return original !== undefined ? original : (input?.value || 'fixed');
             })(),
             modulation: document.querySelector('[name="modulation"]')?.value || 'QPSK',
             code_rate: (() => {
@@ -558,11 +591,14 @@ function populateForm(data) {
 
     const selectionInput = document.querySelector('[name="mcs_selection"]');
     if (selectionInput) {
-        const rawSelection = (rf.mcs_selection === undefined || rf.mcs_selection === null || rf.mcs_selection === '')
-            ? 'fixed' : String(rf.mcs_selection);
-        selectionInput.value = rawSelection === 'fixed' || rawSelection === 'auto' ? rawSelection : '';
-        if (selectionInput.value === '') selectionInput.dataset.savedRawValue = rawSelection;
-        else delete selectionInput.dataset.savedRawValue;
+        const savedSelection = rf.mcs_selection;
+        const absent = savedSelection === undefined || savedSelection === null
+            || savedSelection === '' || savedSelection === 'null';
+        // Exact match only (no case folding, no String() coercion of arrays).
+        const valid = absent || savedSelection === 'fixed' || savedSelection === 'auto';
+        selectionInput.value = absent ? 'fixed' : (valid ? savedSelection : '');
+        if (valid) clearSavedRaw(selectionInput);
+        else retainSavedRaw(selectionInput, savedSelection);
     }
 
     const codeRateInput = document.querySelector('[name="code_rate"]');
@@ -576,24 +612,27 @@ function populateForm(data) {
         codeRateInput.value = matchingOption ? matchingOption.value : '1';
     }
 
-    const alphaInput = document.querySelector('[name="shannon_attenuation_factor"]');
-    if (alphaInput) {
-        const rawAlpha = (rf.shannon_attenuation_factor === undefined
-            || rf.shannon_attenuation_factor === null
-            || rf.shannon_attenuation_factor === '') ? '0.6' : String(rf.shannon_attenuation_factor);
-        alphaInput.value = rawAlpha;
-        if (alphaInput.value !== rawAlpha) alphaInput.dataset.savedRawValue = rawAlpha;
-        else delete alphaInput.dataset.savedRawValue;
-    }
-    const overheadInput = document.querySelector('[name="overhead_percent"]');
-    if (overheadInput) {
-        const rawOverhead = (rf.overhead_percent === undefined
-            || rf.overhead_percent === null
-            || rf.overhead_percent === '') ? '0' : String(rf.overhead_percent);
-        overheadInput.value = rawOverhead;
-        if (overheadInput.value !== rawOverhead) overheadInput.dataset.savedRawValue = rawOverhead;
-        else delete overheadInput.dataset.savedRawValue;
-    }
+    const populateSavedNumber = (input, saved, fallbackText) => {
+        if (!input) return;
+        const absent = saved === undefined || saved === null || saved === '';
+        // Only a number, or a string, is shown in the number control; any other
+        // JSON type is retained verbatim and blocks the run (review R11-U1).
+        const text = absent ? fallbackText
+            : (typeof saved === 'number' || typeof saved === 'string' ? String(saved) : null);
+        // Decide representability ourselves rather than relying on the browser's
+        // input sanitisation: hexadecimal, padded, non-finite or non-numeric text
+        // is retained verbatim and never converted.
+        const representable = text !== null && VALID_NUMBER_TEXT.test(text) && Number.isFinite(Number(text));
+        input.value = representable ? text : '';
+        if (representable) clearSavedRaw(input);
+        else retainSavedRaw(input, saved);
+    };
+    populateSavedNumber(
+        document.querySelector('[name="shannon_attenuation_factor"]'),
+        rf.shannon_attenuation_factor,
+        '0.6',
+    );
+    populateSavedNumber(document.querySelector('[name="overhead_percent"]'), rf.overhead_percent, '0');
 
     if (typeof updateDigitalLinkVisibility === 'function') {
         updateDigitalLinkVisibility({resetValues: false});
@@ -1384,6 +1423,7 @@ function resetFormToDefaults() {
         const input = document.querySelector(`[name="${name}"]`);
         if (!input) return;
         delete input.dataset.savedRawValue;
+        delete input.dataset.savedRawJson;
         input.setCustomValidity?.('');
     });
 

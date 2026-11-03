@@ -114,3 +114,24 @@ vm.runInNewContext(`function parseDigitalLinkParams${parseSource}`, parseContext
 parseInputs.mcs_selection.value = 'auto';
 assert.equal(parseContext.parseDigitalLinkParams(), null);
 assert.equal(parseInputs.shannon_attenuation_factor.validity, 'shannon_attenuation_factor must be in (0, 1]');
+
+// Review R11-U1: a retained raw value blocks the run when its field is used,
+// even if JavaScript's wider numeric grammar would accept it ("0x1" -> 1).
+parseInputs.shannon_attenuation_factor.dataset.savedRawValue = '0x1';
+parseInputs.shannon_attenuation_factor.validity = '';
+assert.equal(parseContext.parseDigitalLinkParams(), null);
+assert.equal(parseInputs.shannon_attenuation_factor.validity, 'shannon_attenuation_factor must be in (0, 1]');
+// Unused (Fixed mode) it is kept and does not block the run.
+parseInputs.mcs_selection.value = 'fixed';
+const fixedParams = parseContext.parseDigitalLinkParams();
+assert.notEqual(fixedParams, null);
+assert.equal(fixedParams.shannon_attenuation_factor, '0x1');
+// A retained overhead blocks a link-on run.
+parseInputs.overhead_percent.dataset.savedRawValue = '0x10';
+assert.equal(parseContext.parseDigitalLinkParams(), null);
+assert.equal(parseInputs.overhead_percent.validity, 'overhead_percent must be in [0, 50)');
+// A retained array-valued mode blocks the run with the link on or off.
+delete parseInputs.overhead_percent.dataset.savedRawValue;
+parseInputs.mcs_selection.dataset.savedRawValue = '["auto"]';
+assert.equal(parseContext.parseDigitalLinkParams(), null);
+console.log('digital link retained raw values block the run');

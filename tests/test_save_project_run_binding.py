@@ -1477,3 +1477,46 @@ def test_other_requests_and_runs_without_recorded_inputs_keep_their_query(env):
     execution = _reserve("runR", "point", _run_state("R", EPOCH_A, 3.0, 41.0))
     execution.run_inputs = None
     assert _guarded_args("/view?run_id=runR&prepare=1&eirp=99")["eirp"] == "99"
+
+
+# --- Review R7-U1: a config-only save carrying a run_id is still validated ---
+
+
+def test_a_stale_version_1_config_only_save_with_a_run_id_requires_a_reload_and_writes_nothing(env):
+    client, tmp_path = env
+    stale = _payload("stale-config-only", run_id="runA", config_only=True)
+    stale["rf"] = {"rf_schema_version": 1, "data_rate_bps": 10_000_000, "modulation": "16QAM", "code_rate": 0.75}
+
+    response, _ = _save(client, stale)
+
+    assert response.status_code == 422
+    assert response.get_json()["error"] == sp._STALE_BROWSER_SAVE_ERROR
+    assert not _project(tmp_path, "stale-config-only").exists()
+
+
+def test_an_invalid_clutter_config_only_save_with_a_run_id_is_rejected_and_writes_nothing(env):
+    client, tmp_path = env
+    body = _payload("bogus-config-only", run_id="runA", config_only=True)
+    body["rf"] = {**body["rf"], "clutter_mode": "bogus"}
+
+    response, _ = _save(client, body)
+
+    assert response.status_code == 422
+    assert not _project(tmp_path, "bogus-config-only").exists()
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [("true", True), ("on", True), ("yes", True), ("1", True), ("false", False), ("0", False)],
+)
+def test_run_input_digital_link_follows_the_shared_boolean_parser(value, expected):
+    # The run itself parses digital_link with parse_bool_value; the run-bound
+    # save must record the same link state (review R7 UI P3 / R8 refinement).
+    mapper = dict((name, convert) for name, _path, convert in sp._RUN_INPUT_LINK_FIELDS)["digital_link"]
+    assert mapper(value) is expected
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_an_empty_run_input_digital_link_keeps_the_form_value(value):
+    mapper = dict((name, convert) for name, _path, convert in sp._RUN_INPUT_LINK_FIELDS)["digital_link"]
+    assert mapper(value) is None
