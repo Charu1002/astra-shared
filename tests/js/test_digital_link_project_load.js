@@ -47,15 +47,15 @@ function extractTopLevel(name) {
     }
     throw new Error(`Could not extract ${name}`);
 }
-const validNumberLine = source.split(/\r?\n/).find(line => line.startsWith('const VALID_NUMBER_TEXT'));
-const rawHelpers = [validNumberLine, ...['retainSavedRaw', 'clearSavedRaw', 'savedRawOriginal', 'savedNumberOrRaw']
+const savedNumberLine = source.split(/\r?\n/).find(line => line.startsWith('const SAVED_NUMBER_TEXT'));
+const rawHelpers = [savedNumberLine, ...['retainSavedRaw', 'clearSavedRaw', 'savedRawNumber', 'savedRawOriginal', 'savedNumberOrRaw']
     .map(extractTopLevel)].join('\n');
 const context = {
     document,
     updateDigitalLinkVisibility() {},
     updatePfdVisibility() {},
 };
-vm.runInNewContext(`${rawHelpers}; this.savedNumberOrRaw = savedNumberOrRaw; this.retainSavedRaw = retainSavedRaw; this.clearSavedRaw = clearSavedRaw; this.savedRawOriginal = savedRawOriginal; this.VALID_NUMBER_TEXT = VALID_NUMBER_TEXT;`, context);
+vm.runInNewContext(`${rawHelpers}; this.savedNumberOrRaw = savedNumberOrRaw; this.retainSavedRaw = retainSavedRaw; this.clearSavedRaw = clearSavedRaw; this.savedRawOriginal = savedRawOriginal; this.savedRawNumber = savedRawNumber;`, context);
 
 function load(rf) {
     context.data = {rf};
@@ -108,8 +108,11 @@ assert.strictEqual(savedNumberOrRaw(invalidAlpha, 0.6), 'abc');
 
 // Review R11-U1: invalid imported values survive load and Save unchanged, with
 // their JSON type, instead of being converted into valid settings.
-for (const [saved, expected] of [['0x1', '0x1'], ['0x10', '0x10'], ['0b1', '0b1'], [' 0.6', ' 0.6'],
-                                  ['Infinity', 'Infinity'], [[0.6], [0.6]], [{a: 1}, {a: 1}], [true, true]]) {
+for (const [saved, expected] of [['0x1', '0x1'], ['0x10', '0x10'], ['0b1', '0b1'], ['٠.٦', '٠.٦'],
+                                  ['Infinity', 'Infinity'], [[0.6], [0.6]], [{a: 1}, {a: 1}], [true, true],
+                                  // Review R12: an integer lexeme beyond the float range decodes to
+                                  // Infinity; it must not be saved as null (the server default).
+                                  [Infinity, 'Infinity'], [-Infinity, '-Infinity']]) {
     load({digital_link: true, mcs_selection: 'auto', shannon_attenuation_factor: saved, overhead_percent: saved});
     assert.equal(controls.shannon_attenuation_factor.value, '', `alpha ${JSON.stringify(saved)} must not be shown as valid`);
     // JSON comparison: values built inside the vm context have their own prototypes.
@@ -121,13 +124,27 @@ for (const saved of [['auto'], ['fixed'], 'Auto', ' auto', 1, {}]) {
     assert.equal(controls.mcs_selection.value, '', `mode ${JSON.stringify(saved)} must not select a valid option`);
     assert.equal(JSON.stringify(context.savedRawOriginal(controls.mcs_selection)), JSON.stringify(saved));
 }
-// Valid values still load into the controls and clear any retained raw value.
-load({digital_link: true, mcs_selection: 'auto', shannon_attenuation_factor: 1e-3, overhead_percent: '14'});
+// Review R12: a string the parser accepts is shown as its number but saved back
+// verbatim, as a string; the same string is what the run sends.
+for (const [saved, shown] of [[' 0.6', '0.6'], ['+0.5', '0.5'], ['1.', '1'], ['1_0', '10'], ['null', '0.6'], ['14', '14']]) {
+    load({digital_link: true, mcs_selection: 'auto', shannon_attenuation_factor: saved});
+    assert.equal(controls.shannon_attenuation_factor.value, shown, `alpha ${JSON.stringify(saved)}`);
+    assert.strictEqual(savedNumberOrRaw(controls.shannon_attenuation_factor, 0.6), saved);
+}
+// Valid JSON numbers still load into the controls and clear any retained raw value.
+load({digital_link: true, mcs_selection: 'auto', shannon_attenuation_factor: 1e-3, overhead_percent: 14});
 assert.equal(controls.shannon_attenuation_factor.value, '0.001');
 assert.equal(controls.overhead_percent.value, '14');
 assert.equal(controls.mcs_selection.value, 'auto');
 assert.equal(controls.shannon_attenuation_factor.dataset.savedRawJson, undefined);
 assert.strictEqual(savedNumberOrRaw(controls.overhead_percent, 0), 14);
+// Editing the field clears the retained value (the form-manager.js listener
+// deletes both markers); the edited number is then saved as a number.
+load({digital_link: true, mcs_selection: 'auto', shannon_attenuation_factor: '0x1'});
+delete controls.shannon_attenuation_factor.dataset.savedRawValue;
+delete controls.shannon_attenuation_factor.dataset.savedRawJson;
+controls.shannon_attenuation_factor.value = '0.7';
+assert.strictEqual(savedNumberOrRaw(controls.shannon_attenuation_factor, 0.6), 0.7);
 
 async function loadedMessage(data) {
     const messages = [];

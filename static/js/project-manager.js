@@ -131,18 +131,33 @@ function handleUnavailableLiveSourceV2(live) {
     return false;
 }
 
-// Review R11-U1: a saved value that its control cannot represent exactly is kept
-// verbatim, with its JSON type, until the user edits the field.  The browser
-// never converts it (JavaScript and the Python parser accept different numeric
-// grammars), so Save writes back exactly what was loaded and the run stays
-// blocked by the same field error.
+// Review R11-U1: a saved α/OH value that is not a plain finite JSON number is
+// kept verbatim, with its JSON type, until the user edits the field, so Save
+// writes back exactly what was loaded.  JSON has no non-finite number
+// (JSON.stringify(Infinity) is "null", which the server reads as absent), so a
+// non-finite number is kept as its text, which the parser still rejects.
 function retainSavedRaw(input, original) {
-    input.dataset.savedRawValue = typeof original === 'string' ? original : JSON.stringify(original);
-    input.dataset.savedRawJson = JSON.stringify(original);
+    const value = typeof original === 'number' && !Number.isFinite(original) ? String(original) : original;
+    input.dataset.savedRawValue = typeof value === 'string' ? value : JSON.stringify(value);
+    input.dataset.savedRawJson = JSON.stringify(value);
 }
 
-// The HTML "valid floating-point number" grammar that a number control accepts.
-const VALID_NUMBER_TEXT = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+// The saved decimal text the browser runs.  It follows the shared parser's
+// Python float() for ASCII text: surrounding whitespace, a sign, "1.", ".5" and
+// single underscores between digits; hexadecimal, "inf" and "nan" are rejected,
+// as there.  It is deliberately narrower in one respect: only ASCII digits are
+// accepted.  float() also reads other Unicode decimal digits (for example
+// Arabic-Indic), which JavaScript cannot convert; such a value is still kept
+// verbatim on Save, but the browser blocks the run until the field is edited.
+const SAVED_NUMBER_TEXT = /^\s*[+-]?(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?\s*$/;
+
+// The number the shared parser reads from a retained saved value, or NaN when it
+// rejects it.  The string "null" means the default, as in the parser.
+function savedRawNumber(original, fallback) {
+    if (original === 'null') return fallback;
+    if (typeof original !== 'string' || !SAVED_NUMBER_TEXT.test(original)) return NaN;
+    return Number(original.trim().replace(/_/g, ''));
+}
 
 function clearSavedRaw(input) {
     delete input.dataset.savedRawValue;
@@ -614,18 +629,23 @@ function populateForm(data) {
 
     const populateSavedNumber = (input, saved, fallbackText) => {
         if (!input) return;
-        const absent = saved === undefined || saved === null || saved === '';
-        // Only a number, or a string, is shown in the number control; any other
-        // JSON type is retained verbatim and blocks the run (review R11-U1).
-        const text = absent ? fallbackText
-            : (typeof saved === 'number' || typeof saved === 'string' ? String(saved) : null);
-        // Decide representability ourselves rather than relying on the browser's
-        // input sanitisation: hexadecimal, padded, non-finite or non-numeric text
-        // is retained verbatim and never converted.
-        const representable = text !== null && VALID_NUMBER_TEXT.test(text) && Number.isFinite(Number(text));
-        input.value = representable ? text : '';
-        if (representable) clearSavedRaw(input);
-        else retainSavedRaw(input, saved);
+        if (saved === undefined || saved === null || saved === '') {
+            input.value = fallbackText;
+            clearSavedRaw(input);
+            return;
+        }
+        if (typeof saved === 'number' && Number.isFinite(saved)) {
+            input.value = String(saved);
+            clearSavedRaw(input);
+            return;
+        }
+        // Anything else (a string, a non-finite number, an array, an object or a
+        // Boolean) is retained verbatim, so Save does not change its value or type
+        // (review R11-U1).  The control shows the number the parser reads from it,
+        // and stays empty when the parser rejects it; the run uses the same rule.
+        retainSavedRaw(input, saved);
+        const number = savedRawNumber(savedRawOriginal(input), Number(fallbackText));
+        input.value = Number.isFinite(number) ? String(number) : '';
     };
     populateSavedNumber(
         document.querySelector('[name="shannon_attenuation_factor"]'),

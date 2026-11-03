@@ -1824,13 +1824,17 @@ function parseDigitalLinkParams() {
     const codeRate = Number(codeRateInput?.value || 1);
     const alphaRaw = alphaInput?.dataset?.savedRawValue ?? alphaInput?.value ?? '';
     const overheadRaw = overheadInput?.dataset?.savedRawValue ?? overheadInput?.value ?? '';
-    const alpha = Number(alphaRaw);
-    const overhead = Number(overheadRaw);
-    // A retained raw value is one the number control could not represent, so it
-    // is invalid by construction: block the run when the field is used, instead
-    // of trusting JavaScript's wider numeric grammar (review R11-U1).
+    // A retained saved value (review R11-U1) is judged by the shared parser's
+    // rules (savedRawNumber in project-manager.js), never by JavaScript's wider
+    // Number() grammar, and is sent verbatim, so the server reads the saved text.
     const alphaRetained = alphaInput?.dataset?.savedRawValue !== undefined;
     const overheadRetained = overheadInput?.dataset?.savedRawValue !== undefined;
+    const retainedNumber = (input, fallback) => (
+        typeof savedRawNumber === 'function' && typeof savedRawOriginal === 'function'
+            ? savedRawNumber(savedRawOriginal(input), fallback) : NaN
+    );
+    const alpha = alphaRetained ? retainedNumber(alphaInput, 0.6) : Number(alphaRaw);
+    const overhead = overheadRetained ? retainedNumber(overheadInput, 0) : Number(overheadRaw);
 
     if (digitalLink && selection === 'fixed' && (!Number.isFinite(codeRate) || codeRate <= 0 || codeRate > 1)) {
         if (codeRateInput) {
@@ -1842,7 +1846,7 @@ function parseDigitalLinkParams() {
     }
     if (codeRateInput) codeRateInput.setCustomValidity('');
 
-    if (digitalLink && selection === 'auto' && (alphaRetained || String(alphaRaw).trim() === '' || !Number.isFinite(alpha) || alpha <= 0 || alpha > 1)) {
+    if (digitalLink && selection === 'auto' && ((!alphaRetained && String(alphaRaw).trim() === '') || !Number.isFinite(alpha) || alpha <= 0 || alpha > 1)) {
         if (alphaInput) {
             alphaInput.setCustomValidity('shannon_attenuation_factor must be in (0, 1]');
             alphaInput.reportValidity();
@@ -1852,7 +1856,7 @@ function parseDigitalLinkParams() {
     }
     if (alphaInput) alphaInput.setCustomValidity('');
 
-    if (digitalLink && (overheadRetained || String(overheadRaw).trim() === '' || !Number.isFinite(overhead) || overhead < 0 || overhead >= 50)) {
+    if (digitalLink && ((!overheadRetained && String(overheadRaw).trim() === '') || !Number.isFinite(overhead) || overhead < 0 || overhead >= 50)) {
         if (overheadInput) {
             overheadInput.setCustomValidity('overhead_percent must be in [0, 50)');
             overheadInput.reportValidity();
@@ -1867,8 +1871,8 @@ function parseDigitalLinkParams() {
         mcs_selection: selection,
         modulation: modulationInput?.value || 'QPSK',
         code_rate: codeRate,
-        shannon_attenuation_factor: String(alphaRaw).trim() || '0.6',
-        overhead_percent: String(overheadRaw).trim() || '0',
+        shannon_attenuation_factor: alphaRetained ? String(alphaRaw) : (String(alphaRaw).trim() || '0.6'),
+        overhead_percent: overheadRetained ? String(overheadRaw) : (String(overheadRaw).trim() || '0'),
     };
 }
 

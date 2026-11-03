@@ -3508,17 +3508,54 @@ def _complete_browser_saved_rf(data: dict) -> None:
     data["rf"] = complete_saved_rf_keys(rf)
 
 
+_RF_BOOLEAN_KEYS = frozenset({"digital_link", "compute_pfd"})
+
+
+def _is_browser_unsafe_number(value) -> bool:
+    """A number the browser cannot read back: non-finite, or beyond the float range.
+
+    An integer lexeme beyond the float range is strict JSON, but the browser
+    decodes it to Infinity and would save it back as null (review R12).
+    """
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    return isinstance(value, int) and abs(value) > sys.float_info.max
+
+
+def _json_safe_value(value):
+    """Return ``value`` with every unsafe number, at any depth, as its text.
+
+    Containers keep their structure and type, so an invalid saved value stays
+    invalid (a one-element array is not collapsed into a scalar).
+    """
+    if isinstance(value, dict):
+        return {key: _json_safe_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe_value(item) for item in value]
+    if not _is_browser_unsafe_number(value):
+        return value
+    if isinstance(value, float):
+        return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+    return str(value)
+
+
 def _json_safe_rf_values(rf: dict) -> dict:
-    """Replace non-finite RF numbers with their JSON-safe text (review R11-U2).
+    """Replace browser-unsafe RF numbers with their JSON-safe text (review R11-U2).
 
     JSON has no Infinity/NaN, and the browser cannot parse a response that holds
     them.  The text form stays invalid for the parser, so a run that uses the
     value still reports the key, and the user can correct it after loading.
+    Nested arrays and objects are converted too (review R12).
     """
-    safe = dict(rf)
+    safe = {}
     for key, value in rf.items():
-        if isinstance(value, float) and not math.isfinite(value):
-            safe[key] = "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+        if key in _RF_BOOLEAN_KEYS and _is_browser_unsafe_number(value):
+            # Keep the parser's reading of the flag (any non-zero number is on).
+            safe[key] = parse_bool_value(value, False)
+        else:
+            safe[key] = _json_safe_value(value)
     return safe
 
 

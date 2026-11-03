@@ -110,6 +110,22 @@ const parseDocument = {
     },
 };
 const parseContext = {document: parseDocument, Number, String, alert() {}};
+// The production helpers that judge a retained saved value (project-manager.js).
+const projectSource = fs.readFileSync('static/js/project-manager.js', 'utf8');
+function extractTopLevel(text, name) {
+    const start = text.indexOf(`function ${name}(`);
+    assert.notEqual(start, -1, `${name} must exist`);
+    let depth = 0;
+    for (let index = text.indexOf('{', start); index < text.length; index += 1) {
+        if (text[index] === '{') depth += 1;
+        if (text[index] === '}' && --depth === 0) return text.slice(start, index + 1);
+    }
+    throw new Error(`Could not extract ${name}`);
+}
+const savedNumberLine = projectSource.split(/\r?\n/).find(line => line.startsWith('const SAVED_NUMBER_TEXT'));
+vm.runInNewContext([savedNumberLine, extractTopLevel(projectSource, 'savedRawNumber'),
+    extractTopLevel(projectSource, 'savedRawOriginal')].join('\n')
+    + '\nthis.savedRawNumber = savedRawNumber; this.savedRawOriginal = savedRawOriginal;', parseContext);
 vm.runInNewContext(`function parseDigitalLinkParams${parseSource}`, parseContext);
 parseInputs.mcs_selection.value = 'auto';
 assert.equal(parseContext.parseDigitalLinkParams(), null);
@@ -130,6 +146,32 @@ assert.equal(fixedParams.shannon_attenuation_factor, '0x1');
 parseInputs.overhead_percent.dataset.savedRawValue = '0x10';
 assert.equal(parseContext.parseDigitalLinkParams(), null);
 assert.equal(parseInputs.overhead_percent.validity, 'overhead_percent must be in [0, 50)');
+// A retained JSON array blocks too (savedRawJson carries the type).
+parseInputs.overhead_percent.dataset.savedRawValue = '[16]';
+parseInputs.overhead_percent.dataset.savedRawJson = '[16]';
+assert.equal(parseContext.parseDigitalLinkParams(), null);
+delete parseInputs.overhead_percent.dataset.savedRawJson;
+// Review R12: retained strings follow the shared parser (Python float()), not the
+// HTML number grammar, and are sent verbatim so the server reads the saved text.
+parseInputs.mcs_selection.value = 'auto';
+for (const [alpha, overhead] of [[' 0.6', '+12'], ['1.', '0.5 '], ['.5', '1_0'], ['null', 'null']]) {
+    parseInputs.shannon_attenuation_factor.dataset.savedRawValue = alpha;
+    parseInputs.overhead_percent.dataset.savedRawValue = overhead;
+    const params = parseContext.parseDigitalLinkParams();
+    assert.notEqual(params, null, `${JSON.stringify([alpha, overhead])} must run, as on the server`);
+    assert.equal(params.shannon_attenuation_factor, alpha);
+    assert.equal(params.overhead_percent, overhead);
+}
+// Non-ASCII decimal digits are deliberately outside the browser grammar (see
+// SAVED_NUMBER_TEXT): Arabic-Indic "0.6" is blocked until the field is edited.
+for (const [alpha, overhead] of [['1_0', '0'], ['Infinity', '0'], ['0.6', '1__0'], ['0.6', 'NaN'], ['0.6', ' '],
+                                  ['٠.٦', '0']]) {
+    parseInputs.shannon_attenuation_factor.dataset.savedRawValue = alpha;
+    parseInputs.overhead_percent.dataset.savedRawValue = overhead;
+    assert.equal(parseContext.parseDigitalLinkParams(), null, `${JSON.stringify([alpha, overhead])} must be blocked`);
+}
+delete parseInputs.shannon_attenuation_factor.dataset.savedRawValue;
+parseInputs.shannon_attenuation_factor.value = '0.6';
 // A retained array-valued mode blocks the run with the link on or off.
 delete parseInputs.overhead_percent.dataset.savedRawValue;
 parseInputs.mcs_selection.dataset.savedRawValue = '["auto"]';

@@ -26,7 +26,7 @@ OTHER = "save-binding-other"
 RF = {
     "rf_schema_version": 2,
     "digital_link": False,
-    "mcs_selection": "Fixed",
+    "mcs_selection": "fixed",
     "modulation": "QPSK",
     "code_rate": 0.5,
     "shannon_attenuation_factor": 1.0,
@@ -1520,3 +1520,85 @@ def test_run_input_digital_link_follows_the_shared_boolean_parser(value, expecte
 def test_an_empty_run_input_digital_link_keeps_the_form_value(value):
     mapper = dict((name, convert) for name, _path, convert in sp._RUN_INPUT_LINK_FIELDS)["digital_link"]
     assert mapper(value) is None
+
+
+# --- Review R12: integer overflow and Boolean keys in a loaded RF block ---
+
+
+_BIG = "1" + "0" * 400
+
+
+@pytest.mark.parametrize(
+    ("token", "expected"),
+    [
+        (_BIG, _BIG),
+        ("-" + _BIG, "-" + _BIG),
+        ("1e309", "Infinity"),
+        ("-1e309", "-Infinity"),
+        # Review R12 (nested): containers keep their type; unsafe leaves become text.
+        ("[1e309]", ["Infinity"]),
+        ("[-" + _BIG + "]", ["-" + _BIG]),
+        ('{"bad": 1e309}', {"bad": "Infinity"}),
+        ('{"bad": [' + _BIG + ']}', {"bad": [_BIG]}),
+    ],
+)
+def test_a_browser_unsafe_alpha_and_overhead_stay_invalid_through_load_save_and_reload(env, token, expected):
+    """A value the browser cannot read back must not be repaired to the default.
+
+    The browser decodes an overflowing number to Infinity, and JSON.stringify
+    turns that into null, which the parser reads as absent.  Load therefore sends
+    every such number, at any depth, as text, keeping the outer JSON type.
+    """
+    import io
+
+    from astra_shared.rf_schema import RfKeyError
+
+    client, _tmp_path = env
+    fixture = Path(__file__).parent / "baselines" / "automatic_mcs_v1" / "01_point_fixed_v1.json"
+    body = json.loads(fixture.read_text(encoding="utf-8"))
+    body["name"] = "int-overflow"
+    body["rf"] = {**RF, "digital_link": True, "mcs_selection": "auto",
+                  "shannon_attenuation_factor": "__ALPHA__", "overhead_percent": "__OH__"}
+    text = json.dumps(body).replace('"__ALPHA__"', token).replace('"__OH__"', token)
+
+    imported = client.post(
+        "/import_project?overwrite=1",
+        data={"config_file": (io.BytesIO(text.encode("utf-8")), "int-overflow.json")},
+        content_type="multipart/form-data",
+    )
+    assert imported.status_code == 200, imported.get_json()
+
+    def load_rf():
+        loaded = client.get("/load_project/int-overflow")
+        assert loaded.status_code == 200
+        return json.loads(loaded.get_data(as_text=True), parse_constant=lambda token: pytest.fail(token))["rf"]
+
+    rf = load_rf()
+    assert rf["shannon_attenuation_factor"] == expected
+    assert rf["overhead_percent"] == expected
+
+    # The browser retains the text and saves it back unchanged (project-manager.js).
+    saved = {**body, "rf": rf, "config_only": True, "overwrite": True}
+    response, _ = _save(client, saved)
+    assert response.status_code == 200, response.get_json()
+
+    rf = load_rf()
+    assert rf["shannon_attenuation_factor"] == expected
+    assert rf["overhead_percent"] == expected
+    with pytest.raises(RfKeyError) as error:
+        sp.parse_rf_params(rf)
+    assert error.value.key in ("shannon_attenuation_factor", "overhead_percent")
+    # Hidden (Fixed mode, link on) alpha stays saved but does not block the run.
+    hidden = {**rf, "mcs_selection": "fixed", "overhead_percent": 0}
+    assert sp.parse_rf_params(hidden)["shannon_attenuation_factor"] == 0.6
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), 10**400])
+def test_json_safe_rf_values_keep_the_parser_reading_of_a_boolean_key(value):
+    from astra_shared.rf_schema import parse_bool_value
+
+    safe = sp._json_safe_rf_values({"digital_link": value, "compute_pfd": value, "rf_schema_version": 2})
+
+    assert safe["digital_link"] is parse_bool_value(value, False)
+    assert safe["compute_pfd"] is parse_bool_value(value, False)
+    json.dumps(safe, allow_nan=False)
