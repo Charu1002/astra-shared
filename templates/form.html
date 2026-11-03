@@ -176,7 +176,7 @@
 
         <div class="sidebar-status">
             <span class="status-dot"></span>
-            <span id="mode-summary">Synthetic + Point Analysis</span>
+            <span id="mode-summary">Synthetic + Coverage</span>
         </div>
 
         <div class="sidebar-footer">
@@ -1090,14 +1090,14 @@
             <div class="section-header">Analysis Mode</div>
             <div class="mode-toggle">
                 <label class="mode-option selected">
-                    <input type="radio" name="analysis_mode" value="point" checked>
-                    <div class="mode-title">Point Analysis</div>
-                    <div class="mode-desc">Received power time-series for a single ground location</div>
-                </label>
-                <label class="mode-option">
-                    <input type="radio" name="analysis_mode" value="coverage">
+                    <input type="radio" name="analysis_mode" value="coverage" checked>
                     <div class="mode-title">Coverage Prediction</div>
                     <div class="mode-desc">Heatmap visualization over geographic area</div>
+                </label>
+                <label class="mode-option">
+                    <input type="radio" name="analysis_mode" value="point">
+                    <div class="mode-title">Point Analysis</div>
+                    <div class="mode-desc">Received power time-series for a single ground location</div>
                 </label>
                 <label class="mode-option">
                     <input type="radio" name="analysis_mode" value="footprint">
@@ -1107,7 +1107,7 @@
             </div>
 
             <!-- Point Analysis Fields -->
-            <div id="point-fields" class="conditional-fields active">
+            <div id="point-fields" class="conditional-fields">
                 <div class="section-header">Ground Station</div>
                 <div class="form-grid form-grid-3">
                     <div class="field">
@@ -1141,7 +1141,7 @@
             </div>
 
             <!-- Coverage Prediction Fields -->
-            <div id="coverage-fields" class="conditional-fields">
+            <div id="coverage-fields" class="conditional-fields active">
                 <div class="section-header">Coverage Area</div>
 
                 <div class="aoi-mode-toggle">

@@ -118,21 +118,21 @@ class TestModeToggles:
         page.goto(base_url)
         page.click("button[data-tab='analysis']")
 
-        # Default is point analysis
+        # Default is coverage prediction
+        expect(page.locator("input[name='analysis_mode'][value='coverage']")).to_be_checked()
+        expect(page.locator("#coverage-fields")).to_be_visible()
+        expect(page.locator("#point-fields")).to_be_hidden()
+
+        # Switch to point
+        page.click("label.mode-option:has-text('Point Analysis')")
         expect(page.locator("input[name='analysis_mode'][value='point']")).to_be_checked()
         expect(page.locator("#point-fields")).to_be_visible()
         expect(page.locator("#coverage-fields")).to_be_hidden()
 
-        # Switch to coverage
+        # Switch back to coverage
         page.click("label.mode-option:has-text('Coverage Prediction')")
         expect(page.locator("input[name='analysis_mode'][value='coverage']")).to_be_checked()
-        expect(page.locator("#point-fields")).to_be_hidden()
         expect(page.locator("#coverage-fields")).to_be_visible()
-
-        # Switch back to point
-        page.click("label.mode-option:has-text('Point Analysis')")
-        expect(page.locator("input[name='analysis_mode'][value='point']")).to_be_checked()
-        expect(page.locator("#point-fields")).to_be_visible()
 
     def test_manual_geo_footprint_preserves_explicit_minus_110_across_mode_switch(
         self, page: Page, base_url: str

@@ -266,6 +266,13 @@ CITY_PRESET_GROUPS: list[dict] = [
             {"value": "asia/sydney", "label": "Sydney"},
         ],
     },
+    {
+        "key": "americas",
+        "label": "Americas",
+        "options": [
+            {"value": "americas/santiago", "label": "Santiago"},
+        ],
+    },
 ]
 
 CITY_PRESETS: dict[str, dict] = {

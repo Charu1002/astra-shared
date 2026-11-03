@@ -141,7 +141,17 @@ class TestCityPresets(unittest.TestCase):
 
     def test_city_groups_keep_requested_order(self):
         labels = [group["label"] for group in CITY_PRESET_GROUPS]
-        self.assertEqual(labels, ["India", "United States", "Japan", "Europe", "Asia"])
+        self.assertEqual(labels, ["India", "United States", "Japan", "Europe", "Asia", "Americas"])
+
+    def test_americas_options_include_santiago(self):
+        americas = next(group for group in CITY_PRESET_GROUPS if group["key"] == "americas")
+        self.assertIn({"value": "americas/santiago", "label": "Santiago"}, americas["options"])
+
+    def test_santiago_geojson_loads(self):
+        self._require_city_boundaries()
+        boundary = load_city_boundary("americas/santiago", BOUNDARIES_DIR)
+        self.assertIsInstance(boundary, dict)
+        self.assertIn("type", boundary)
 
     def test_city_default_and_curated_size(self):
         self.assertIn("india/bengaluru", CITY_PRESETS)
