@@ -823,7 +823,11 @@ def radio_footprint(
             cancel_event=cancel_event,
             owned_job_ids=owned_job_ids,
         )
-    except (RadioValidationError, RadioRuntimeError, ClutterConfigError, RfConfigError):
+    # Typed request errors reach the caller with every code. A runtime engine
+    # failure (RadioRuntimeError) keeps main's behaviour below: it is recorded
+    # for the health indicator and the wrapper returns its usual failure
+    # result, so callers keep their fallback.
+    except (RadioValidationError, ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "footprint", exc)
@@ -917,7 +921,11 @@ def radio_multibeam_cinr(
         points = result.get("points", [])
         bounds = result.get("bounds", {})
         return GridResult(points, bounds, result.get("clutter"), result.get("clutter_counts"))
-    except (RadioValidationError, RadioRuntimeError, ClutterConfigError, RfConfigError):
+    # Typed request errors reach the caller with every code. A runtime engine
+    # failure (RadioRuntimeError) keeps main's behaviour below: it is recorded
+    # for the health indicator and the wrapper returns its usual failure
+    # result, so callers keep their fallback.
+    except (RadioValidationError, ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "multibeam-cinr", exc)
@@ -938,7 +946,11 @@ def radio_point_analysis(payload: dict) -> dict | None:
         return None
     try:
         return _post_sync(RADIO_ENGINE_URL, "/jobs/point-analysis", payload)
-    except (RadioValidationError, RadioRuntimeError, ClutterConfigError, RfConfigError):
+    # Typed request errors reach the caller with every code. A runtime engine
+    # failure (RadioRuntimeError) keeps main's behaviour below: it is recorded
+    # for the health indicator and the wrapper returns its usual failure
+    # result, so callers keep their fallback.
+    except (RadioValidationError, ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "point-analysis", exc)
@@ -1564,7 +1576,11 @@ def radio_antenna_pattern(rf_params: dict) -> dict:
         }
     try:
         return _post_sync(RADIO_ENGINE_URL, "/utils/antenna-pattern", rf_params)
-    except (RadioValidationError, RadioRuntimeError, ClutterConfigError, RfConfigError):
+    # Typed request errors reach the caller with every code. A runtime engine
+    # failure (RadioRuntimeError) keeps main's behaviour below: it is recorded
+    # for the health indicator and the wrapper returns its usual failure
+    # result, so callers keep their fallback.
+    except (RadioValidationError, ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "antenna-pattern", exc)

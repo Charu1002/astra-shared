@@ -447,6 +447,70 @@ def test_production_engine_wrappers_reraise_rf_config_error(monkeypatch, wrapper
         calls[wrapper]()
 
 
+def _main_failure_wrappers():
+    return {
+        "footprint": lambda: engine_client.radio_footprint([], _v2_rf(), -120, "2026-01-01T00:00:00Z"),
+        "multibeam": lambda: engine_client.radio_multibeam_cinr(0, 0, 35786, [], _v2_rf()),
+        "point": lambda: engine_client.radio_point_analysis({"rf": _v2_rf()}),
+        "antenna_pattern": lambda: engine_client.radio_antenna_pattern(_v2_rf()),
+    }
+
+
+def _patch_engine_calls(monkeypatch, error):
+    monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+    monkeypatch.setattr(engine_client, "is_radio_available", lambda: True)
+    for name in ("_post_sync", "_post_async", "_post_with_retry"):
+        monkeypatch.setattr(engine_client, name, MagicMock(side_effect=error))
+
+
+@pytest.mark.parametrize("wrapper", ["footprint", "multibeam", "point", "antenna_pattern"])
+def test_runtime_engine_failure_keeps_mains_record_and_fallback(monkeypatch, wrapper):
+    """Review R13 (I-3): a runtime failure is recorded and not raised in these four.
+
+    On main they record the failure for the health indicator and return their
+    failure result, and callers (for example the multibeam fallback) rely on it.
+    Automatic MCS only needs the typed request errors to reach the user.
+    """
+    failure = engine_client.RadioRuntimeError(
+        {
+            "error": "earth_fixed_runtime_failed",
+            "errors": [{"code": "engine_job_failed", "field": None, "message": "Engine job j1 failed."}],
+        }
+    )
+    _patch_engine_calls(monkeypatch, failure)
+    recorded = []
+    monkeypatch.setattr(
+        engine_client,
+        "record_engine_failure",
+        lambda engine, operation, exc: recorded.append((engine, operation, exc)) or "server",
+    )
+
+    result = _main_failure_wrappers()[wrapper]()
+
+    assert [(engine, exc) for engine, _operation, exc in recorded] == [("radio", failure)]
+    if wrapper in ("footprint", "antenna_pattern"):
+        assert result["error"] == "Radio engine request failed"
+    else:
+        assert result is None
+
+
+@pytest.mark.parametrize("wrapper", ["footprint", "multibeam", "point", "antenna_pattern"])
+def test_request_validation_error_still_reaches_the_caller(monkeypatch, wrapper):
+    envelope = {
+        "error": "request_validation_failed",
+        "errors": [{"code": "overhead_percent_invalid", "field": "overhead_percent", "message": "m"}],
+    }
+    _patch_engine_calls(monkeypatch, engine_client.RadioValidationError(envelope))
+    recorded = []
+    monkeypatch.setattr(engine_client, "record_engine_failure", lambda *args: recorded.append(args) or "server")
+
+    with pytest.raises(engine_client.RadioValidationError) as error:
+        _main_failure_wrappers()[wrapper]()
+
+    assert error.value.codes == ["overhead_percent_invalid"]
+    assert recorded == []
+
+
 def test_cli_rejects_invalid_active_alpha_before_run_batch(tmp_path: Path, monkeypatch):
     from click.testing import CliRunner
 
