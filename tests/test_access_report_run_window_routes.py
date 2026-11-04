@@ -223,7 +223,17 @@ def _save(client, name, run_id, overwrite=False):
             "run_id": run_id,
             "overwrite": overwrite,
             "constellation": {"mode": "synthetic"},
-            "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": 50},
+            "rf": {
+                "rf_schema_version": 2,
+                "clutter_mode": "disabled",
+                "clutter_percentile": 50,
+                "digital_link": False,
+                "mcs_selection": "fixed",
+                "modulation": "QPSK",
+                "code_rate": 1,
+                "shannon_attenuation_factor": 0.6,
+                "overhead_percent": 0,
+            },
         },
     )
     assert response.status_code == 200, response.get_json()
@@ -303,4 +313,4 @@ def test_rev1_project_save_hands_the_saved_config_to_the_exporter(env, monkeypat
         _save(client, "kdorb2", run_id)
 
     assert calls and calls[0]["config"]["constellation"]["mode"] == "synthetic"
-    assert calls[0]["config"]["rf"]["rf_schema_version"] == 1
+    assert calls[0]["config"]["rf"]["rf_schema_version"] == 2

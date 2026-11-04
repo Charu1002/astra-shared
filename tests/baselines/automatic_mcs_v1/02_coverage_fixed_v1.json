@@ -1,0 +1,6 @@
+{
+  "name": "automatic-mcs-v1-coverage",
+  "constellation": {"mode": "synthetic", "synthetic": {"num_planes": 1, "sats_per_plane": 1, "altitude_km": 550, "inclination_deg": 53, "epoch": "2026-10-01T00:00", "duration_h": 0.02, "step_s": 60}},
+  "rf": {"rf_schema_version": 1, "frequency_ghz": 12, "bandwidth_mhz": 10, "eirp_dbw": 70, "rx_gain_dbi": 0, "antenna_model": "gaussian", "beamwidth_deg": 4.5, "clutter_mode": "disabled", "clutter_percentile": null, "data_rate_bps": 5000000, "modulation": "16QAM", "code_rate": 0.75},
+  "analysis": {"mode": "coverage", "coverage": {"lat": 12.97, "lon": 77.59, "side_length_km": 20, "granularity_km": 10, "min_el": 10, "duration_h": 0.02, "step_s": 60}}
+}

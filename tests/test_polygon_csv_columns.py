@@ -81,8 +81,15 @@ def test_polygon_columns_are_appended_at_the_end_not_mid_row(tmp_path: Path):
 
     assert header[0] == "timestamp"
     assert header[1] == "sat_id"  # not shifted by polygon columns anymore
-    # V3-02: effective_granularity_km appended after polygon_id/polygon_name.
-    assert header[-3:] == ["polygon_id", "polygon_name", "effective_granularity_km"]
+    # V3-02 keeps the polygon fields together, while Automatic MCS appends its
+    # two result columns after every pre-existing column.
+    assert header[-5:] == [
+        "polygon_id",
+        "polygon_name",
+        "effective_granularity_km",
+        "mcs_index",
+        "peak_data_rate_bps",
+    ]
 
 
 def test_polygon_id_is_sanitized_against_formula_injection(tmp_path: Path):

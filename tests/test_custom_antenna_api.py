@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 
-import time
 import json
 import shutil
 import tempfile
+import time
 from collections import deque
-from pathlib import Path
 from io import BytesIO
+from pathlib import Path
 
 import pytest
-import csv_writers
 
+import csv_writers
 import satellite_planner
 from satellite_planner import (
     _CUSTOM_ANTENNA_CSRF_SESSION_KEY,
@@ -69,12 +69,15 @@ def _patch_fixed_coverage_route(monkeypatch, captured):
 
     def capture_coverage_grid(*args, **kwargs):
         captured["custom_antenna"] = kwargs.get("custom_antenna")
-        return ([{"grid_lat": 12.0, "grid_lon": 77.0, "rx": -90.0}], {
-            "south": 11.0,
-            "north": 13.0,
-            "west": 76.0,
-            "east": 78.0,
-        })
+        return (
+            [{"grid_lat": 12.0, "grid_lon": 77.0, "rx": -90.0}],
+            {
+                "south": 11.0,
+                "north": 13.0,
+                "west": 76.0,
+                "east": 78.0,
+            },
+        )
 
     monkeypatch.setattr(satellite_planner, "build_coverage_grid", capture_coverage_grid)
     monkeypatch.setattr(satellite_planner, "write_coverage_grid_csv", lambda *args, **kwargs: None)
@@ -334,7 +337,7 @@ def test_globe_prepare_resolves_custom_pattern_id_before_rf_parse(monkeypatch):
     }
     captured = {}
 
-    def capture_parse_rf_params(params):
+    def capture_parse_rf_params(params, **kwargs):
         captured.update(params)
         raise RuntimeError("stop after rf parse")
 
@@ -380,12 +383,15 @@ def test_custom_antenna_prepare_ready_route_uses_one_canonical_payload(monkeypat
 
     def capture_coverage_grid(*args, **kwargs):
         captured["custom_antenna"] = kwargs.get("custom_antenna")
-        return ([{"grid_lat": 12.0, "grid_lon": 77.0, "rx": -90.0}], {
-            "south": 11.0,
-            "north": 13.0,
-            "west": 76.0,
-            "east": 78.0,
-        })
+        return (
+            [{"grid_lat": 12.0, "grid_lon": 77.0, "rx": -90.0}],
+            {
+                "south": 11.0,
+                "north": 13.0,
+                "west": 76.0,
+                "east": 78.0,
+            },
+        )
 
     monkeypatch.setattr(satellite_planner, "build_coverage_grid", capture_coverage_grid)
     monkeypatch.setattr(satellite_planner, "write_coverage_grid_csv", lambda *args, **kwargs: None)
@@ -426,19 +432,25 @@ def test_custom_antenna_prepare_ready_route_uses_one_canonical_payload(monkeypat
             assert prepared.status_code == 200, prepared.get_json()
             run_id = prepared.get_json()["run_id"]
 
-            ready = client.get("/globe", query_string={
-                **params,
-                "ready": "1",
-                "run_id": run_id,
-                "custom_pattern_id": handle,
-            })
-            changed = client.get("/globe", query_string={
-                **params,
-                "ready": "1",
-                "run_id": run_id,
-                "custom_pattern_id": handle,
-                "cov_side": "20",
-            })
+            ready = client.get(
+                "/globe",
+                query_string={
+                    **params,
+                    "ready": "1",
+                    "run_id": run_id,
+                    "custom_pattern_id": handle,
+                },
+            )
+            changed = client.get(
+                "/globe",
+                query_string={
+                    **params,
+                    "ready": "1",
+                    "run_id": run_id,
+                    "custom_pattern_id": handle,
+                    "cov_side": "20",
+                },
+            )
     finally:
         shutil.rmtree(isolated_projects, ignore_errors=True)
 
@@ -515,6 +527,7 @@ def test_custom_antenna_general_coverage_compute_path_prepare_ready(monkeypatch)
     monkeypatch.setattr(satellite_planner, "PROJECTS_DIR", Path(isolated_projects))
     monkeypatch.setattr(satellite_planner, "_cleanup_custom_antenna_viewer_cache", lambda: None)
     monkeypatch.setattr(satellite_planner, "resolve_output_dir", lambda: Path(isolated_projects))
+
     def capture_temporal(**kwargs):
         captured["custom_antenna"] = kwargs["custom_antenna"]
         return [{"time_iso": "2026-01-01T00:00:00Z", "grid": [], "bounds": {}}]
@@ -581,12 +594,15 @@ def test_custom_antenna_geo_multibeam_prepare_ready(monkeypatch):
 
     def capture_cinr(**kwargs):
         captured["custom_antenna"] = kwargs["custom_antenna"]
-        return ([{"lat": 12.0, "lon": 77.0, "sat_id": "GEO-1", "beam_id": "B1", "cinr_db": 12.0}], {
-            "min_lat": 11.0,
-            "max_lat": 13.0,
-            "min_lon": 76.0,
-            "max_lon": 78.0,
-        })
+        return (
+            [{"lat": 12.0, "lon": 77.0, "sat_id": "GEO-1", "beam_id": "B1", "cinr_db": 12.0}],
+            {
+                "min_lat": 11.0,
+                "max_lat": 13.0,
+                "min_lon": 76.0,
+                "max_lon": 78.0,
+            },
+        )
 
     monkeypatch.setattr(satellite_planner, "_radio_multibeam_cinr_http", capture_cinr)
     monkeypatch.setattr(csv_writers, "write_multibeam_cinr_csv", lambda *args, **kwargs: None)
@@ -596,13 +612,28 @@ def test_custom_antenna_geo_multibeam_prepare_ready(monkeypatch):
         "const_mode": "geo",
         "analysis_mode": "coverage",
         "geo_source": "manual",
-        "geo_satellites_json": json.dumps([{
-            "id": "GEO-1", "name": "GEO-1", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0,
-        }]),
+        "geo_satellites_json": json.dumps(
+            [
+                {
+                    "id": "GEO-1",
+                    "name": "GEO-1",
+                    "lat": 0.0,
+                    "lon": 77.0,
+                    "alt_km": 35786.0,
+                }
+            ]
+        ),
         "multibeam_enabled": "1",
-        "multibeam_json": json.dumps([{
-            "label": "B1", "target_lat": 12.0, "target_lon": 77.0, "freq_group": 1,
-        }]),
+        "multibeam_json": json.dumps(
+            [
+                {
+                    "label": "B1",
+                    "target_lat": 12.0,
+                    "target_lon": 77.0,
+                    "freq_group": 1,
+                }
+            ]
+        ),
         "freq_reuse_factor": "1",
         "rf_schema_version": "1",
         "clutter_mode": "disabled",

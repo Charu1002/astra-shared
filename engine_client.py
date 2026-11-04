@@ -31,6 +31,7 @@ from typing import Callable
 import requests
 import requests.adapters
 from astra_shared.clutter_config import ClutterConfigError, normalize_clutter_rf
+from astra_shared.rf_schema import RfConfigError, convert_rf_block
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ class GridResult(tuple):
         result.clutter = clutter
         result.clutter_counts = clutter_counts
         return result
+
 
 # ---------------------------------------------------------------------------
 # Config
@@ -544,7 +546,9 @@ def _post_async(
         if job_status.get("status") == "FAILED":
             eng_status["active"] = False
             if job_status.get("error_envelope"):
-                _raise_structured_radio_error(type("Response", (), {"json": lambda self, body=job_status["error_envelope"]: body})())
+                _raise_structured_radio_error(
+                    type("Response", (), {"json": lambda self, body=job_status["error_envelope"]: body})()
+                )
             _assert_job_owned(job_id, owned_job_ids)
             rr = sess.get(f"{base_url}/jobs/{job_id}/result", timeout=timeout, headers=_engine_headers())
             if not rr.ok:
@@ -555,7 +559,12 @@ def _post_async(
             # is owned by the UI propagation-completeness adapter. This helper is
             # shared by coverage, rf-log, footprint, and constellation ops, so
             # mislabeling would send retry/fallback logic down the wrong branch.
-            raise RadioRuntimeError({"error": "earth_fixed_runtime_failed", "errors": [{"code": "engine_job_failed", "field": None, "message": f"Engine job {job_id} failed."}]})
+            raise RadioRuntimeError(
+                {
+                    "error": "earth_fixed_runtime_failed",
+                    "errors": [{"code": "engine_job_failed", "field": None, "message": f"Engine job {job_id} failed."}],
+                }
+            )
 
         # After max_wait seconds show the "still computing" panel
         if not warned and elapsed >= max_wait:
@@ -690,6 +699,7 @@ def _rf_to_payload(rf_params: dict) -> dict:
     Convert an internal rf_params dict (from parse_rf_params) into a flat
     payload dict that the radio engine endpoints accept.
     """
+    rf_params, _ = convert_rf_block(rf_params)
     antenna_model = str(rf_params.get("antenna_model", "gaussian")).strip().lower()
     custom_antenna = rf_params.get("custom_antenna")
     if antenna_model == "custom" and not _custom_antenna_is_valid(custom_antenna):
@@ -718,9 +728,12 @@ def _rf_to_payload(rf_params: dict) -> dict:
         "system_noise_temp_k": rf_params.get("system_noise_temp_k", 290.0),
         "bandwidth_hz": rf_params.get("bandwidth_hz"),
         **normalize_clutter_rf(rf_params),
+        "digital_link": rf_params.get("digital_link", False),
+        "mcs_selection": rf_params.get("mcs_selection", "fixed"),
         "modulation": rf_params.get("modulation", "QPSK"),
-        "data_rate_bps": rf_params.get("data_rate_bps"),
         "code_rate": rf_params.get("code_rate", 1.0),
+        "shannon_attenuation_factor": rf_params.get("shannon_attenuation_factor", 0.6),
+        "overhead_percent": rf_params.get("overhead_percent", 0.0),
         "compute_pfd": rf_params.get("compute_pfd", True),
         "pfd_limit_band": rf_params.get("pfd_limit_band"),
         "pfd_ref_bw_hz": rf_params.get("pfd_ref_bw_hz", 1.0e6),
@@ -810,7 +823,11 @@ def radio_footprint(
             cancel_event=cancel_event,
             owned_job_ids=owned_job_ids,
         )
-    except ClutterConfigError:
+    # Typed request errors reach the caller with every code. A runtime engine
+    # failure (RadioRuntimeError) keeps main's behaviour below: it is recorded
+    # for the health indicator and the wrapper returns its usual failure
+    # result, so callers keep their fallback.
+    except (RadioValidationError, ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "footprint", exc)
@@ -904,7 +921,11 @@ def radio_multibeam_cinr(
         points = result.get("points", [])
         bounds = result.get("bounds", {})
         return GridResult(points, bounds, result.get("clutter"), result.get("clutter_counts"))
-    except ClutterConfigError:
+    # Typed request errors reach the caller with every code. A runtime engine
+    # failure (RadioRuntimeError) keeps main's behaviour below: it is recorded
+    # for the health indicator and the wrapper returns its usual failure
+    # result, so callers keep their fallback.
+    except (RadioValidationError, ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "multibeam-cinr", exc)
@@ -983,7 +1004,11 @@ def radio_coverage(
             payload["coverage_time"] = coverage_time
         if configured_satellite_manifest is not None:
             payload["configured_satellite_manifest"] = configured_satellite_manifest
-        if coverage_result_id is not None and isinstance(configured_satellite_manifest, list) and configured_satellite_manifest:
+        if (
+            coverage_result_id is not None
+            and isinstance(configured_satellite_manifest, list)
+            and configured_satellite_manifest
+        ):
             payload["coverage_result_id"] = coverage_result_id
         result = _post_with_retry(
             _post_async,
@@ -999,7 +1024,7 @@ def radio_coverage(
         points = result.get("points", [])
         bounds = result.get("bounds", {})
         return GridResult(points, bounds, result.get("clutter"), result.get("clutter_counts"))
-    except (RadioValidationError, RadioRuntimeError, ClutterConfigError):
+    except (RadioValidationError, RadioRuntimeError, ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "coverage", exc)
@@ -1200,12 +1225,34 @@ def constellation_geo_positions(
         return None
     except requests.exceptions.Timeout as exc:
         record_engine_failure("constellation", "geo-positions", exc)
-        raise RadioRuntimeError({"error": "earth_fixed_runtime_failed", "errors": [{"code": "coverage_propagation_failed", "field": "satellites", "message": "Constellation propagation timed out."}]}) from exc
+        raise RadioRuntimeError(
+            {
+                "error": "earth_fixed_runtime_failed",
+                "errors": [
+                    {
+                        "code": "coverage_propagation_failed",
+                        "field": "satellites",
+                        "message": "Constellation propagation timed out.",
+                    }
+                ],
+            }
+        ) from exc
     except (RadioValidationError, RadioRuntimeError):
         raise
     except Exception as exc:
         record_engine_failure("constellation", "geo-positions", exc)
-        raise RadioRuntimeError({"error": "earth_fixed_runtime_failed", "errors": [{"code": "coverage_propagation_failed", "field": "satellites", "message": "Constellation propagation failed."}]}) from exc
+        raise RadioRuntimeError(
+            {
+                "error": "earth_fixed_runtime_failed",
+                "errors": [
+                    {
+                        "code": "coverage_propagation_failed",
+                        "field": "satellites",
+                        "message": "Constellation propagation failed.",
+                    }
+                ],
+            }
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1388,12 +1435,34 @@ def constellation_coverage_positions(
         return None
     except requests.exceptions.Timeout as exc:
         record_engine_failure("constellation", "coverage-positions", exc)
-        raise RadioRuntimeError({"error": "earth_fixed_runtime_failed", "errors": [{"code": "coverage_propagation_failed", "field": "satellites", "message": "Constellation propagation timed out."}]}) from exc
+        raise RadioRuntimeError(
+            {
+                "error": "earth_fixed_runtime_failed",
+                "errors": [
+                    {
+                        "code": "coverage_propagation_failed",
+                        "field": "satellites",
+                        "message": "Constellation propagation timed out.",
+                    }
+                ],
+            }
+        ) from exc
     except (RadioValidationError, RadioRuntimeError):
         raise
     except Exception as exc:
         record_engine_failure("constellation", "coverage-positions", exc)
-        raise RadioRuntimeError({"error": "earth_fixed_runtime_failed", "errors": [{"code": "coverage_propagation_failed", "field": "satellites", "message": "Constellation propagation failed."}]}) from exc
+        raise RadioRuntimeError(
+            {
+                "error": "earth_fixed_runtime_failed",
+                "errors": [
+                    {
+                        "code": "coverage_propagation_failed",
+                        "field": "satellites",
+                        "message": "Constellation propagation failed.",
+                    }
+                ],
+            }
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1440,7 +1509,7 @@ def radio_point_analysis_bulk(
         if handover_context_by_sat_id:
             payload["handover_context_by_sat_id"] = handover_context_by_sat_id
         return _post_sync(RADIO_ENGINE_URL, "/utils/point-analysis-bulk", payload)
-    except (RadioValidationError, RadioRuntimeError, ClutterConfigError):
+    except (RadioValidationError, RadioRuntimeError, ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "point-analysis-bulk", exc)
@@ -1566,7 +1635,7 @@ def radio_rf_log(
             cancel_event=cancel_event,
             owned_job_ids=owned_job_ids,
         )
-    except (RadioValidationError, RadioRuntimeError, ClutterConfigError):
+    except (RadioValidationError, RadioRuntimeError, ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "rf-log", exc)

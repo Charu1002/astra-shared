@@ -489,9 +489,15 @@ def test_restoring_a_live_footprint_run_clamps_the_cadence_the_viewer_polls_at(m
         "live_source": "tle_list",
         "satellites": [],
         "cached_rf_params": {
-            "rf_schema_version": 1,
+            "rf_schema_version": 2,
             "clutter_mode": "disabled",
             "clutter_percentile": None,
+            "digital_link": False,
+            "mcs_selection": "fixed",
+            "modulation": "QPSK",
+            "code_rate": 1.0,
+            "shannon_attenuation_factor": 0.6,
+            "overhead_percent": 0.0,
             "refresh_sec": 4000,
             "duration_h": 9.0,
         },
@@ -511,7 +517,16 @@ def test_restoring_a_live_footprint_run_clamps_the_cadence_the_viewer_polls_at(m
 def test_restoring_a_live_run_without_a_cached_refresh_sec_adds_none():
     """Absent means absent -- the clamp must not invent a cadence."""
     us = sp.UserState()
-    us.cached_rf_params = {"rf_schema_version": 1, "clutter_mode": "disabled"}
+    us.cached_rf_params = {
+        "rf_schema_version": 2,
+        "clutter_mode": "disabled",
+        "digital_link": False,
+        "mcs_selection": "fixed",
+        "modulation": "QPSK",
+        "code_rate": 1.0,
+        "shannon_attenuation_factor": 0.6,
+        "overhead_percent": 0.0,
+    }
     record = {
         "kind": "live_source_selection_v2",
         "analysis_mode": "footprint",
@@ -541,9 +556,15 @@ def test_restoring_a_live_footprint_run_clamps_a_legacy_recording_duration(monke
         "live_source": "tle_list",
         "satellites": [],
         "cached_rf_params": {
-            "rf_schema_version": 1,
+            "rf_schema_version": 2,
             "clutter_mode": "disabled",
             "clutter_percentile": None,
+            "digital_link": False,
+            "mcs_selection": "fixed",
+            "modulation": "QPSK",
+            "code_rate": 1.0,
+            "shannon_attenuation_factor": 0.6,
+            "overhead_percent": 0.0,
             "duration_h": 9.0,
         },
         "footprint": {"session_duration": 9 * 3600},

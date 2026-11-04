@@ -176,7 +176,17 @@ def _save_project(client, name, wait=True):
         json={
             "name": name,
             "constellation": {"mode": "synthetic"},
-            "rf": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": 50},
+            "rf": {
+                "rf_schema_version": 2,
+                "clutter_mode": "disabled",
+                "clutter_percentile": 50,
+                "digital_link": False,
+                "mcs_selection": "fixed",
+                "modulation": "QPSK",
+                "code_rate": 1.0,
+                "shannon_attenuation_factor": 0.6,
+                "overhead_percent": 0.0,
+            },
         },
     )
     assert response.status_code == 200, response.get_json()

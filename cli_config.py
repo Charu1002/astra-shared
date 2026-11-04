@@ -16,11 +16,12 @@ from astra_shared.clutter_config import (
     ClutterConfigError,
 )
 from astra_shared.custom_antenna_schema import default_custom_antenna, normalize_custom_antenna
-from astra_shared.earth_fixed_validation import validate_earth_fixed_request
+from astra_shared.earth_fixed_validation import validate_earth_fixed_request, validation_error_detail
 from astra_shared.param_parsing import parse_rf_params
+from astra_shared.rf_schema import convert_rf_block
 from astra_shared.worldcover import get_geojson_bounding_box, load_city_boundary, load_country_boundary
-from config_ui import MAX_GRID_POINTS
 
+from config_ui import MAX_GRID_POINTS
 from polygon_geometry import (
     MIN_POLYGON_AREA_KM2,
     area_km2_multipart,
@@ -73,6 +74,10 @@ def load_config(path: str | Path, overrides: list[str] | None = None) -> dict:
     """
     with open(path, encoding="utf-8") as f:
         config = json.load(f)
+
+    rf = config.get("rf")
+    if isinstance(rf, dict) and rf:
+        config["rf"], _ = convert_rf_block(rf)
 
     # N10: --set overrides must be applied BEFORE anything derives computed
     # state from the config, not after. Both hydration steps below read
@@ -130,7 +135,7 @@ def _stable_polygon_id(rel_path: str, index_in_file: int) -> str:
     geometry itself (which can legitimately change, e.g. after an
     overlap-clip, without that being a reason to change identity).
     """
-    return hashlib.sha256(f"{rel_path}#{index_in_file}".encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"{rel_path}#{index_in_file}".encode()).hexdigest()
 
 
 def _hydrate_polygon_files(config: dict, project_dir: Path) -> None:
@@ -234,9 +239,7 @@ def _hydrate_polygon_files(config: dict, project_dir: Path) -> None:
         try:
             parts = polygon_parts_lonlat(feature)
         except (TypeError, ValueError, IndexError) as exc:
-            raise ValueError(
-                f"Polygon '{item['name']}' contains invalid geographic coordinates."
-            ) from exc
+            raise ValueError(f"Polygon '{item['name']}' contains invalid geographic coordinates.") from exc
 
         repaired_parts, was_repaired, discarded_km2 = (
             repair_self_intersections_multipart(parts) if parts else (parts, False, 0.0)
@@ -559,6 +562,20 @@ def _parse_rf_for_pointing_validation(rf: dict) -> dict:
         return parse_rf_params(neutral, path_default_min_elevation_deg=10.0, collect_errors=True)
 
 
+def _rf_validation_messages(codes) -> list[str]:
+    """Render shared RF validation codes as one descriptive CLI message each."""
+    messages: list[str] = []
+    seen = set()
+    for code in codes or ():
+        detail = validation_error_detail(code)
+        field = detail.get("field")
+        message = f"rf.{field}: {detail['message']}" if field else detail["message"]
+        if message not in seen:
+            seen.add(message)
+            messages.append(message)
+    return messages
+
+
 def validate_config(config: dict) -> list[str]:
     """Check required fields, return list of error messages (empty = valid).
 
@@ -622,8 +639,7 @@ def validate_config(config: dict) -> list[str]:
                     )
                 elif not math.isfinite(granularity_km) or not (0.25 <= granularity_km <= 100.0):
                     errors.append(
-                        f"analysis.coverage.granularity_km must be between 0.25 and 100.0 km "
-                        f"(got {granularity_km!r})"
+                        f"analysis.coverage.granularity_km must be between 0.25 and 100.0 km (got {granularity_km!r})"
                     )
         if amode == "coverage" and isinstance(a.get("coverage"), dict):
             cov = a["coverage"]
@@ -681,7 +697,12 @@ def validate_config(config: dict) -> list[str]:
     rf = config.get("rf", {})
     parsed_rf = _parse_rf_for_pointing_validation(rf)
     validation_mode = config.get("analysis", {}).get("mode", "point")
-    errors.extend(validate_earth_fixed_request(parsed_rf, analysis_mode=validation_mode, entry_point="ui_cli"))
+    parser_codes = set(parsed_rf.get("parser_errors", []))
+    errors.extend(
+        _rf_validation_messages(
+            validate_earth_fixed_request(parsed_rf, analysis_mode=validation_mode, entry_point="ui_cli")
+        )
+    )
     system_noise_temp_k = rf.get("system_noise_temp_k")
     if system_noise_temp_k is not None:
         if not isinstance(system_noise_temp_k, (int, float)):
@@ -693,27 +714,20 @@ def validate_config(config: dict) -> list[str]:
 
     bandwidth_mhz = rf.get("bandwidth_mhz")
     bandwidth_hz = rf.get("bandwidth_hz")
-    if bandwidth_mhz is not None:
+    if bandwidth_mhz is not None and "bandwidth_mhz_invalid" not in parser_codes:
         if not isinstance(bandwidth_mhz, (int, float)):
             errors.append(f"rf.bandwidth_mhz must be a number > 0 MHz (got {type(bandwidth_mhz).__name__})")
         elif not math.isfinite(bandwidth_mhz) or bandwidth_mhz <= 0:
             errors.append(f"rf.bandwidth_mhz must be > 0 MHz (got {bandwidth_mhz!r})")
-    elif bandwidth_hz is not None:
+    elif bandwidth_hz is not None and "bandwidth_hz_invalid" not in parser_codes:
         if not isinstance(bandwidth_hz, (int, float)):
             errors.append(f"rf.bandwidth_hz must be a number > 0 Hz (got {type(bandwidth_hz).__name__})")
         elif not math.isfinite(bandwidth_hz) or bandwidth_hz <= 0:
             errors.append(f"rf.bandwidth_hz must be > 0 Hz (got {bandwidth_hz!r})")
     modulation = rf.get("modulation", "QPSK")
-    valid_modulations = {"BPSK", "QPSK", "OQPSK", "8PSK", "16QAM", "64QAM"}
-    if str(modulation).upper() not in valid_modulations:
+    valid_modulations = {"BPSK", "QPSK", "OQPSK", "8PSK", "16QAM", "64QAM", "256QAM"}
+    if "invalid_modulation" not in parser_codes and str(modulation).upper() not in valid_modulations:
         errors.append(f"rf.modulation must be one of: {', '.join(sorted(valid_modulations))} (got {modulation!r})")
-
-    data_rate_bps = rf.get("data_rate_bps")
-    if data_rate_bps not in (None, "", "null"):
-        if not isinstance(data_rate_bps, (int, float)):
-            errors.append(f"rf.data_rate_bps must be a number > 0 or null (got {type(data_rate_bps).__name__})")
-        elif not math.isfinite(data_rate_bps) or data_rate_bps <= 0:
-            errors.append(f"rf.data_rate_bps must be > 0 bps (got {data_rate_bps!r})")
 
     code_rate = rf.get("code_rate", 1.0)
     valid_code_rates = (
@@ -731,7 +745,7 @@ def validate_config(config: dict) -> list[str]:
         1.0,
     )
     valid_code_rate_labels = "1/4, 1/3, 2/5, 1/2, 3/5, 2/3, 3/4, 4/5, 5/6, 8/9, 9/10, 1"
-    if code_rate not in (None, "", "null"):
+    if "code_rate_invalid" not in parser_codes and code_rate not in (None, "", "null"):
         if not isinstance(code_rate, (int, float)):
             errors.append(f"rf.code_rate must be one of: {valid_code_rate_labels} (got {type(code_rate).__name__})")
         elif not math.isfinite(code_rate) or not any(
@@ -799,7 +813,10 @@ def validate_config(config: dict) -> list[str]:
         elif value < custom_pfd_min or value > custom_pfd_max:
             errors.append(f"rf.{key} must be between {custom_pfd_min:g} and {custom_pfd_max:g} dBW/m^2 (got {value!r})")
 
-    return errors
+    # Several compatibility checks intentionally inspect the same RF block.
+    # Keep the first occurrence so CLI callers get one clear message per
+    # problem rather than duplicate modulation/bandwidth errors.
+    return list(dict.fromkeys(errors))
 
 
 def extract_rf_params(config: dict) -> dict:

@@ -28,7 +28,10 @@ def test_cli_rejects_earth_fixed_coverage_deferred_to_phase_2():
     # Phase 2 (plan section 1 item 6 / section 13 item 0); it must be rejected
     # at the UI CLI validation boundary rather than running.
     config = _earth_fixed_coverage_config()
-    assert "earth_fixed_analysis_mode_unsupported" in validate_config(config)
+    assert any(
+        "Earth-fixed pointing is not supported for this analysis mode." in message
+        for message in validate_config(config)
+    )
 
 
 def test_cli_nadir_coverage_still_runs():

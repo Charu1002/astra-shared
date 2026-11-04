@@ -1,0 +1,6 @@
+{
+  "name": "automatic-mcs-v1-geo-multibeam",
+  "constellation": {"mode": "geo", "geo": {"source": "manual", "satellites": [{"name": "GEO-83E", "lon": 83.0, "inc": 0.0}], "epoch": "2026-10-01T00:00"}},
+  "rf": {"rf_schema_version": 1, "frequency_ghz": 12, "bandwidth_mhz": 36, "eirp_dbw": 70, "rx_gain_dbi": 0, "antenna_model": "gaussian", "beamwidth_deg": 2.5, "clutter_mode": "disabled", "clutter_percentile": null, "data_rate_bps": 1000000, "modulation": "QPSK", "code_rate": 0.5},
+  "analysis": {"mode": "coverage", "coverage": {"multibeam_enabled": true, "multibeam_bandwidth_mhz": 36, "freq_reuse_factor": 2, "beams": [{"label": "Bengaluru", "target_lat": 12.97, "target_lon": 77.59, "freq_group": 1}], "center_lat": 12.97, "center_lon": 77.59, "side_length_km": 50, "granularity_km": 25, "min_el": 5, "cinr_floor_db": -5}}
+}

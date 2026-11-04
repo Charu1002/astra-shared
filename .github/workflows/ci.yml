@@ -60,7 +60,7 @@ jobs:
       # These are dependency-free node scripts — no package.json, no install step.
       - name: Check JS syntax
         run: |
-          for f in static/js/clutter-notices.js static/js/clutter-thresholds.js static/js/coverage-viewer.js static/js/heatmap-generator.js static/js/heatmap-worker.js static/js/loading-progress.js; do
+          for f in static/js/clutter-notices.js static/js/clutter-thresholds.js static/js/coverage-viewer.js static/js/form-manager.js static/js/project-manager.js static/js/heatmap-generator.js static/js/heatmap-worker.js static/js/loading-progress.js; do
             node --check "$f"
           done
 
@@ -78,6 +78,8 @@ jobs:
           node tests/js/test_load_keeps_earth_fixed_mask.js
           node tests/js/test_load_imported_cli_project.js
           node tests/js/test_tx_antenna_gain_validation.js
+          node tests/js/test_digital_link_visibility.js
+          node tests/js/test_digital_link_project_load.js
 
       - name: Run integration tests
         run: python -m pytest tests/integration/ -v 2>/dev/null || echo "No integration tests yet"

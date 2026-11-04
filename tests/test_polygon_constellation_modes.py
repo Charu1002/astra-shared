@@ -296,6 +296,7 @@ class TestGeoPolygonRun:
                 area_of_interest_mode="polygon",
                 geo_source="preset",
                 geo_preset="india_insat",
+                step_s="60",
             )
             assert prepare_body.get("ready") is True, prepare_body
             assert ready_resp.status_code == 200

@@ -38,7 +38,10 @@ def test_cli_validation_rejects_earth_fixed_footprint_before_engine():
         "rf": earth_fixed_rf(),
         "analysis": {"mode": "footprint", "footprint": {}},
     }
-    assert "earth_fixed_analysis_mode_unsupported" in validate_config(config)
+    assert any(
+        "Earth-fixed pointing is not supported for this analysis mode." in message
+        for message in validate_config(config)
+    )
 
 
 def test_cli_validation_rejects_public_debug_reachability():
@@ -47,14 +50,18 @@ def test_cli_validation_rejects_public_debug_reachability():
         "rf": {**earth_fixed_rf(), "debug_target_reachability": True},
         "analysis": {"mode": "point", "point": {}},
     }
-    assert "debug_target_reachability_not_public" in validate_config(config)
+    assert any("Target reachability diagnostics are not public." in message for message in validate_config(config))
 
 
 def test_radio_coverage_places_fields_inside_nested_rf(monkeypatch):
     captured = {}
 
     monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
-    monkeypatch.setattr(engine_client, "_post_with_retry", lambda *args, **kwargs: captured.setdefault("payload", args[3]) or {"points": [], "bounds": {}})
+    monkeypatch.setattr(
+        engine_client,
+        "_post_with_retry",
+        lambda *args, **kwargs: captured.setdefault("payload", args[3]) or {"points": [], "bounds": {}},
+    )
     engine_client.radio_coverage([], earth_fixed_rf(), return_envelope=True)
     payload = captured["payload"]
     assert payload["rf"]["pointing_mode"] == "earth_fixed"

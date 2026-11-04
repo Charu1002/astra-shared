@@ -112,6 +112,8 @@ DIGITAL_LINK_COLUMNS = [
     "symbol_rate_baud",
 ]
 
+MCS_RESULT_COLUMNS = ["mcs_index", "peak_data_rate_bps"]
+
 PFD_COLUMNS = [
     "pfd_limit_band",
     "pfd_ref_bw_hz",
@@ -245,6 +247,15 @@ def _append_digital_link_cells(row: list, data: dict) -> None:
             _format_optional_number(data.get("ber"), ".6e"),
             _format_optional_number(ber_coded, ".6e"),
             _format_optional_number(data.get("symbol_rate_baud"), ".3f"),
+        ]
+    )
+
+
+def _append_mcs_result_cells(row: list, data: dict) -> None:
+    row.extend(
+        [
+            _format_optional_number(data.get("mcs_index"), ".0f"),
+            _format_optional_number(data.get("peak_data_rate_bps"), ".1f"),
         ]
     )
 
@@ -457,6 +468,7 @@ def write_coverage_grid_csv(
     )
     if include_antenna_frame:
         headers.extend(ANTENNA_FRAME_COLUMNS)
+    headers.extend(MCS_RESULT_COLUMNS)
 
     final_path = Path(out_path)
     if output_dir is not None:
@@ -556,6 +568,7 @@ def write_coverage_grid_csv(
                             _fmt_or_default(pt.get("antenna_phi_deg"), 0, ".2f"),
                         ]
                     )
+                _append_mcs_result_cells(row, pt)
                 writer.writerow(row)
 
     if append:
@@ -694,6 +707,7 @@ def write_multibeam_cinr_csv(
     headers.extend(DIGITAL_LINK_COLUMNS)
     headers.extend(PFD_COLUMNS)
     headers.extend(MULTIBEAM_PFD_COLUMNS)
+    headers.extend(MCS_RESULT_COLUMNS)
 
     final_path = Path(out_path)
     if output_dir is not None:
@@ -745,6 +759,7 @@ def write_multibeam_cinr_csv(
                 )
             _append_digital_link_cells(row, pt)
             _append_pfd_cells(row, pt, include_multibeam=True)
+            _append_mcs_result_cells(row, pt)
             writer.writerow(row)
     write_export_manifest(final_path, clutter)
 

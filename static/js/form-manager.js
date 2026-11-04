@@ -664,6 +664,20 @@ window.addEventListener('scroll', repositionOpenFloatingPickers, true);
 
 document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('compute_mcs')?.addEventListener('change', updateDigitalLinkVisibility);
+    document.getElementById('mcs_selection')?.addEventListener('change', event => {
+        delete event.target.dataset.savedRawValue;
+        delete event.target.dataset.savedRawJson;
+        updateDigitalLinkVisibility();
+    });
+    document.querySelector('[name="shannon_attenuation_factor"]')?.addEventListener('input', event => {
+        delete event.target.dataset.savedRawValue;
+        delete event.target.dataset.savedRawJson;
+        updateMcsThresholds();
+    });
+    document.querySelector('[name="overhead_percent"]')?.addEventListener('input', event => {
+        delete event.target.dataset.savedRawValue;
+        delete event.target.dataset.savedRawJson;
+    });
     updateDigitalLinkVisibility();
     document.getElementById('compute_pfd')?.addEventListener('change', updatePfdVisibility);
     document.getElementById('pfd_limit_band')?.addEventListener('change', updatePfdVisibility);
@@ -1785,38 +1799,44 @@ function validateCnReceiverInputs() {
 }
 
 function parseDigitalLinkParams() {
-    const computeMcs = (document.getElementById('compute_mcs')?.value || 'false') === 'true';
-    const dataRateInput = document.querySelector('[name="data_rate_bps"]');
+    const digitalLink = (document.getElementById('compute_mcs')?.value || 'false') === 'true';
+    const selectionInput = document.querySelector('[name="mcs_selection"]');
     const modulationInput = document.querySelector('[name="modulation"]');
     const codeRateInput = document.querySelector('[name="code_rate"]');
+    const alphaInput = document.querySelector('[name="shannon_attenuation_factor"]');
+    const overheadInput = document.querySelector('[name="overhead_percent"]');
+    const selection = selectionInput?.dataset?.savedRawValue || selectionInput?.value || 'fixed';
 
-    if (!computeMcs) {
-        if (dataRateInput) dataRateInput.setCustomValidity('');
-        if (codeRateInput) codeRateInput.setCustomValidity('');
-        return {
-            modulation: modulationInput?.value || 'QPSK',
-            data_rate_bps: null,
-            code_rate: 1.0,
-        };
-    }
-
-    const dataRateRaw = dataRateInput?.value?.trim() || '';
-    const dataRateBps = dataRateRaw === '' ? NaN : Number(dataRateRaw);
-
-    if (!Number.isFinite(dataRateBps) || dataRateBps <= 0) {
-        if (dataRateInput) {
-            dataRateInput.setCustomValidity('Data bit rate is required and must be greater than 0 bps.');
-            dataRateInput.reportValidity();
-            dataRateInput.focus();
+    if (selection !== 'fixed' && selection !== 'auto') {
+        if (selectionInput) {
+            const message = 'mcs_selection must be fixed or auto';
+            selectionInput.setCustomValidity(message);
+            if (selectionInput.disabled) alert(message);
+            else {
+                selectionInput.reportValidity();
+                selectionInput.focus();
+            }
         }
         return null;
     }
-    if (dataRateInput) dataRateInput.setCustomValidity('');
+    if (selectionInput) selectionInput.setCustomValidity('');
 
-    const codeRateRaw = codeRateInput?.value?.trim() || '';
-    const codeRate = codeRateRaw === '' ? NaN : Number(codeRateRaw);
+    const codeRate = Number(codeRateInput?.value || 1);
+    const alphaRaw = alphaInput?.dataset?.savedRawValue ?? alphaInput?.value ?? '';
+    const overheadRaw = overheadInput?.dataset?.savedRawValue ?? overheadInput?.value ?? '';
+    // A retained saved value (review R11-U1) is judged by the shared parser's
+    // rules (savedRawNumber in project-manager.js), never by JavaScript's wider
+    // Number() grammar, and is sent verbatim, so the server reads the saved text.
+    const alphaRetained = alphaInput?.dataset?.savedRawValue !== undefined;
+    const overheadRetained = overheadInput?.dataset?.savedRawValue !== undefined;
+    const retainedNumber = (input, fallback) => (
+        typeof savedRawNumber === 'function' && typeof savedRawOriginal === 'function'
+            ? savedRawNumber(savedRawOriginal(input), fallback) : NaN
+    );
+    const alpha = alphaRetained ? retainedNumber(alphaInput, 0.6) : Number(alphaRaw);
+    const overhead = overheadRetained ? retainedNumber(overheadInput, 0) : Number(overheadRaw);
 
-    if (!Number.isFinite(codeRate) || codeRate <= 0 || codeRate > 1.0) {
+    if (digitalLink && selection === 'fixed' && (!Number.isFinite(codeRate) || codeRate <= 0 || codeRate > 1)) {
         if (codeRateInput) {
             codeRateInput.setCustomValidity('Select a valid FEC code rate.');
             codeRateInput.reportValidity();
@@ -1826,49 +1846,96 @@ function parseDigitalLinkParams() {
     }
     if (codeRateInput) codeRateInput.setCustomValidity('');
 
+    if (digitalLink && selection === 'auto' && ((!alphaRetained && String(alphaRaw).trim() === '') || !Number.isFinite(alpha) || alpha <= 0 || alpha > 1)) {
+        if (alphaInput) {
+            alphaInput.setCustomValidity('shannon_attenuation_factor must be in (0, 1]');
+            alphaInput.reportValidity();
+            alphaInput.focus();
+        }
+        return null;
+    }
+    if (alphaInput) alphaInput.setCustomValidity('');
+
+    if (digitalLink && ((!overheadRetained && String(overheadRaw).trim() === '') || !Number.isFinite(overhead) || overhead < 0 || overhead >= 50)) {
+        if (overheadInput) {
+            overheadInput.setCustomValidity('overhead_percent must be in [0, 50)');
+            overheadInput.reportValidity();
+            overheadInput.focus();
+        }
+        return null;
+    }
+    if (overheadInput) overheadInput.setCustomValidity('');
+
     return {
+        digital_link: digitalLink,
+        mcs_selection: selection,
         modulation: modulationInput?.value || 'QPSK',
-        data_rate_bps: dataRateBps,
         code_rate: codeRate,
+        shannon_attenuation_factor: alphaRetained ? String(alphaRaw) : (String(alphaRaw).trim() || '0.6'),
+        overhead_percent: overheadRetained ? String(overheadRaw) : (String(overheadRaw).trim() || '0'),
     };
 }
 
 function updateDigitalLinkVisibility({resetValues = false} = {}) {
     const show = (document.getElementById('compute_mcs')?.value || 'false') === 'true';
-    const wasShown = document.querySelector('.digital-link-dependent')?.style.display !== 'none';
-
-    const dataRateInput = document.querySelector('[name="data_rate_bps"]');
+    const selection = document.querySelector('[name="mcs_selection"]')?.value || 'fixed';
     const modulationInput = document.querySelector('[name="modulation"]');
     const codeRateInput = document.querySelector('[name="code_rate"]');
+    const alphaInput = document.querySelector('[name="shannon_attenuation_factor"]');
+    const overheadInput = document.querySelector('[name="overhead_percent"]');
 
     document.querySelectorAll('.digital-link-dependent').forEach(field => {
         field.style.display = show ? '' : 'none';
-        field.querySelectorAll('input, select').forEach(input => {
-            input.disabled = !show;
-        });
+    });
+    document.querySelectorAll('.digital-link-fixed').forEach(field => {
+        field.style.display = show && selection === 'fixed' ? '' : 'none';
+    });
+    document.querySelectorAll('.digital-link-auto').forEach(field => {
+        field.style.display = show && selection === 'auto' ? '' : 'none';
+    });
+    document.querySelectorAll('.digital-link-dependent input, .digital-link-dependent select').forEach(input => {
+        const fixedOnly = input.closest('.digital-link-fixed');
+        const autoOnly = input.closest('.digital-link-auto');
+        input.disabled = Boolean(!show || (fixedOnly && selection !== 'fixed') || (autoOnly && selection !== 'auto'));
     });
 
-    // Hiding Digital Link must not destroy values entered by the user. Reset
-    // them only when a caller is restoring a new/default project state.
-    if (!show && resetValues) {
-        if (dataRateInput) dataRateInput.value = '1000000';
+    if (resetValues) {
         if (modulationInput) modulationInput.value = 'QPSK';
         if (codeRateInput) codeRateInput.value = '1';
+        if (alphaInput) alphaInput.value = '0.6';
+        if (overheadInput) overheadInput.value = '0';
     }
 
     if (!show) {
-        if (dataRateInput) dataRateInput.setCustomValidity('');
         if (codeRateInput) codeRateInput.setCustomValidity('');
+        if (alphaInput) alphaInput.setCustomValidity('');
+        if (overheadInput) overheadInput.setCustomValidity('');
     }
+    updateMcsThresholds();
+}
 
-    if (show && !wasShown) {
-        if (dataRateInput && !dataRateInput.value.trim()) {
-            dataRateInput.value = '1000000';
-        }
-        if (codeRateInput && !codeRateInput.value.trim()) {
-            codeRateInput.value = '1';
-        }
+function updateMcsThresholds() {
+    const alphaInput = document.querySelector('[name="shannon_attenuation_factor"]');
+    const alpha = Number(alphaInput?.value);
+    const valid = Number.isFinite(alpha) && alpha > 0 && alpha <= 1;
+    if (alphaInput) {
+        alphaInput.setCustomValidity(valid ? '' : 'shannon_attenuation_factor must be in (0, 1]');
     }
+    const current = document.getElementById('mcs-current-alpha');
+    if (current) current.textContent = valid ? String(alpha) : '—';
+    document.querySelectorAll('#mcs-selection-table tbody tr').forEach(row => {
+        const qm = Number(row.dataset.qm);
+        const r = Number(row.dataset.r);
+        const cell = row.querySelector('.mcs-threshold');
+        if (!cell) return;
+        if (!valid || !Number.isFinite(qm) || !Number.isFinite(r)) {
+            cell.textContent = '';
+            return;
+        }
+        const x = (qm * r / 1024) / alpha;
+        const correction = x > 50 ? 0 : 10 * Math.log10(1 - Math.pow(2, -x));
+        cell.textContent = (10 * Math.LOG10E * Math.LN2 * x + correction).toFixed(2);
+    });
 }
 
 const PFD_LIMIT_PRESETS = {
@@ -3186,11 +3253,12 @@ if (runBtn) {
             const digitalLink = parseDigitalLinkParams();
             if (!digitalLink) return;
 
+            params.set('digital_link', String(digitalLink.digital_link));
+            params.set('mcs_selection', digitalLink.mcs_selection);
             params.set('modulation', digitalLink.modulation);
-            if (digitalLink.data_rate_bps !== null) {
-                params.set('data_rate_bps', String(digitalLink.data_rate_bps));
-            }
             params.set('code_rate', String(digitalLink.code_rate));
+            params.set('shannon_attenuation_factor', String(digitalLink.shannon_attenuation_factor));
+            params.set('overhead_percent', String(digitalLink.overhead_percent));
 
             const pfdParams = parsePfdParams();
             if (!pfdParams) return;
@@ -3249,7 +3317,7 @@ if (runBtn) {
         params.set('num_elements_y', document.querySelector('[name="num_elements_y"]')?.value || '8');
         params.set('spacing_wl', document.querySelector('[name="spacing_wl"]')?.value || '0.5');
         params.set('element_exponent', document.querySelector('[name="element_exponent"]')?.value || '1.3');
-        params.set('rf_schema_version', '1');
+        params.set('rf_schema_version', '2');
         params.set('clutter_mode', analysisMode === 'footprint' ? 'disabled' : document.querySelector('[name="clutter_mode"]').value);
         params.set('clutter_percentile', analysisMode === 'footprint' ? '' : (document.querySelector('[name="clutter_percentile"]')?.value || '50.0'));
         // ITU-R P.618 atmospheric loss parameters

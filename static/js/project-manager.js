@@ -131,6 +131,60 @@ function handleUnavailableLiveSourceV2(live) {
     return false;
 }
 
+// Review R11-U1: a saved α/OH value that is not a plain finite JSON number is
+// kept verbatim, with its JSON type, until the user edits the field, so Save
+// writes back exactly what was loaded.  JSON has no non-finite number
+// (JSON.stringify(Infinity) is "null", which the server reads as absent), so a
+// non-finite number is kept as its text, which the parser still rejects.
+function retainSavedRaw(input, original) {
+    const value = typeof original === 'number' && !Number.isFinite(original) ? String(original) : original;
+    input.dataset.savedRawValue = typeof value === 'string' ? value : JSON.stringify(value);
+    input.dataset.savedRawJson = JSON.stringify(value);
+}
+
+// The saved decimal text the browser runs.  It follows the shared parser's
+// Python float() for ASCII text: surrounding whitespace, a sign, "1.", ".5" and
+// single underscores between digits; hexadecimal, "inf" and "nan" are rejected,
+// as there.  It is deliberately narrower in one respect: only ASCII digits are
+// accepted.  float() also reads other Unicode decimal digits (for example
+// Arabic-Indic), which JavaScript cannot convert; such a value is still kept
+// verbatim on Save, but the browser blocks the run until the field is edited.
+const SAVED_NUMBER_TEXT = /^\s*[+-]?(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?\s*$/;
+
+// The number the shared parser reads from a retained saved value, or NaN when it
+// rejects it.  The string "null" means the default, as in the parser.
+function savedRawNumber(original, fallback) {
+    if (original === 'null') return fallback;
+    if (typeof original !== 'string' || !SAVED_NUMBER_TEXT.test(original)) return NaN;
+    return Number(original.trim().replace(/_/g, ''));
+}
+
+function clearSavedRaw(input) {
+    delete input.dataset.savedRawValue;
+    delete input.dataset.savedRawJson;
+}
+
+function savedRawOriginal(input) {
+    const json = input?.dataset?.savedRawJson;
+    if (json !== undefined) {
+        try {
+            return JSON.parse(json);
+        } catch (error) {
+            return input.dataset.savedRawValue;
+        }
+    }
+    return input?.dataset?.savedRawValue;
+}
+
+function savedNumberOrRaw(input, fallback) {
+    const original = savedRawOriginal(input);
+    if (original !== undefined) return original;
+    const raw = input?.value?.trim() ?? '';
+    if (raw === '') return fallback;
+    const number = Number(raw);
+    return Number.isFinite(number) ? number : raw;
+}
+
 function collectFormData() {
     const epochInput = document.querySelector('[name="epoch"]');
     const epochValue = epochInput?.value?.trim();
@@ -238,7 +292,7 @@ function collectFormData() {
             num_elements_y: parseInt(document.querySelector('[name="num_elements_y"]')?.value || 8),
             spacing_wl: parseFloat(document.querySelector('[name="spacing_wl"]')?.value || 0.5),
             element_exponent: parseFloat(document.querySelector('[name="element_exponent"]')?.value || 1.3),
-            rf_schema_version: 1,
+            rf_schema_version: 2,
             clutter_mode: clutterSettings.mode,
             clutter_percentile: clutterSettings.percentile,
             // ITU-R P.618 atmospheric parameters
@@ -250,16 +304,24 @@ function collectFormData() {
                 return Number.isFinite(value) ? value : 2.0;
             })(),
             polarization_loss_db: parseFloat(document.querySelector('[name="polarization_loss_db"]')?.value) || 0.0,
-            modulation: document.querySelector('[name="modulation"]')?.value || 'QPSK',
-            data_rate_bps: (() => {
-                const computeMcs = (document.querySelector('[name="compute_mcs"]')?.value || 'false') === 'true';
-                if (!computeMcs) return null;
-                const raw = document.querySelector('[name="data_rate_bps"]')?.value?.trim() || '';
-                return raw === '' ? 1000000 : parseFloat(raw);
+            digital_link: (document.querySelector('[name="compute_mcs"]')?.value || 'false') === 'true',
+            mcs_selection: (() => {
+                const input = document.querySelector('[name="mcs_selection"]');
+                const original = savedRawOriginal(input);
+                return original !== undefined ? original : (input?.value || 'fixed');
             })(),
+            modulation: document.querySelector('[name="modulation"]')?.value || 'QPSK',
             code_rate: (() => {
                 const raw = document.querySelector('[name="code_rate"]')?.value?.trim() || '';
                 return raw === '' ? 1.0 : parseFloat(raw);
+            })(),
+            shannon_attenuation_factor: (() => {
+                const input = document.querySelector('[name="shannon_attenuation_factor"]');
+                return savedNumberOrRaw(input, 0.6);
+            })(),
+            overhead_percent: (() => {
+                const input = document.querySelector('[name="overhead_percent"]');
+                return savedNumberOrRaw(input, 0);
             })(),
             compute_pfd: (document.querySelector('[name="compute_pfd"]')?.value || 'true') !== 'false',
             pfd_limit_band: (() => {
@@ -529,17 +591,8 @@ function populateForm(data) {
 
     // RF params
     const rf = data.rf || {};
-    // Digital Link is enabled only when the saved configuration contains a
-    // usable data rate. Older/new projects may omit the field entirely. Set
-    // the selector from the loaded project instead of inheriting the prior
-    // project's browser state.
     const computeMcsInput = document.querySelector('[name="compute_mcs"]');
-    const savedDataRate = Number(rf.data_rate_bps);
-    const hasUsableDataRate = rf.data_rate_bps !== undefined
-        && rf.data_rate_bps !== null
-        && Number.isFinite(savedDataRate)
-        && savedDataRate > 0;
-    if (computeMcsInput) computeMcsInput.value = hasUsableDataRate ? 'true' : 'false';
+    if (computeMcsInput) computeMcsInput.value = rf.digital_link === true ? 'true' : 'false';
     // Handle new TX Power + Max Gain format
     if (rf.tx_power_dbw !== undefined) {
         document.querySelector('[name="tx_power_dbw"]').value = rf.tx_power_dbw;
@@ -551,8 +604,17 @@ function populateForm(data) {
     const modulationInput = document.querySelector('[name="modulation"]');
     if (modulationInput) modulationInput.value = rf.modulation || 'QPSK';
 
-    const dataRateInput = document.querySelector('[name="data_rate_bps"]');
-    if (dataRateInput) dataRateInput.value = hasUsableDataRate ? String(rf.data_rate_bps) : '1000000';
+    const selectionInput = document.querySelector('[name="mcs_selection"]');
+    if (selectionInput) {
+        const savedSelection = rf.mcs_selection;
+        const absent = savedSelection === undefined || savedSelection === null
+            || savedSelection === '' || savedSelection === 'null';
+        // Exact match only (no case folding, no String() coercion of arrays).
+        const valid = absent || savedSelection === 'fixed' || savedSelection === 'auto';
+        selectionInput.value = absent ? 'fixed' : (valid ? savedSelection : '');
+        if (valid) clearSavedRaw(selectionInput);
+        else retainSavedRaw(selectionInput, savedSelection);
+    }
 
     const codeRateInput = document.querySelector('[name="code_rate"]');
     if (codeRateInput) {
@@ -564,6 +626,33 @@ function populateForm(data) {
             : null;
         codeRateInput.value = matchingOption ? matchingOption.value : '1';
     }
+
+    const populateSavedNumber = (input, saved, fallbackText) => {
+        if (!input) return;
+        if (saved === undefined || saved === null || saved === '') {
+            input.value = fallbackText;
+            clearSavedRaw(input);
+            return;
+        }
+        if (typeof saved === 'number' && Number.isFinite(saved)) {
+            input.value = String(saved);
+            clearSavedRaw(input);
+            return;
+        }
+        // Anything else (a string, a non-finite number, an array, an object or a
+        // Boolean) is retained verbatim, so Save does not change its value or type
+        // (review R11-U1).  The control shows the number the parser reads from it,
+        // and stays empty when the parser rejects it; the run uses the same rule.
+        retainSavedRaw(input, saved);
+        const number = savedRawNumber(savedRawOriginal(input), Number(fallbackText));
+        input.value = Number.isFinite(number) ? String(number) : '';
+    };
+    populateSavedNumber(
+        document.querySelector('[name="shannon_attenuation_factor"]'),
+        rf.shannon_attenuation_factor,
+        '0.6',
+    );
+    populateSavedNumber(document.querySelector('[name="overhead_percent"]'), rf.overhead_percent, '0');
 
     if (typeof updateDigitalLinkVisibility === 'function') {
         updateDigitalLinkVisibility({resetValues: false});
@@ -1166,8 +1255,9 @@ function loadProject(filename) {
             // geometry file) — the polygon list itself also visually flags
             // the affected entries (see polygon-drawing.js), this makes the
             // problem visible even without looking closely at that list.
-            if (data.polygon_restore_warning) {
-                showProjectMessage('Loaded: ' + currentProjectName + ' — ' + data.polygon_restore_warning, true, true);
+            const loadNotices = [data.rf_conversion_notice, data.polygon_restore_warning].filter(Boolean);
+            if (loadNotices.length > 0) {
+                showProjectMessage('Loaded: ' + currentProjectName + ' — ' + loadNotices.join(' — '), true, true);
             } else {
                 showProjectMessage('Loaded: ' + currentProjectName);
             }
@@ -1344,6 +1434,17 @@ function resetFormToDefaults() {
         } else {
             el.value = el.defaultValue;
         }
+    });
+
+    // A failed project load retains raw invalid values for a useful validation
+    // message. A New Project must clear them so they cannot leak into the next
+    // project's save or run.
+    ["mcs_selection", "shannon_attenuation_factor", "overhead_percent"].forEach(name => {
+        const input = document.querySelector(`[name="${name}"]`);
+        if (!input) return;
+        delete input.dataset.savedRawValue;
+        delete input.dataset.savedRawJson;
+        input.setCustomValidity?.('');
     });
 
     if (typeof window.clearGeoSatellites === 'function') {
@@ -2143,7 +2244,8 @@ refreshProjectList();
             }
 
             if (typeof showProjectMessage === "function") {
-                showProjectMessage("Project imported. Run simulation to generate results.");
+                const importNotice = data.rf_conversion_notice ? ` ${data.rf_conversion_notice}` : "";
+                showProjectMessage("Project imported. Run simulation to generate results." + importNotice);
             }
         })
         .catch((err) => {

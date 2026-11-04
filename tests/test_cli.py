@@ -20,10 +20,10 @@ import pytest
 # Ensure project root is importable
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from cli_config import load_config, validate_config
-from engine_client import GridResult
 import cli_engine
+from cli_config import load_config, validate_config
 from csv_writers import export_manifest_path, write_export_manifest
+from engine_client import GridResult
 
 ISS_L1 = "1 25544U 98067A   24168.55834491  .00016717  00000+0  30443-3 0  9998"
 ISS_L2 = "2 25544  51.6416  16.4891 0005051 113.7533  12.0918 15.49515343457566"
@@ -179,11 +179,7 @@ def test_cli_coverage_logs_clutter_notices(monkeypatch, tmp_path: Path):
     assert written["clutter"] is not None
     assert written["clutter"]["model"] == "worldcover_p2108_p833"
     assert written["clutter"]["percentile"] == 50.0
-    notice = next(
-        item
-        for item in written["clutter"]["notices"]
-        if item["code"] == "clutter.data_unavailable"
-    )
+    notice = next(item for item in written["clutter"]["notices"] if item["code"] == "clutter.data_unavailable")
     assert (notice["count"], notice["total"]) == (1, 1)
 
 
@@ -417,15 +413,6 @@ def _mock_multibeam_cinr_http(sat_lat, sat_lon, sat_alt_km, beams, rf_params, **
     return points, bounds
 
 
-def _rf_params_without_multibeam_min_el(config):
-    """Match run_multibeam_cinr's expectation that coverage min_el owns min_el_deg."""
-    from cli_config import extract_rf_params
-
-    rf_params = extract_rf_params(config)
-    rf_params.pop("min_el_deg", None)
-    return rf_params
-
-
 COVERAGE_COLUMNS = [
     "timestamp",
     "sat_id",
@@ -473,6 +460,8 @@ COVERAGE_COLUMNS = [
     # V3-02 (2026-08-28): the step_km this row's polygon was actually
     # sampled at, which can differ from its requested granularity_km.
     "effective_granularity_km",
+    "mcs_index",
+    "peak_data_rate_bps",
 ]
 
 POINT_COLUMNS = [
@@ -675,6 +664,19 @@ class TestCliConfig:
         errors = validate_config(cfg)
         assert any("bandwidth_hz" in e for e in errors)
 
+    def test_validate_config_reports_each_rf_error_once_with_a_message(self):
+        """CLI validation must not expose raw parser codes or duplicate fields."""
+        cfg = _make_config("coverage")
+        cfg["rf"]["bandwidth_hz"] = -1
+        cfg["rf"]["modulation"] = "not-a-modulation"
+
+        errors = validate_config(cfg)
+
+        assert errors == [
+            "rf.bandwidth_hz: Bandwidth must be a positive finite number.",
+            "rf.modulation: Modulation must be one of BPSK, QPSK, OQPSK, 8PSK, 16QAM, 64QAM or 256QAM.",
+        ]
+
     def test_validate_config_allows_blank_bandwidth(self):
         cfg = _make_config("coverage")
         cfg["rf"]["system_noise_temp_k"] = 290
@@ -742,9 +744,7 @@ class TestCliRunner:
             "properties": {"name": "Spiky"},
             "geometry": {
                 "type": "Polygon",
-                "coordinates": [
-                    [[0, 0], [10, 0], [10, 10], [5, 10], [5, 10.001], [5.001, 10], [0, 10], [0, 0]]
-                ],
+                "coordinates": [[[0, 0], [10, 0], [10, 10], [5, 10], [5, 10.001], [5.001, 10], [0, 10], [0, 0]]],
             },
         }
         (tmp_path / "spiky.geojson").write_text(json.dumps(spike_square), encoding="utf-8")
@@ -954,6 +954,8 @@ MULTIBEAM_CINR_COLUMNS = [
     "pfd_margin_db",
     "serving_beam_pfd_dbw_m2",
     "per_beam_pfd_dbw_m2",
+    "mcs_index",
+    "peak_data_rate_bps",
 ]
 
 
@@ -1094,12 +1096,16 @@ class TestCliMultibeamBatchRun:
         config["analysis"]["coverage"]["min_el"] = 17
         config["rf"].update(
             {
+                "rf_schema_version": 2,
                 "min_el_deg": 42,
                 "clutter_mode": "worldcover_p2108_p833",
                 "clutter_percentile": 73,
+                "digital_link": True,
+                "mcs_selection": "auto",
                 "modulation": "16QAM",
-                "data_rate_bps": 9_876_543,
                 "code_rate": 0.75,
+                "shannon_attenuation_factor": 0.73,
+                "overhead_percent": 17,
             }
         )
         captured = {}
@@ -1118,9 +1124,13 @@ class TestCliMultibeamBatchRun:
         assert captured["min_el_deg"] == 17.0
         assert captured["rf_params"]["clutter_mode"] == "worldcover_p2108_p833"
         assert captured["rf_params"]["clutter_percentile"] == 73.0
+        assert captured["rf_params"]["digital_link"] is True
+        assert captured["rf_params"]["mcs_selection"] == "auto"
         assert captured["rf_params"]["modulation"] == "16QAM"
-        assert captured["rf_params"]["data_rate_bps"] == 9_876_543
         assert captured["rf_params"]["code_rate"] == 0.75
+        assert captured["rf_params"]["shannon_attenuation_factor"] == 0.73
+        assert captured["rf_params"]["overhead_percent"] == 17
+        assert "data_rate_bps" not in captured["rf_params"]
 
     def test_multibeam_cinr_produces_csv(self, tmp_path: Path):
         """Multibeam CINR produces a valid multibeam_cinr.csv."""
@@ -1128,7 +1138,6 @@ class TestCliMultibeamBatchRun:
 
         config = _make_multibeam_config()
         with (
-            patch("cli_engine.extract_rf_params", side_effect=_rf_params_without_multibeam_min_el),
             patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
             patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
         ):
@@ -1154,7 +1163,6 @@ class TestCliMultibeamBatchRun:
 
         config = _make_multibeam_config()
         with (
-            patch("cli_engine.extract_rf_params", side_effect=_rf_params_without_multibeam_min_el),
             patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
             patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
         ):
@@ -1199,7 +1207,6 @@ class TestCliMultibeamBatchRun:
 
         config = _make_multibeam_config()
         with (
-            patch("cli_engine.extract_rf_params", side_effect=_rf_params_without_multibeam_min_el),
             patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
             patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
         ):
@@ -1534,7 +1541,6 @@ class TestCliGuiConfigCompat:
         out_dir = tmp_path / "output"
         runner = CliRunner()
         with (
-            patch("cli_engine.extract_rf_params", side_effect=_rf_params_without_multibeam_min_el),
             patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
             patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_mock_multibeam_cinr_http),
         ):
@@ -1594,17 +1600,13 @@ def test_cli_point_analysis_publishes_its_sidecar(monkeypatch, tmp_path: Path):
         {"model": "disabled", "rf_schema_version": 1, "percentile": None, "notices": []},
     )
 
-    cli_engine.run_point_analysis(
-        _point_state(), {}, _POINT_RF, {"lat": 12.9, "lon": 77.6}, tmp_path
-    )
+    cli_engine.run_point_analysis(_point_state(), {}, _POINT_RF, {"lat": 12.9, "lon": 77.6}, tmp_path)
 
     block = _read_sidecar(out_path)
     assert block is not None, "the CLI point export must carry a sidecar"
     assert block["model"] == "worldcover_p2108_p833"
     assert block["percentile"] == 80.0
-    notice = next(
-        item for item in block["notices"] if item["code"] == "clutter.data_unavailable"
-    )
+    notice = next(item for item in block["notices"] if item["code"] == "clutter.data_unavailable")
     assert (notice["count"], notice["total"]) == (1, 2)
 
 
@@ -1626,9 +1628,7 @@ def test_cli_point_analysis_error_clears_a_stale_sidecar(monkeypatch, tmp_path: 
         },
     )
 
-    cli_engine.run_point_analysis(
-        _point_state(), {}, _POINT_RF, {"lat": 12.9, "lon": 77.6}, tmp_path
-    )
+    cli_engine.run_point_analysis(_point_state(), {}, _POINT_RF, {"lat": 12.9, "lon": 77.6}, tmp_path)
 
     assert "engine unavailable" in out_path.read_text(encoding="utf-8")
     assert _read_sidecar(out_path) is None
@@ -1656,7 +1656,17 @@ def test_cli_polygon_coverage_passes_the_envelope_to_the_writer(monkeypatch, tmp
     monkeypatch.setattr(
         cli_engine,
         "build_polygon_regions",
-        lambda *a, **k: ([{"name": "r1", "components": [[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]], "bbox": (0.0, 0.0, 1.0, 1.0), "step_km": 10.0}], None),
+        lambda *a, **k: (
+            [
+                {
+                    "name": "r1",
+                    "components": [[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]],
+                    "bbox": (0.0, 0.0, 1.0, 1.0),
+                    "step_km": 10.0,
+                }
+            ],
+            None,
+        ),
     )
     captured = _capture_clutter(monkeypatch, "write_coverage_grid_csv")
     rf_params = {
@@ -1708,9 +1718,7 @@ def test_cli_multibeam_cinr_passes_the_envelope_to_the_writer(monkeypatch, tmp_p
         )
 
     monkeypatch.setattr("multibeam_cinr_client.compute_multibeam_cinr_grid", fake_multibeam)
-    monkeypatch.setattr(
-        cli_engine, "_constellation_geo_positions_http", _mock_constellation_geo_positions_http
-    )
+    monkeypatch.setattr(cli_engine, "_constellation_geo_positions_http", _mock_constellation_geo_positions_http)
     monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", capture)
     state = cli_engine.ConstellationState(
         epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
@@ -1740,9 +1748,5 @@ def test_cli_multibeam_cinr_passes_the_envelope_to_the_writer(monkeypatch, tmp_p
 
     assert captured["clutter"] is not None, "multibeam CINR must publish a sidecar"
     assert captured["clutter"]["model"] == "worldcover_p2108_p833"
-    notice = next(
-        item
-        for item in captured["clutter"]["notices"]
-        if item["code"] == "clutter.data_unavailable"
-    )
+    notice = next(item for item in captured["clutter"]["notices"] if item["code"] == "clutter.data_unavailable")
     assert (notice["count"], notice["total"]) == (5, 6)

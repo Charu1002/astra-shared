@@ -1,0 +1,11 @@
+{
+  "version": "1.0",
+  "analysis_type": "coverage",
+  "epoch_iso": "2026-10-01T00:00:00+00:00",
+  "step_s": 5,
+  "num_timesteps": 1,
+  "saved_at": "2026-10-01T00:00:05+00:00",
+  "timesteps": [{"time_iso": "2026-10-01T00:00:00Z", "grid": [{"lat": 12.97, "lon": 77.59, "modulation": "16QAM", "eb_n0_db": 5.0}]}],
+  "analysis_context": {"coverage": {"lat": 12.97, "lon": 77.59, "side_length_km": 20, "granularity_km": 10, "min_el": 10}},
+  "rf_settings": {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": null, "data_rate_bps": 5000000, "modulation": "16QAM", "code_rate": 0.75}
+}

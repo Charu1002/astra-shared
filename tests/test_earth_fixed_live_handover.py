@@ -2,6 +2,7 @@ import shutil
 
 import pytest
 from astra_shared.earth_fixed_validation import EarthFixedRuntimeError
+from astra_shared.rf_schema import RfKeyError
 
 import satellite_planner as sp
 from satellite_planner import (
@@ -22,12 +23,24 @@ def test_coverage_merge_rejects_conflicting_same_cell_assignment():
     # merge stage (not an earlier gate). Both chunks are individually valid; they
     # differ only in the served cell's rx_dbm.
     assignment = {
-        "assignment_index": 0, "sat_id": "SAT-1", "time": "2026-01-01T00:00:00Z",
-        "pointing_mode": "earth_fixed", "beam_idle": False, "beam_idle_reason": "",
-        "serving_target_id": "T1", "serving_target": "Target 1", "serving_target_index": 0,
-        "target_lat": 12.0, "target_lon": 77.0, "target_alt_km": 0.0,
-        "target_x_km": 1000.0, "target_y_km": 2000.0, "target_z_km": 3000.0,
-        "steering_deg": 5.0, "target_elevation_deg": 45.0, "in_field_of_regard": True,
+        "assignment_index": 0,
+        "sat_id": "SAT-1",
+        "time": "2026-01-01T00:00:00Z",
+        "pointing_mode": "earth_fixed",
+        "beam_idle": False,
+        "beam_idle_reason": "",
+        "serving_target_id": "T1",
+        "serving_target": "Target 1",
+        "serving_target_index": 0,
+        "target_lat": 12.0,
+        "target_lon": 77.0,
+        "target_alt_km": 0.0,
+        "target_x_km": 1000.0,
+        "target_y_km": 2000.0,
+        "target_z_km": 3000.0,
+        "steering_deg": 5.0,
+        "target_elevation_deg": 45.0,
+        "in_field_of_regard": True,
     }
     base = {
         "result_schema_version": 2,
@@ -37,9 +50,25 @@ def test_coverage_merge_rejects_conflicting_same_cell_assignment():
         "pointing_mode": "earth_fixed",
         "satellite_order": ["SAT-1"],
         "assignment_table": [assignment],
-        "bounds": {"west": 0, "south": 0, "east": 1, "north": 1, "latSteps": 1, "lonSteps": 1, "latStep": 1, "lonStep": 1},
+        "bounds": {
+            "west": 0,
+            "south": 0,
+            "east": 1,
+            "north": 1,
+            "latSteps": 1,
+            "lonSteps": 1,
+            "latStep": 1,
+            "lonStep": 1,
+        },
     }
-    cell = {"row": 0, "col": 0, "assignment_index": 0, "serving_satellite_present": True, "serving_beam_idle": False, "no_coverage_reason": None}
+    cell = {
+        "row": 0,
+        "col": 0,
+        "assignment_index": 0,
+        "serving_satellite_present": True,
+        "serving_beam_idle": False,
+        "no_coverage_reason": None,
+    }
     # A complete covered cell (it carries its serving fields), so the only
     # difference between the two chunks is rx_dbm.
     cell.update({key: assignment[key] for key in sp._COVERAGE_COVERED_SERVING_KEYS})
@@ -67,7 +96,16 @@ def test_coverage_merge_rejects_mixed_series_pointing_mode():
                 "no_coverage_reason": "no_visible_satellite",
             }
         ],
-        "bounds": {"west": 0, "south": 0, "east": 1, "north": 1, "latSteps": 1, "lonSteps": 1, "latStep": 1, "lonStep": 1},
+        "bounds": {
+            "west": 0,
+            "south": 0,
+            "east": 1,
+            "north": 1,
+            "latSteps": 1,
+            "lonSteps": 1,
+            "latStep": 1,
+            "lonStep": 1,
+        },
     }
     first = {**base, "coverage_time": "2026-01-01T00:00:00Z", "pointing_mode": "nadir"}
     second = {**base, "coverage_time": "2026-01-01T00:01:00Z", "pointing_mode": "earth_fixed"}
@@ -106,7 +144,16 @@ def test_nadir_assignment_row_rejects_target_fields():
             }
         ],
         "points": [],
-        "bounds": {"west": 0, "south": 0, "east": 1, "north": 1, "latSteps": 1, "lonSteps": 1, "latStep": 1, "lonStep": 1},
+        "bounds": {
+            "west": 0,
+            "south": 0,
+            "east": 1,
+            "north": 1,
+            "latSteps": 1,
+            "lonSteps": 1,
+            "latStep": 1,
+            "lonStep": 1,
+        },
     }
 
     merged, errors = _merge_engine_chunks([chunk])
@@ -166,13 +213,17 @@ def test_completeness_check_is_strict_by_default_and_relaxable():
     assert exc.value.code == "coverage_propagation_failed"
     assert "B" in str(exc.value)
 
-    kept = _validate_coverage_propagation_rows(rows, expected_ids=["A", "B"], moving_source=True, require_complete=False)
+    kept = _validate_coverage_propagation_rows(
+        rows, expected_ids=["A", "B"], moving_source=True, require_complete=False
+    )
     assert [row["id"] for row in kept] == ["A"]
 
 
 def test_relaxed_completeness_still_rejects_foreign_and_bad_rows():
     with pytest.raises(EarthFixedRuntimeError):
-        _validate_coverage_propagation_rows([_sat_row("X")], expected_ids=["A"], moving_source=True, require_complete=False)
+        _validate_coverage_propagation_rows(
+            [_sat_row("X")], expected_ids=["A"], moving_source=True, require_complete=False
+        )
     bad = _sat_row("A")
     bad["lat"] = float("nan")
     with pytest.raises(EarthFixedRuntimeError):
@@ -208,7 +259,11 @@ def test_sgp4_failed_satellite_fails_only_earth_fixed_runs(monkeypatch, pointing
         {"id": "DECAYED", "canonical_sat_id": "DECAYED", "satrec": _FakeSatrec(6)},
     ]
     when = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
-    monkeypatch.setattr(sp, "get_user_state", lambda user_id=None: type("US", (), {"constellation_params": None, "constellation_sats": []})())
+    monkeypatch.setattr(
+        sp,
+        "get_user_state",
+        lambda user_id=None: type("US", (), {"constellation_params": None, "constellation_sats": []})(),
+    )
 
     if expect_failure:
         with pytest.raises(EarthFixedRuntimeError) as exc:
@@ -287,7 +342,12 @@ def test_typed_run_failure_label_follows_pointing_mode(rf_params, expected_label
     )()
 
     sp._record_run_failure(
-        execution, EarthFixedRuntimeError("coverage_propagation_failed", detail="Propagation omitted configured satellites: ['A']"), "point", _State()
+        execution,
+        EarthFixedRuntimeError(
+            "coverage_propagation_failed", detail="Propagation omitted configured satellites: ['A']"
+        ),
+        "point",
+        _State(),
     )
 
     envelope = execution.failure["error_envelope"]
@@ -296,10 +356,61 @@ def test_typed_run_failure_label_follows_pointing_mode(rf_params, expected_label
     assert "omitted configured satellites" in envelope["errors"][0]["message"]
 
 
-@pytest.mark.parametrize(("mode", "expected_label"), [("nadir", "runtime_failed"), ("earth_fixed", "earth_fixed_runtime_failed"), (None, "earth_fixed_runtime_failed")])
+def test_rf_key_error_is_recorded_as_a_field_specific_validation_failure():
+    import threading
+
+    class _State:
+        point_analysis_rf_params = {"pointing_mode": "earth_fixed"}
+        coverage_aoi = None
+        timesteps = []
+
+    execution = type(
+        "Execution",
+        (),
+        {
+            "state": _State(),
+            "lifecycle_state": "active",
+            "lock": threading.RLock(),
+            "durable_failure": False,
+            "persisted": False,
+            "run_id": "r",
+            "user_id": "u",
+            "failure": None,
+        },
+    )()
+
+    sp._record_run_failure(
+        execution,
+        RfKeyError(
+            "Invalid Shannon attenuation factor",
+            key="shannon_attenuation_factor",
+            code="shannon_attenuation_factor_invalid",
+        ),
+        "point",
+        _State(),
+    )
+
+    envelope = execution.failure["error_envelope"]
+    assert envelope["error"] == "request_validation_failed"
+    assert envelope["errors"] == [
+        {
+            "code": "shannon_attenuation_factor_invalid",
+            "field": "shannon_attenuation_factor",
+            "message": "Shannon attenuation factor must be a finite number in (0, 1].",
+            "category": "request",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_label"),
+    [("nadir", "runtime_failed"), ("earth_fixed", "earth_fixed_runtime_failed"), (None, "earth_fixed_runtime_failed")],
+)
 def test_error_handler_label_follows_request_pointing_mode(mode, expected_label):
     with sp.APP.test_request_context("/"):
         sp._note_request_pointing_mode(mode)
-        response, status = sp.handle_earth_fixed_runtime_error(EarthFixedRuntimeError("coverage_propagation_failed", detail="x"))
+        response, status = sp.handle_earth_fixed_runtime_error(
+            EarthFixedRuntimeError("coverage_propagation_failed", detail="x")
+        )
     assert status == 500
     assert response.get_json()["error"] == expected_label
