@@ -2924,7 +2924,9 @@ document.getElementById('country_preset').addEventListener('change', (e) => {
             .then(data => {
                 if (data.lat) document.querySelector('[name="coverage_lat"]').value = data.lat;
                 if (data.lon) document.querySelector('[name="coverage_lon"]').value = data.lon;
-                if (getCoveragePresetType() === 'country') {
+                // A project load restores its own granularity; the preset
+                // default must not replace it (project-manager.js).
+                if (getCoveragePresetType() === 'country' && !e.fromProjectLoad) {
                     applyCoveragePresetGranularity(data.granularity_km ?? data.step_km);
                 }
             });
@@ -2974,7 +2976,7 @@ document.getElementById('state_preset').addEventListener('change', (e) => {
             .then(data => {
                 if (data.lat) document.querySelector('[name="coverage_lat"]').value = data.lat;
                 if (data.lon) document.querySelector('[name="coverage_lon"]').value = data.lon;
-                if (getCoveragePresetType() === 'country') {
+                if (getCoveragePresetType() === 'country' && !e.fromProjectLoad) {
                     applyCoveragePresetGranularity(data.granularity_km ?? data.step_km);
                 }
             });

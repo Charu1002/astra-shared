@@ -859,10 +859,18 @@ function populateForm(data) {
     const savedState = data.state || cov.state_preset || '';
     const countryEl = document.getElementById('country_preset');
     const stateEl = document.getElementById('state_preset');
+    // Change events fired while restoring a project carry fromProjectLoad so
+    // the preset handlers (form-manager.js) skip their async default-granularity
+    // update; it would land after the saved granularity below and replace it.
+    const projectLoadChange = () => {
+        const ev = new Event('change');
+        ev.fromProjectLoad = true;
+        return ev;
+    };
     if (savedCountry) {
         countryEl.value = savedCountry;
         // Dispatch change to populate state list asynchronously
-        countryEl.dispatchEvent(new Event('change'));
+        countryEl.dispatchEvent(projectLoadChange());
 
         if (savedState) {
             // Poll for the state options to be populated, then set the saved value.
@@ -882,12 +890,12 @@ function populateForm(data) {
         // Old projects saved with the removed "Custom Area" option (empty value)
         // fall back to the first country preset.
         countryEl.selectedIndex = 0;
-        countryEl.dispatchEvent(new Event('change'));
+        countryEl.dispatchEvent(projectLoadChange());
     }
     if (cov.state_preset !== undefined) {
         // If no country preset but state preset exists, set state directly (some old projects)
         document.getElementById('state_preset').value = cov.state_preset;
-        document.getElementById('state_preset').dispatchEvent(new Event('change'));
+        document.getElementById('state_preset').dispatchEvent(projectLoadChange());
     }
     if (cov.side_length_km !== undefined) {
         document.querySelector('[name="coverage_side_km"]').value = cov.side_length_km;
