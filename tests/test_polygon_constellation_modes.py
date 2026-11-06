@@ -358,7 +358,7 @@ class TestPolygonMultibeamRejection:
             body = resp.get_json()
             assert resp.status_code == 200
             assert body.get("ready") is False
-            assert "does not support Multibeam CINR mode" in body.get("error", ""), body
+            assert "does not support Spot Beams mode" in body.get("error", ""), body
 
 
 class TestPolygonComputeErrorHandling:

@@ -3382,7 +3382,7 @@ if (runBtn) {
                 // interest (matches the server-side check in globe()).
                 const multibeamEnabled = document.getElementById('multibeam_enabled')?.checked || false;
                 if (constMode === 'geo' && multibeamEnabled) {
-                    alert('Polygon-based coverage prediction does not support Multibeam CINR mode. Switch back to Country Preset, or disable Multibeam.');
+                    alert('Polygon-based coverage prediction does not support Spot Beams mode. Switch back to Country Preset, or disable Multibeam.');
                     return;
                 }
             }
