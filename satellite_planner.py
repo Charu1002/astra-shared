@@ -11101,7 +11101,7 @@ def globe():
 
             if area_mode == "polygon" and multibeam_enabled and multibeam_beams:
                 us.progress.error = (
-                    "Polygon-based coverage prediction does not support Multibeam CINR mode — "
+                    "Polygon-based coverage prediction does not support Spot Beams mode — "
                     "multibeam targets explicit beam pointing positions, not an area of interest. "
                     "Switch back to Country Preset, or disable Multibeam."
                 )

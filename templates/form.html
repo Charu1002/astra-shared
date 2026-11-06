@@ -675,11 +675,11 @@
 
                 <!-- Multibeam CINR Configuration -->
                 <div id="multibeam-section" style="display:none;">
-                    <div class="section-header" style="margin-top:16px;">Multibeam CINR Analysis</div>
+                    <div class="section-header" style="margin-top:16px;">Spot Beams</div>
                     <div class="field" style="margin-bottom:12px;">
                         <label class="toggle-label">
                             <input type="checkbox" name="multibeam_enabled" id="multibeam_enabled" value="1">
-                            <span>Enable Multibeam CINR</span>
+                            <span>Enable Multibeam</span>
                         </label>
                     </div>
                     <div id="multibeam-config" style="display:none;">
@@ -741,7 +741,7 @@
 
             <!-- Section 1: Link -->
             <div class="section-header">Downlink</div>
-            <div class="form-grid form-grid-2">
+            <div class="form-grid form-grid-3">
                 <div class="field">
                     <label>Frequency Band</label>
                     <select name="frequency_band" id="frequency_band">
@@ -758,6 +758,10 @@
                 <div class="field">
                     <label>Frequency (GHz)</label>
                     <input type="number" name="frequency_ghz" value="17.7" min="0.1" max="100" step="any">
+                </div>
+                <div class="field cn-receiver-field">
+                    <label>Bandwidth (MHz)</label>
+                    <input type="number" name="bandwidth_mhz" value="10" min="0.000001" step="any" required>
                 </div>
             </div>
 
@@ -907,10 +911,6 @@
                 <div class="field cn-receiver-field">
                     <label>System Noise Temp (K)</label>
                     <input type="number" name="system_noise_temp_k" value="290" min="10" max="10000" step="any" Required>
-                </div>
-                <div class="field cn-receiver-field">
-                    <label>Bandwidth (MHz)</label>
-                    <input type="number" name="bandwidth_mhz" value="10" min="0.000001" step="any" required>
                 </div>
             </div>
 

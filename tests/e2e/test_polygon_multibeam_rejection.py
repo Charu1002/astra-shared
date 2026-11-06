@@ -78,7 +78,7 @@ def test_geo_polygon_with_multibeam_blocked_by_client_side_alert(page: Page, bas
     page.wait_for_timeout(1000)
 
     assert dialog_messages, "Expected a client-side alert() blocking Polygon+Multibeam, got none"
-    assert "does not support Multibeam CINR mode" in dialog_messages[0], dialog_messages
+    assert "does not support Spot Beams mode" in dialog_messages[0], dialog_messages
 
     # The run must not have navigated anywhere — no new tab, still on the form.
     assert len(page.context.pages) == pages_before
