@@ -86,7 +86,9 @@ const CesiumHelpers = {
         const groundCart = Cesium.Cartesian3.fromDegrees(lon, lat, 0.0);
         return viewer.entities.add({
             position: groundCart,
-            point: { pixelSize: 12, color: Cesium.Color.RED },
+            // Same depth-test distance as the Earth-Fixed target pins so the red
+            // marker draws over a target placed at the receiver (added last).
+            point: { pixelSize: 12, color: Cesium.Color.RED, disableDepthTestDistance: 100000 },
             label: {
                 text: 'Ground Station',
                 font: '14px sans-serif',
@@ -94,6 +96,61 @@ const CesiumHelpers = {
                 pixelOffset: new Cesium.Cartesian2(0, -20),
             }
         });
+    },
+
+    /**
+     * Add green Earth-Fixed target pins (shared by Coverage and Point Analysis).
+     * Ids are earth_fixed_target_<n>, counting only renderable targets. Targets
+     * come from parse_rf_params or a saved replay; this only skips non-numeric
+     * coordinates.
+     * Call before createGroundStation so the red marker stays on top.
+     * A target at the ground station gets its label below the pin so it does
+     * not overlap the "Ground Station" label above.
+     * @param {Cesium.Viewer} viewer - Cesium viewer
+     * @param {Array} targets - [{target_id, label, target_lat, target_lon, target_alt_km}]
+     * @param {number} [groundLat] - Ground station latitude (optional)
+     * @param {number} [groundLon] - Ground station longitude (optional)
+     * @returns {Cesium.Entity[]}
+     */
+    createEarthFixedTargetMarkers(viewer, targets, groundLat, groundLon) {
+        const entities = [];
+        let markerIndex = 0;
+        (Array.isArray(targets) ? targets : []).forEach(target => {
+            const lat = Number(target?.target_lat);
+            const lon = Number(target?.target_lon);
+            if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+
+            const id = `earth_fixed_target_${markerIndex++}`;
+            const altitudeKm = Number(target?.target_alt_km);
+            const heightM = Number.isFinite(altitudeKm) ? altitudeKm * 1000 : 0;
+            // ~110 m tolerance (0.001 deg), so typed-in coordinates next to the
+            // receiver also move the label clear of "Ground Station".
+            const atGround = Math.abs(lat - Number(groundLat)) <= 1e-3
+                && Math.abs(lon - Number(groundLon)) <= 1e-3;
+            entities.push(viewer.entities.add({
+                id,
+                position: Cesium.Cartesian3.fromDegrees(lon, lat, heightM),
+                point: {
+                    pixelSize: 12,
+                    color: Cesium.Color.LIME,
+                    disableDepthTestDistance: 100000,
+                },
+                label: {
+                    text: String(target?.label || target?.target_id || `Target ${markerIndex}`),
+                    font: '12px sans-serif',
+                    fillColor: Cesium.Color.LIME,
+                    outlineColor: Cesium.Color.BLACK,
+                    outlineWidth: 2,
+                    style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+                    verticalOrigin: atGround ? Cesium.VerticalOrigin.TOP : Cesium.VerticalOrigin.BOTTOM,
+                    pixelOffset: new Cesium.Cartesian2(0, atGround ? 12 : -12),
+                    disableDepthTestDistance: 100000,
+                    ...CesiumHelpers.getLabelStyleOverrides(),
+                },
+            }));
+        });
+        viewer.scene.requestRender();
+        return entities;
     },
 
     /**

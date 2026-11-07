@@ -495,6 +495,7 @@ function addBeamTargetMarkers(beams) {
                 style: Cesium.LabelStyle.FILL_AND_OUTLINE,
                 verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
                 pixelOffset: new Cesium.Cartesian2(0, -12),
+                ...CesiumHelpers.getLabelStyleOverrides(),
             },
         });
     });

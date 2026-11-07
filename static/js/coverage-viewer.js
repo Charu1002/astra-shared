@@ -263,6 +263,10 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
     const points = data.points || [];
     const aoi = data.aoi || {};
 
+    if (aoi.pointing_mode === 'earth_fixed') {
+        CesiumHelpers.createEarthFixedTargetMarkers(viewer, aoi.targets);
+    }
+
     // Polygon-Based Coverage Prediction: when present, data.polygons is a list of
     // {id, name, boundary, grid, bounds} — one entry per user-drawn/imported
     // polygon region, each computed and masked independently. The legacy flat
@@ -1371,6 +1375,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                         style: Cesium.LabelStyle.FILL_AND_OUTLINE,
                         verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
                         pixelOffset: new Cesium.Cartesian2(0, -12),
+                        ...CesiumHelpers.getLabelStyleOverrides(),
                     },
                 });
             });

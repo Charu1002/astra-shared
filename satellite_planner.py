@@ -8616,6 +8616,8 @@ def view():
         freq_ghz = freq_hz / 1e9
         system_noise_temp_k = float(us.cached_rf_params.get("system_noise_temp_k") or 290.0)
         g_over_t_db_per_k = rx_gain_dbi - 10.0 * math.log10(system_noise_temp_k)
+        replay_pointing_mode = us.cached_rf_params.get("pointing_mode", "nadir")
+        replay_targets = us.cached_rf_params.get("targets", [])
 
         by_sat: dict[str, dict] = {}
         for idx, ts in enumerate(point_timesteps):
@@ -8665,6 +8667,8 @@ def view():
             "stepS": step_s,
             "startIso": epoch_iso or first_ts.get("time_iso"),
             "constMode": "replay",
+            "pointingMode": replay_pointing_mode,
+            "targets": replay_targets,
             "cesiumToken": _current_cesium_token(),
             "rxPowerSeries": {},
             "satelliteRx": {},
@@ -9706,6 +9710,8 @@ def view():
         "ringSeries": ring_series,
         "groundLat": point_lat,
         "groundLon": point_lon,
+        "pointingMode": rf.get("pointing_mode", "nadir"),
+        "targets": rf.get("targets", []),
         "minElDeg": min_el_deg,
         "eirpDbw": eirp_dbw,
         "rxGainDbi": rx_gain_dbi,
@@ -10643,6 +10649,12 @@ def globe():
         lat_span = abs(replay_bounds.get("north", 0) - replay_bounds.get("south", 0))
         lon_span = abs(replay_bounds.get("east", 0) - replay_bounds.get("west", 0))
         side_length_km = max(lat_span, lon_span) * 111  # Rough km per degree
+        # /load_replay installed this replay's own RF block into cached_rf_params.
+        # coverage_aoi is whatever the last Coverage run left user-wide, so it must
+        # not be read here.
+        replay_rf = us.cached_rf_params or {}
+        replay_pointing_mode = replay_rf.get("pointing_mode") or "nadir"
+        replay_targets = replay_rf.get("targets") or []
 
         payload = {
             "aoi": {
@@ -10650,6 +10662,8 @@ def globe():
                 "lat": center_lat,
                 "lon": center_lon,
                 "side_length_km": side_length_km,
+                "pointing_mode": replay_pointing_mode,
+                "targets": replay_targets,
             },
             "points": first_ts.get("satellites", []),
             "grid": _slim_grid(first_ts.get("grid", [])),
@@ -11331,6 +11345,8 @@ def globe():
                 "pfd_ref_bw_hz": pfd_ref_bw_hz,
                 "pfd_l0_dbw_m2": pfd_l0_dbw_m2,
                 "pfd_l25_dbw_m2": pfd_l25_dbw_m2,
+                "pointing_mode": rf.get("pointing_mode", "nadir"),
+                "targets": rf.get("targets", []),
             }
             us.progress.add_message(f"Live session started (duration: {duration_h}h)")
         else:
@@ -15798,6 +15814,17 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
         if replay_src and constellation_mode == "live" and replay_src.get("timesteps"):
             replay_rf_settings = _prepare_replay_rf_settings(
                 replay_src.get("cached_rf_params") or (replay_src.get("run_settings") or {}).get("rf")
+            )
+            # Earth-Fixed pins: Point Analysis keeps pointing_mode/targets on
+            # cached_rf_params, Coverage on coverage_aoi. Write them explicitly so
+            # the replay viewers can draw the pins after a load.
+            _replay_cached = replay_src.get("cached_rf_params") or {}
+            _replay_aoi_src = replay_src.get("coverage_aoi") or {}
+            replay_rf_settings["pointing_mode"] = (
+                _replay_cached.get("pointing_mode") or _replay_aoi_src.get("pointing_mode") or "nadir"
+            )
+            replay_rf_settings["targets"] = copy.deepcopy(
+                _replay_cached.get("targets") or _replay_aoi_src.get("targets") or []
             )
         elif constellation_mode == "live" and timesteps_src:
             # A save without a run binding is configuration-only.  Do not

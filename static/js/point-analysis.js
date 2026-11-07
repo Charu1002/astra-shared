@@ -75,7 +75,12 @@ const PointAnalysis = {
             this.configureClockLive();
         }
 
-        // Create ground station marker
+        if (this.config.pointingMode === 'earth_fixed') {
+            CesiumHelpers.createEarthFixedTargetMarkers(
+                this.viewer, this.config.targets, this.config.groundLat, this.config.groundLon);
+        }
+        // Render the ground station after Earth-Fixed targets so its red marker
+        // stays on top when a target uses the receiver's coordinates.
         CesiumHelpers.createGroundStation(this.viewer, this.config.groundLat, this.config.groundLon);
 
         // Initialize satellites based on mode
