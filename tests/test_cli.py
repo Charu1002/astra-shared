@@ -592,6 +592,22 @@ def test_cli_rf_params_ignore_legacy_rf_min_elevation_and_log_notice():
     assert notices == ["Ignoring rf.min_elevation_deg; using analysis.point.min_el."]
 
 
+def test_cli_rf_params_keep_point_default_when_analysis_min_elevation_is_missing():
+    """Point retains its established 10-degree default without an Analysis value."""
+    config = _make_config("point")
+    del config["analysis"]["point"]["min_el"]
+    config["rf"]["min_elevation_deg"] = 20.0
+    notices: list[str] = []
+    analysis_mode, analysis_params = cli_engine.extract_analysis_params(config)
+
+    rf_params = cli_engine._extract_cli_rf_params(
+        config, analysis_mode, analysis_params, notices.append
+    )
+
+    assert _rf_to_payload(rf_params)["min_elevation_deg"] == 10.0
+    assert notices == ["Ignoring rf.min_elevation_deg; using analysis.point.min_el."]
+
+
 def test_cli_rf_params_use_analysis_min_elevation_for_earth_fixed_point():
     """Earth-Fixed Point runs use the same Analysis minimum elevation rule."""
     config = _make_config("point")

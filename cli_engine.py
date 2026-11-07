@@ -1309,10 +1309,11 @@ def _extract_cli_rf_params(
 
     if analysis_mode in {"point", "coverage"} and not analysis_params.get("multibeam_enabled"):
         analysis_min_el = analysis_params.get("min_el")
-        if analysis_min_el is not None:
-            if "min_elevation_deg" in rf_config["rf"]:
-                log(f"Ignoring rf.min_elevation_deg; using analysis.{analysis_mode}.min_el.")
-            rf_config["rf"]["min_elevation_deg"] = float(analysis_min_el)
+        if analysis_min_el is None:
+            analysis_min_el = 10.0
+        if "min_elevation_deg" in rf_config["rf"]:
+            log(f"Ignoring rf.min_elevation_deg; using analysis.{analysis_mode}.min_el.")
+        rf_config["rf"]["min_elevation_deg"] = float(analysis_min_el)
 
     return extract_rf_params(rf_config)
 
