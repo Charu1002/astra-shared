@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Page, expect
 
+from .helpers import select_country_preset, select_state_preset
+
 
 def wait_for_save_complete(page: Page, timeout: int = 30000):
     """Wait for async save operation to complete.
@@ -238,6 +240,60 @@ class TestProjectPersistence:
         assert data["analysis"]["mode"] == "coverage"
         assert data["analysis"]["coverage"]["country_preset"] == "japan"
         assert data["analysis"]["coverage"]["granularity_km"] == 75
+
+    @pytest.mark.parametrize("country,state", [("japan", None), ("india", "punjab")])
+    def test_load_country_project_keeps_saved_granularity(
+        self, page: Page, base_url: str, project_root: Path, project_cleanup, country, state
+    ):
+        """veeresh (2026-11-04): a Japan project saved with Grid Granularity 40
+        opened showing 25. Loading fires a change event on the country (and
+        state) dropdown; its async /country_preset fetch returned after the
+        saved value was restored and replaced it with the preset default
+        (step_km). Project-load events now skip that default."""
+        project_name = f"test_granularity_{country}_{uuid.uuid4().hex[:8]}"
+        page.goto(base_url)
+        page.click("button[data-tab='analysis']")
+        page.click("label.mode-option:has-text('Coverage Prediction')")
+        if state:
+            select_state_preset(page, country, state)
+        else:
+            with page.expect_response(lambda r: "/country_preset/" in r.url):
+                select_country_preset(page, country)
+        page.fill("input[name='grid_granularity_km']", "40")
+
+        page.click("#saveProjectBtn")
+        page.wait_for_selector("#saveInputWrapper.show", timeout=3000)
+        page.fill("#projectNameInput", project_name)
+        page.click("#saveConfirmBtn")
+        wait_for_save_complete(page)
+
+        project_file = project_root / "projects" / project_name / "config.json"
+        if not project_file.exists():
+            project_file = project_root / "projects" / "dev-local-user" / project_name / "config.json"
+        with open(project_file) as f:
+            cov = json.load(f)["analysis"]["coverage"]
+        assert cov["granularity_km"] == 40
+        assert cov["coverage_preset_values"]["country"]["gridGranularityKm"] == "40"
+
+        page.reload()
+        page.wait_for_load_state("networkidle")
+        page.click("button[data-tab='project-manager']")
+        row = page.locator("#pmProjectTable tr", has_text=project_name)
+        expect(row).to_be_visible(timeout=10000)
+        # The load's own preset fetch is what used to overwrite the field.
+        with page.expect_response(lambda r: f"/country_preset/{country}" in r.url):
+            row.locator("a.pm-load-link").click()
+        page.wait_for_selector("#projectMessage.success", timeout=10000)
+        page.wait_for_load_state("networkidle")
+        page.wait_for_timeout(500)  # let the fetch's .then() handlers run
+
+        page.click("button[data-tab='analysis']")
+        expect(page.locator("input[name='grid_granularity_km']")).to_have_value("40")
+
+        # A country the user picks still gets that country's default (usa: 50).
+        with page.expect_response(lambda r: "/country_preset/usa" in r.url):
+            select_country_preset(page, "usa")
+        expect(page.locator("input[name='grid_granularity_km']")).to_have_value("50")
 
     def test_coverage_project_save_does_not_persist_render_mode(
         self, page: Page, base_url: str, project_root: Path, project_cleanup
