@@ -763,8 +763,7 @@ def run_point_analysis(
 
     log(f"Writing point analysis: {len(state.sat_payload)} sats, ground ({ground_lat}, {ground_lon}), min_el {min_el}°")
 
-    point_rf = {**rf_params, "min_el_deg": min_el}
-    _http_result = _radio_rf_log_http(state.sat_payload, ground_lat, ground_lon, point_rf)
+    _http_result = _radio_rf_log_http(state.sat_payload, ground_lat, ground_lon, rf_params)
     # The CLI does not write a run window: a window left by an earlier UI run in
     # this folder would describe a different CSV, so it goes before the rewrite
     # and the Access Report falls back to the data span (KD-ORB-2, as PH4-04).
@@ -793,7 +792,7 @@ def run_point_analysis(
         write_export_manifest(
             out_path,
             aggregate_clutter_timesteps(
-                point_rf,
+                rf_params,
                 [
                     {
                         "clutter_counts": _http_result.get("clutter_counts"),
@@ -1298,6 +1297,26 @@ def run_multibeam_cinr(
 # ---------------------------------------------------------------------------
 
 
+def _extract_cli_rf_params(
+    config: dict,
+    analysis_mode: str,
+    analysis_params: dict,
+    log: ProgressCb,
+) -> dict:
+    """Parse UI-CLI RF parameters with the Analysis elevation mask applied."""
+    rf_config = dict(config)
+    rf_config["rf"] = dict(config.get("rf") or {})
+
+    if analysis_mode in {"point", "coverage"} and not analysis_params.get("multibeam_enabled"):
+        analysis_min_el = analysis_params.get("min_el")
+        if analysis_min_el is not None:
+            if "min_elevation_deg" in rf_config["rf"]:
+                log(f"Ignoring rf.min_elevation_deg; using analysis.{analysis_mode}.min_el.")
+            rf_config["rf"]["min_elevation_deg"] = float(analysis_min_el)
+
+    return extract_rf_params(rf_config)
+
+
 def run_batch(
     config: dict,
     output_dir: Path,
@@ -1320,7 +1339,7 @@ def run_batch(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     analysis_mode, analysis_params = extract_analysis_params(config)
-    rf_params = extract_rf_params(config)
+    rf_params = _extract_cli_rf_params(config, analysis_mode, analysis_params, log)
 
     # N9: validate_config() already rejects multibeam_enabled + polygons
     # together, but run_batch() is a public function any caller (tests,

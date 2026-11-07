@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import cli_engine
 from cli_config import load_config, validate_config
 from csv_writers import export_manifest_path, write_export_manifest
-from engine_client import GridResult
+from engine_client import GridResult, _rf_to_payload
 
 ISS_L1 = "1 25544U 98067A   24168.55834491  .00016717  00000+0  30443-3 0  9998"
 ISS_L2 = "2 25544  51.6416  16.4891 0005051 113.7533  12.0918 15.49515343457566"
@@ -554,6 +554,62 @@ def _make_config(analysis_mode: str = "coverage") -> dict:
         }
 
     return config
+
+
+@pytest.mark.parametrize(
+    ("analysis_mode", "analysis_min_el"),
+    [("point", 10.0), ("coverage", 15.0)],
+)
+def test_cli_rf_params_use_analysis_min_elevation_in_engine_payload(
+    analysis_mode: str,
+    analysis_min_el: float,
+):
+    """Point and Coverage payloads use the Analysis minimum elevation."""
+    config = _make_config(analysis_mode)
+    config["analysis"][analysis_mode]["min_el"] = analysis_min_el
+    analysis_mode, analysis_params = cli_engine.extract_analysis_params(config)
+
+    rf_params = cli_engine._extract_cli_rf_params(
+        config, analysis_mode, analysis_params, lambda _message: None
+    )
+
+    assert _rf_to_payload(rf_params)["min_elevation_deg"] == analysis_min_el
+
+
+def test_cli_rf_params_ignore_legacy_rf_min_elevation_and_log_notice():
+    """A legacy RF value cannot override Analysis minimum elevation."""
+    config = _make_config("point")
+    config["analysis"]["point"]["min_el"] = 10.0
+    config["rf"]["min_elevation_deg"] = 20.0
+    notices: list[str] = []
+    analysis_mode, analysis_params = cli_engine.extract_analysis_params(config)
+
+    rf_params = cli_engine._extract_cli_rf_params(
+        config, analysis_mode, analysis_params, notices.append
+    )
+
+    assert _rf_to_payload(rf_params)["min_elevation_deg"] == 10.0
+    assert notices == ["Ignoring rf.min_elevation_deg; using analysis.point.min_el."]
+
+
+def test_cli_rf_params_use_analysis_min_elevation_for_earth_fixed_point():
+    """Earth-Fixed Point runs use the same Analysis minimum elevation rule."""
+    config = _make_config("point")
+    config["analysis"]["point"]["min_el"] = 20.0
+    config["rf"].update(
+        {
+            "pointing_mode": "earth_fixed",
+            "min_elevation_deg": 5.0,
+            "targets": [{"target_lat": 12.97, "target_lon": 77.59}],
+        }
+    )
+    analysis_mode, analysis_params = cli_engine.extract_analysis_params(config)
+
+    rf_params = cli_engine._extract_cli_rf_params(
+        config, analysis_mode, analysis_params, lambda _message: None
+    )
+
+    assert _rf_to_payload(rf_params)["min_elevation_deg"] == 20.0
 
 
 # ---------------------------------------------------------------------------
