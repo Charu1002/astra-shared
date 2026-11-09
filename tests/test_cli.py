@@ -1070,6 +1070,13 @@ class TestCliMultibeamConfig:
         errors = validate_config(cfg)
         assert any("bandwidth" in e.lower() for e in errors)
 
+    @pytest.mark.parametrize("value", [True, "abc", float("nan"), 95, -1])
+    def test_multibeam_minimum_elevation_must_be_finite_and_in_range(self, value):
+        cfg = _make_multibeam_config()
+        cfg["analysis"]["coverage"]["min_el"] = value
+        errors = validate_config(cfg)
+        assert any("min_el" in error for error in errors)
+
     def test_multibeam_disabled_skips_validation(self):
         """multibeam_enabled=false skips all multibeam checks."""
         cfg = _make_multibeam_config()

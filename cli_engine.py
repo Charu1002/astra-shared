@@ -12,8 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from astra_shared.geo_math import ecef_to_geodetic, latlon_to_ecef, teme_state_to_ecef
 from astra_shared.clutter_config import ClutterTally, build_clutter_envelope
+from astra_shared.geo_math import ecef_to_geodetic, latlon_to_ecef, teme_state_to_ecef
 from astra_shared.param_parsing import _get_float, _get_int
 from sgp4.api import jday
 
@@ -23,6 +23,7 @@ from cli_config import (
     extract_analysis_params,
     extract_constellation_params,
     extract_rf_params,
+    multibeam_min_elevation,
     preset_label,
     resolve_boundary,
     resolve_epoch,
@@ -1136,7 +1137,9 @@ def run_footprint(
         powers = [_finite_or_none(fp.get("nadir_rx_power_dbm")) for fp in all_footprints]
         best = max((p for p in powers if p is not None), default=None)
         best_text = f" (best nadir {best:.2f} dBm)" if best is not None else ""
-        log(f"Warning: no satellite reaches {threshold_dbm:.1f} dBm{best_text}; lower the threshold or raise EIRP / Rx gain")
+        log(
+            f"Warning: no satellite reaches {threshold_dbm:.1f} dBm{best_text}; lower the threshold or raise EIRP / Rx gain"
+        )
     _log_clutter_notices(aggregate_clutter_timesteps(rf_params, timesteps), log)
     log(f"Footprint written to {out_path}")
     return out_path
@@ -1179,7 +1182,7 @@ def run_multibeam_cinr(
     center_lon = float(analysis_params.get("center_lon", analysis_params.get("lon", 0)))
     span_km = float(analysis_params.get("side_length_km", 1000)) / 2.0
     step_km = float(analysis_params.get("granularity_km", 25))
-    min_el_deg = float(analysis_params.get("min_el", 5))
+    min_el_deg = multibeam_min_elevation(analysis_params.get("min_el"))
 
     # Resolve the preset boundary once: bbox for the engine grid, shape for
     # the CSV rows.

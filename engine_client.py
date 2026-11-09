@@ -858,7 +858,7 @@ def radio_multibeam_cinr(
     span_km: float | None = None,
     step_km: float = 25.0,
     bbox: tuple | None = None,
-    min_el_deg: float = 5.0,
+    min_el_deg: float = 10.0,
     additional_losses_db: float = 0.0,
     polarization_loss_db: float = 0.0,
     progress_callback: Callable | None = None,
