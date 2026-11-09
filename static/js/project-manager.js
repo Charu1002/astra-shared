@@ -1396,6 +1396,15 @@ async function newProject(skipConfirmation = false) {
     window.currentProjectTles = null;
     window.replayInfo = null;
     window.footprintReplayInfo = null;
+    // The run opened before belongs to the project that was closed, not to this
+    // one: forget it, so a save writes only the new settings and does not ask
+    // about a run this project never had. The run token is replaced by one no
+    // viewer holds, so a viewer of the old run that is still open, or reloaded,
+    // cannot bind that run to the new project when it reports its id
+    // (storeCurrentRunId). A run started from here sets a fresh token.
+    window.currentProjectRunId = null;
+    window.currentProjectRunConfig = null;
+    latestRunToken = `new-project-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
     // Reset form to defaults
     resetFormToDefaults();
@@ -1660,28 +1669,20 @@ function saveProject(name, overwrite = false, options = {}) {
             isSaving = false;
             if (saveBtn) saveBtn.disabled = false;
 
-            // Build detail lines from existing project metadata returned by backend
+            // A single line: the dialog does not render line breaks, so a list of
+            // project details ran together and added nothing to the question.
             const ex = data.existing || {};
-            const detailLines = [];
-            if (ex.analysis_mode)      detailLines.push(`Analysis mode: ${ex.analysis_mode}`);
-            if (ex.constellation_mode) detailLines.push(`Constellation: ${ex.constellation_mode}`);
-            if (ex.antenna_model)      detailLines.push(`Antenna model: ${ex.antenna_model}`);
-            if (ex.country)            detailLines.push(`Country: ${ex.country}`);
-            if (ex.modified_at)        detailLines.push(`Last saved: ${formatProjectTimestamp(ex.modified_at)}`);
-            
-            const detail = detailLines.length
-                ? '\n\nExisting project:\n' + detailLines.map(l => '  \u2022 ' + l).join('\n')
-                : '';
             // An overwrite removes the old project folder; a save without run
-            // results then writes only the settings back.
+            // results then writes only the settings back. This is the one fact the
+            // user needs besides the question, so it stays.
             const savesRunResults = !options.configOnly && !!window.currentProjectRunId;
             const resultsWarning = ex.has_results && !savesRunResults
-                ? "\n\nThis save has no run results, so the existing project's saved results will be deleted."
+                ? " This save has no run results, so the existing project's saved results will be deleted."
                 : '';
 
             const confirmed = await showConfirm(
                 'Overwrite Project',
-                `"${name}" already exists.${detail}${resultsWarning}\n\nOverwrite it?`,
+                `Project '${name}' already exists.${resultsWarning} Do you want to overwrite it?`,
                 'Overwrite', 'Cancel'
             );
             if (confirmed) {
