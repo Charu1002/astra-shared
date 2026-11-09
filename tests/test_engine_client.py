@@ -232,7 +232,8 @@ class TestRadioMultibeamCinr:
 
         assert captured_payload["min_el_deg"] == 10.0
 
-    def test_radio_multibeam_cinr_sends_minimum_elevation(self, monkeypatch):
+    @pytest.mark.parametrize("min_el_deg", [0.0, 15.0, 37.5])
+    def test_radio_multibeam_cinr_sends_minimum_elevation(self, monkeypatch, min_el_deg):
         """The selected multibeam elevation threshold must reach the engine."""
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
         monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
@@ -256,10 +257,10 @@ class TestRadioMultibeamCinr:
                 sat_alt_km=35786.0,
                 beams=[{"target_lat": 0.0, "target_lon": 13.0}],
                 rf_params=_versioned_rf(),
-                min_el_deg=37.5,
+                min_el_deg=min_el_deg,
             )
 
-        assert captured_payload["min_el_deg"] == 37.5
+        assert captured_payload["min_el_deg"] == min_el_deg
 
     def test_radio_multibeam_cinr_success(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)

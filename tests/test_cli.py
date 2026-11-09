@@ -1139,6 +1139,26 @@ class TestCliMultibeamBatchRun:
         assert captured["rf_params"]["overhead_percent"] == 17
         assert "data_rate_bps" not in captured["rf_params"]
 
+    def test_multibeam_cli_defaults_empty_mask_to_ten_degrees(self, tmp_path: Path):
+        """U-6: CLI null/empty mask follows the approved 10 degree default."""
+        from cli_engine import run_batch
+
+        config = _make_multibeam_config()
+        config["analysis"]["coverage"]["min_el"] = ""
+        captured = {}
+
+        def capture_multibeam_http(*args, **kwargs):
+            captured.update(kwargs)
+            return _mock_multibeam_cinr_http(*args, **kwargs)
+
+        with (
+            patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
+            patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=capture_multibeam_http),
+        ):
+            run_batch(config, tmp_path)
+
+        assert captured["min_el_deg"] == 10.0
+
     def test_multibeam_cinr_produces_csv(self, tmp_path: Path):
         """Multibeam CINR produces a valid multibeam_cinr.csv."""
         from cli_engine import run_batch
