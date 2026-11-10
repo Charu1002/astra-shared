@@ -1140,7 +1140,7 @@ class TestCliMultibeamBatchRun:
         assert "data_rate_bps" not in captured["rf_params"]
 
     def test_multibeam_cli_defaults_empty_mask_to_ten_degrees(self, tmp_path: Path):
-        """U-6: CLI null/empty mask follows the approved 10 degree default."""
+        """CLI null/empty mask follows the approved 10 degree default."""
         from cli_engine import run_batch
 
         config = _make_multibeam_config()
@@ -1793,7 +1793,7 @@ def _fail_http(*args, **kwargs):
 class TestCliMultibeamMask:
     @pytest.mark.parametrize("value", INVALID_MULTIBEAM_MASKS, ids=["nan", "95", "-1", "true", "abc"])
     def test_satplan_run_rejects_invalid_mask_before_any_http(self, tmp_path: Path, value):
-        """U-5a: an invalid min_el fails config validation (exit 1) and nothing is sent."""
+        """an invalid min_el fails config validation (exit 1) and nothing is sent."""
         import requests
         from click.testing import CliRunner
 
@@ -1819,7 +1819,7 @@ class TestCliMultibeamMask:
 
     @pytest.mark.parametrize("value, expected", [(0, 0.0), (90, 90.0), (None, 10.0)])
     def test_satplan_run_accepts_boundary_masks(self, tmp_path: Path, value, expected):
-        """U-5a: 0 and 90 run with that value; null runs at the 10 degree default."""
+        """0 and 90 run with that value; null runs at the 10 degree default."""
         from cli_engine import run_batch
 
         cfg = _make_multibeam_config()
@@ -1840,7 +1840,7 @@ class TestCliMultibeamMask:
         assert captured["min_el_deg"] == expected
 
     def test_runner_rejects_invalid_mask_when_validation_is_skipped(self, tmp_path: Path):
-        """U-5b: run_multibeam_cinr raises the min_el ValueError and sends no radio request."""
+        """run_multibeam_cinr raises the min_el ValueError before any constellation or radio request."""
         state = cli_engine.ConstellationState(
             epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
             constellation_params={
@@ -1861,14 +1861,14 @@ class TestCliMultibeamMask:
         }
 
         with (
-            patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
+            patch("cli_engine._constellation_geo_positions_http", side_effect=_fail_http),
             patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_fail_http),
             pytest.raises(ValueError, match="min_el"),
         ):
             cli_engine.run_multibeam_cinr(state, {}, rf_params, analysis_params, tmp_path, progress_cb=lambda m: None)
 
     def test_cli_config_without_mask_sends_ten_degrees(self, tmp_path: Path):
-        """U-6: a multibeam config with no min_el key at all runs at the 10 degree default."""
+        """a multibeam config with no min_el key at all runs at the 10 degree default."""
         from cli_engine import run_batch
 
         cfg = _make_multibeam_config()
@@ -1888,7 +1888,7 @@ class TestCliMultibeamMask:
         assert captured["min_el_deg"] == 10.0
 
     def test_project_import_reports_invalid_mask(self):
-        """U-5c: a multibeam project whose min_el is out of range is rejected on import."""
+        """a multibeam project whose min_el is out of range is rejected on import."""
         import satellite_planner
 
         cfg = _make_multibeam_config()
