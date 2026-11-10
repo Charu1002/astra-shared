@@ -89,6 +89,23 @@ def update_baselines(request):
 
 
 @pytest.fixture(autouse=True)
+def clear_engine_cancel_event():
+    """Start and end every test with no engine cancel event bound to this thread.
+
+    engine_client keeps the cancel event in a thread-local, and every test
+    (including Flask test-client requests) runs on the same thread. A test that
+    sets it, such as the _post_async cancel tests, or a route that binds a user's
+    event to the thread, would otherwise make a later _post_async call stop at
+    once with "cancelled by user", depending on test order.
+    """
+    import engine_client
+
+    engine_client._thread_local.__dict__.pop("cancel_event", None)
+    yield
+    engine_client._thread_local.__dict__.pop("cancel_event", None)
+
+
+@pytest.fixture(autouse=True)
 def clear_preset_shape_cache():
     """Preset boundary shapes are cached per preset for the life of the
     process. Tests stub the boundary loaders with different shapes under the
