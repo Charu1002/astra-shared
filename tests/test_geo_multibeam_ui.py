@@ -360,6 +360,63 @@ def test_multibeam_footprint_prepare_merges_cinr_clutter_counts(monkeypatch, tmp
     assert "min_elevation_deg" not in captured["rf_params"]
 
 
+def test_multibeam_footprint_fallback_sends_fixed_five_degree_mask(monkeypatch, tmp_path, radio_engine_session):
+    """The Footprint CINR fallback call keeps its fixed 5 degree mask and sends no rf mask."""
+    client = _client()
+    params = {
+        "const_mode": "geo",
+        "analysis_mode": "footprint",
+        "geo_source": "manual",
+        "geo_satellites_json": json.dumps(
+            [{"id": "GEO-1", "name": "GEO-1", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}]
+        ),
+        "multibeam_enabled": "1",
+        "multibeam_json": json.dumps([{"label": "B1", "target_lat": 12.0, "target_lon": 77.0}]),
+        "freq_reuse_factor": "1",
+        "rf_schema_version": "1",
+        "clutter_mode": "disabled",
+        "eirp": "70",
+        "rx_gain": "0",
+        "frequency": "12",
+        "antenna_model": "gaussian",
+        "beamwidth": "3",
+        "prepare": "1",
+    }
+    monkeypatch.setattr(
+        satellite_planner,
+        "_radio_footprint_http",
+        lambda *args, **kwargs: {
+            "footprints": [
+                {
+                    "sat_id": "GEO-1",
+                    "boundary": [[11.0, 76.0], [13.0, 76.0], [12.0, 78.0]],
+                    "has_footprint": True,
+                }
+            ],
+            "clutter_counts": {"total": 4, "data_unavailable": 0},
+        },
+    )
+    monkeypatch.setattr(satellite_planner, "USE_ENGINE_HTTP", True)
+    # Only the primary planner alias fails; the fallback client keeps its own real alias.
+    monkeypatch.setattr(satellite_planner, "_radio_multibeam_cinr_http", lambda **kwargs: None)
+    posted = radio_engine_session(
+        [{"lat": 12.0, "lon": 77.0, "cinr_db": 10.0}],
+        {"min_lat": 11.0, "max_lat": 13.0, "min_lon": 76.0, "max_lon": 78.0},
+    )
+    monkeypatch.setattr(satellite_planner, "resolve_output_dir", lambda: tmp_path)
+    monkeypatch.setattr("csv_writers.write_multibeam_footprint_csv", lambda *args, **kwargs: None)
+    monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+
+    response = client.get("/footprint", query_string=params)
+
+    assert response.status_code == 302
+    multibeam_posts = [p for p in posted if "beams" in p]
+    assert len(multibeam_posts) == 1
+    assert multibeam_posts[0]["min_el_deg"] == 5.0
+    assert "min_el_deg" not in multibeam_posts[0]["rf"]
+    assert "min_elevation_deg" not in multibeam_posts[0]["rf"]
+
+
 def test_footprint_poll_returns_clutter_for_requested_run(monkeypatch):
     client = _client()
     us = satellite_planner.get_user_state(USER_ID)

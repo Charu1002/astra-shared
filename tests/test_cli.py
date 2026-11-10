@@ -1777,3 +1777,123 @@ def test_cli_multibeam_cinr_passes_the_envelope_to_the_writer(monkeypatch, tmp_p
     assert captured["clutter"]["model"] == "worldcover_p2108_p833"
     notice = next(item for item in captured["clutter"]["notices"] if item["code"] == "clutter.data_unavailable")
     assert (notice["count"], notice["total"]) == (5, 6)
+
+
+# ---------------------------------------------------------------------------
+# Multibeam elevation mask: CLI boundary, runner backstop, project import
+# ---------------------------------------------------------------------------
+
+INVALID_MULTIBEAM_MASKS = [float("nan"), 95, -1, True, "abc"]
+
+
+def _fail_http(*args, **kwargs):
+    raise AssertionError("no engine request may be made for an invalid mask")
+
+
+class TestCliMultibeamMask:
+    @pytest.mark.parametrize("value", INVALID_MULTIBEAM_MASKS, ids=["nan", "95", "-1", "true", "abc"])
+    def test_satplan_run_rejects_invalid_mask_before_any_http(self, tmp_path: Path, value):
+        """U-5a: an invalid min_el fails config validation (exit 1) and nothing is sent."""
+        import requests
+        from click.testing import CliRunner
+
+        from cli import satplan
+
+        cfg = _make_multibeam_config()
+        cfg["analysis"]["coverage"]["min_el"] = value
+        cfg_path = tmp_path / "multibeam.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        with (
+            patch.object(requests.Session, "post", side_effect=_fail_http),
+            patch.object(requests.Session, "get", side_effect=_fail_http),
+            patch("cli_engine._constellation_geo_positions_http", side_effect=_fail_http),
+            patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_fail_http),
+        ):
+            result = CliRunner().invoke(satplan, ["run", str(cfg_path), "--output-dir", str(tmp_path / "out")])
+
+        output = result.output + (result.stderr or "")
+        assert result.exit_code == 1, output
+        assert "validation failed" in output.lower()
+        assert "min_el" in output
+
+    @pytest.mark.parametrize("value, expected", [(0, 0.0), (90, 90.0), (None, 10.0)])
+    def test_satplan_run_accepts_boundary_masks(self, tmp_path: Path, value, expected):
+        """U-5a: 0 and 90 run with that value; null runs at the 10 degree default."""
+        from cli_engine import run_batch
+
+        cfg = _make_multibeam_config()
+        cfg["analysis"]["coverage"]["min_el"] = value
+        assert not [e for e in validate_config(cfg) if "min_el" in e]
+        captured = {}
+
+        def capture(*args, **kwargs):
+            captured.update(kwargs)
+            return _mock_multibeam_cinr_http(*args, **kwargs)
+
+        with (
+            patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
+            patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=capture),
+        ):
+            run_batch(cfg, tmp_path)
+
+        assert captured["min_el_deg"] == expected
+
+    def test_runner_rejects_invalid_mask_when_validation_is_skipped(self, tmp_path: Path):
+        """U-5b: run_multibeam_cinr raises the min_el ValueError and sends no radio request."""
+        state = cli_engine.ConstellationState(
+            epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
+            constellation_params={
+                "mode": "geo",
+                "satellites": [{"name": "GEO", "lon": 77.0}],
+                "epoch_iso": "2026-01-01T00:00:00+00:00",
+            },
+        )
+        rf_params = {"rf_schema_version": 1, "clutter_mode": "disabled", "freq_hz": 12e9, "eirp_dbw": 70.0}
+        analysis_params = {
+            "beams": [{"label": "B1", "target_lat": 0.0, "target_lon": 77.0, "freq_group": 1}],
+            "freq_reuse_factor": 1,
+            "lat": 0.0,
+            "lon": 77.0,
+            "side_length_km": 10.0,
+            "granularity_km": 10.0,
+            "min_el": 95,
+        }
+
+        with (
+            patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
+            patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=_fail_http),
+            pytest.raises(ValueError, match="min_el"),
+        ):
+            cli_engine.run_multibeam_cinr(state, {}, rf_params, analysis_params, tmp_path, progress_cb=lambda m: None)
+
+    def test_cli_config_without_mask_sends_ten_degrees(self, tmp_path: Path):
+        """U-6: a multibeam config with no min_el key at all runs at the 10 degree default."""
+        from cli_engine import run_batch
+
+        cfg = _make_multibeam_config()
+        cfg["analysis"]["coverage"].pop("min_el", None)
+        captured = {}
+
+        def capture(*args, **kwargs):
+            captured.update(kwargs)
+            return _mock_multibeam_cinr_http(*args, **kwargs)
+
+        with (
+            patch("cli_engine._constellation_geo_positions_http", side_effect=_mock_constellation_geo_positions_http),
+            patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=capture),
+        ):
+            run_batch(cfg, tmp_path)
+
+        assert captured["min_el_deg"] == 10.0
+
+    def test_project_import_reports_invalid_mask(self):
+        """U-5c: a multibeam project whose min_el is out of range is rejected on import."""
+        import satellite_planner
+
+        cfg = _make_multibeam_config()
+        cfg["analysis"]["coverage"]["min_el"] = 95
+
+        errors = satellite_planner._import_validation_errors(cfg)
+
+        assert any("analysis.coverage.min_el" in e for e in errors), errors
