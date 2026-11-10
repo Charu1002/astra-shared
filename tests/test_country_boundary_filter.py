@@ -422,20 +422,49 @@ def test_web_multibeam_csv_keeps_only_points_inside_the_boundary(monkeypatch, tm
     cinr_grid = [{**p, "sat_id": "GEO-1", "beam_id": "B1", "cinr_db": 12.0} for p in _bbox_grid()]
     _stub_boundary(monkeypatch, SQUARE)
     monkeypatch.setattr(sp, "propagate_satellite_positions", lambda *a, **k: GEO_SATELLITES)
-    monkeypatch.setattr(sp, "_radio_multibeam_cinr_http", lambda **k: (cinr_grid, _bounds()))
+
+    def fake_multibeam(**kwargs):
+        captured["request"] = kwargs
+        return cinr_grid, _bounds()
+
+    monkeypatch.setattr(sp, "_radio_multibeam_cinr_http", fake_multibeam)
     monkeypatch.setattr(sp, "resolve_output_dir", lambda *a, **k: tmp_path)
     monkeypatch.setattr(sp, "_publish_prepared_exports_to_run", lambda *a, **k: None)
     monkeypatch.setattr(
         csv_writers, "write_multibeam_cinr_csv", lambda grid, *a, **k: captured.setdefault("grid", grid)
     )
 
-    body = _prepare("web-multibeam", MULTIBEAM_PARAMS)
+    body = _prepare("web-multibeam", {**MULTIBEAM_PARAMS, "min_el_deg": "15"})
 
     assert _points(captured["grid"]) == INSIDE
     us = sp.get_user_state("web-multibeam")
     assert any("multibeam_cinr.csv (4 rows)" in m for m in us.progress.messages)
     payload = us.progress.prepared_coverage_by_run[body["run_id"]]["payload"]
     assert len(payload["grid"]) == 16
+    assert captured["request"]["min_el_deg"] == 15.0
+    assert captured["request"]["rf_params"]["min_el_deg"] == 15.0
+
+
+@pytest.mark.parametrize("form_mask, expected", [("0", 0.0), ("15", 15.0)])
+def test_web_multibeam_fallback_retry_sends_the_form_mask(
+    monkeypatch, tmp_path, radio_engine_session, form_mask, expected
+):
+    """When the first engine call fails, the fallback retry must still send the form mask."""
+    cinr_grid = [{**p, "sat_id": "GEO-1", "beam_id": "B1", "cinr_db": 12.0} for p in _bbox_grid()]
+    _stub_boundary(monkeypatch, SQUARE)
+    monkeypatch.setattr(sp, "propagate_satellite_positions", lambda *a, **k: GEO_SATELLITES)
+    # Only the primary planner alias fails; multibeam_cinr_client keeps its own real alias.
+    monkeypatch.setattr(sp, "_radio_multibeam_cinr_http", lambda **kwargs: None)
+    posted = radio_engine_session(cinr_grid, _bounds())
+    monkeypatch.setattr(sp, "resolve_output_dir", lambda *a, **k: tmp_path)
+    monkeypatch.setattr(sp, "_publish_prepared_exports_to_run", lambda *a, **k: None)
+    monkeypatch.setattr(csv_writers, "write_multibeam_cinr_csv", lambda grid, *a, **k: None)
+
+    _prepare(f"web-multibeam-fallback-{form_mask}", {**MULTIBEAM_PARAMS, "min_el_deg": form_mask})
+
+    multibeam_posts = [p for p in posted if "beams" in p]
+    assert len(multibeam_posts) == 1
+    assert multibeam_posts[0]["min_el_deg"] == expected
 
 
 # --- /poll -----------------------------------------------------------------

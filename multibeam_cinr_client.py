@@ -32,7 +32,7 @@ def compute_multibeam_cinr_grid(
     beamwidth_deg: float = 4.5,
     freq_hz: float = 12e9,
     antenna_model: str = "gaussian",
-    min_el_deg: float = 5.0,
+    min_el_deg: float = 10.0,
     clutter_mode: str = "disabled",
     clutter_percentile: float | None = 50.0,
     max_gain_dbi: float = 30.0,

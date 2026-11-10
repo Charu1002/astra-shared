@@ -98,3 +98,45 @@ def clear_preset_shape_cache():
     satellite_planner._PRESET_SHAPE_CACHE.clear()
     yield
     satellite_planner._PRESET_SHAPE_CACHE.clear()
+
+
+@pytest.fixture
+def radio_engine_session(monkeypatch):
+    """Fake the radio engine at requests.Session level.
+
+    Call the fixture value with (points, bounds); it returns the list of JSON payloads
+    POSTed to the engine, so a test can check what really goes over HTTP.
+    """
+    import requests
+
+    import engine_client
+
+    def install(points, bounds):
+        posted = []
+
+        def _resp(data):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.ok = True
+            resp.json.return_value = data
+            resp.raise_for_status.return_value = None
+            return resp
+
+        def fake_post(self, url, json=None, **kwargs):
+            posted.append(json or {})
+            return _resp({"id": "stub-job"})
+
+        def fake_get(self, url, **kwargs):
+            if url.endswith("/status"):
+                return _resp({"status": "COMPLETED", "result_ready": True, "progress_percent": 100})
+            if url.endswith("/result"):
+                return _resp({"points": points, "bounds": bounds})
+            return _resp({"status": "ok"})
+
+        monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+        monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
+        monkeypatch.setattr(requests.Session, "post", fake_post)
+        monkeypatch.setattr(requests.Session, "get", fake_get)
+        return posted
+
+    return install

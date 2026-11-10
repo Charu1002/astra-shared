@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import reprlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -60,6 +61,27 @@ BOUNDARIES_DIR = next(
 CUSTOM_ANTENNA_PROJECT_FILENAME = "custom_antenna.json"
 
 REQUIRED_SECTIONS = ("constellation", "rf", "analysis")
+
+
+def multibeam_min_elevation(value: Any) -> float:
+    """Return the CLI Multibeam mask or reject an invalid supplied value."""
+    if value is None or value == "":
+        return 10.0
+    if isinstance(value, bool):
+        raise ValueError(
+            f"analysis.coverage.min_el must be a finite number between 0 and 90 (got {reprlib.repr(value)})"
+        )
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"analysis.coverage.min_el must be a finite number between 0 and 90 (got {reprlib.repr(value)})"
+        ) from exc
+    if not math.isfinite(number) or not 0.0 <= number <= 90.0:
+        raise ValueError(
+            f"analysis.coverage.min_el must be a finite number between 0 and 90 (got {reprlib.repr(value)})"
+        )
+    return number
 
 
 def load_config(path: str | Path, overrides: list[str] | None = None) -> dict:
@@ -661,6 +683,10 @@ def validate_config(config: dict) -> list[str]:
         # Multibeam CINR validation (sub-mode of coverage)
         if amode == "coverage" and a.get("coverage", {}).get("multibeam_enabled"):
             cov = a["coverage"]
+            try:
+                multibeam_min_elevation(cov.get("min_el"))
+            except ValueError as exc:
+                errors.append(str(exc))
             if cov.get("polygons"):
                 # D4 (CLI polygon parity plan): polygon AOI + multibeam CINR is an
                 # explicitly descoped combination, not a silently-guessed one — the

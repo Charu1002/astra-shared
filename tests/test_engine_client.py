@@ -212,6 +212,56 @@ class TestRadioFootprint:
 
 
 class TestRadioMultibeamCinr:
+    def test_radio_multibeam_cinr_defaults_to_ten_degree_mask(self, monkeypatch):
+        """A caller without a mask must send the approved 10 degree default."""
+        monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+        monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
+        captured_payload = {}
+
+        def fake_post(url, json=None, **kwargs):
+            captured_payload.update(json or {})
+            return _mock_response({"id": "default-mask-job"})
+
+        status_resp = _mock_response({"status": "COMPLETED", "result_ready": True, "progress_percent": 100})
+        result_resp = _mock_response({"points": [], "bounds": {}})
+        with (
+            patch.object(requests.Session, "post", side_effect=fake_post),
+            patch.object(requests.Session, "get", side_effect=[status_resp, result_resp]),
+        ):
+            radio_multibeam_cinr(0.0, 13.0, 35786.0, [{"target_lat": 0.0, "target_lon": 13.0}], _versioned_rf())
+
+        assert captured_payload["min_el_deg"] == 10.0
+
+    @pytest.mark.parametrize("min_el_deg", [0.0, 15.0, 37.5])
+    def test_radio_multibeam_cinr_sends_minimum_elevation(self, monkeypatch, min_el_deg):
+        """The selected multibeam elevation threshold must reach the engine."""
+        monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+        monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
+
+        captured_payload = {}
+
+        def fake_post(url, json=None, **kwargs):
+            captured_payload.update(json or {})
+            return _mock_response({"id": "min-el-job"})
+
+        status_resp = _mock_response({"status": "COMPLETED", "result_ready": True, "progress_percent": 100})
+        result_resp = _mock_response({"points": [], "bounds": {}})
+
+        with (
+            patch.object(requests.Session, "post", side_effect=fake_post),
+            patch.object(requests.Session, "get", side_effect=[status_resp, result_resp]),
+        ):
+            radio_multibeam_cinr(
+                sat_lat=0.0,
+                sat_lon=13.0,
+                sat_alt_km=35786.0,
+                beams=[{"target_lat": 0.0, "target_lon": 13.0}],
+                rf_params=_versioned_rf(),
+                min_el_deg=min_el_deg,
+            )
+
+        assert captured_payload["min_el_deg"] == min_el_deg
+
     def test_radio_multibeam_cinr_success(self, monkeypatch):
         monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
         monkeypatch.setattr(engine_client, "ENGINE_POLL_INTERVAL", 0.0)
@@ -462,16 +512,18 @@ class TestRfToPayload:
     def test_invalid_custom_antenna_is_rejected(self):
         with pytest.raises(ValueError, match="requires a valid custom_antenna payload"):
             _rf_to_payload(
-                _versioned_rf(**{
-                    "antenna_model": "custom",
-                    "custom_antenna": {
-                        "validation": {
-                            "is_valid": False,
-                            "errors": ["no_pattern_loaded"],
-                            "warnings": [],
-                        }
-                    },
-                })
+                _versioned_rf(
+                    **{
+                        "antenna_model": "custom",
+                        "custom_antenna": {
+                            "validation": {
+                                "is_valid": False,
+                                "errors": ["no_pattern_loaded"],
+                                "warnings": [],
+                            }
+                        },
+                    }
+                )
             )
 
     def test_valid_custom_antenna_is_preserved(self):
@@ -484,10 +536,12 @@ class TestRfToPayload:
         }
 
         payload = _rf_to_payload(
-            _versioned_rf(**{
-                "antenna_model": "custom",
-                "custom_antenna": custom_antenna,
-            })
+            _versioned_rf(
+                **{
+                    "antenna_model": "custom",
+                    "custom_antenna": custom_antenna,
+                }
+            )
         )
 
         assert payload["antenna_model"] == "custom"
@@ -495,12 +549,14 @@ class TestRfToPayload:
 
     def test_rf_to_payload_preserves_point_analysis_boundary_values(self):
         payload = _rf_to_payload(
-            _versioned_rf(**{
-                "freq_hz": 42e9,
-                "min_el_deg": 30.0,
-                "atmospheric_mode": "itu_p618",
-                "availability_percent": 99.9,
-            })
+            _versioned_rf(
+                **{
+                    "freq_hz": 42e9,
+                    "min_el_deg": 30.0,
+                    "atmospheric_mode": "itu_p618",
+                    "availability_percent": 99.9,
+                }
+            )
         )
 
         assert payload["frequency_ghz"] == 42.0
@@ -562,12 +618,14 @@ class TestPointAnalysisRfPayloadConversion:
                 sat_data=[],
                 ground_lat_deg=12.0,
                 ground_lon_deg=77.0,
-                rf_params=_versioned_rf(**{
-                    "freq_hz": 42e9,
-                    "min_el_deg": 25.0,
-                    "atmospheric_mode": "itu_p618",
-                    "availability_percent": 99.9,
-                }),
+                rf_params=_versioned_rf(
+                    **{
+                        "freq_hz": 42e9,
+                        "min_el_deg": 25.0,
+                        "atmospheric_mode": "itu_p618",
+                        "availability_percent": 99.9,
+                    }
+                ),
             )
 
         rf_payload = captured_payload["rf_params"]
