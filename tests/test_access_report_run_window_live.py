@@ -88,6 +88,24 @@ def _prepare(client, state, first_visible=False):
     return body["run_id"]
 
 
+def _advance_wall_clock(run_id, seconds=5.0):
+    """Make the next poll land ``seconds`` of simulated time after the previous one.
+
+    Live polls are stamped with the saved epoch plus the wall-clock time since the
+    session started. Back-to-back test polls are only milliseconds apart, so whether
+    an edge gap passes the access report's noise threshold (half the inferred step)
+    depended on how long each poll took. Moving the session start back by one
+    polling interval keeps the polls 5 s apart, as in a real run.
+    """
+    us = sp.get_user_state()
+    delta = sp._dt.timedelta(seconds=seconds)
+    snapshot = us.point_live_sessions_by_run.get(run_id) or {}
+    if snapshot.get("point_analysis_session_start") is not None:
+        snapshot["point_analysis_session_start"] -= delta
+    if us.point_analysis_session_start is not None:
+        us.point_analysis_session_start -= delta
+
+
 def _window(tmp_path, run_id):
     path = tmp_path / "runs" / run_id / "point_analysis.run.json"
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
@@ -101,6 +119,7 @@ def test_live_stop_closes_window_at_last_poll_and_counts_leading_gap(live):
         assert seed is not None and seed["start_iso"] == "2026-09-29T06:00:00Z"
         state["visible"] = [False, True, True, False]
         for _ in range(4):
+            _advance_wall_clock(run_id)
             assert client.get(f"/view_poll?run_id={run_id}").status_code == 200
         assert client.post(f"/stop_point_analysis?run_id={run_id}").status_code == 200
         closed = _window(tmp_path, run_id)
