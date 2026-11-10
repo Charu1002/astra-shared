@@ -1070,7 +1070,7 @@ class TestCliMultibeamConfig:
         errors = validate_config(cfg)
         assert any("bandwidth" in e.lower() for e in errors)
 
-    @pytest.mark.parametrize("value", [True, "abc", float("nan"), 95, -1])
+    @pytest.mark.parametrize("value", [True, "abc", float("nan"), 95, 90.5, -1, -0.5])
     def test_multibeam_minimum_elevation_must_be_finite_and_in_range(self, value):
         cfg = _make_multibeam_config()
         cfg["analysis"]["coverage"]["min_el"] = value
@@ -1783,7 +1783,7 @@ def test_cli_multibeam_cinr_passes_the_envelope_to_the_writer(monkeypatch, tmp_p
 # Multibeam elevation mask: CLI boundary, runner backstop, project import
 # ---------------------------------------------------------------------------
 
-INVALID_MULTIBEAM_MASKS = [float("nan"), 95, -1, True, "abc"]
+INVALID_MULTIBEAM_MASKS = [float("nan"), 95, 90.5, -1, -0.5, True, "abc"]
 
 
 def _fail_http(*args, **kwargs):
@@ -1791,7 +1791,7 @@ def _fail_http(*args, **kwargs):
 
 
 class TestCliMultibeamMask:
-    @pytest.mark.parametrize("value", INVALID_MULTIBEAM_MASKS, ids=["nan", "95", "-1", "true", "abc"])
+    @pytest.mark.parametrize("value", INVALID_MULTIBEAM_MASKS, ids=["nan", "95", "90.5", "-1", "-0.5", "true", "abc"])
     def test_satplan_run_rejects_invalid_mask_before_any_http(self, tmp_path: Path, value):
         """an invalid min_el fails config validation (exit 1) and nothing is sent."""
         import requests
@@ -1818,8 +1818,8 @@ class TestCliMultibeamMask:
         assert "min_el" in output
 
     @pytest.mark.parametrize("value, expected", [(0, 0.0), (90, 90.0), (None, 10.0)])
-    def test_satplan_run_accepts_boundary_masks(self, tmp_path: Path, value, expected):
-        """0 and 90 run with that value; null runs at the 10 degree default."""
+    def test_validate_config_and_run_batch_accept_boundary_masks(self, tmp_path: Path, value, expected):
+        """validate_config accepts 0, 90 and null; run_batch then runs with 0, 90 and the 10 degree default."""
         from cli_engine import run_batch
 
         cfg = _make_multibeam_config()
