@@ -1077,6 +1077,15 @@ class TestCliMultibeamConfig:
         errors = validate_config(cfg)
         assert any("min_el" in error for error in errors)
 
+    def test_multibeam_huge_minimum_elevation_is_rejected_with_a_short_message(self):
+        """A 400-digit min_el takes the OverflowError branch; the message shows a capped value."""
+        cfg = _make_multibeam_config()
+        cfg["analysis"]["coverage"]["min_el"] = 10**400
+        errors = [e for e in validate_config(cfg) if "min_el" in e]
+        assert len(errors) == 1
+        assert len(errors[0]) < 200, errors[0]
+        assert "..." in errors[0]
+
     def test_multibeam_disabled_skips_validation(self):
         """multibeam_enabled=false skips all multibeam checks."""
         cfg = _make_multibeam_config()
