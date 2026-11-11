@@ -10952,11 +10952,13 @@ def globe():
             return invalid_rf_response
         rf = parse_rf_params(params)
         if rf.get("pointing_mode", "nadir") == "earth_fixed":
-            # Plan §1 item 8 / §6.4: for Earth-fixed the canonical parsed mask
-            # (min_elevation_deg, which wins over the Coverage form's min_el_deg
-            # and falls back to it when blank) is the one Coverage elevation
-            # mask: cell visibility and target reachability. Nadir keeps the
-            # Coverage form value unchanged.
+            # Issue #131: one minimum elevation per run, the Analysis tab's
+            # min_el_deg. The form no longer sends min_elevation_deg, so the
+            # parser falls back to min_el_deg; the parsed value is the one
+            # Coverage elevation mask (cell visibility and target assignment).
+            # An API caller that still sends min_elevation_deg keeps the
+            # engine contract, where that key wins. Nadir keeps the Coverage
+            # form value unchanged.
             min_el_deg = float(rf["min_elevation_deg"])
         eirp_dbw = rf["eirp_dbw"]
         rx_gain_dbi = rf["rx_gain_dbi"]
@@ -15322,7 +15324,6 @@ _RUN_INPUT_RF_FIELDS = (
 _RUN_INPUT_EARTH_FIXED_FIELDS = (
     ("assignment_rule", ("rf", "assignment_rule"), _input_text),
     ("max_steer_deg", ("rf", "max_steer_deg"), _input_number),
-    ("min_elevation_deg", ("rf", "min_elevation_deg"), _input_number),
     ("targets_json", ("rf", "targets"), _input_json),
 )
 # Sent for every analysis except Footprint (its link-quality block).
@@ -15512,12 +15513,6 @@ def _config_from_run_inputs(base: dict, record: dict) -> dict:
         _set_config_value(config, ("rf", "custom_antenna"), copy.deepcopy(record["custom_antenna"]))
 
     apply(_RUN_INPUT_ANALYSIS_FIELDS.get(analysis_mode, ()))
-    if params.get("pointing_mode") == "earth_fixed" and "min_elevation_deg" in params:
-        _set_config_value(
-            config,
-            ("rf", "min_elevation_user_set"),
-            _run_min_elevation_user_set(base, params, analysis_mode),
-        )
     if analysis_mode == "coverage":
         aoi_mode = _input_text(params.get("area_of_interest_mode"))
         current = _nested_config_value(config, ("analysis", "coverage", "area_of_interest_mode"))
@@ -15529,28 +15524,6 @@ def _config_from_run_inputs(base: dict, record: dict) -> dict:
         if aoi_mode == "polygon" and isinstance(record.get("polygons"), list):
             _set_config_value(config, ("analysis", "coverage", "polygons"), copy.deepcopy(record["polygons"]))
     return config
-
-
-def _run_min_elevation_user_set(base: dict, params: dict, analysis_mode: str | None) -> bool:
-    """Whether the Earth-fixed minimum elevation a run used is saved as the
-    user's own value (R7-07). A loaded project with the flag false lets the
-    form replace the value with its automatic copy of the analysis minimum
-    elevation, so the flag is set from the run, never left to the base:
-    - sent empty: the run used the automatic value -> False;
-    - a value other than the run's analysis minimum elevation: only a typed
-      value differs from the automatic copy -> True;
-    - the same value: the automatic copy reproduces it either way, so the
-      page's own flag is kept only when the page held this same value."""
-    mask = _input_number(params.get("min_elevation_deg"))
-    if mask is None:
-        return False
-    analysis_min_el = _input_number(params.get("min_el_deg")) if analysis_mode in {"point", "coverage"} else None
-    if analysis_min_el is None or mask != analysis_min_el:
-        return True
-    rf = base.get("rf") if isinstance(base, dict) else None
-    if not isinstance(rf, dict) or rf.get("min_elevation_user_set") is not True:
-        return False
-    return _input_number(rf.get("min_elevation_deg")) == mask
 
 
 def _nested_config_value(container, path):
