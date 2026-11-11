@@ -40,6 +40,7 @@ _COVERAGE_LEGACY_PREFIX = [
     "elevation_deg",
     "azimuth_deg",
     "off_axis_deg",
+    "no_coverage_reason",  # issue #143: shared by both pointing modes
     "fspl_db",
     "pattern_db",
     "clutter_db",

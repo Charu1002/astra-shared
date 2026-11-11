@@ -21,6 +21,9 @@ from astra_shared.earth_fixed_time import normalize_simulation_time
 EXPORT_MANIFEST_SCHEMA_VERSION = 1
 _CLUTTER_UNSET = object()
 
+# Engine sat_id for a coverage point that no satellite sees above the elevation mask.
+NO_VISIBLE_SAT_ID = "NO_VISIBLE_SAT"
+
 
 def export_manifest_path(csv_path: Path) -> Path:
     """Return the Phase 4 sidecar path for an exported CSV."""
@@ -422,6 +425,7 @@ def write_coverage_grid_csv(
         "elevation_deg",
         "azimuth_deg",
         "off_axis_deg",
+        "no_coverage_reason",
         "fspl_db",
         "pattern_db",
         "clutter_db",
@@ -438,13 +442,15 @@ def write_coverage_grid_csv(
         "cn_db",
         "g_over_t_db_per_k",
     ]
+    # no_coverage_reason is shared by both pointing modes; the Earth-fixed block goes
+    # directly before it, so the Earth-fixed column order is unchanged (issue #143).
     if earth_fixed:
-        insert_at = headers.index("fspl_db")
+        insert_at = headers.index("no_coverage_reason")
         headers[insert_at:insert_at] = [
             "assignment_index", "pointing_mode", "serving_target_id", "serving_target",
             "serving_target_index", "target_lat", "target_lon", "target_alt_km",
             "steering_deg", "target_elevation_deg", "in_for", "serving_satellite_present",
-            "serving_beam_idle", "no_coverage_reason",
+            "serving_beam_idle",
         ]
     if include_doppler:
         headers.append("doppler_hz")
@@ -485,17 +491,31 @@ def write_coverage_grid_csv(
 
             for pt in grid:
                 assignment_index = pt.get("assignment_index")
-                no_serving = assignment_index == -1 or pt.get("serving_satellite_present") is False
-                # Canonical id only — never the display name (duplicate names must
-                # not replace stable ids), per §7.4 shared Coverage CSV contract.
-                sat_id = "" if no_serving else _sanitize_csv_field(pt.get("sat_id", ""))
-                sat_lat = "" if no_serving else pt.get("sat_lat", "")
-                sat_lon = "" if no_serving else pt.get("sat_lon", "")
-                sat_alt = "" if no_serving else pt.get("sat_alt", "")
+                # Issue #143: rows with no serving satellite use one format in both
+                # pointing modes. Earth-moving rows carry sat_id NO_VISIBLE_SAT and
+                # -999/-1/0 placeholders in the JSON; Earth-fixed rows carry
+                # serving_satellite_present false. Satellite and link cells are blank,
+                # and no_coverage_reason says why (a row without one, such as the empty
+                # grid from build_na_grid(), has no visible satellite).
+                no_serving = (
+                    assignment_index == -1
+                    or pt.get("serving_satellite_present") is False
+                    or pt.get("sat_id") == NO_VISIBLE_SAT_ID
+                )
+                no_coverage_reason = (pt.get("no_coverage_reason") or "no_visible_satellite") if no_serving else ""
+                if no_serving:
+                    sat_id = NO_VISIBLE_SAT_ID if no_coverage_reason == "no_visible_satellite" else ""
+                else:
+                    # Canonical id only — never the display name (duplicate names must
+                    # not replace stable ids), per §7.4 shared Coverage CSV contract.
+                    sat_id = _sanitize_csv_field(pt.get("sat_id", ""))
+
+                def _link_cell(key, fmt, pt=pt, no_serving=no_serving):
+                    return "" if no_serving else _format_optional_number(pt.get(key), fmt)
 
                 rx_dbm = pt.get("rx_dbm") if "rx_dbm" in pt else pt.get("rx")
-                cn0_db_hz = pt.get("cn0_db_hz")
-                cn_db = pt.get("cn_db")
+                cn0_db_hz = None if no_serving else pt.get("cn0_db_hz")
+                cn_db = None if no_serving else pt.get("cn_db")
                 g_over_t = pt.get("g_over_t_db_per_k")
                 lat = pt.get("grid_lat")
                 if lat is None:
@@ -508,25 +528,26 @@ def write_coverage_grid_csv(
                     sat_id,
                     _fmt_or_default(lat, 0, ".6f"),
                     _fmt_or_default(lon, 0, ".6f"),
-                    _format_optional_number(sat_lat, ".6f"),
-                    _format_optional_number(sat_lon, ".6f"),
-                    _format_optional_number(sat_alt, ".2f"),
-                    _format_optional_number(pt.get("distance_km"), ".2f"),
-                    _format_optional_number(pt.get("elevation_deg"), ".2f"),
-                    _format_optional_number(pt.get("azimuth_deg"), ".2f"),
-                    _format_optional_number(pt.get("off_axis_deg"), ".2f"),
-                    _format_optional_number(pt.get("fspl"), ".2f"),
-                    _format_optional_number(pt.get("pattern_db"), ".2f"),
-                    _format_optional_number(pt.get("clutter"), ".2f"),
+                    _link_cell("sat_lat", ".6f"),
+                    _link_cell("sat_lon", ".6f"),
+                    _link_cell("sat_alt", ".2f"),
+                    _link_cell("distance_km", ".2f"),
+                    _link_cell("elevation_deg", ".2f"),
+                    _link_cell("azimuth_deg", ".2f"),
+                    _link_cell("off_axis_deg", ".2f"),
+                    no_coverage_reason,
+                    _link_cell("fspl", ".2f"),
+                    _link_cell("pattern_db", ".2f"),
+                    _link_cell("clutter", ".2f"),
                     "" if pt.get("clutter_class") is None else str(pt["clutter_class"]),
-                    _format_optional_number(pt.get("atm_total_db"), ".2f"),
-                    _format_optional_number(pt.get("atm_rain_db"), ".2f"),
-                    _format_optional_number(pt.get("atm_gas_db"), ".2f"),
-                    _format_optional_number(pt.get("atm_cloud_db"), ".2f"),
-                    _format_optional_number(pt.get("atm_scint_db"), ".2f"),
+                    _link_cell("atm_total_db", ".2f"),
+                    _link_cell("atm_rain_db", ".2f"),
+                    _link_cell("atm_gas_db", ".2f"),
+                    _link_cell("atm_cloud_db", ".2f"),
+                    _link_cell("atm_scint_db", ".2f"),
                     _format_optional_number(pt.get("additional_losses_db"), ".2f"),
                     _format_optional_number(pt.get("polarization_loss_db"), ".2f"),
-                    _format_optional_number(rx_dbm, ".2f"),
+                    "" if no_serving else _format_optional_number(rx_dbm, ".2f"),
                     f"{cn0_db_hz:.3f}" if cn0_db_hz is not None else "",
                     f"{cn_db:.3f}" if cn_db is not None else "",
                     f"{g_over_t:.3f}" if g_over_t is not None else "",
@@ -546,10 +567,9 @@ def write_coverage_grid_csv(
                         "" if pt.get("in_field_of_regard") is None else str(bool(pt["in_field_of_regard"])).lower(),
                         "" if pt.get("serving_satellite_present") is None else str(bool(pt["serving_satellite_present"])).lower(),
                         "" if pt.get("serving_beam_idle") is None else str(bool(pt["serving_beam_idle"])).lower(),
-                        pt.get("no_coverage_reason", ""),
                     ]
                 if include_doppler:
-                    row.append(_format_optional_number(pt.get("doppler_hz"), ".2f"))
+                    row.append(_link_cell("doppler_hz", ".2f"))
                 _append_digital_link_cells(row, pt)
                 _append_coverage_pfd_cells(row, pt)
                 # N2/N3: appended at the end (not mid-row) and both fields
@@ -563,7 +583,9 @@ def write_coverage_grid_csv(
                 row.append(f"{effective_granularity_km:.4f}" if effective_granularity_km is not None else "")
                 if include_antenna_frame:
                     row.extend(
-                        [
+                        ["", ""]
+                        if no_serving
+                        else [
                             _fmt_or_default(pt.get("antenna_psi_deg"), 0, ".2f"),
                             _fmt_or_default(pt.get("antenna_phi_deg"), 0, ".2f"),
                         ]
