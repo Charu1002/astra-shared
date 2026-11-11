@@ -196,7 +196,7 @@ from astra_shared.rf_schema import (
 )
 
 import usage_log
-from cli_config import normalize_config, validate_config
+from cli_config import analysis_min_elevation, normalize_config, validate_config
 from config_ui import (
     CITY_PRESET_GROUPS,
     CITY_PRESETS,
@@ -5874,6 +5874,21 @@ def _validate_point_ground_params(params: dict) -> str | None:
     return None
 
 
+def _validate_analysis_min_elevation(params: dict, analysis_mode: str) -> str | None:
+    """Validate the Analysis "Min Elevation (deg)" (min_el_deg) before a run.
+
+    It is the run's one elevation mask (issue #131): satellite visibility, and
+    Earth-fixed target assignment. An invalid value is rejected with the same
+    message as the CLI (cli_config.analysis_min_elevation), not clamped; a
+    missing or blank value keeps the 10 deg default.
+    """
+    try:
+        analysis_min_elevation(params.get("min_el_deg"), f"analysis.{analysis_mode}.min_el")
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def _validate_fixed_satellite_params(params: dict) -> str | None:
     """Validate fixed-satellite coordinates before Point Analysis or Footprint."""
     lat = _to_float_or_none(params.get("fixed_sat_lat", 0.0))
@@ -8777,6 +8792,15 @@ def view():
             return jsonify({"ready": False, "error": ground_error}), 400
         return _ready_run_error_page(ground_error, 400)
 
+    # Before the RF checks, so nadir and Earth-fixed give one error for it.
+    min_el_error = _validate_analysis_min_elevation(params, "point")
+    if min_el_error:
+        us.progress.error = min_el_error
+        us.progress.complete = True
+        if prepare_mode:
+            return jsonify({"ready": False, "error": min_el_error}), 400
+        return _ready_run_error_page(min_el_error, 400)
+
     # RF parameters (common to both modes)
     invalid_rf_response = _reject_invalid_cn_rf_inputs(params)
     if invalid_rf_response is not None:
@@ -10855,6 +10879,13 @@ def globe():
         side_length_km = _get_float(params, "cov_side", 1000.0, min_val=20.0, max_val=10000.0)
         span_km = side_length_km / 2  # Half-width for grid generation
         requested_step_km, step_km = _get_float_pair(params, "grid_granularity", 25.0, min_val=0.25, max_val=100.0)
+        # Before the RF checks, so nadir, Earth-fixed and GEO multibeam give
+        # one error for it.
+        min_el_error = _validate_analysis_min_elevation(params, "coverage")
+        if min_el_error:
+            us.progress.error = min_el_error
+            us.progress.complete = True
+            return jsonify({"ready": False, "error": min_el_error}), 400
         min_el_deg = _get_float(params, "min_el_deg", 10.0, min_val=0.0, max_val=90.0)
 
         # Temporal coverage parameters depend on mode
