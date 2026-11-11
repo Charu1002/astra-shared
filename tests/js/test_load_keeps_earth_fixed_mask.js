@@ -93,6 +93,15 @@ function loadProject(mode, minEl, rf) {
     return element;
 }
 
+// Load: an old project's rf.min_elevation_deg is ignored; the Analysis value loads.
+for (const mode of ['point', 'coverage']) {
+    const element = loadProject(mode, 10, { min_elevation_deg: 25, min_elevation_user_set: true });
+    assert.strictEqual(String(element(`[name="${mode}_min_el"]`).value), '10');
+    assert.strictEqual(element('[name="min_elevation_deg"]').value, '', 'populateForm wrote the removed RF field');
+}
+
+// Source checks (secondary; the rendered form is tested in
+// tests/test_earth_fixed_analysis_min_elevation.py).
 // T4: RF Parameters shows no minimum elevation field, in any mode.
 assert.ok(!/name="min_elevation_deg"/.test(formHtml), 'form.html still has the RF min_elevation_deg input');
 assert.ok(!/id="min-elevation-field"/.test(formHtml), 'form.html still has min-elevation-field');
@@ -106,7 +115,8 @@ for (const name of ['point_min_el', 'coverage_min_el']) {
 // T1/T2: the run request carries no RF min_elevation_deg; the engine mask is
 // min_el_deg, read from the Analysis input when the run starts, so a later
 // edit of the Analysis value (after selecting Earth-fixed) is what is sent.
-assert.ok(!/params\.set\('min_elevation_deg'/.test(formManager), 'form-manager.js still sends min_elevation_deg');
+assert.ok(!/params\.(set|append)\(\s*['"`]min_elevation_deg['"`]/.test(formManager),
+    'form-manager.js still sends min_elevation_deg');
 assert.ok(!/syncEarthFixedMinElevationDefault/.test(formManager), 'the RF copy function is still in form-manager.js');
 assert.ok(/params\.set\('min_el_deg', document\.querySelector\('\[name="point_min_el"\]'\)\.value\)/.test(formManager));
 assert.ok(/params\.set\('min_el_deg', document\.querySelector\('\[name="coverage_min_el"\]'\)\.value\)/.test(formManager));
@@ -114,12 +124,5 @@ assert.ok(/params\.set\('min_el_deg', document\.querySelector\('\[name="coverage
 // Save: collectFormData no longer writes rf.min_elevation_deg / rf.min_elevation_user_set.
 assert.ok(!/min_elevation_deg:/.test(projectManager), 'project-manager.js still saves rf.min_elevation_deg');
 assert.ok(!/min_elevation_user_set:/.test(projectManager), 'project-manager.js still saves rf.min_elevation_user_set');
-
-// Load: an old project's rf.min_elevation_deg is ignored; the Analysis value loads.
-for (const mode of ['point', 'coverage']) {
-    const element = loadProject(mode, 10, { min_elevation_deg: 25, min_elevation_user_set: true });
-    assert.strictEqual(String(element(`[name="${mode}_min_el"]`).value), '10');
-    assert.strictEqual(element('[name="min_elevation_deg"]').value, '', 'populateForm wrote the removed RF field');
-}
 
 console.log('test_load_keeps_earth_fixed_mask: ok');

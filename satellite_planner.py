@@ -8611,6 +8611,9 @@ def view():
         return _earth_fixed_failed_response(execution.failure, execution.run_id)
 
     params = _upgrade_legacy_rf_settings_for_read(request.args.to_dict())
+    # #131: the Analysis min_el_deg is the run's only elevation mask; ignore an
+    # RF min_elevation_deg (old run URL or hand-made request), as the CLI does.
+    params.pop("min_elevation_deg", None)
     _restore_new_live_run_from_request(us, "point")
 
     if params.get("replay_mode") == "1":
@@ -8805,7 +8808,7 @@ def view():
     invalid_rf_response = _reject_invalid_cn_rf_inputs(params)
     if invalid_rf_response is not None:
         return invalid_rf_response
-    rf = parse_rf_params(params)
+    rf = parse_rf_params(params, path_default_min_elevation_deg=10.0)
     eirp_dbw = rf["eirp_dbw"]
     rx_gain_dbi = rf["rx_gain_dbi"]
     tx_bw_deg = rf["beamwidth_deg"]
@@ -10630,6 +10633,9 @@ def globe():
     if execution and execution.lifecycle_state == "failed":
         return _earth_fixed_failed_response(execution.failure, execution.run_id)
     params = _slim_loading_query_params(request.args)
+    # #131: the Analysis min_el_deg is the run's only elevation mask; ignore an
+    # RF min_elevation_deg (old run URL or hand-made request), as the CLI does.
+    params.pop("min_elevation_deg", None)
     _restore_new_live_run_from_request(us, "coverage")
     prepare_mode = params.get("prepare") == "1"
     ready_mode = params.get("ready") == "1"
@@ -10981,15 +10987,15 @@ def globe():
         invalid_rf_response = _reject_invalid_cn_rf_inputs(params)
         if invalid_rf_response is not None:
             return invalid_rf_response
-        rf = parse_rf_params(params)
+        rf = parse_rf_params(params, path_default_min_elevation_deg=10.0)
         if rf.get("pointing_mode", "nadir") == "earth_fixed":
             # Issue #131: one minimum elevation per run, the Analysis tab's
             # min_el_deg. The form no longer sends min_elevation_deg, so the
             # parser falls back to min_el_deg; the parsed value is the one
             # Coverage elevation mask (cell visibility and target assignment).
-            # An API caller that still sends min_elevation_deg keeps the
-            # engine contract, where that key wins. Nadir keeps the Coverage
-            # form value unchanged.
+            # A request's RF min_elevation_deg is ignored at the route (#131),
+            # so the parser takes min_el_deg; blank means 10 deg. Nadir keeps
+            # the Coverage form value unchanged.
             min_el_deg = float(rf["min_elevation_deg"])
         eirp_dbw = rf["eirp_dbw"]
         rx_gain_dbi = rf["rx_gain_dbi"]
