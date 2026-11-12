@@ -24,4 +24,3 @@ Build one copied effective RF block in `cli_config`, remove the two legacy
 mask keys for applicable modes, and set the validated Analysis value. Use it
 from validation, RF extraction, and the CLI log path. This avoids separate
 web/CLI rules and prevents mutation of the loaded project configuration.
-
