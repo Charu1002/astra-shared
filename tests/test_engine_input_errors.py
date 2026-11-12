@@ -105,8 +105,34 @@ def test_unknown_http_error_does_not_become_input_validation(monkeypatch):
     failure.assert_called_once()
 
 
-@pytest.mark.parametrize("operation", ["footprint", "multibeam"])
+@pytest.mark.parametrize(
+    "operation",
+    ["footprint", "multibeam", "point", "atmospheric", "antenna_pattern"],
+)
 def test_untyped_failed_job_keeps_fallback_and_failure_record(monkeypatch, operation):
+    if operation in {"point", "atmospheric", "antenna_pattern"}:
+        _, failure = fake_engine(
+            monkeypatch,
+            {"error": "earth_fixed_runtime_failed", "detail": "engine failed"},
+            500,
+        )
+        if operation == "point":
+            result = ec.radio_point_analysis(RF)
+            assert result is None
+            expected_operation = "point-analysis"
+        elif operation == "atmospheric":
+            result = ec.radio_atmospheric_attenuation([0], [0], [45], 12e9)
+            assert result is None
+            expected_operation = "atmospheric-attenuation"
+        else:
+            result = ec.radio_antenna_pattern(RF)
+            assert result["error"] == "Radio engine request failed"
+            expected_operation = "antenna-pattern"
+
+        failure.assert_called_once()
+        assert failure.call_args.args[:2] == ("radio", expected_operation)
+        return
+
     posted = Mock(ok=True)
     posted.json.return_value = {"id": "job-1"}
     failed = Mock(ok=True)

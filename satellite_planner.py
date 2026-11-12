@@ -169,7 +169,6 @@ from astra_shared.defaults import (
     POLARIZATION_LOSS_DB_MAX,
     POLARIZATION_LOSS_DB_MIN,
 )
-from astra_shared.param_parsing import RfParamParseError
 from astra_shared.earth_fixed_time import normalize_simulation_time, parse_simulation_time_instant
 from astra_shared.earth_fixed_validation import (
     EarthFixedRuntimeError,
@@ -188,6 +187,7 @@ from astra_shared.geo_math import (
     teme_state_to_ecef as _teme_state_to_ecef,
 )
 from astra_shared.mcs_table import MCS_TABLE, MCS_TABLE_VERSION
+from astra_shared.param_parsing import RfParamParseError
 from astra_shared.rf_schema import (
     RfConfigError,
     RfKeyError,

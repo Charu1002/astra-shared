@@ -963,7 +963,7 @@ def radio_point_analysis(payload: dict) -> dict | None:
         return None
     try:
         return _post_sync(RADIO_ENGINE_URL, "/jobs/point-analysis", payload)
-    except (RadioValidationError, RadioRuntimeError, ClutterConfigError):
+    except (RadioValidationError, ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "point-analysis", exc)
@@ -1562,7 +1562,7 @@ def radio_atmospheric_attenuation(
             "antenna_diameter_m": float(antenna_diameter_m),
         }
         return _post_sync(RADIO_ENGINE_URL, "/utils/atmospheric-attenuation", payload)
-    except (RadioValidationError, RadioRuntimeError, ClutterConfigError):
+    except (RadioValidationError, ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "atmospheric-attenuation", exc)
@@ -1591,7 +1591,7 @@ def radio_antenna_pattern(rf_params: dict) -> dict:
         }
     try:
         return _post_sync(RADIO_ENGINE_URL, "/utils/antenna-pattern", rf_params)
-    except (RadioValidationError, RadioRuntimeError, ClutterConfigError):
+    except (RadioValidationError, ClutterConfigError, RfConfigError):
         raise
     except Exception as exc:
         record_engine_failure("radio", "antenna-pattern", exc)
