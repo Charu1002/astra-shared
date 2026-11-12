@@ -653,6 +653,20 @@ def test_validate_config_ignores_invalid_inactive_analysis_minimum_elevation(ana
     assert not any(f"analysis.{inactive_mode}.min_el" in error for error in errors), errors
 
 
+@pytest.mark.parametrize("analysis_mode", ["point", "coverage"])
+@pytest.mark.parametrize("value", [0, 90])
+def test_validate_config_accepts_active_analysis_minimum_elevation_boundaries(analysis_mode: str, value):
+    """Both endpoints of the active Analysis mask range remain valid."""
+    config = _make_config(analysis_mode)
+    config["analysis"][analysis_mode]["min_el"] = value
+
+    errors = validate_config(config)
+    rf_params = extract_rf_params(config)
+
+    assert not any(f"analysis.{analysis_mode}.min_el" in error for error in errors), errors
+    assert rf_params["min_elevation_deg"] == float(value)
+
+
 @pytest.mark.parametrize("analysis_mode, value", [("point", None), ("point", ""), ("coverage", None), ("coverage", "")])
 def test_extract_rf_params_uses_ten_degree_default_for_blank_analysis_minimum_elevation(analysis_mode: str, value):
     """Missing or blank active Analysis masks resolve to the common 10° default."""
@@ -1001,6 +1015,36 @@ class TestCliBatchRun:
         assert config == original_config
         assert f"Ignoring rf.min_elevation_deg; using analysis.{analysis_mode}.min_el." in notices
         assert f"Ignoring rf.min_el_deg; using analysis.{analysis_mode}.min_el." in notices
+
+    @pytest.mark.parametrize(("analysis_mode", "analysis_min_el"), [("point", 12.0), ("coverage", 17.0)])
+    def test_run_batch_captures_active_analysis_mask_without_legacy_rf_key(
+        self, tmp_path: Path, analysis_mode: str, analysis_min_el: float
+    ):
+        """A clean project sends its Analysis mask through the actual batch runner."""
+        config = _make_config(analysis_mode)
+        config["analysis"][analysis_mode]["min_el"] = analysis_min_el
+        original_config = copy.deepcopy(config)
+        captured: list[float] = []
+
+        def capture_point(_satellites, _lat, _lon, rf_params):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return {"columns": [], "rows": []}
+
+        def capture_coverage(*, rf_params, **_kwargs):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return [], {}
+
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=capture_point),
+            patch("cli_engine._radio_coverage_http", side_effect=capture_coverage),
+        ):
+            cli_engine.run_batch(config, tmp_path)
+
+        assert captured
+        assert all(value == analysis_min_el for value in captured)
+        assert config == original_config
 
     def test_synthetic_coverage_batch(self, tmp_path: Path):
         """Synthetic coverage produces a valid coverage_grid.csv."""
