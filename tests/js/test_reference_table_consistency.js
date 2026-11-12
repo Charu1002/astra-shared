@@ -38,12 +38,18 @@ for (const selector of [
     '.reference-table',
     '.reference-table th',
     '.reference-table td',
+    '.reference-table-panel summary:focus-visible',
 ]) {
     assert.ok(css.includes(selector), `missing shared CSS rule for ${selector}`);
 }
 
 assert.match(css, /\.reference-table-panel[\s\S]*var\(--color-/, 'panel must use theme variables');
 assert.match(css, /\.reference-table-scroll[\s\S]*overflow-x:\s*auto/, 'narrow layouts must scroll horizontally');
+assert.match(
+    css,
+    /#mcs-table-details\s*\{\s*margin-top:\s*12px;/,
+    'SE-to-MCS panel must keep the same top spacing as the routing panel'
+);
 
 for (const obsoleteSelector of ['#clutter-values-section', '.clutter-reset-btn', '.clutter-table']) {
     assert.ok(!css.includes(obsoleteSelector), `${obsoleteSelector} must not leave dead table CSS behind`);

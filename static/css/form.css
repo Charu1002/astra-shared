@@ -1877,6 +1877,10 @@ a:hover {
     margin-top: 12px;
 }
 
+#mcs-table-details {
+    margin-top: 12px;
+}
+
 /* Shared presentation for the read-only SE-to-MCS and Clutter Class Routing tables. */
 .reference-table-panel {
     align-self: flex-start;
