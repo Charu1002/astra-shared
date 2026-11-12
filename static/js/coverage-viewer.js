@@ -466,43 +466,14 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         if (byCanonicalId) return byCanonicalId;
         return canonicalSatellites.find(sat => !sat?.canonical_sat_id && String(sat?.id || '').trim() === satId) || null;
     }
-    // Walker satellites carry two names: the engine name `PL-17-SAT-3` (1-based)
-    // and the canonical Coverage id `walker-plane-16-sat-2` (0-based), which is
-    // what the Coverage CSV writes as `sat_id`. The canonical id must not change
-    // (it feeds coverage_config_hash, the RF-log offline_config_key and saved
-    // replays) and the PL- string is a real id elsewhere (Point Analysis), so
-    // only the label rendered in this viewer is changed: show the canonical id,
-    // so the screen matches the CSV. The click pop-up also shows the
-    // satellite name in brackets for non-Walker satellites.
-    const WALKER_CANONICAL_ID_RE = /^walker-plane-\d+-sat-\d+$/;
-    function isWalkerCanonicalId(id) {
-        return WALKER_CANONICAL_ID_RE.test(String(id || '').trim());
-    }
-    // Text for a satellite's 3D label: the same id the Coverage CSV writes as
-    // `sat_id` (walker-plane-N-sat-M, NORAD id for live/TLE, geo-slot-N, ...),
-    // so the screen matches the file. Falls back to the name only when a
-    // satellite has no id.
-    // Live poll / timestep rows can carry only the display name as their `id`
-    // (engine live path), while the initial payload (`canonicalSatellites`) holds
-    // the canonical id the CSV and the click pop-up use. So when a row's id is
-    // just its name, look the satellite up in the initial list by name.
-    function satelliteLabelText(sat, fallbackId) {
-        const rawId = String(sat?.canonical_sat_id || sat?.id || '').trim();
-        const name = String(sat?.name || '').trim();
-        if (name && (!rawId || rawId === name)) {
-            const known = canonicalSatellites.find(
-                c => c?.canonical_sat_id && String(c.name || '').trim() === name
-            );
-            if (known) return String(known.canonical_sat_id).trim();
-        }
-        return rawId || name || fallbackId;
-    }
-    // HTML for the "Best Sat" line of the click pop-up.
-    function satelliteDisplayLabel(canonicalId, satellite) {
-        const id = String(canonicalId || '').trim();
+    // HTML for the serving-satellite line of the click pop-up: the id the CSV
+    // writes as `sat_id`, then the satellite name in brackets only when it says
+    // something more. A Walker satellite's id is its name (PL-17-SAT-3), so it
+    // shows once, not as "PL-17-SAT-3 (PL-17-SAT-3)".
+    function satelliteDisplayLabel(satId, satellite) {
+        const id = String(satId ?? '').trim();
         if (!id) return '';
-        if (isWalkerCanonicalId(id)) return escapeHtml(id);
-        const name = String(satellite?.name || '').trim();
+        const name = String(satellite?.name ?? '').trim();
         return name && name !== id ? `${escapeHtml(id)} (${escapeHtml(name)})` : escapeHtml(id);
     }
     // Calculate viewing altitude based on satellite altitude and coverage size
@@ -914,7 +885,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 satEntities[satId].position = position;
             } else {
                 const style = getSatelliteStyle(satAlt, idx);
-                satEntities[satId] = createSatelliteEntity(satId, position, satelliteLabelText(sat, satId), style);
+                satEntities[satId] = createSatelliteEntity(satId, position, sat.name || satId, style);
             }
         });
 
@@ -1041,9 +1012,9 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const satelliteName = multibeamConfig?.satellite_name || multibeamConfig?.satellite_id || 'GEO-1';
             lines.push(clickInfoHeader(title));
             lines.push(`<div class="coords">Lat: ${nearest.lat.toFixed(4)}, Lon: ${nearest.lon.toFixed(4)}</div>`);
-            lines.push(`<div class="coords">Satellite: ${satelliteName}</div>`);
+            lines.push(`<div class="coords">Satellite: ${escapeHtml(satelliteName)}</div>`);
             if (nearest.serving_beam) {
-                lines.push(`<div class="coords">Beam: ${nearest.serving_beam} (G${nearest.serving_freq_group || '?'})</div>`);
+                lines.push(`<div class="coords">Beam: ${escapeHtml(nearest.serving_beam)} (G${escapeHtml(nearest.serving_freq_group || '?')})</div>`);
             }
             const cinrVal = nearest.cinr_db;
             const hasCinr = cinrVal !== null && cinrVal !== undefined && !isNaN(cinrVal) && cinrVal > -900;

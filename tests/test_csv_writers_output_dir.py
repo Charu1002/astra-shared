@@ -338,8 +338,8 @@ class TestCoverageGridCsv:
                         {
                             "lat": 12.0,
                             "lon": 77.0,
-                            "sat_id": "walker-plane-3-sat-0",
-                            "sat_name": "PL-4-SAT-1",
+                            "sat_id": "PL-4-SAT-1",
+                            "sat_name": "Display name for PL-4-SAT-1",
                             "rx_dbm": -88.25,
                         }
                     ],
@@ -354,7 +354,7 @@ class TestCoverageGridCsv:
             row = next(reader)
 
         assert reader.fieldnames[1:3] == ["sat_id", "grid_lat"]
-        assert row["sat_id"] == "walker-plane-3-sat-0"
+        assert row["sat_id"] == "PL-4-SAT-1"
 
     def test_earth_fixed_coverage_csv_uses_millisecond_timestamp(self, tmp_path):
         out_path = tmp_path / "coverage_grid.csv"
