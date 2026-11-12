@@ -1250,6 +1250,7 @@ function loadProject(filename) {
             console.log('[ProjectManager] Loaded data:', data);
             console.log('[ProjectManager] replay_available:', data.replay_available);
             console.log('[ProjectManager] replay_info:', data.replay_info);
+            forgetCurrentRun();
             populateForm(data);
             currentProjectName = data.name || filename;
             savedFormState = JSON.stringify(collectFormData());
@@ -1299,7 +1300,7 @@ async function deleteProject(filename, displayName) {
     // Show confirmation dialog
     const confirmed = await showConfirm(
         'Delete Project',
-        `Delete "${displayName}"?\n\nThis will also delete any associated project files.`,
+        `Delete "${displayName}"? This will also delete any associated project files.`,
         'Delete', 'Cancel', true
     );
     if (!confirmed) {
@@ -1313,6 +1314,7 @@ async function deleteProject(filename, displayName) {
     });
 
     console.log('[ProjectManager] Deleting project:', filename);
+    let shouldResetAfterDelete = false;
     fetch('/delete_project/' + encodeURIComponent(filename), {
         method: 'DELETE'
     })
@@ -1322,10 +1324,10 @@ async function deleteProject(filename, displayName) {
             console.log('[ProjectManager] Deleted files:', data.deleted_files);
             showProjectMessage('Deleted: ' + displayName);
 
-            // If deleted project was currently loaded, reset to new project state
-            if (currentProjectName === displayName) {
-                newProject(true); // Skip confirmation since we just deleted
-            }
+            // If deleted project was currently loaded, reset to new project state.
+            // newProject() returns at once while isDeleting is set, so the reset
+            // runs in .finally, after isDeleting is cleared (as bulk delete does).
+            if (currentProjectName === displayName) shouldResetAfterDelete = true;
 
             // Refresh the project list
             refreshProjectList();
@@ -1349,7 +1351,18 @@ async function deleteProject(filename, displayName) {
         document.querySelectorAll('.project-delete-btn').forEach(btn => {
             btn.classList.remove('disabled');
         });
+        if (shouldResetAfterDelete) newProject(true); // Skip confirmation since we just deleted
     });
+}
+
+// Forget the run opened for the previous project (New Project or Load Project):
+// a save then writes only the page's settings. The token is replaced by one no
+// viewer holds, so a viewer of that run that reports with its token cannot bind
+// it; a run started afterwards sets a fresh token.
+function forgetCurrentRun() {
+    window.currentProjectRunId = null;
+    window.currentProjectRunConfig = null;
+    latestRunToken = `forgotten-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 /**
@@ -1396,15 +1409,7 @@ async function newProject(skipConfirmation = false) {
     window.currentProjectTles = null;
     window.replayInfo = null;
     window.footprintReplayInfo = null;
-    // The run opened before belongs to the project that was closed, not to this
-    // one: forget it, so a save writes only the new settings and does not ask
-    // about a run this project never had. The run token is replaced by one no
-    // viewer holds, so a viewer of the old run that is still open, or reloaded,
-    // cannot bind that run to the new project when it reports its id
-    // (storeCurrentRunId). A run started from here sets a fresh token.
-    window.currentProjectRunId = null;
-    window.currentProjectRunConfig = null;
-    latestRunToken = `new-project-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    forgetCurrentRun();
 
     // Reset form to defaults
     resetFormToDefaults();
@@ -1699,11 +1704,11 @@ function saveProject(name, overwrite = false, options = {}) {
             isSaving = false;
             if (saveBtn) saveBtn.disabled = false;
             const overwriteWarning = overwrite
-                ? "\n\nThis overwrites the existing project, so its saved results will be deleted."
+                ? " This overwrites the existing project, so its saved results will be deleted."
                 : '';
             const saveConfigOnly = await showConfirm(
                 'Save Without Results',
-                `${data.error}\n\nSave the project configuration without run results?${overwriteWarning}`,
+                `${data.error} Save the project configuration without run results?${overwriteWarning}`,
                 'Save configuration', 'Cancel'
             );
             if (saveConfigOnly) {
@@ -1748,7 +1753,7 @@ async function chooseSettingsForChangedRun(name, overwrite, options) {
         return;
     }
     const overwriteWarning = overwrite
-        ? "\n\nThis overwrites the existing project, so its saved results will be deleted."
+        ? " This overwrites the existing project, so its saved results will be deleted."
         : '';
     const configOnly = await showConfirm(
         'Save Without Results',
@@ -2649,11 +2654,12 @@ refreshProjectList();
     }
 
     async function deleteProjectBatch(projects) {
-        const preview = projects.slice(0, 5).map((project) => `  \u2022 ${project.name}`).join("\n");
-        const more = projects.length > 5 ? `\n  \u2022 ...and ${projects.length - 5} more` : "";
+        // One line: the dialog does not render line breaks.
+        const preview = projects.slice(0, 5).map((project) => project.name).join(", ");
+        const more = projects.length > 5 ? `, and ${projects.length - 5} more` : "";
         const confirmed = await showConfirm(
             "Delete Selected Projects",
-            `Delete ${projects.length} selected project${projects.length === 1 ? "" : "s"}?\n\n${preview}${more}\n\nThis will also delete any associated project files.`,
+            `Delete ${projects.length} selected project${projects.length === 1 ? "" : "s"}: ${preview}${more}. This will also delete any associated project files.`,
             "Delete",
             "Cancel",
             true

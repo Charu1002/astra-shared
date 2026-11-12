@@ -1129,7 +1129,7 @@
         const confirmed = typeof showConfirm === 'function'
             ? await showConfirm(
                 'Delete Polygon',
-                `Delete "${displayName}"?\n\nThis cannot be undone.`,
+                `Delete "${displayName}"? This cannot be undone.`,
                 'Delete', 'Cancel', true
             )
             : window.confirm(`Delete "${displayName}"? This cannot be undone.`);
@@ -1324,7 +1324,7 @@
                         ? await showConfirm(
                             'Switch Polygon Source',
                             'Switching between Draw Polygon and Import Polygon clears all current '
-                                + `polygon${polygons.length > 1 ? 's' : ''} on the globe.\n\nThis cannot be undone. Continue?`,
+                                + `polygon${polygons.length > 1 ? 's' : ''} on the globe. This cannot be undone. Continue?`,
                             'Switch & Clear', 'Cancel', true
                         )
                         : window.confirm('Switching source will clear all current polygons. Continue?');

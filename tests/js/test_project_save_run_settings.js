@@ -300,6 +300,54 @@ function settings(eirp, extra = {}) {
     await save('Point-analysis-case1');
     assert.strictEqual(confirms[0].message, "Project 'Point-analysis-case1' already exists. Do you want to overwrite it?");
 
+    // 15. Load Project forgets the run opened for the previous project: run A,
+    //     load B, save B writes only B's settings, with no question and no run
+    //     id, and a later report from A's viewer does not bind A's run to B.
+    vm.runInContext('populateForm = () => {}; updateProjectDisplay = () => {};', context);
+    form = settings(40);
+    const tokenP = context.rememberRunConfig(context.collectFormData());
+    context.storeCurrentRunId('runP', tokenP);
+    assert.strictEqual(context.currentProjectRunId, 'runP');
+    reset();
+    responses = [{ status: 200, data: { name: 'B' } }];
+    await vm.runInContext('loadProject("B")', context);
+    assert.strictEqual(context.currentProjectRunId, null);
+    assert.strictEqual(context.currentProjectRunConfig, null);
+    form = settings(55);
+    reset();
+    await save('B');
+    assert.strictEqual(confirms.length, 0);
+    assert.strictEqual(requests.length, 1);
+    assert.strictEqual(requests[0].body.rf.eirp_dbw, 55);
+    assert.ok(!('run_id' in requests[0].body));
+    context.storeCurrentRunId('runP', tokenP);
+    assert.strictEqual(context.currentProjectRunId, null);
+
+    // 16. Deleting the loaded project resets the page once the delete is done:
+    //     its name and run are cleared and the backend's active project too.
+    //     Deleting a different project leaves the page as it was.
+    form = settings(40);
+    const tokenQ = context.rememberRunConfig(context.collectFormData());
+    context.storeCurrentRunId('runQ', tokenQ);
+    vm.runInContext('isSaving = false; isDeleting = false; currentProjectName = "Q";', context);
+    reset();
+    responses = [{ status: 200, data: { success: true, deleted_files: [] } }];
+    await vm.runInContext('deleteProject("Other.json", "Other")', context);
+    for (let i = 0; i < 6; i += 1) await settle();
+    assert.strictEqual(vm.runInContext('currentProjectName', context), 'Q');
+    assert.strictEqual(context.currentProjectRunId, 'runQ');
+    assert.ok(!requests.some(r => r.url === '/clear_active_project'));
+
+    reset();
+    responses = [{ status: 200, data: { success: true, deleted_files: [] } }];
+    await vm.runInContext('deleteProject("Q.json", "Q")', context);
+    for (let i = 0; i < 6; i += 1) await settle();
+    assert.strictEqual(vm.runInContext('currentProjectName', context), null);
+    assert.strictEqual(context.currentProjectRunId, null);
+    assert.ok(requests.some(r => r.url === '/clear_active_project'));
+    context.storeCurrentRunId('runQ', tokenQ);
+    assert.strictEqual(context.currentProjectRunId, null);
+
     console.log('ok');
 })().catch(err => {
     console.error(err);
