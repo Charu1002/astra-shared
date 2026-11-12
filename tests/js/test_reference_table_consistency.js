@@ -8,6 +8,7 @@ const fs = require('fs');
 
 const html = fs.readFileSync('templates/form.html', 'utf8');
 const css = fs.readFileSync('static/css/form.css', 'utf8');
+const baseCss = fs.readFileSync('static/css/base.css', 'utf8');
 
 assert.match(
     html,
@@ -43,5 +44,10 @@ for (const selector of [
 
 assert.match(css, /\.reference-table-panel[\s\S]*var\(--color-/, 'panel must use theme variables');
 assert.match(css, /\.reference-table-scroll[\s\S]*overflow-x:\s*auto/, 'narrow layouts must scroll horizontally');
+
+for (const obsoleteSelector of ['#clutter-values-section', '.clutter-reset-btn', '.clutter-table']) {
+    assert.ok(!css.includes(obsoleteSelector), `${obsoleteSelector} must not leave dead table CSS behind`);
+}
+assert.ok(!baseCss.includes('--clutter-'), 'unused clutter-specific theme variables must be removed');
 
 console.log('reference table consistency contract passed');
