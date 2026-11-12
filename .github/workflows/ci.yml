@@ -80,6 +80,7 @@ jobs:
           node tests/js/test_tx_antenna_gain_validation.js
           node tests/js/test_digital_link_visibility.js
           node tests/js/test_digital_link_project_load.js
+          node tests/js/test_reference_table_consistency.js
           node tests/js/test_earth_fixed_target_markers.js
           node tests/js/test_point_analysis_target_markers.js
 
