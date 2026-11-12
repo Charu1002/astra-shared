@@ -63,25 +63,30 @@ CUSTOM_ANTENNA_PROJECT_FILENAME = "custom_antenna.json"
 REQUIRED_SECTIONS = ("constellation", "rf", "analysis")
 
 
-def multibeam_min_elevation(value: Any) -> float:
-    """Return the CLI Multibeam mask or reject an invalid supplied value."""
+def analysis_min_elevation(value: Any, field: str) -> float:
+    """Return an Analysis minimum elevation (deg) or reject an invalid value.
+
+    One rule for the CLI and the web form: a missing or blank value is the
+    10 deg default; a bool, a non-numeric, a non-finite or an out-of-range
+    value is rejected with a message naming ``field``, never clamped.
+    """
     if value is None or value == "":
         return 10.0
+    message = f"{field} must be a finite number between 0 and 90 (got {reprlib.repr(value)})"
     if isinstance(value, bool):
-        raise ValueError(
-            f"analysis.coverage.min_el must be a finite number between 0 and 90 (got {reprlib.repr(value)})"
-        )
+        raise ValueError(message)
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(
-            f"analysis.coverage.min_el must be a finite number between 0 and 90 (got {reprlib.repr(value)})"
-        ) from exc
+        raise ValueError(message) from exc
     if not math.isfinite(number) or not 0.0 <= number <= 90.0:
-        raise ValueError(
-            f"analysis.coverage.min_el must be a finite number between 0 and 90 (got {reprlib.repr(value)})"
-        )
+        raise ValueError(message)
     return number
+
+
+def multibeam_min_elevation(value: Any) -> float:
+    """Return the CLI Multibeam mask or reject an invalid supplied value."""
+    return analysis_min_elevation(value, "analysis.coverage.min_el")
 
 
 def load_config(path: str | Path, overrides: list[str] | None = None) -> dict:
