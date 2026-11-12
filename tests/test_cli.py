@@ -8,6 +8,7 @@ All tests use synthetic constellations (no network) and tmp_path for output.
 from __future__ import annotations
 
 import csv
+import copy
 import datetime as _dt
 import json
 import math
@@ -799,6 +800,92 @@ class TestCliConfig:
 class TestCliRunner:
     """Tests for the Click CLI entry point error paths."""
 
+    @pytest.mark.parametrize("legacy_value", [95, "bad"])
+    def test_satplan_run_earth_fixed_ignores_invalid_legacy_analysis_mask(self, tmp_path: Path, legacy_value):
+        """The real CLI ignores old RF masks but still sends the valid Analysis mask."""
+        from click.testing import CliRunner
+
+        from cli import satplan
+
+        config = _make_config("point")
+        config["analysis"]["point"]["min_el"] = 20
+        config["rf"].update(
+            {
+                "pointing_mode": "earth_fixed",
+                "targets_json": json.dumps([{"target_id": "T1", "target_lat": 12.97, "target_lon": 77.59}]),
+                "min_elevation_deg": legacy_value,
+            }
+        )
+        config_path = tmp_path / "earth-fixed.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        captured: list[float] = []
+
+        def capture_point(_satellites, _lat, _lon, rf_params):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return {"columns": [], "rows": []}
+
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=capture_point),
+        ):
+            result = CliRunner().invoke(satplan, ["run", str(config_path), "--output-dir", str(tmp_path / "out")])
+
+        output = result.output + (result.stderr or "")
+        assert result.exit_code == 0, output
+        assert captured == [20.0]
+        assert "Ignoring rf.min_elevation_deg" in output
+
+    def test_project_import_reports_invalid_active_point_analysis_mask(self):
+        """Import rejects an invalid active Point mask, like an invalid multibeam mask."""
+        import satellite_planner
+
+        config = _make_config("point")
+        config["analysis"]["point"]["min_el"] = 95
+
+        errors = satellite_planner._import_validation_errors(config)
+
+        assert any("analysis.point.min_el" in error for error in errors), errors
+
+    @pytest.mark.parametrize(
+        ("analysis_min_el", "rf_overrides", "expected_field"),
+        [
+            (20, {"min_elevation_deg": 95, "max_steer_deg": 95}, "max_steer"),
+            (95, {}, "analysis.point.min_el"),
+        ],
+    )
+    def test_satplan_run_keeps_unrelated_rf_and_analysis_mask_errors(self, tmp_path: Path, analysis_min_el, rf_overrides, expected_field):
+        """Ignoring only the legacy mask never suppresses other invalid input."""
+        from click.testing import CliRunner
+
+        from cli import satplan
+
+        config = _make_config("point")
+        config["analysis"]["point"]["min_el"] = analysis_min_el
+        config["rf"].update(
+            {
+                "pointing_mode": "earth_fixed",
+                "targets_json": json.dumps([{"target_id": "T1", "target_lat": 12.97, "target_lon": 77.59}]),
+                **rf_overrides,
+            }
+        )
+        config_path = tmp_path / "invalid-earth-fixed.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        def fail_http(*_args, **_kwargs):
+            raise AssertionError("invalid config must not make an engine request")
+
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=fail_http),
+            patch("cli_engine._constellation_positions_http", side_effect=fail_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=fail_http),
+        ):
+            result = CliRunner().invoke(satplan, ["run", str(config_path), "--output-dir", str(tmp_path / "out")])
+
+        output = result.output + (result.stderr or "")
+        assert result.exit_code == 1, output
+        assert expected_field in output
+
     def test_cli_error_handling(self, tmp_path: Path):
         """satplan run returns correct exit codes for various error cases."""
 
@@ -880,6 +967,40 @@ class TestCliRunner:
 class TestCliBatchRun:
     """Integration tests that exercise the full computation stack
     (SGP4 → RF → CSV) via run_batch()."""
+
+    @pytest.mark.parametrize(("analysis_mode", "analysis_min_el"), [("point", 12.0), ("coverage", 17.0)])
+    def test_run_batch_captures_active_analysis_mask_and_ignores_legacy_aliases(
+        self, tmp_path: Path, analysis_mode: str, analysis_min_el: float
+    ):
+        """The engine request, not a helper result, carries the active Analysis mask."""
+        config = _make_config(analysis_mode)
+        config["analysis"][analysis_mode]["min_el"] = analysis_min_el
+        config["rf"].update({"min_elevation_deg": 20.0, "min_el_deg": 30.0})
+        original_config = copy.deepcopy(config)
+        captured: list[float] = []
+        notices: list[str] = []
+
+        def capture_point(_satellites, _lat, _lon, rf_params):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return {"columns": [], "rows": []}
+
+        def capture_coverage(*, rf_params, **_kwargs):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return [], {}
+
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=capture_point),
+            patch("cli_engine._radio_coverage_http", side_effect=capture_coverage),
+        ):
+            cli_engine.run_batch(config, tmp_path, progress_cb=notices.append)
+
+        assert captured
+        assert all(value == analysis_min_el for value in captured)
+        assert config == original_config
+        assert f"Ignoring rf.min_elevation_deg; using analysis.{analysis_mode}.min_el." in notices
+        assert f"Ignoring rf.min_el_deg; using analysis.{analysis_mode}.min_el." in notices
 
     def test_synthetic_coverage_batch(self, tmp_path: Path):
         """Synthetic coverage produces a valid coverage_grid.csv."""

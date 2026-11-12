@@ -18,6 +18,7 @@ from astra_shared.param_parsing import _get_float, _get_int
 from sgp4.api import jday
 
 from cli_config import (
+    analysis_min_elevation,
     boundary_bbox,
     build_polygon_regions,
     extract_analysis_params,
@@ -25,6 +26,7 @@ from cli_config import (
     extract_rf_params,
     multibeam_min_elevation,
     preset_label,
+    rf_with_analysis_min_elevation,
     resolve_boundary,
     resolve_epoch,
 )
@@ -548,7 +550,7 @@ def compute_coverage_timestep(
     center_lon = float(analysis_params.get("lon", 0))
     span_km = float(analysis_params.get("side_length_km", 1000)) / 2.0
     step_km = float(analysis_params.get("granularity_km", 25))
-    min_el_deg = float(analysis_params.get("min_el", 10))
+    min_el_deg = analysis_min_elevation(analysis_params.get("min_el"), "analysis.coverage.min_el")
 
     result = _radio_coverage_http(
         satellites=positions,
@@ -755,7 +757,7 @@ def run_point_analysis(
 
     ground_lat = float(analysis_params.get("lat", 12.9716))
     ground_lon = float(analysis_params.get("lon", 77.5946))
-    min_el = float(analysis_params.get("min_el", 10))
+    min_el = analysis_min_elevation(analysis_params.get("min_el"), "analysis.point.min_el")
 
     if state.sat_payload is None:
         log("Error: No satellite payload for point analysis")
@@ -947,7 +949,7 @@ def run_polygon_coverage(
     duration_h = float(analysis_params.get("duration_h", 0.25))
     step_s = float(analysis_params.get("step_s", 30))
     n_steps = max(1, int(duration_h * 3600 / step_s))
-    min_el_deg = float(analysis_params.get("min_el", 10))
+    min_el_deg = analysis_min_elevation(analysis_params.get("min_el"), "analysis.coverage.min_el")
 
     regions, error = build_polygon_regions(analysis_params.get("polygons", []), progress_cb=log)
     if error:
@@ -1304,18 +1306,10 @@ def _extract_cli_rf_params(
     log: ProgressCb,
 ) -> dict:
     """Parse UI-CLI RF parameters with the Analysis elevation mask applied."""
-    rf_config = dict(config)
-    rf_config["rf"] = dict(config.get("rf") or {})
-
-    if analysis_mode in {"point", "coverage"} and not analysis_params.get("multibeam_enabled"):
-        analysis_min_el = analysis_params.get("min_el")
-        if analysis_min_el is None:
-            analysis_min_el = 10.0
-        if "min_elevation_deg" in rf_config["rf"]:
-            log(f"Ignoring rf.min_elevation_deg; using analysis.{analysis_mode}.min_el.")
-        rf_config["rf"]["min_elevation_deg"] = float(analysis_min_el)
-
-    return extract_rf_params(rf_config)
+    _rf, ignored = rf_with_analysis_min_elevation(config)
+    for key in ignored:
+        log(f"Ignoring rf.{key}; using analysis.{analysis_mode}.min_el.")
+    return extract_rf_params(config)
 
 
 def run_batch(
