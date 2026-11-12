@@ -89,6 +89,27 @@ def multibeam_min_elevation(value: Any) -> float:
     return analysis_min_elevation(value, "analysis.coverage.min_el")
 
 
+def rf_with_analysis_min_elevation(config: dict) -> tuple[dict, list[str]]:
+    """Return copied RF settings with the applicable Analysis mask installed.
+
+    Point and non-multibeam Coverage runs have one authoritative elevation
+    mask: the active Analysis section.  Old project files may still carry RF
+    aliases, so remove both without changing the caller's config and report
+    which ones were ignored to the CLI progress log.
+    """
+    rf = dict(config.get("rf") or {})
+    analysis = config.get("analysis") or {}
+    mode = analysis.get("mode", "point")
+    section = analysis.get(mode) or {}
+    if mode == "point" or (mode == "coverage" and not section.get("multibeam_enabled")):
+        ignored = [key for key in ("min_elevation_deg", "min_el_deg") if key in rf]
+        for key in ignored:
+            rf.pop(key)
+        rf["min_elevation_deg"] = analysis_min_elevation(section.get("min_el"), f"analysis.{mode}.min_el")
+        return rf, ignored
+    return rf, []
+
+
 def load_config(path: str | Path, overrides: list[str] | None = None) -> dict:
     """Load JSON config and apply --set key=value overrides via dotted paths.
 
@@ -644,6 +665,12 @@ def validate_config(config: dict) -> list[str]:
         if amode == "footprint" and "footprint" not in a:
             errors.append("analysis.mode is 'footprint' but no 'footprint' section")
 
+        if amode in ("point", "coverage"):
+            try:
+                analysis_min_elevation((a.get(amode) or {}).get("min_el"), f"analysis.{amode}.min_el")
+            except ValueError as exc:
+                errors.append(str(exc))
+
         # N4: analysis.coverage.granularity_km was never validated — a
         # negative value is truthy, so it sailed straight through as
         # p_step_km. estimate_point_count() returns 0 for step<=0,
@@ -726,7 +753,16 @@ def validate_config(config: dict) -> list[str]:
                 errors.append(f"cinr_floor_db must be between -60 and 0 (got {cinr_floor!r})")
 
     rf = config.get("rf", {})
-    parsed_rf = _parse_rf_for_pointing_validation(rf)
+    try:
+        pointing_rf, _ = rf_with_analysis_min_elevation(config)
+    except ValueError:
+        # The Analysis error above is the useful diagnostic.  Still run the
+        # pointing checks against an RF copy that cannot be poisoned by an
+        # ignored legacy mask.
+        pointing_rf = dict(rf or {})
+        pointing_rf.pop("min_elevation_deg", None)
+        pointing_rf.pop("min_el_deg", None)
+    parsed_rf = _parse_rf_for_pointing_validation(pointing_rf)
     validation_mode = config.get("analysis", {}).get("mode", "point")
     parser_codes = set(parsed_rf.get("parser_errors", []))
     errors.extend(
@@ -859,9 +895,10 @@ def extract_rf_params(config: dict) -> dict:
     Returns:
         Canonical RF params dict from parse_rf_params().
     """
-    analysis_mode = config.get("analysis", {}).get("mode", "point")
+    analysis_mode = (config.get("analysis") or {}).get("mode", "point")
+    rf, _ = rf_with_analysis_min_elevation(config)
     return parse_rf_params(
-        config.get("rf", {}),
+        rf,
         path_default_min_elevation_deg=10.0 if analysis_mode == "coverage" else 5.0,
     )
 

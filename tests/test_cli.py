@@ -21,7 +21,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import cli_engine
-from cli_config import load_config, validate_config
+from cli_config import extract_rf_params, load_config, validate_config
 from csv_writers import export_manifest_path, write_export_manifest
 from engine_client import GridResult, _rf_to_payload
 
@@ -626,6 +626,41 @@ def test_cli_rf_params_use_analysis_min_elevation_for_earth_fixed_point():
     )
 
     assert _rf_to_payload(rf_params)["min_elevation_deg"] == 20.0
+
+
+@pytest.mark.parametrize("analysis_mode", ["point", "coverage"])
+@pytest.mark.parametrize("value", [95, -0.1, float("nan"), True, "abc", "  "])
+def test_validate_config_rejects_invalid_active_analysis_minimum_elevation(analysis_mode: str, value):
+    """The active CLI Analysis mask is rejected before parsing can clamp it."""
+    config = _make_config(analysis_mode)
+    config["analysis"][analysis_mode]["min_el"] = value
+
+    errors = validate_config(config)
+
+    assert any(f"analysis.{analysis_mode}.min_el" in error for error in errors), errors
+
+
+@pytest.mark.parametrize("analysis_mode", ["point", "coverage"])
+def test_validate_config_ignores_invalid_inactive_analysis_minimum_elevation(analysis_mode: str):
+    """A stale inactive Analysis section cannot block the selected mode."""
+    config = _make_config(analysis_mode)
+    inactive_mode = "coverage" if analysis_mode == "point" else "point"
+    config["analysis"][inactive_mode] = {"min_el": 95}
+
+    errors = validate_config(config)
+
+    assert not any(f"analysis.{inactive_mode}.min_el" in error for error in errors), errors
+
+
+@pytest.mark.parametrize("analysis_mode, value", [("point", None), ("point", ""), ("coverage", None), ("coverage", "")])
+def test_extract_rf_params_uses_ten_degree_default_for_blank_analysis_minimum_elevation(analysis_mode: str, value):
+    """Missing or blank active Analysis masks resolve to the common 10° default."""
+    config = _make_config(analysis_mode)
+    config["analysis"][analysis_mode]["min_el"] = value
+
+    rf_params = extract_rf_params(config)
+
+    assert rf_params["min_elevation_deg"] == 10.0
 
 
 # ---------------------------------------------------------------------------
