@@ -1730,7 +1730,8 @@ a:hover {
     letter-spacing: 0.2px;
 }
 
-.geo-sat-field input {
+.geo-sat-field input,
+.geo-sat-field select {
     width: 70px;
     padding: 5px 8px;
     background: var(--color-bg, #050816);
@@ -1740,7 +1741,8 @@ a:hover {
     font-size: 12px;
 }
 
-.geo-sat-field input:focus {
+.geo-sat-field input:focus,
+.geo-sat-field select:focus {
     border-color: rgba(38, 198, 218, 0.4);
     outline: none;
 }
