@@ -7,9 +7,20 @@ from astra_shared.custom_antenna_schema import default_custom_antenna
 import satellite_planner as sp
 from satellite_planner import (
     CUSTOM_ANTENNA_PROJECT_FILENAME,
-    _externalize_project_custom_antenna_payload,
     _normalize_project_custom_antenna_payload,
 )
+
+
+def _write_legacy_project_pattern(config: dict, project_dir: Path) -> None:
+    """Lay out a project the way releases before 2026-11-11 saved it: the
+    parsed payload in custom_antenna.json, referenced from config.json.
+    Nothing writes this layout any more; it must still be readable."""
+    import json
+
+    rf = config["rf"]
+    (project_dir / CUSTOM_ANTENNA_PROJECT_FILENAME).write_text(json.dumps(rf["custom_antenna"]), encoding="utf-8")
+    rf["custom_antenna_ref"] = CUSTOM_ANTENNA_PROJECT_FILENAME
+    rf["custom_antenna"] = default_custom_antenna()
 
 
 def test_project_manager_persistence_key_path_is_rf_custom_antenna_contract():
@@ -103,7 +114,7 @@ def test_server_normalization_keeps_realistic_large_custom_pattern():
     assert len(payload["gain_dbi"][0]) == 36
 
 
-def test_project_storage_externalizes_and_hydrates_custom_pattern(tmp_path):
+def test_legacy_project_json_pattern_still_hydrates(tmp_path):
     config = {
         "rf": {
             "antenna_model": "custom",
@@ -118,11 +129,7 @@ def test_project_storage_externalizes_and_hydrates_custom_pattern(tmp_path):
         }
     }
 
-    _externalize_project_custom_antenna_payload(config, tmp_path)
-
-    assert config["rf"]["custom_antenna_ref"] == CUSTOM_ANTENNA_PROJECT_FILENAME
-    assert config["rf"]["custom_antenna"] == default_custom_antenna()
-    assert (tmp_path / CUSTOM_ANTENNA_PROJECT_FILENAME).is_file()
+    _write_legacy_project_pattern(config, tmp_path)
 
     _normalize_project_custom_antenna_payload(config, hydrate=True, project_dir=tmp_path)
     assert config["rf"]["custom_antenna"]["validation"]["is_valid"] is True
@@ -165,7 +172,7 @@ def test_current_coverage_params_hydrate_external_custom_pattern(tmp_path, monke
     assert params["custom_antenna"]["gain_dbi"] == [[10.0, 9.0], [8.0, 7.0]]
 
 
-def test_project_storage_round_trips_a_large_pattern_without_bloating_config(tmp_path):
+def test_legacy_project_json_large_pattern_still_hydrates(tmp_path):
     psi = [float(value) for value in range(200)]
     phi = [float(value) for value in range(360)]
     gain = [[float(-(row + column) / 10.0) for column in range(360)] for row in range(200)]
@@ -183,11 +190,7 @@ def test_project_storage_round_trips_a_large_pattern_without_bloating_config(tmp
         }
     }
 
-    _externalize_project_custom_antenna_payload(config, tmp_path)
-
-    pattern_path = tmp_path / CUSTOM_ANTENNA_PROJECT_FILENAME
-    assert config["rf"]["custom_antenna"]["gain_dbi"] == []
-    assert pattern_path.stat().st_size > 200_000
+    _write_legacy_project_pattern(config, tmp_path)
 
     _normalize_project_custom_antenna_payload(config, hydrate=True, project_dir=tmp_path)
     restored = config["rf"]["custom_antenna"]

@@ -2063,6 +2063,73 @@ a:hover {
     color: var(--color-text, #e5f0ff);
 }
 
+/* Pattern File: the native input is visually hidden (still focusable and
+   still what uploads read); the label is its button and the span shows the
+   chosen or loaded file name instead of the browser's "No file chosen". */
+#custom-upload-field .custom-pattern-file-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    max-width: 100%;
+    min-width: 0;
+}
+
+#custom-upload-field .custom-pattern-file-native {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    border: 0;
+    white-space: nowrap;
+}
+
+#custom-upload-field .custom-pattern-choose-btn {
+    display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
+    min-height: 28px;
+    margin: 0;
+    padding: 0 12px;
+    border: 1px solid var(--color-border-subtle, #101827);
+    border: 1px solid color-mix(in srgb, var(--color-accent, #26c6da) 45%, var(--color-border-subtle, #101827) 55%);
+    border-radius: 5px;
+    background: var(--color-bg-elevated, #070f1f);
+    background: color-mix(in srgb, var(--color-accent-soft, rgba(38, 198, 218, 0.14)) 64%, var(--color-bg-elevated, #070f1f) 36%);
+    color: var(--color-text, #e5f0ff);
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: none;
+    letter-spacing: normal;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+#custom-upload-field .custom-pattern-choose-btn:hover,
+#custom-upload-field .custom-pattern-file-native:focus-visible + .custom-pattern-choose-btn {
+    border-color: var(--color-accent, #26c6da);
+    background: var(--color-bg-elevated, #070f1f);
+    background: color-mix(in srgb, var(--color-accent, #26c6da) 22%, var(--color-bg-elevated, #070f1f) 78%);
+}
+
+#custom-upload-field .custom-pattern-file-native:focus-visible + .custom-pattern-choose-btn {
+    outline: 2px solid var(--color-accent, #26c6da);
+    outline-offset: 2px;
+}
+
+#custom-upload-field .custom-pattern-file-name {
+    min-width: 0;
+    /* Wrap, don't truncate: the user needs the whole name to tell which
+       pattern is loaded, and the field's column is narrow. */
+    overflow-wrap: anywhere;
+    line-height: 1.3;
+    color: var(--color-text-muted, #8b9ab4);
+    font-size: 12px;
+}
+
 .custom-pattern-actions {
     display: flex;
     align-items: center;

@@ -23,6 +23,12 @@ from astra_shared.rf_schema import convert_rf_block
 from astra_shared.worldcover import get_geojson_bounding_box, load_city_boundary, load_country_boundary
 
 from config_ui import MAX_GRID_POINTS
+from custom_antenna_store import (
+    CUSTOM_ANTENNA_PATTERN_NAMES,
+    LEGACY_CUSTOM_ANTENNA_JSON,
+    load_custom_antenna_pattern,
+    meta_from_rf,
+)
 from polygon_geometry import (
     MIN_POLYGON_AREA_KM2,
     area_km2_multipart,
@@ -58,7 +64,9 @@ BOUNDARIES_DIR = next(
     ),
     REPO_ROOT / "data" / "boundaries",
 )
-CUSTOM_ANTENNA_PROJECT_FILENAME = "custom_antenna.json"
+# Legacy (read-only) pattern file name; the stored CSV/FFD names and their
+# loader are shared with the GUI in custom_antenna_store.
+CUSTOM_ANTENNA_PROJECT_FILENAME = LEGACY_CUSTOM_ANTENNA_JSON
 
 REQUIRED_SECTIONS = ("constellation", "rf", "analysis")
 
@@ -129,11 +137,26 @@ def load_config(path: str | Path, overrides: list[str] | None = None) -> dict:
 
 
 def _hydrate_custom_antenna_reference(config: dict, project_dir: Path) -> None:
-    """Resolve the durable, project-local custom antenna payload when present."""
+    """Resolve the durable, project-local custom antenna payload when present.
+
+    veeresh (2026-11-11): a custom_antenna.csv/.ffd reference is parsed from
+    that file in the config's folder with the recorded filename and
+    frequency_hz -- the same loader the GUI uses -- and an inline
+    rf.custom_antenna next to it is ignored. A reference that cannot be
+    loaded raises ValueError naming the reason, rather than quietly running
+    without the pattern. A legacy custom_antenna.json reference is still read.
+    """
     rf = config.get("rf")
     if not isinstance(rf, dict) or str(rf.get("antenna_model", "")).lower() != "custom":
         return
-    if rf.get("custom_antenna_ref") != CUSTOM_ANTENNA_PROJECT_FILENAME:
+    ref = rf.get("custom_antenna_ref")
+    if ref in CUSTOM_ANTENNA_PATTERN_NAMES or (ref is not None and ref != CUSTOM_ANTENNA_PROJECT_FILENAME):
+        payload, reason = load_custom_antenna_pattern(project_dir, meta_from_rf(rf))
+        if payload is None:
+            raise ValueError(f"rf.custom_antenna_ref: custom antenna pattern could not be loaded ({reason})")
+        rf["custom_antenna"] = payload
+        return
+    if ref != CUSTOM_ANTENNA_PROJECT_FILENAME:
         return
     pattern_path = project_dir / CUSTOM_ANTENNA_PROJECT_FILENAME
     if not pattern_path.is_file():
