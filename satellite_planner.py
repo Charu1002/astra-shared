@@ -196,19 +196,17 @@ from astra_shared.rf_schema import (
 )
 
 import usage_log
-from cli_config import normalize_config, validate_config
+from cli_config import analysis_min_elevation, normalize_config, validate_config
 from custom_antenna_store import (
     CUSTOM_ANTENNA_META_NAME,
     CUSTOM_ANTENNA_PATTERN_NAMES,
     CUSTOM_ANTENNA_REF_BY_FORMAT,
     CUSTOM_ANTENNA_UPLOAD_MAX_BYTES,
     LEGACY_CUSTOM_ANTENNA_JSON,
-    carry_forward_legacy_custom_antenna,
     clear_custom_antenna_pattern,
     copy_custom_antenna_pattern,
     load_custom_antenna_pattern,
     read_custom_antenna_meta,
-    read_legacy_custom_antenna_payload,
     read_custom_antenna_source,
     validate_custom_antenna_meta,
     write_custom_antenna_pattern,
@@ -6087,6 +6085,21 @@ def _validate_point_ground_params(params: dict) -> str | None:
     return None
 
 
+def _validate_analysis_min_elevation(params: dict, analysis_mode: str) -> str | None:
+    """Validate the Analysis "Min Elevation (deg)" (min_el_deg) before a run.
+
+    It is the run's one elevation mask (issue #131): satellite visibility, and
+    Earth-fixed target assignment. An invalid value is rejected with the same
+    message as the CLI (cli_config.analysis_min_elevation), not clamped; a
+    missing or blank value keeps the 10 deg default.
+    """
+    try:
+        analysis_min_elevation(params.get("min_el_deg"), f"analysis.{analysis_mode}.min_el")
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def _validate_fixed_satellite_params(params: dict) -> str | None:
     """Validate fixed-satellite coordinates before Point Analysis or Footprint."""
     lat = _to_float_or_none(params.get("fixed_sat_lat", 0.0))
@@ -8851,6 +8864,9 @@ def view():
         return _earth_fixed_failed_response(execution.failure, execution.run_id)
 
     params = _upgrade_legacy_rf_settings_for_read(request.args.to_dict())
+    # #131: the Analysis min_el_deg is the run's only elevation mask; ignore an
+    # RF min_elevation_deg (old run URL or hand-made request), as the CLI does.
+    params.pop("min_elevation_deg", None)
     _restore_new_live_run_from_request(us, "point")
 
     if params.get("replay_mode") == "1":
@@ -9032,11 +9048,20 @@ def view():
             return jsonify({"ready": False, "error": ground_error}), 400
         return _ready_run_error_page(ground_error, 400)
 
+    # Before the RF checks, so nadir and Earth-fixed give one error for it.
+    min_el_error = _validate_analysis_min_elevation(params, "point")
+    if min_el_error:
+        us.progress.error = min_el_error
+        us.progress.complete = True
+        if prepare_mode:
+            return jsonify({"ready": False, "error": min_el_error}), 400
+        return _ready_run_error_page(min_el_error, 400)
+
     # RF parameters (common to both modes)
     invalid_rf_response = _reject_invalid_cn_rf_inputs(params)
     if invalid_rf_response is not None:
         return invalid_rf_response
-    rf = parse_rf_params(params)
+    rf = parse_rf_params(params, path_default_min_elevation_deg=10.0)
     eirp_dbw = rf["eirp_dbw"]
     rx_gain_dbi = rf["rx_gain_dbi"]
     tx_bw_deg = rf["beamwidth_deg"]
@@ -10861,6 +10886,9 @@ def globe():
     if execution and execution.lifecycle_state == "failed":
         return _earth_fixed_failed_response(execution.failure, execution.run_id)
     params = _slim_loading_query_params(request.args)
+    # #131: the Analysis min_el_deg is the run's only elevation mask; ignore an
+    # RF min_elevation_deg (old run URL or hand-made request), as the CLI does.
+    params.pop("min_elevation_deg", None)
     _restore_new_live_run_from_request(us, "coverage")
     prepare_mode = params.get("prepare") == "1"
     ready_mode = params.get("ready") == "1"
@@ -11110,6 +11138,13 @@ def globe():
         side_length_km = _get_float(params, "cov_side", 1000.0, min_val=20.0, max_val=10000.0)
         span_km = side_length_km / 2  # Half-width for grid generation
         requested_step_km, step_km = _get_float_pair(params, "grid_granularity", 25.0, min_val=0.25, max_val=100.0)
+        # Before the RF checks, so nadir, Earth-fixed and GEO multibeam give
+        # one error for it.
+        min_el_error = _validate_analysis_min_elevation(params, "coverage")
+        if min_el_error:
+            us.progress.error = min_el_error
+            us.progress.complete = True
+            return jsonify({"ready": False, "error": min_el_error}), 400
         min_el_deg = _get_float(params, "min_el_deg", 10.0, min_val=0.0, max_val=90.0)
 
         # Temporal coverage parameters depend on mode
@@ -11205,13 +11240,15 @@ def globe():
         invalid_rf_response = _reject_invalid_cn_rf_inputs(params)
         if invalid_rf_response is not None:
             return invalid_rf_response
-        rf = parse_rf_params(params)
+        rf = parse_rf_params(params, path_default_min_elevation_deg=10.0)
         if rf.get("pointing_mode", "nadir") == "earth_fixed":
-            # Plan §1 item 8 / §6.4: for Earth-fixed the canonical parsed mask
-            # (min_elevation_deg, which wins over the Coverage form's min_el_deg
-            # and falls back to it when blank) is the one Coverage elevation
-            # mask: cell visibility and target reachability. Nadir keeps the
-            # Coverage form value unchanged.
+            # Issue #131: one minimum elevation per run, the Analysis tab's
+            # min_el_deg. The form no longer sends min_elevation_deg, so the
+            # parser falls back to min_el_deg; the parsed value is the one
+            # Coverage elevation mask (cell visibility and target assignment).
+            # A request's RF min_elevation_deg is ignored at the route (#131),
+            # so the parser takes min_el_deg; blank means 10 deg. Nadir keeps
+            # the Coverage form value unchanged.
             min_el_deg = float(rf["min_elevation_deg"])
         eirp_dbw = rf["eirp_dbw"]
         rx_gain_dbi = rf["rx_gain_dbi"]
@@ -15621,7 +15658,6 @@ _RUN_INPUT_RF_FIELDS = (
 _RUN_INPUT_EARTH_FIXED_FIELDS = (
     ("assignment_rule", ("rf", "assignment_rule"), _input_text),
     ("max_steer_deg", ("rf", "max_steer_deg"), _input_number),
-    ("min_elevation_deg", ("rf", "min_elevation_deg"), _input_number),
     ("targets_json", ("rf", "targets"), _input_json),
 )
 # Sent for every analysis except Footprint (its link-quality block).
@@ -15818,12 +15854,6 @@ def _config_from_run_inputs(base: dict, record: dict) -> dict:
             rf_block.pop(key, None)
 
     apply(_RUN_INPUT_ANALYSIS_FIELDS.get(analysis_mode, ()))
-    if params.get("pointing_mode") == "earth_fixed" and "min_elevation_deg" in params:
-        _set_config_value(
-            config,
-            ("rf", "min_elevation_user_set"),
-            _run_min_elevation_user_set(base, params, analysis_mode),
-        )
     if analysis_mode == "coverage":
         aoi_mode = _input_text(params.get("area_of_interest_mode"))
         current = _nested_config_value(config, ("analysis", "coverage", "area_of_interest_mode"))
@@ -15835,28 +15865,6 @@ def _config_from_run_inputs(base: dict, record: dict) -> dict:
         if aoi_mode == "polygon" and isinstance(record.get("polygons"), list):
             _set_config_value(config, ("analysis", "coverage", "polygons"), copy.deepcopy(record["polygons"]))
     return config
-
-
-def _run_min_elevation_user_set(base: dict, params: dict, analysis_mode: str | None) -> bool:
-    """Whether the Earth-fixed minimum elevation a run used is saved as the
-    user's own value (R7-07). A loaded project with the flag false lets the
-    form replace the value with its automatic copy of the analysis minimum
-    elevation, so the flag is set from the run, never left to the base:
-    - sent empty: the run used the automatic value -> False;
-    - a value other than the run's analysis minimum elevation: only a typed
-      value differs from the automatic copy -> True;
-    - the same value: the automatic copy reproduces it either way, so the
-      page's own flag is kept only when the page held this same value."""
-    mask = _input_number(params.get("min_elevation_deg"))
-    if mask is None:
-        return False
-    analysis_min_el = _input_number(params.get("min_el_deg")) if analysis_mode in {"point", "coverage"} else None
-    if analysis_min_el is None or mask != analysis_min_el:
-        return True
-    rf = base.get("rf") if isinstance(base, dict) else None
-    if not isinstance(rf, dict) or rf.get("min_elevation_user_set") is not True:
-        return False
-    return _input_number(rf.get("min_elevation_deg")) == mask
 
 
 def _nested_config_value(container, path):

@@ -83,27 +83,6 @@
 	--color-danger: #ef4444;
 	--color-success: #22c55e;
 
-	/* Component surfaces */
-	--clutter-panel-bg: color-mix(in srgb, var(--color-bg-elevated) 92%, var(--color-bg) 8%);
-	--clutter-panel-border: var(--color-border-subtle);
-	--clutter-panel-shadow: 0 8px 18px rgba(15, 23, 42, 0.08);
-	--clutter-summary-text: var(--color-text-muted);
-	--clutter-summary-hover-text: var(--color-text);
-	--clutter-summary-hover-bg: transparent;
-	--clutter-reset-bg: var(--color-accent-soft);
-	--clutter-reset-border: color-mix(in srgb, var(--color-accent) 28%, var(--color-border-subtle));
-	--clutter-reset-text: var(--color-text-muted);
-	--clutter-reset-hover-bg: color-mix(in srgb, var(--color-accent-soft) 70%, var(--color-bg-elevated) 30%);
-	--clutter-reset-hover-text: var(--color-text);
-	--clutter-header-text: var(--color-text-muted);
-	--clutter-row-border: color-mix(in srgb, var(--color-border-subtle) 70%, transparent);
-	--clutter-label-text: var(--color-text);
-	--clutter-footer-text: var(--color-text-muted);
-	--clutter-input-bg: color-mix(in srgb, var(--color-bg) 30%, var(--color-bg-elevated) 70%);
-	--clutter-input-border: var(--color-border-subtle);
-	--clutter-input-text: var(--color-text);
-	--clutter-input-hover-border: var(--color-border-strong);
-
 	/* Elevation */
 	--shadow-elevated: 0 18px 40px rgba(15, 23, 42, 0.9);
 }
@@ -142,24 +121,6 @@
 	--color-accent-soft: rgba(37, 99, 235, 0.12);
 	--color-danger: #dc2626;
 	--color-success: #16a34a;
-	--clutter-panel-bg: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
-	--clutter-panel-border: #dbe3ef;
-	--clutter-panel-shadow: 0 10px 22px rgba(15, 23, 42, 0.08);
-	--clutter-summary-text: #475569;
-	--clutter-summary-hover-text: #0f172a;
-	--clutter-summary-hover-bg: rgba(37, 99, 235, 0.04);
-	--clutter-reset-bg: rgba(37, 99, 235, 0.08);
-	--clutter-reset-border: rgba(37, 99, 235, 0.18);
-	--clutter-reset-text: #1d4ed8;
-	--clutter-reset-hover-bg: rgba(37, 99, 235, 0.14);
-	--clutter-reset-hover-text: #1e3a8a;
-	--clutter-header-text: #64748b;
-	--clutter-label-text: #1f2937;
-	--clutter-footer-text: #475569;
-	--clutter-input-bg: #ffffff;
-	--clutter-input-border: #cbd5e1;
-	--clutter-input-text: #0f172a;
-	--clutter-input-hover-border: #94a3b8;
 	--shadow-elevated: 0 18px 40px rgba(15, 23, 42, 0.18);
 }
 

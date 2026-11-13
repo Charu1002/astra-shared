@@ -277,10 +277,6 @@ function collectFormData() {
             pointing_mode: document.querySelector('[name="pointing_mode"]')?.value || 'nadir',
             assignment_rule: document.querySelector('[name="assignment_rule"]')?.value || 'highest_elevation',
             max_steer_deg: parseFloat(document.querySelector('[name="max_steer_deg"]')?.value || 60),
-            min_elevation_deg: parseFloat(document.querySelector('[name="min_elevation_deg"]')?.value || 5),
-            // True only if the user typed the earth-fixed min elevation; otherwise
-            // it follows the Point/Coverage min elevation after loading.
-            min_elevation_user_set: document.querySelector('[name="min_elevation_deg"]')?.dataset.userEdited === 'true',
             targets: typeof window.readEarthFixedTargets === 'function' ? window.readEarthFixedTargets() : [],
             beamwidth_deg: parseFloat(document.querySelector('[name="beamwidth_deg"]')?.value || 3),
             aperture_radius_wl: parseFloat(document.querySelector('[name="aperture_radius_wl"]')?.value || 10),
@@ -748,7 +744,6 @@ function populateForm(data) {
     document.querySelector('[name="pointing_mode"]').value = pointingMode || 'nadir';
     if (rf.assignment_rule !== undefined) document.querySelector('[name="assignment_rule"]').value = rf.assignment_rule;
     if (rf.max_steer_deg !== undefined) document.querySelector('[name="max_steer_deg"]').value = rf.max_steer_deg;
-    if (rf.min_elevation_deg !== undefined) document.querySelector('[name="min_elevation_deg"]').value = rf.min_elevation_deg;
     if (typeof window.setEarthFixedTargets === 'function') {
         let targets = rf.targets;
         if (!Array.isArray(targets) && rf.targets_json) {
@@ -756,30 +751,9 @@ function populateForm(data) {
         }
         window.setEarthFixedTargets(targets || []);
     }
-    const minElevationInput = document.querySelector('[name="min_elevation_deg"]');
-    if (minElevationInput) {
-        // User-set only if the user typed it. Projects saved before the flag
-        // existed: a value equal to the saved Point/Coverage min elevation was
-        // the automatic copy, so it keeps following; any other value was typed.
-        let minElevationUserSet;
-        if (rf.min_elevation_user_set !== undefined) {
-            minElevationUserSet = rf.min_elevation_user_set === true;
-        } else if (rf.min_elevation_deg === undefined) {
-            minElevationUserSet = false;
-        } else {
-            const savedMode = data.analysis?.mode || 'point';
-            const savedAnalysisMinEl = savedMode === 'point'
-                ? data.analysis?.point?.min_el
-                : data.analysis?.coverage?.min_el;
-            minElevationUserSet = savedAnalysisMinEl === undefined
-                || Number(rf.min_elevation_deg) !== Number(savedAnalysisMinEl);
-        }
-        if (minElevationUserSet) {
-            minElevationInput.dataset.userEdited = 'true';
-        } else {
-            delete minElevationInput.dataset.userEdited;
-        }
-    }
+    // Earth-fixed uses the Analysis tab min elevation (issue #131). Older
+    // project files may hold rf.min_elevation_deg / rf.min_elevation_user_set;
+    // they are ignored on load.
     window.updateEarthFixedControls?.();
     if (rf.aperture_radius_wl !== undefined) document.querySelector('[name="aperture_radius_wl"]').value = rf.aperture_radius_wl;
     // ITU-R S.672 parameters

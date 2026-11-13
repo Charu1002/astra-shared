@@ -1280,15 +1280,15 @@ def test_a_run_input_mapping_covers_earth_fixed_and_custom_antennas():
         pointing_mode="earth_fixed",
         assignment_rule="nearest",
         max_steer_deg="45",
-        min_elevation_deg="",
         targets_json='[{"lat": 1, "lon": 2}]',
     )
     record["custom_antenna"] = {"pattern": [1, 2, 3]}
-    config = sp._config_from_run_inputs({"rf": {"min_elevation_deg": 5}}, record)
+    config = sp._config_from_run_inputs({}, record)
     rf = config["rf"]
     assert rf["custom_antenna"] == {"pattern": [1, 2, 3]} and rf["targets"] == [{"lat": 1, "lon": 2}]
-    assert (rf["assignment_rule"], rf["max_steer_deg"], rf["min_elevation_deg"]) == ("nearest", 45.0, 5)
-    assert rf["min_elevation_user_set"] is False  # sent empty: the run's minimum was automatic
+    assert (rf["assignment_rule"], rf["max_steer_deg"]) == ("nearest", 45.0)
+    # Issue #131: Earth-fixed has no RF minimum elevation of its own.
+    assert "min_elevation_deg" not in rf and "min_elevation_user_set" not in rf
     digital = sp._config_from_run_inputs({}, _inputs("d", modulation="8PSK", data_rate_bps="2e6", code_rate="0.75"))
     assert "data_rate_bps" not in digital["rf"]
     assert (digital["rf"]["modulation"], digital["rf"]["code_rate"]) == ("8PSK", 0.75)
@@ -1300,66 +1300,35 @@ def test_a_run_input_mapping_covers_earth_fixed_and_custom_antennas():
     assert nadir["rf"]["assignment_rule"] == "x"
 
 
-def _earth_fixed_mask_record(mask: str, min_el: str = "10", mode: str = "point") -> dict:
-    return _inputs("ef", mode, pointing_mode="earth_fixed", min_elevation_deg=mask, min_el_deg=min_el)
+@pytest.mark.parametrize("mode", ["point", "coverage"])
+def test_an_earth_fixed_run_saves_only_the_analysis_min_elevation(mode):
+    # Issue #131: one minimum elevation per run, the Analysis tab's. A request
+    # that still carries the old RF min_elevation_deg (an older page or an API
+    # caller) does not put an RF copy in the saved project.
+    record = _inputs("ef", mode, pointing_mode="earth_fixed", min_elevation_deg="25", min_el_deg="15")
+    config = sp._config_from_run_inputs({"rf": {}}, record)
+    assert "min_elevation_deg" not in config["rf"]
+    assert "min_elevation_user_set" not in config["rf"]
+    if mode == "point":
+        assert config["analysis"]["point"]["min_el"] == 15.0
 
 
-@pytest.mark.parametrize(
-    "mask, min_el, base_rf, want",
-    [
-        # Sent empty: the run used the automatic value.
-        ("", "10", {"min_elevation_user_set": True, "min_elevation_deg": 30}, False),
-        # A value other than the analysis minimum was typed, whatever the page's flag says.
-        ("25", "10", {"min_elevation_user_set": False, "min_elevation_deg": 25}, True),
-        ("25", "10", {}, True),
-        ("0", "10", {"min_elevation_user_set": False}, True),
-        # The automatic copy reproduces the same value; the page's flag counts
-        # only when the page held this same value.
-        ("10", "10", {"min_elevation_user_set": True, "min_elevation_deg": 10}, True),
-        ("10", "10", {"min_elevation_user_set": True, "min_elevation_deg": 30}, False),
-        ("10", "10", {"min_elevation_user_set": False, "min_elevation_deg": 10}, False),
-        ("10", "10", {}, False),
-        # The run sent no analysis minimum to compare with: a value is the user's.
-        ("10", None, {}, True),
-    ],
-)
-def test_an_explicit_earth_fixed_mask_is_saved_as_the_users_value(mask, min_el, base_rf, want):
-    # R7-07: the flag comes from the run, never left to the page's copy, so a
-    # loaded project does not let the automatic value replace the run's mask.
-    record = (
-        _earth_fixed_mask_record(mask, min_el)
-        if min_el is not None
-        else _inputs("ef", "point", pointing_mode="earth_fixed", min_elevation_deg=mask)
-    )
-    config = sp._config_from_run_inputs({"rf": dict(base_rf)}, record)
-    assert config["rf"]["min_elevation_user_set"] is want
-    if mask:
-        assert config["rf"]["min_elevation_deg"] == float(mask)
-
-
-def test_a_nadir_run_leaves_the_forms_mask_flag(env):
-    config = sp._config_from_run_inputs(
-        {"rf": {"min_elevation_user_set": True}}, _inputs("n", pointing_mode="nadir", min_el_deg="10")
-    )
-    assert config["rf"]["min_elevation_user_set"] is True
-
-
-def test_a_save_without_the_pages_copy_keeps_the_runs_explicit_mask(env):
-    # The documented settings-unavailable fallback: the form sent now says the
-    # mask is automatic, but the run used 25 against a Point minimum of 10.
+def test_a_save_of_an_earth_fixed_run_keeps_the_runs_analysis_min_elevation(env):
     client, tmp_path = env
     _run_folder(tmp_path, "runA", "A")
-    inputs = _inputs("runA", **_live_point_params(pointing_mode="earth_fixed", min_elevation_deg="25", min_el_deg="10"))
+    inputs = _inputs("runA", **_live_point_params(pointing_mode="earth_fixed", min_el_deg="20"))
     _reserve("runA", "point", _run_state("A", EPOCH_A, 3.0, 41.5), inputs=inputs)
     sp._RUN_SETTINGS_BY_TOKEN.clear()
     sp._RUN_TOKEN_BY_RUN.clear()
     form = _edited_form()
-    form["rf"] = {**form["rf"], "pointing_mode": "earth_fixed", "min_elevation_deg": 5, "min_elevation_user_set": False}
+    form["rf"] = {**form["rf"], "pointing_mode": "earth_fixed"}
 
-    response, _ = _save(client, _payload("explicit-mask", run_id="runA", **form))
+    response, _ = _save(client, _payload("ef-min-el", run_id="runA", **form))
     assert response.status_code == 200, response.get_json()
-    rf = _json(_project(tmp_path, "explicit-mask") / "config.json")["rf"]
-    assert (rf["min_elevation_deg"], rf["min_elevation_user_set"]) == (25.0, True)
+    config = _json(_project(tmp_path, "ef-min-el") / "config.json")
+    assert config["analysis"]["point"]["min_el"] == 20.0
+    assert "min_elevation_deg" not in config["rf"]
+    assert "min_elevation_user_set" not in config["rf"]
 
 
 def _login(client):
