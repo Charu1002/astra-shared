@@ -1451,6 +1451,23 @@ def _pin_run_request_to_recorded_inputs(execution: RunExecution | None) -> None:
     request.args = ImmutableMultiDict(pinned)
 
 
+def _run_lists_missing_response():
+    """A prepare or ready request whose URL names a run_list_id must get its lists
+    from the run's recorded inputs (see store_run_lists). If the pin found no
+    record, answer 410 rather than computing a run with no lists, which would
+    report a misleading "No satellites defined" or "targets required"."""
+    args = request.args
+    if args.get("prepare") != "1" and args.get("ready") != "1":
+        return None
+    if not args.get("run_list_id") or any(key in args for key in RUN_LIST_FIELDS):
+        return None
+    if request.headers.get("X-Astra-Loading-Prepare") == "1":
+        return jsonify({"error": RUN_LIST_UNAVAILABLE_MESSAGE, "code": "run_lists_unavailable"}), 410
+    return _ready_run_error_page(
+        RUN_LIST_UNAVAILABLE_MESSAGE, 410, title="Run unavailable", heading="This run could not start"
+    )
+
+
 def _run_compute_guard(analysis_mode: str):
     """Serialize one run's compute phase while allowing stop/cancel requests through."""
 
@@ -1467,6 +1484,11 @@ def _run_compute_guard(analysis_mode: str):
                 execution = _bind_user_state_run(us, uuid.uuid4().hex, analysis_mode)
             if run_id:
                 _pin_run_request_to_recorded_inputs(execution)
+            # Also covers a prepare/ready request without run_id: it has no
+            # record to restore from, so its lists are missing too.
+            missing_lists = _run_lists_missing_response()
+            if missing_lists is not None:
+                return missing_lists
             while True:
                 with execution.lock:
                     stored = live_source_store.retrieve_run(execution.run_id) if execution.persisted else None
@@ -3326,10 +3348,22 @@ def _total_satellite_count_error(total: int) -> str | None:
     return None
 
 
+# Ceiling on one GEO/IGSO satellite list (astra-shared#49, decision D7). It
+# covers Manual Entry runs, the run-list upload, Save Project and presets --
+# everything that validates a GEO list here. Live GEO has its own 1-200 limit
+# (max_geo_sats) and Walker keeps MAX_TOTAL_SATELLITES. Keep in sync with
+# MAX_GEO_SATELLITES in static/js/form-manager.js.
+MAX_GEO_SATELLITES = 1_000
+
+
 def validate_geo_satellite_definitions(satellites: list[dict] | None) -> list[str]:
     """Validate manually defined GEO/IGSO longitude slots."""
     errors: list[str] = []
-    total_error = _total_satellite_count_error(len(satellites or []))
+    count = len(satellites or [])
+    if count > MAX_GEO_SATELLITES:
+        # One message for the whole list, not one per row of an oversized list.
+        return [f"The GEO/IGSO list has {count:,} satellites. The maximum is {MAX_GEO_SATELLITES:,}."]
+    total_error = _total_satellite_count_error(count)
     if total_error:
         errors.append(total_error)
     for i, sat_def in enumerate(satellites or []):
@@ -3349,6 +3383,26 @@ def validate_geo_satellite_definitions(satellites: list[dict] | None) -> list[st
             sat_inc = None
         if sat_inc is not None and not 0.0 <= sat_inc <= 90.0:
             errors.append(f"{label}: inclination must be between 0 and 90 degrees.")
+    return errors
+
+
+def _geo_name_errors(satellites: list[dict] | None) -> list[str]:
+    """Decision D5 (astra-shared#49): every GEO/IGSO satellite needs a name, and
+    no two names may match after trimming spaces and ignoring case. Longitudes
+    and inclinations may repeat. Only the run-list upload applies this, so old
+    run URLs and saved projects are judged as before."""
+    seen: dict[str, int] = {}
+    errors: list[str] = []
+    for index, sat in enumerate(satellites or [], start=1):
+        name = str(sat.get("name") or "").strip()
+        if not name:
+            errors.append(f"Satellite {index}: a name is required.")
+            continue
+        key = name.casefold()
+        if key in seen:
+            errors.append(f"Satellite {index}: the name {name!r} is already used by satellite {seen[key]}.")
+        else:
+            seen[key] = index
     return errors
 
 
@@ -7939,6 +7993,93 @@ def proxy_live_tles_restore_from_saved():
     return _proxy_engine_json(live_tles_restore_from_saved, saved_tles, str(body.get("live_source") or ""))
 
 
+# Run lists (astra-shared#49). A run's GEO satellite, beam and Earth-Fixed
+# target lists used to travel in the viewer URL, and nginx's 8 KB request-line
+# limit failed runs above about 100 satellites with HTTP 414. As TLE import
+# does, the form now uploads the lists first and the URL carries only
+# run_list_id. The loading routes copy the lists into the run's recorded
+# inputs, which _pin_run_request_to_recorded_inputs() hands to the prepare and
+# ready requests, so every existing read site still finds them in the args.
+RUN_LIST_FIELDS = {
+    "geo_satellites_json": "geo_satellites",
+    "multibeam_json": "multibeam_beams",
+    "targets_json": "targets",
+}
+# Decision D8 (astra-ui-app#157). astra-shared owns the rule and applies it on
+# every run; the fallback keeps this module importable against an astra-shared
+# that predates the constant.
+try:
+    from astra_shared.param_parsing import MAX_EARTH_FIXED_TARGETS
+except ImportError:  # pragma: no cover - older astra-shared
+    MAX_EARTH_FIXED_TARGETS = 1_000
+# The form has always stopped at 100 beams (addBeam). The URL used to cap a
+# scripted run as well (~60 beams before HTTP 414); with uploads it no longer
+# does, so the upload enforces the form's limit.
+MAX_MULTIBEAM_BEAMS = 100
+_RUN_LIST_SOURCE = "run_lists"
+_RUN_LIST_ID_RE = re.compile(r"[0-9a-f]{32}")
+RUN_LIST_UNAVAILABLE_MESSAGE = (
+    "The satellite or target list for this run is no longer available. Run the simulation again from the form."
+)
+
+
+@APP.post("/api/run-lists/store")
+@login_required
+def store_run_lists():
+    """Validate and store a run's lists; return the run_list_id the run URL carries."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"success": False, "error": "The request body must be a JSON object."}), 400
+    lists = {field: body.get(field) for field in RUN_LIST_FIELDS.values()}
+    for value in lists.values():
+        if value is not None and (not isinstance(value, list) or not all(isinstance(item, dict) for item in value)):
+            return jsonify({"success": False, "error": "Satellite, beam and target lists must be JSON arrays of objects."}), 400
+    if all(value is None for value in lists.values()):
+        return jsonify({"success": False, "error": "No satellite, beam or target list was sent."}), 400
+    satellites, beams, targets = lists["geo_satellites"], lists["multibeam_beams"], lists["targets"]
+    errors = (validate_geo_satellite_definitions(satellites) or _geo_name_errors(satellites)) if satellites else []
+    if beams and len(beams) > MAX_MULTIBEAM_BEAMS:
+        errors.append(f"The run has {len(beams):,} beams. The maximum is {MAX_MULTIBEAM_BEAMS}.")
+    # Targets: only the count here. parse_rf_params() checks every target on
+    # the run itself, so the target rules stay in one place (astra-shared).
+    if targets and len(targets) > MAX_EARTH_FIXED_TARGETS:
+        errors.append(
+            f"The run has {len(targets):,} Earth-Fixed targets. The maximum is {MAX_EARTH_FIXED_TARGETS:,}."
+        )
+    if errors:
+        return jsonify({"success": False, "errors": errors}), 400
+    run_list_id = live_source_store.store_payload(_RUN_LIST_SOURCE, {"owner": get_user_id(), **lists})
+    return jsonify({"success": True, "run_list_id": run_list_id})
+
+
+def _with_stored_run_lists(params: dict, user_id: str) -> dict | None:
+    """A copy of a loading route's params for the run record, with the lists
+    behind its run_list_id restored. The params themselves are not changed:
+    they build the loading page's target URL, which must stay short.
+
+    Returns the params unchanged when there is no run_list_id, and None when
+    the lists are unknown, expired, or belong to another user."""
+    run_list_id = str(params.get("run_list_id") or "")
+    if not run_list_id:
+        return dict(params)
+    stored = (
+        live_source_store.retrieve_payload(run_list_id, include_consumed=True)
+        if _RUN_LIST_ID_RE.fullmatch(run_list_id)
+        else None
+    )
+    if not stored or stored.get("source") != _RUN_LIST_SOURCE or stored.get("owner") != str(user_id):
+        return None
+    restored = dict(params)
+    for key, field in RUN_LIST_FIELDS.items():
+        if stored.get(field) is not None:
+            restored[key] = json.dumps(stored[field], separators=(",", ":"))
+    return restored
+
+
+def _run_lists_unavailable_page(title: str, heading: str):
+    return _ready_run_error_page(RUN_LIST_UNAVAILABLE_MESSAGE, 410, title=title, heading=heading)
+
+
 def _parse_live_epoch(value: str | None) -> _dt.datetime | None:
     if not value:
         return None
@@ -9820,15 +9961,20 @@ def view_loading():
     """Show loading page for point analysis (all non-replay modes)."""
     user_id = get_user_id()
     us = get_user_state(user_id)
+    params = _slim_loading_query_params(_upgrade_legacy_rf_settings_for_read(request.args.to_dict()))
+    # Restore the run's uploaded lists into its recorded inputs only; params
+    # stays short because it builds target_url. Checked before a run is reserved.
+    run_inputs = _with_stored_run_lists(params, user_id)
+    if run_inputs is None:
+        return _run_lists_unavailable_page("Point Analysis unavailable", "Point Analysis could not start")
     execution = _reserve_execution_run(us, "point")
     us = _activate_execution_run(execution)
     # Reset progress to prevent stale 'complete' from previous run
     us.progress.reset()
     us.engine_cancel_event.clear()
 
-    params = _slim_loading_query_params(_upgrade_legacy_rf_settings_for_read(request.args.to_dict()))
-    execution.prepared_config = dict(params)
-    _record_run_inputs(execution, params, us)
+    execution.prepared_config = dict(run_inputs)
+    _record_run_inputs(execution, run_inputs, us)
     # One run id for both the Earth-fixed run registry and the per-run
     # preparation status, so progress and prepare refer to the same run.
     run_id = execution.run_id
@@ -13599,16 +13745,21 @@ def globe_progress() -> str:
 def globe_loading():
     """Show loading page for coverage prediction with progress updates."""
     us = get_user_state()
+    # Store params in query string for the actual globe request
+    params = _slim_loading_query_params(request.args)
+    # Restore the run's uploaded lists into its recorded inputs only; params
+    # stays short because it builds target_url. Checked before a run is reserved.
+    run_inputs = _with_stored_run_lists(params, get_user_id())
+    if run_inputs is None:
+        return _run_lists_unavailable_page("Coverage unavailable", "Coverage could not start")
     execution = _reserve_execution_run(us, "coverage")
     us = _activate_execution_run(execution)
     # Reset progress to prevent stale 'complete' from previous run
     us.progress.reset()
     us.engine_cancel_event.clear()
 
-    # Store params in query string for the actual globe request
-    params = _slim_loading_query_params(request.args)
-    execution.prepared_config = dict(params)
-    _record_run_inputs(execution, params, us)
+    execution.prepared_config = dict(run_inputs)
+    _record_run_inputs(execution, run_inputs, us)
     # One run id for the run registry and the per-run preparation status.
     params["run_id"] = execution.run_id
     _register_coverage_preparation(us, params["run_id"])
@@ -17689,16 +17840,21 @@ def load_footprint_replay(name: str):
 def footprint_loading():
     """Loading screen for footprint computation."""
     us = get_user_state()
+    # Store params in query string for the actual footprint request
+    params = _slim_loading_query_params(request.args)
+    # Restore the run's uploaded lists into its recorded inputs only; params
+    # stays short because it builds target_url. Checked before a run is reserved.
+    run_inputs = _with_stored_run_lists(params, get_user_id())
+    if run_inputs is None:
+        return _run_lists_unavailable_page("Footprint unavailable", "Footprint could not start")
     execution = _reserve_execution_run(us, "footprint")
     us = _activate_execution_run(execution)
     # Reset progress to prevent stale 'complete' from previous run
     us.progress.reset()
     us.engine_cancel_event.clear()
 
-    # Store params in query string for the actual footprint request
-    params = _slim_loading_query_params(request.args)
-    execution.prepared_config = dict(params)
-    _record_run_inputs(execution, params, us)
+    execution.prepared_config = dict(run_inputs)
+    _record_run_inputs(execution, run_inputs, us)
     # One run id for the run registry and the per-run preparation status.
     params["run_id"] = execution.run_id
     params["prepare"] = "1"  # Add prepare flag
@@ -17794,8 +17950,11 @@ def footprint():
     def _footprint_prepare_success_response():
         if request.headers.get("X-Astra-Loading-Prepare") == "1":
             return jsonify({"ready": True, "run_id": footprint_run_id})
+        # With a run_list_id the ready request gets its lists back from the run
+        # record, so they stay out of this URL (a long list would exceed nginx).
+        dropped = {"prepare", *RUN_LIST_FIELDS} if params.get("run_list_id") else {"prepare"}
         ready_url = "/footprint?" + urlencode(
-            {key: value for key, value in {**params, "ready": "1"}.items() if key != "prepare"}
+            {key: value for key, value in {**params, "ready": "1"}.items() if key not in dropped}
         )
         return redirect(ready_url)
 

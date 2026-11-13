@@ -79,16 +79,21 @@ class TestTotalSatelliteCountHelper:
 
 
 class TestGeoManualSatelliteCountValidation:
+    # GEO/IGSO lists have their own, lower cap (astra-shared#49, D7); the
+    # 10,000 Walker total does not apply to them first.
     def test_oversized_geo_manual_list_is_rejected(self):
-        satellites = [{"name": f"S{i}", "lon": 0.0, "inc": 0.0} for i in range(sp.MAX_TOTAL_SATELLITES + 1)]
+        satellites = [{"name": f"S{i}", "lon": 0.0, "inc": 0.0} for i in range(sp.MAX_GEO_SATELLITES + 1)]
         errors = sp.validate_geo_satellite_definitions(satellites)
         assert errors, "expected a validation error for an oversized GEO satellite list"
-        assert str(sp.MAX_TOTAL_SATELLITES) in errors[0]
+        assert f"{sp.MAX_GEO_SATELLITES:,}" in errors[0]
 
     def test_at_cap_geo_manual_list_has_no_count_error(self):
-        satellites = [{"name": f"S{i}", "lon": 0.0, "inc": 0.0} for i in range(sp.MAX_TOTAL_SATELLITES)]
+        satellites = [{"name": f"S{i}", "lon": 0.0, "inc": 0.0} for i in range(sp.MAX_GEO_SATELLITES)]
         errors = sp.validate_geo_satellite_definitions(satellites)
         assert errors == []
+
+    def test_geo_cap_is_below_the_walker_total(self):
+        assert sp.MAX_GEO_SATELLITES == 1_000 < sp.MAX_TOTAL_SATELLITES
 
 
 class TestViewRouteRejectsOversizedWalkerConstellation:

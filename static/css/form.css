@@ -1668,6 +1668,19 @@ a:hover {
     margin-bottom: 12px;
 }
 
+/* Long satellite and beam lists (up to 1,000 and 100 rows) scroll inside a
+   box of about 6 rows instead of stretching the Constellation tab. */
+#geo-satellite-list,
+#multibeam-list {
+    max-height: 420px;
+    overflow-y: auto;
+    padding-right: 4px;
+}
+
+#multibeam-list {
+    margin-bottom: 12px;
+}
+
 .geo-sat-empty {
     font-size: 11px;
     color: var(--color-text-muted, #8b9ab4);
@@ -1770,6 +1783,22 @@ a:hover {
     margin: 4px 0 8px;
 }
 
+/* A long target list scrolls inside this box (about 8 rows) instead of
+   stretching the RF tab; the header row stays visible while scrolling. */
+.earth-fixed-target-scroll {
+    max-height: 360px;
+    overflow-y: auto;
+    border: 1px solid var(--color-border-subtle, #101827);
+    border-radius: 6px;
+}
+
+.earth-fixed-target-table thead th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--color-bg-elevated, #070f1f);
+}
+
 .earth-fixed-target-table {
     width: 100%;
     border-collapse: collapse;
@@ -1795,6 +1824,18 @@ a:hover {
 
 .earth-fixed-target-table code {
     color: var(--color-text-muted, #8b9ab4);
+    white-space: nowrap;
+}
+
+/* The bulk-select column: keep the checkbox its own size, not the 100% above. */
+.earth-fixed-target-table input.bulk-row-check {
+    width: 14px;
+}
+
+.earth-fixed-target-table th:first-child,
+.earth-fixed-target-table td:first-child {
+    width: 22px;
+    padding-right: 0;
 }
 
 /* Add GEO Satellite Button */
@@ -1813,6 +1854,141 @@ a:hover {
 .add-geo-sat-btn:hover {
     background: rgba(38, 198, 218, 0.15);
     border-style: solid;
+}
+
+.add-geo-sat-btn:disabled,
+.add-geo-sat-btn:disabled:hover {
+    opacity: 0.45;
+    cursor: not-allowed;
+    background: rgba(38, 198, 218, 0.1);
+    border-style: dashed;
+}
+
+/* GEO list messages: a rejected name edit, or the 1,000-satellite cap. */
+.geo-sat-message {
+    margin: 0 0 10px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    font-size: 11px;
+    color: var(--color-danger, #ef4444);
+    background: color-mix(in srgb, var(--color-danger, #ef4444) 8%, transparent);
+    border: 1px solid color-mix(in srgb, var(--color-danger, #ef4444) 22%, transparent);
+}
+
+.geo-sat-message[hidden] {
+    display: none;
+}
+
+/* Bulk selection toolbar (astra-shared#49): satellites, beams, targets. */
+.bulk-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+    font-size: 11px;
+}
+
+.bulk-toolbar[hidden] {
+    display: none;
+}
+
+.bulk-select-all {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-right: auto;
+    color: var(--color-text-muted, #8b9ab4);
+    cursor: pointer;
+}
+
+.bulk-row-check,
+.bulk-select-all input {
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    flex-shrink: 0;
+    accent-color: #26c6da;
+    cursor: pointer;
+}
+
+.bulk-btn {
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--color-border-subtle, #101827);
+    background: var(--color-bg-elevated, #070f1f);
+    color: var(--color-text, #e5f0ff);
+    font-size: 11px;
+    cursor: pointer;
+}
+
+.bulk-btn:hover:not(:disabled) {
+    border-color: rgba(38, 198, 218, 0.5);
+}
+
+.bulk-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.bulk-btn-danger {
+    color: var(--color-danger, #ef4444);
+    border-color: color-mix(in srgb, var(--color-danger, #ef4444) 35%, transparent);
+}
+
+.bulk-btn-danger:hover:not(:disabled) {
+    border-color: var(--color-danger, #ef4444);
+}
+
+/* CSV import (astra-shared#49): button row, help line, errors, result. */
+.geo-sat-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+}
+
+.geo-import-help {
+    margin-top: 6px;
+    font-size: 10px;
+    color: var(--color-text-muted, #8b9ab4);
+}
+
+.geo-import-help code {
+    font-size: 10px;
+}
+
+.geo-import-errors,
+.geo-import-status {
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    font-size: 11px;
+    line-height: 1.5;
+    max-height: 220px;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+}
+
+.geo-import-errors {
+    color: var(--color-danger, #ef4444);
+    background: color-mix(in srgb, var(--color-danger, #ef4444) 8%, transparent);
+    border: 1px solid color-mix(in srgb, var(--color-danger, #ef4444) 22%, transparent);
+}
+
+.geo-import-errors > div:first-child {
+    font-weight: 600;
+}
+
+.geo-import-status {
+    color: var(--color-success, #22c55e);
+    background: color-mix(in srgb, var(--color-success, #22c55e) 8%, transparent);
+    border: 1px solid color-mix(in srgb, var(--color-success, #22c55e) 22%, transparent);
+}
+
+.geo-import-errors[hidden],
+.geo-import-status[hidden] {
+    display: none;
 }
 
 /* GEO Preset Info */
@@ -2347,6 +2523,48 @@ a:hover {
     cursor: pointer;
 }
 .toggle-label:hover {
+    color: var(--color-text, #e5f0ff);
+}
+
+/* Spot Beams: Single beam / Multibeam radio buttons */
+.field.beam-mode-toggle {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 12px 32px;
+}
+.beam-mode-option {
+    display: grid;
+    grid-template-columns: 16px minmax(0, 1fr);
+    column-gap: 8px;
+    row-gap: 4px;
+    align-items: center;
+    flex: 1 1 220px;
+    max-width: 340px;
+    line-height: 16px;
+    cursor: pointer;
+    color: var(--color-text-muted, #8b9ab4);
+}
+.beam-mode-option input[type="radio"] {
+    grid-column: 1;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    accent-color: #26c6da;
+    cursor: pointer;
+}
+.beam-mode-title {
+    grid-column: 2;
+}
+.beam-mode-desc {
+    grid-column: 2;
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--color-text-muted, #8b9ab4);
+}
+.beam-mode-option:hover,
+.beam-mode-option:has(input:checked) {
     color: var(--color-text, #e5f0ff);
 }
 

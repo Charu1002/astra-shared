@@ -1327,6 +1327,49 @@ document.getElementById('validate_ids_names_btn')?.addEventListener('click', () 
     resolveIdsNamesInput().catch(err => setLiveTleStatus(friendlyIdsNamesLookupError(err), true));
 });
 
+// The run lists that used to travel in the viewer URL (astra-shared#49). Long
+// lists made the URL exceed nginx's 8 KB limit (HTTP 414 above ~100 GEO
+// satellites), so, as TLE import does, they are uploaded first and the URL
+// carries only run_list_id. Keep in sync with RUN_LIST_FIELDS in
+// satellite_planner.py.
+const RUN_LIST_FIELDS = {
+    geo_satellites_json: 'geo_satellites',
+    multibeam_json: 'multibeam_beams',
+    targets_json: 'targets',
+};
+
+async function ensureRunListsForRun(params) {
+    const keys = Object.keys(RUN_LIST_FIELDS).filter(key => params.has(key));
+    if (!keys.length) return true;
+    const body = {};
+    try {
+        keys.forEach(key => { body[RUN_LIST_FIELDS[key]] = JSON.parse(params.get(key) || '[]'); });
+    } catch (err) {
+        alert('The run could not start.\nThe satellite or target list could not be read.');
+        return false;
+    }
+    try {
+        const response = await fetch('/api/run-lists/store', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+        // An nginx error page is HTML, so json() throws and the catch reports it.
+        const data = await response.json();
+        if (!response.ok || !data.success || !data.run_list_id) {
+            const errors = Array.isArray(data.errors) && data.errors.length ? data.errors : [data.error];
+            throw new Error(errors.filter(Boolean).join('\n'));
+        }
+        keys.forEach(key => params.delete(key));
+        params.set('run_list_id', data.run_list_id);
+        return true;
+    } catch (err) {
+        const detail = err instanceof SyntaxError ? '' : (err && err.message);
+        alert('The run could not start.\n' + (detail || 'The satellite or target list could not be sent to the server.'));
+        return false;
+    }
+}
+
 async function ensureLivePayloadForRun(params) {
     const source = getLiveSourceMode();
     if (source === 'category') return true;
@@ -1717,6 +1760,12 @@ function validateEarthFixedControls(analysisMode) {
     const targets = readEarthFixedTargets();
     if (!targets.length) {
         alert('Add at least one earth-fixed target before running the analysis.');
+        return false;
+    }
+    if (targets.length > MAX_EARTH_FIXED_TARGETS) {
+        const extra = targets.length - MAX_EARTH_FIXED_TARGETS;
+        alert(`The run has ${targets.length.toLocaleString('en-US')} Earth-Fixed targets. ` +
+            `The maximum is ${MAX_EARTH_FIXED_TARGETS.toLocaleString('en-US')}. Remove ${extra.toLocaleString('en-US')} before running.`);
         return false;
     }
     const ids = new Set();
@@ -2311,10 +2360,7 @@ function updateSettingsVisibility() {
         multibeamSection.style.display = showMultibeam ? '' : 'none';
         // If hidden, uncheck multibeam to avoid stale state
         if (!showMultibeam) {
-            const cb = document.getElementById('multibeam_enabled');
-            if (cb) cb.checked = false;
-            const cfg = document.getElementById('multibeam-config');
-            if (cfg) cfg.style.display = 'none';
+            setMultibeamMode(false);
         }
     }
 
@@ -2663,12 +2709,33 @@ function syncEarthFixedTargetsJson() {
     if (jsonEl) jsonEl.value = JSON.stringify(earthFixedTargets);
 }
 
+// Ceiling on Earth-Fixed targets in one run (astra-ui-app#157, decision D8).
+// Keep in sync with MAX_EARTH_FIXED_TARGETS in astra_shared/param_parsing.py.
+const MAX_EARTH_FIXED_TARGETS = 1000;
+const TARGET_CAP_MESSAGE = `Maximum of ${MAX_EARTH_FIXED_TARGETS.toLocaleString('en-US')} targets reached.`;
+let targetSelection = null;  // created below, after the table's listeners
+
+function showTargetMessage(message) {
+    const el = document.getElementById('target-message');
+    if (!el) return;
+    el.textContent = message || '';
+    el.hidden = !message;
+}
+
 function renderEarthFixedTargets() {
     const body = document.getElementById('earth-fixed-targets-body');
     const empty = document.getElementById('earth-fixed-targets-empty');
     if (!body) return;
-    body.innerHTML = earthFixedTargets.map(target => `
+    const addBtn = document.getElementById('add-earth-fixed-target');
+    const full = earthFixedTargets.length >= MAX_EARTH_FIXED_TARGETS;
+    if (addBtn) {
+        addBtn.disabled = full;
+        addBtn.title = full ? TARGET_CAP_MESSAGE : '';
+    }
+    showTargetMessage(full ? TARGET_CAP_MESSAGE : '');
+    body.innerHTML = earthFixedTargets.map((target, index) => `
         <tr data-target-id="${escapeEarthFixedTargetHtml(target.target_id)}">
+            <td><input type="checkbox" class="bulk-row-check" data-bulk-select aria-label="Select target ${index + 1}"${targetSelection?.isSelected(target.target_id) ? ' checked' : ''}></td>
             <td><code>${escapeEarthFixedTargetHtml(target.target_id)}</code></td>
             <td><input type="text" data-target-field="label" value="${escapeEarthFixedTargetHtml(target.label)}" aria-label="Target label"></td>
             <td><input type="number" data-target-field="target_lat" value="${escapeEarthFixedTargetHtml(target.target_lat)}" min="-90" max="90" step="any" aria-label="Target latitude"></td>
@@ -2678,6 +2745,7 @@ function renderEarthFixedTargets() {
     `).join('');
     if (empty) empty.style.display = earthFixedTargets.length ? 'none' : '';
     syncEarthFixedTargetsJson();
+    targetSelection?.update();
 }
 
 function readEarthFixedTargets() {
@@ -2707,12 +2775,27 @@ function setEarthFixedTargets(targets) {
             target_alt_km: target.target_alt_km ?? 0,
         });
     });
+    targetSelection?.reset();
     renderEarthFixedTargets();
 }
 
 function addEarthFixedTarget() {
+    if (earthFixedTargets.length >= MAX_EARTH_FIXED_TARGETS) {
+        showTargetMessage(TARGET_CAP_MESSAGE);
+        return false;
+    }
     const targetId = allocateEarthFixedTargetId();
     earthFixedTargets.push({target_id: targetId, label: `Target ${targetId.slice(7)}`, target_lat: 0, target_lon: 0, target_alt_km: 0});
+    renderEarthFixedTargets();
+    return true;
+}
+
+// Remove many targets at once. Like the single remove, deleted IDs are
+// retired so a new target never reuses one.
+function removeEarthFixedTargets(ids) {
+    const drop = new Set(ids.map(String));
+    drop.forEach(id => retiredEarthFixedTargetIds.add(id));
+    earthFixedTargets = earthFixedTargets.filter(item => !drop.has(String(item.target_id)));
     renderEarthFixedTargets();
 }
 
@@ -2733,6 +2816,64 @@ document.getElementById('earth-fixed-targets-body')?.addEventListener('click', e
     retiredEarthFixedTargetIds.add(row.dataset.targetId);
     earthFixedTargets = earthFixedTargets.filter(item => item.target_id !== row.dataset.targetId);
     renderEarthFixedTargets();
+});
+
+targetSelection = createBulkSelection({
+    prefix: 'target',
+    listEl: document.getElementById('earth-fixed-targets-body'),
+    rowSelector: 'tr[data-target-id]',
+    rowId: row => row.dataset.targetId,
+    getIds: () => earthFixedTargets.map(target => target.target_id),
+    removeIds: removeEarthFixedTargets,
+    itemLabel: 'targets',
+});
+window.removeEarthFixedTargets = removeEarthFixedTargets;
+
+// CSV import for Earth-Fixed targets (astra-ui-app#157). target_id is compared
+// exactly, as the server compares it; an empty one gets a generated ID that
+// repeats neither an ID in the file nor a deleted one. Labels may repeat (D9).
+async function importEarthFixedTargetsCsv(file) {
+    return importCsvList({
+        file,
+        columns: [
+            { key: 'target_id', type: 'text', unique: 'exact', optionalColumn: true },
+            { key: 'label', type: 'text', optionalColumn: true },
+            { key: 'target_lat', type: 'number', required: true, min: -90, max: 90 },
+            { key: 'target_lon', type: 'number', required: true, min: -180, max: 180 },
+        ],
+        maxRows: MAX_EARTH_FIXED_TARGETS,
+        itemLabel: 'targets',
+        currentCount: earthFixedTargets.length,
+        errorsEl: document.getElementById('target-import-errors'),
+        statusEl: document.getElementById('target-import-status'),
+        toItems: rows => {
+            rows.forEach(({ values }) => { if (values.target_id) rememberEarthFixedTargetId(values.target_id); });
+            return rows.map(({ values }) => {
+                const targetId = values.target_id || allocateEarthFixedTargetId();
+                return {
+                    target_id: targetId,
+                    label: values.label || targetId,
+                    target_lat: values.target_lat,
+                    target_lon: values.target_lon,
+                    target_alt_km: 0,
+                };
+            });
+        },
+        apply: setEarthFixedTargets,
+    });
+}
+window.importEarthFixedTargetsCsv = importEarthFixedTargetsCsv;
+
+document.getElementById('target-import-btn')?.addEventListener('click', () => {
+    document.getElementById('target-import-file')?.click();
+});
+document.getElementById('target-import-file')?.addEventListener('change', async event => {
+    const input = event.target;
+    try {
+        if (input.files && input.files[0]) await importEarthFixedTargetsCsv(input.files[0]);
+    } finally {
+        input.value = '';
+    }
 });
 
 function syncEarthFixedMinElevationDefault() {
@@ -2774,7 +2915,6 @@ function updateEarthFixedControls() {
 
 document.getElementById('pointing_mode')?.addEventListener('change', updateEarthFixedControls);
 document.querySelectorAll('input[name="analysis_mode"]').forEach(input => input.addEventListener('change', updateEarthFixedControls));
-document.getElementById('multibeam_enabled')?.addEventListener('change', updateEarthFixedControls);
 window.readEarthFixedTargets = readEarthFixedTargets;
 window.setEarthFixedTargets = setEarthFixedTargets;
 window.renderEarthFixedTargets = renderEarthFixedTargets;
@@ -3432,6 +3572,11 @@ if (runBtn) {
             return;
         }
 
+        // Every constellation mode: Earth-Fixed targets work with all of them.
+        if (!(await ensureRunListsForRun(params))) {
+            return;
+        }
+
         // Skip saved TLEs when the active live analysis explicitly starts fresh.
         const startsFreshLiveSession =
             (replayOptionsVisible && replayMode === 'fresh') ||
@@ -3606,64 +3751,277 @@ function updateGeoPresetInfo() {
         });
 }
 
+// ──── Bulk selection toolbar (astra-shared#49 Step 5; reused for beams and targets) ────
+
+/**
+ * Select all / Delete selected (N) / Clear all for one list.
+ * config: { prefix, listEl, rowSelector, rowId(rowEl), getIds(), removeIds(ids), itemLabel }
+ * Rows carry a checkbox with [data-bulk-select]; the list's render calls
+ * isSelected(id) for it and update() afterwards. Ticking a box never
+ * re-renders, so a 1,000-row list stays responsive.
+ */
+function createBulkSelection(config) {
+    const selected = new Set();
+    const toolbar = document.getElementById(`${config.prefix}-bulk-toolbar`);
+    const selectAll = document.getElementById(`${config.prefix}-select-all`);
+    const deleteBtn = document.getElementById(`${config.prefix}-delete-selected`);
+    const clearBtn = document.getElementById(`${config.prefix}-clear-all`);
+    // The app's own dialog (project-manager.js); the form avoids native dialogs.
+    // Without it, nothing is deleted.
+    const confirmAsync = (title, message, ok) => (typeof window.showConfirm === 'function'
+        ? window.showConfirm(title, message, ok, 'Cancel', true)
+        : Promise.resolve(false));
+
+    function update() {
+        const ids = config.getIds().map(String);
+        const present = new Set(ids);
+        [...selected].forEach(id => { if (!present.has(id)) selected.delete(id); });
+        const count = selected.size;
+        if (toolbar) toolbar.hidden = ids.length === 0;
+        if (deleteBtn) {
+            deleteBtn.textContent = `Delete selected (${count.toLocaleString('en-US')})`;
+            deleteBtn.disabled = count === 0;
+        }
+        if (selectAll) {
+            selectAll.checked = ids.length > 0 && count === ids.length;
+            selectAll.indeterminate = count > 0 && count < ids.length;
+        }
+    }
+
+    config.listEl?.addEventListener('change', event => {
+        const box = event.target.closest('[data-bulk-select]');
+        const row = box?.closest(config.rowSelector);
+        if (!row) return;
+        const id = String(config.rowId(row));
+        if (box.checked) selected.add(id); else selected.delete(id);
+        update();
+    });
+
+    selectAll?.addEventListener('change', () => {
+        selected.clear();
+        if (selectAll.checked) config.getIds().forEach(id => selected.add(String(id)));
+        config.listEl?.querySelectorAll('[data-bulk-select]').forEach(box => { box.checked = selectAll.checked; });
+        update();
+    });
+
+    deleteBtn?.addEventListener('click', async () => {
+        const ids = [...selected];
+        if (!ids.length) return;
+        if (ids.length > 1) {
+            const ok = await confirmAsync(`Delete ${config.itemLabel}?`,
+                `Delete ${ids.length.toLocaleString('en-US')} selected ${config.itemLabel}?`, 'Delete');
+            if (!ok) return;
+        }
+        selected.clear();
+        config.removeIds(ids);
+    });
+
+    clearBtn?.addEventListener('click', async () => {
+        const ids = config.getIds().map(String);
+        if (!ids.length) return;
+        const ok = await confirmAsync(`Clear all ${config.itemLabel}?`,
+            `Delete all ${ids.length.toLocaleString('en-US')} ${config.itemLabel}?`, 'Clear all');
+        if (!ok) return;
+        selected.clear();
+        config.removeIds(ids);
+    });
+
+    return {
+        isSelected: id => selected.has(String(id)),
+        reset() { selected.clear(); update(); },
+        update,
+    };
+}
+
 // GEO satellite list management
 let geoSatellites = [];
 let geoSatIdCounter = 0;
+let geoSelection = null;  // created below, after the list's listeners
 
-function addGeoSatellite(name = '', lon = 0, inc = 0) {
-    const id = geoSatIdCounter++;
-    geoSatellites.push({ id, name, lon, inc });
+// Ceiling on one GEO/IGSO satellite list (astra-shared#49, decision D7). Keep
+// in sync with MAX_GEO_SATELLITES in satellite_planner.py.
+const MAX_GEO_SATELLITES = 1000;
+const GEO_SAT_CAP_MESSAGE = `Maximum of ${MAX_GEO_SATELLITES.toLocaleString('en-US')} GEO/IGSO satellites reached.`;
+
+// Decision D5: names must be unique after trimming spaces and ignoring case,
+// and may not be empty. Longitudes and inclinations may repeat.
+const geoNameKey = name => String(name ?? '').trim().toLowerCase();
+
+// used: a Set of geoNameKey values. The returned name is added to it.
+function nextFreeGeoName(used) {
+    let n = used.size + 1;
+    while (used.has(geoNameKey(`GEO-${n}`))) n++;
+    used.add(geoNameKey(`GEO-${n}`));
+    return `GEO-${n}`;
+}
+
+// The names (as typed) that are empty or used more than once, in list order.
+function duplicateGeoNames(list) {
+    const seen = new Set();
+    const dups = new Set();
+    let hasEmpty = false;
+    list.forEach(sat => {
+        const key = geoNameKey(sat.name);
+        if (!key) { hasEmpty = true; return; }
+        if (seen.has(key)) dups.add(String(sat.name).trim());
+        seen.add(key);
+    });
+    return { dups: [...dups], hasEmpty };
+}
+
+function escapeGeoSatHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, char => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[char]));
+}
+
+function showGeoSatMessage(message) {
+    const el = document.getElementById('geo-sat-message');
+    if (!el) return;
+    el.textContent = message || '';
+    el.hidden = !message;
+}
+
+// Replace the whole list at once: one render and one JSON write, so loading a
+// project or importing a file stays fast at the cap (the old add-one-at-a-time
+// loop re-rendered after every satellite and took ~14 s for 1,000).
+function setGeoSatellites(list) {
+    geoSatIdCounter = 0;
+    geoSatellites = (Array.isArray(list) ? list : []).map(sat => ({
+        id: geoSatIdCounter++,
+        name: String(sat?.name ?? ''),
+        lon: Number(sat?.lon) || 0,
+        inc: Number(sat?.inc) || 0,
+    }));
+    showGeoSatMessage('');
+    geoSelection?.reset();  // ids are reassigned
     renderGeoSatelliteList();
     updateGeoSatellitesJson();
 }
 
+// Remove many satellites with one filter, one render and one JSON write.
+function removeGeoSatellites(ids) {
+    syncGeoSatellitesFromDom();
+    const drop = new Set(ids.map(String));
+    geoSatellites = geoSatellites.filter(sat => !drop.has(String(sat.id)));
+    showGeoSatMessage('');
+    renderGeoSatelliteList();
+    updateGeoSatellitesJson();
+}
+
+function addGeoSatellite(name = '', lon = 0, inc = 0) {
+    if (geoSatellites.length >= MAX_GEO_SATELLITES) {
+        showGeoSatMessage(GEO_SAT_CAP_MESSAGE);
+        return false;
+    }
+    const id = geoSatIdCounter++;
+    geoSatellites.push({ id, name, lon, inc });
+    renderGeoSatelliteList();
+    updateGeoSatellitesJson();
+    return true;
+}
+
 function removeGeoSatellite(id) {
     geoSatellites = geoSatellites.filter(sat => sat.id !== id);
+    showGeoSatMessage('');
     renderGeoSatelliteList();
     updateGeoSatellitesJson();
 }
 
 function updateGeoSatellite(id, field, value) {
     const sat = geoSatellites.find(s => s.id === id);
-    if (sat) {
-        sat[field] = field === 'name' ? value : parseFloat(value) || 0;
-        updateGeoSatellitesJson();
+    if (!sat) return true;
+    if (field === 'name') {
+        const name = String(value ?? '').trim();
+        const key = geoNameKey(name);
+        const clash = key && geoSatellites.find(s => s.id !== id && geoNameKey(s.name) === key);
+        if (!key || clash) {
+            showGeoSatMessage(!key
+                ? 'A satellite name is required.'
+                : `The name "${name}" is already used by satellite #${geoSatellites.indexOf(clash) + 1}. Names must be unique.`);
+            return false;
+        }
+        sat.name = name;
+        showGeoSatMessage('');
+    } else {
+        sat[field] = parseFloat(value) || 0;
     }
+    updateGeoSatellitesJson();
+    return true;
+}
+
+function updateGeoAddButton() {
+    const button = document.getElementById('add-geo-sat-btn');
+    if (!button) return;
+    const full = geoSatellites.length >= MAX_GEO_SATELLITES;
+    button.disabled = full;
+    button.title = full ? GEO_SAT_CAP_MESSAGE : '';
+    if (full) showGeoSatMessage(GEO_SAT_CAP_MESSAGE);
 }
 
 function renderGeoSatelliteList() {
     const listEl = document.getElementById('geo-satellite-list');
     if (!listEl) return;
+    updateGeoAddButton();
 
     if (geoSatellites.length === 0) {
         listEl.innerHTML = '<div class="geo-sat-empty">No satellites defined. Click "+ Add Satellite" to add one.</div>';
+        geoSelection?.update();
         return;
     }
 
-    let html = '';
-    geoSatellites.forEach((sat, index) => {
-        html += `
+    // Names come from users and files, so every value is escaped. Events are
+    // handled by one delegated listener (below), not inline handlers.
+    listEl.innerHTML = geoSatellites.map((sat, index) => `
         <div class="geo-sat-entry geo-satellite-entry" data-id="${sat.id}">
+            <input type="checkbox" class="bulk-row-check" data-bulk-select aria-label="Select satellite ${index + 1}"${geoSelection?.isSelected(sat.id) ? ' checked' : ''}>
             <div class="geo-sat-num">#${index + 1}</div>
             <div class="geo-sat-fields">
-                <input type="text" class="geo-sat-name" placeholder="Name" value="${sat.name}"
-                       onchange="updateGeoSatellite(${sat.id}, 'name', this.value)">
+                <input type="text" class="geo-sat-name" placeholder="Name" value="${escapeGeoSatHtml(sat.name)}"
+                       data-geo-field="name" aria-label="Satellite name">
                 <div class="geo-sat-field">
                     <label>Lon (°E)</label>
-                    <input type="number" class="geo-sat-lon" value="${sat.lon}" step="any" min="-180" max="180" required
-                           onchange="updateGeoSatellite(${sat.id}, 'lon', this.value)">
+                    <input type="number" class="geo-sat-lon" value="${escapeGeoSatHtml(sat.lon)}" step="any" min="-180" max="180" required
+                           data-geo-field="lon">
                 </div>
                 <div class="geo-sat-field">
                     <label>Inc (°)</label>
-                    <input type="number" class="geo-sat-inc" value="${sat.inc}" step="any" min="0" max="90" required
-                           onchange="updateGeoSatellite(${sat.id}, 'inc', this.value)">
+                    <input type="number" class="geo-sat-inc" value="${escapeGeoSatHtml(sat.inc)}" step="any" min="0" max="90" required
+                           data-geo-field="inc">
                 </div>
             </div>
-            <button type="button" class="geo-sat-remove" onclick="removeGeoSatellite(${sat.id})">&times;</button>
-        </div>`;
-    });
-    listEl.innerHTML = html;
+            <button type="button" class="geo-sat-remove" data-geo-remove title="Remove satellite" aria-label="Remove satellite">&times;</button>
+        </div>`).join('');
+    geoSelection?.update();
 }
+
+document.getElementById('geo-satellite-list')?.addEventListener('change', event => {
+    const input = event.target.closest('[data-geo-field]');
+    const entry = input?.closest('.geo-satellite-entry');
+    if (!entry) return;
+    const id = parseInt(entry.dataset.id, 10);
+    if (!updateGeoSatellite(id, input.dataset.geoField, input.value)) {
+        // Rejected name: put the previous one back.
+        const sat = geoSatellites.find(s => s.id === id);
+        if (sat) input.value = sat.name;
+    }
+});
+
+document.getElementById('geo-satellite-list')?.addEventListener('click', event => {
+    const entry = event.target.closest('[data-geo-remove]')?.closest('.geo-satellite-entry');
+    if (entry) removeGeoSatellite(parseInt(entry.dataset.id, 10));
+});
+
+geoSelection = createBulkSelection({
+    prefix: 'geo',
+    listEl: document.getElementById('geo-satellite-list'),
+    rowSelector: '.geo-satellite-entry',
+    rowId: row => row.dataset.id,
+    getIds: () => geoSatellites.map(sat => sat.id),
+    removeIds: removeGeoSatellites,
+    itemLabel: 'satellites',
+});
+window.removeGeoSatellites = removeGeoSatellites;
 
 function syncGeoSatellitesFromDom() {
     document.querySelectorAll('#geo-satellite-list .geo-satellite-entry').forEach((entry) => {
@@ -3692,14 +4050,31 @@ function validateGeoSatellitesForUi() {
     }
 
     syncGeoSatellitesFromDom();
+    if (geoSatellites.length > MAX_GEO_SATELLITES) {
+        const extra = geoSatellites.length - MAX_GEO_SATELLITES;
+        alert(`The GEO/IGSO list has ${geoSatellites.length.toLocaleString('en-US')} satellites. ` +
+            `The maximum is ${MAX_GEO_SATELLITES.toLocaleString('en-US')}. Remove ${extra.toLocaleString('en-US')} before running.`);
+        return false;
+    }
+    // D5. Covers older projects saved with duplicate or empty names.
+    const { dups, hasEmpty } = duplicateGeoNames(geoSatellites);
+    if (hasEmpty || dups.length) {
+        const parts = [];
+        if (hasEmpty) parts.push('Every satellite needs a name.');
+        if (dups.length) parts.push(`These names are used more than once: ${dups.join(', ')}.`);
+        alert(`${parts.join(' ')} Satellite names must be unique. Change them before running.`);
+        return false;
+    }
     return true;
 }
 
 function updateGeoSatellitesJson() {
     const jsonEl = document.getElementById('geo_satellites_json');
     if (jsonEl) {
+        // Names are required (D5), so there is no GEO-<id> fallback that could
+        // clash with a typed name.
         const satsForJson = geoSatellites.map(sat => ({
-            name: sat.name || `GEO-${sat.id}`,
+            name: sat.name,
             lon: sat.lon,
             inc: sat.inc
         }));
@@ -3709,23 +4084,129 @@ function updateGeoSatellitesJson() {
 
 // Export GEO functions and state for global access
 window.addGeoSatellite = addGeoSatellite;
+window.setGeoSatellites = setGeoSatellites;
 window.removeGeoSatellite = removeGeoSatellite;
 window.updateGeoSatellite = updateGeoSatellite;
 window.validateGeoSatellitesForUi = validateGeoSatellitesForUi;
-window.geoSatellites = geoSatellites;  // Export array for project-manager access
+window.MAX_GEO_SATELLITES = MAX_GEO_SATELLITES;
+// A getter, so readers always see the current list: the array is replaced on
+// every remove and set, and a plain assignment went stale after the first one.
+Object.defineProperty(window, 'geoSatellites', {
+    configurable: true,
+    get: () => geoSatellites,
+});
 
 // Helper to clear and reload satellites
 window.clearGeoSatellites = function () {
-    geoSatellites = [];
-    geoSatIdCounter = 0;
-    window.geoSatellites = geoSatellites;
-    renderGeoSatelliteList();
-    updateGeoSatellitesJson();
+    setGeoSatellites([]);
 };
 
-// Add GEO satellite button handler
+// ──── CSV import (astra-shared#49 Step 4; reused for beams and targets) ────
+
+function showImportBox(el, lines) {
+    if (!el) return;
+    el.replaceChildren(...lines.map(line => {
+        const div = document.createElement('div');
+        div.textContent = line;  // values come from the file
+        return div;
+    }));
+    el.hidden = !lines.length;
+}
+
+/**
+ * Read one CSV file into a list, all or nothing.
+ * config: { file, columns, maxRows, itemLabel, currentCount, errorsEl, statusEl,
+ *           toItems(rows) -> items, apply(items) }
+ * The list changes only when the whole file is valid and, for a non-empty
+ * list, the user confirms the replacement (decisions D2-D6).
+ */
+async function importCsvList(config) {
+    const { file, errorsEl, statusEl, itemLabel } = config;
+    showImportBox(errorsEl, []);
+    showImportBox(statusEl, []);
+    const fileError = window.checkCsvFile(file);
+    if (fileError) {
+        showImportBox(errorsEl, [`Could not import. The list was not changed.`, fileError]);
+        return false;
+    }
+    let text;
+    try {
+        text = await file.text();
+    } catch (err) {
+        showImportBox(errorsEl, [`Could not read ${file.name}. The list was not changed.`]);
+        return false;
+    }
+    const { rows, errors } = window.parseCsvTable(text, config.columns, { maxRows: config.maxRows, itemLabel });
+    if (errors.length) {
+        showImportBox(errorsEl, [`Could not import ${file.name}. The list was not changed.`, ...window.formatCsvErrors(errors)]);
+        return false;
+    }
+    const items = config.toItems(rows);
+    if (config.currentCount > 0) {
+        // The app's own dialog (project-manager.js); without it nothing is replaced.
+        const confirm = typeof window.showConfirm === 'function'
+            ? window.showConfirm
+            : () => Promise.resolve(false);
+        const ok = await confirm(
+            `Replace ${itemLabel}?`,
+            `Replace ${config.currentCount.toLocaleString('en-US')} ${itemLabel} with ` +
+                `${items.length.toLocaleString('en-US')} from ${file.name}?`,
+            'Replace', 'Cancel', true
+        );
+        if (!ok) return false;
+    }
+    config.apply(items);
+    showImportBox(statusEl, [`Imported ${items.length.toLocaleString('en-US')} ${itemLabel} from ${file.name}.`]);
+    return true;
+}
+
+const GEO_CSV_COLUMNS = [
+    { key: 'name', type: 'text', unique: 'casefold' },  // empty cells get the next free GEO-n
+    { key: 'lon', type: 'number', required: true, min: -180, max: 180 },
+    { key: 'inc', type: 'number', required: true, min: 0, max: 90 },
+];
+
+async function importGeoSatellitesCsv(file) {
+    syncGeoSatellitesFromDom();
+    return importCsvList({
+        file,
+        columns: GEO_CSV_COLUMNS,
+        maxRows: MAX_GEO_SATELLITES,
+        itemLabel: 'satellites',
+        currentCount: geoSatellites.length,
+        errorsEl: document.getElementById('geo-import-errors'),
+        statusEl: document.getElementById('geo-import-status'),
+        toItems: rows => {
+            const used = new Set(rows.map(r => geoNameKey(r.values.name)).filter(Boolean));
+            return rows.map(({ values }) => ({
+                name: values.name || nextFreeGeoName(used),
+                lon: values.lon,
+                inc: values.inc,
+            }));
+        },
+        apply: setGeoSatellites,
+    });
+}
+window.importGeoSatellitesCsv = importGeoSatellitesCsv;
+
+document.getElementById('geo-import-btn')?.addEventListener('click', () => {
+    document.getElementById('geo-import-file')?.click();
+});
+document.getElementById('geo-import-file')?.addEventListener('change', async event => {
+    const input = event.target;
+    try {
+        if (input.files && input.files[0]) await importGeoSatellitesCsv(input.files[0]);
+    } finally {
+        input.value = '';  // so the same, corrected file can be picked again
+    }
+});
+
+// Add GEO satellite button handler. The new name skips every name in use, so a
+// delete followed by an add cannot repeat one (D5).
 document.getElementById('add-geo-sat-btn')?.addEventListener('click', () => {
-    addGeoSatellite('GEO-' + (geoSatellites.length + 1), 0, 0);
+    syncGeoSatellitesFromDom();
+    const used = new Set(geoSatellites.map(sat => geoNameKey(sat.name)));
+    addGeoSatellite(nextFreeGeoName(used), 0, 0);
 });
 
 // Initialize GEO satellite list with one default entry
@@ -3740,20 +4221,46 @@ document.addEventListener('DOMContentLoaded', () => {
 
 let multibeamBeams = [];
 let beamIdCounter = 0;
+let beamSelection = null;  // created below, after the list's listeners
+const MAX_BEAMS = 100;
 
 // Frequency group colors for visual distinction
 const FREQ_GROUP_COLORS = ['#4e79a7', '#e15759', '#76b7b2', '#f28e2b'];
 
+const currentReuseFactor = () => parseInt(document.getElementById('freq_reuse_factor')?.value) || 3;
+
 function addBeam(label = '', targetLat = 0, targetLon = 0, freqGroup = 1) {
-    if (multibeamBeams.length >= 100) return;
+    if (multibeamBeams.length >= MAX_BEAMS) return;
     const id = beamIdCounter++;
     multibeamBeams.push({ id, label, target_lat: targetLat, target_lon: targetLon, freq_group: freqGroup });
     renderBeamList();
     updateBeamsJson();
 }
 
+// Replace the whole beam list: one render and one JSON write (project load, CSV import).
+function setBeams(list) {
+    beamIdCounter = 0;
+    multibeamBeams = (Array.isArray(list) ? list : []).map(beam => ({
+        id: beamIdCounter++,
+        label: String(beam?.label ?? ''),
+        target_lat: Number(beam?.target_lat) || 0,
+        target_lon: Number(beam?.target_lon) || 0,
+        freq_group: parseInt(beam?.freq_group) || 1,
+    }));
+    beamSelection?.reset();
+    renderBeamList();
+    updateBeamsJson();
+}
+
 function removeBeam(id) {
     multibeamBeams = multibeamBeams.filter(b => b.id !== id);
+    renderBeamList();
+    updateBeamsJson();
+}
+
+function removeBeams(ids) {
+    const drop = new Set(ids.map(String));
+    multibeamBeams = multibeamBeams.filter(beam => !drop.has(String(beam.id)));
     renderBeamList();
     updateBeamsJson();
 }
@@ -3778,8 +4285,15 @@ function renderBeamList() {
 
     const fr = parseInt(document.getElementById('freq_reuse_factor')?.value) || 3;
 
+    const addBtn = document.getElementById('add-beam-btn');
+    if (addBtn) {
+        addBtn.disabled = multibeamBeams.length >= MAX_BEAMS;
+        addBtn.title = addBtn.disabled ? `Maximum of ${MAX_BEAMS} beams reached.` : '';
+    }
+
     if (multibeamBeams.length === 0) {
         listEl.innerHTML = '<div class="geo-sat-empty">No beams defined. Click "+ Add Beam" to add one.</div>';
+        beamSelection?.update();
         return;
     }
 
@@ -3801,32 +4315,99 @@ function renderBeamList() {
 
         html += `
         <div class="geo-sat-entry multibeam-entry" data-id="${beam.id}" style="border-left: 3px solid ${groupColor};">
+            <input type="checkbox" class="bulk-row-check" data-bulk-select aria-label="Select beam ${index + 1}"${beamSelection?.isSelected(beam.id) ? ' checked' : ''}>
             <div class="geo-sat-num">#${index + 1}</div>
             <div class="geo-sat-fields">
-                <input type="text" class="geo-sat-name" placeholder="Label" value="${beam.label}"
-                       onchange="updateBeam(${beam.id}, 'label', this.value)">
+                <input type="text" class="geo-sat-name" placeholder="Label" value="${escapeGeoSatHtml(beam.label)}"
+                       data-beam-field="label" aria-label="Beam label">
                 <div class="geo-sat-field">
                     <label>Lat (°)</label>
-                    <input type="number" value="${beam.target_lat}" step="any" min="-90" max="90"
-                           onchange="updateBeam(${beam.id}, 'target_lat', this.value)">
+                    <input type="number" value="${escapeGeoSatHtml(beam.target_lat)}" step="any" min="-90" max="90"
+                           data-beam-field="target_lat">
                 </div>
                 <div class="geo-sat-field">
                     <label>Lon (°)</label>
-                    <input type="number" value="${beam.target_lon}" step="any" min="-180" max="180"
-                           onchange="updateBeam(${beam.id}, 'target_lon', this.value)">
+                    <input type="number" value="${escapeGeoSatHtml(beam.target_lon)}" step="any" min="-180" max="180"
+                           data-beam-field="target_lon">
                 </div>
                 <div class="geo-sat-field">
                     <label>Freq</label>
-                    <select onchange="updateBeam(${beam.id}, 'freq_group', this.value)">
+                    <select data-beam-field="freq_group">
                         ${fgOptions}
                     </select>
                 </div>
             </div>
-            <button type="button" class="geo-sat-remove" onclick="removeBeam(${beam.id})">&times;</button>
+            <button type="button" class="geo-sat-remove" data-beam-remove title="Remove beam" aria-label="Remove beam">&times;</button>
         </div>`;
     });
     listEl.innerHTML = html;
+    beamSelection?.update();
 }
+
+// One delegated listener per event, instead of inline handlers on every row.
+document.getElementById('multibeam-list')?.addEventListener('change', event => {
+    const input = event.target.closest('[data-beam-field]');
+    const entry = input?.closest('.multibeam-entry');
+    if (!entry) return;
+    updateBeam(parseInt(entry.dataset.id, 10), input.dataset.beamField, input.value);
+    if (input.dataset.beamField === 'freq_group') renderBeamList();  // the row's group colour
+});
+
+document.getElementById('multibeam-list')?.addEventListener('click', event => {
+    const entry = event.target.closest('[data-beam-remove]')?.closest('.multibeam-entry');
+    if (entry) removeBeam(parseInt(entry.dataset.id, 10));
+});
+
+beamSelection = createBulkSelection({
+    prefix: 'beam',
+    listEl: document.getElementById('multibeam-list'),
+    rowSelector: '.multibeam-entry',
+    rowId: row => row.dataset.id,
+    getIds: () => multibeamBeams.map(beam => beam.id),
+    removeIds: removeBeams,
+    itemLabel: 'beams',
+});
+
+// CSV import for beams (astra-ui-app#133). freq_group is checked against the
+// current reuse factor and never clamped; an empty or absent freq_group gets
+// the round-robin group that + Add Beam would give.
+async function importBeamsCsv(file) {
+    const fr = currentReuseFactor();
+    return importCsvList({
+        file,
+        columns: [
+            { key: 'label', type: 'text' },
+            { key: 'target_lat', type: 'number', required: true, min: -90, max: 90 },
+            { key: 'target_lon', type: 'number', required: true, min: -180, max: 180 },
+            { key: 'freq_group', type: 'number', integer: true, min: 1, max: fr, optionalColumn: true },
+        ],
+        maxRows: MAX_BEAMS,
+        itemLabel: 'beams',
+        currentCount: multibeamBeams.length,
+        errorsEl: document.getElementById('beam-import-errors'),
+        statusEl: document.getElementById('beam-import-status'),
+        toItems: rows => rows.map(({ values }, index) => ({
+            label: values.label || `Beam-${index + 1}`,
+            target_lat: values.target_lat,
+            target_lon: values.target_lon,
+            freq_group: values.freq_group ?? ((index % fr) + 1),
+        })),
+        apply: setBeams,
+    });
+}
+window.importBeamsCsv = importBeamsCsv;
+
+document.getElementById('beam-import-btn')?.addEventListener('click', () => {
+    document.getElementById('beam-import-file')?.click();
+});
+document.getElementById('beam-import-file')?.addEventListener('change', async event => {
+    const input = event.target;
+    try {
+        if (input.files && input.files[0]) await importBeamsCsv(input.files[0]);
+    } finally {
+        input.value = '';
+    }
+});
 
 function updateBeamsJson() {
     const jsonEl = document.getElementById('multibeam_json');
@@ -3843,21 +4424,34 @@ function updateBeamsJson() {
 
 // Export beam functions for global access (project-manager)
 window.addBeam = addBeam;
+window.setBeams = setBeams;
 window.removeBeam = removeBeam;
+window.removeBeams = removeBeams;
 window.updateBeam = updateBeam;
 
 window.clearBeams = function () {
-    multibeamBeams = [];
-    beamIdCounter = 0;
-    renderBeamList();
-    updateBeamsJson();
+    setBeams([]);
 };
 
-// Multibeam checkbox handler
-document.getElementById('multibeam_enabled')?.addEventListener('change', function () {
+// Beam mode radios: "Single beam" (#multibeam_single, value 0) and
+// "Multibeam" (#multibeam_enabled, value 1). Everything else still reads
+// #multibeam_enabled.checked, so it behaves like the old checkbox.
+function setMultibeamMode(enabled) {
+    const multi = document.getElementById('multibeam_enabled');
+    const single = document.getElementById('multibeam_single');
+    if (multi) multi.checked = !!enabled;
+    if (single) single.checked = !enabled;
     const cfg = document.getElementById('multibeam-config');
-    if (cfg) cfg.style.display = this.checked ? '' : 'none';
-    updateCnReceiverVisibility();
+    if (cfg) cfg.style.display = enabled ? '' : 'none';
+}
+window.setMultibeamMode = setMultibeamMode;
+
+document.querySelectorAll('input[name="multibeam_enabled"]').forEach(radio => {
+    radio.addEventListener('change', () => {
+        setMultibeamMode(document.getElementById('multibeam_enabled')?.checked || false);
+        updateCnReceiverVisibility();
+        updateEarthFixedControls();
+    });
 });
 
 // FR change handler - re-render beam list to update freq group dropdowns
