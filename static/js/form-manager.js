@@ -1752,11 +1752,6 @@ function validateEarthFixedControls(analysisMode) {
         alert('Max steering angle must be between 0 and 90 degrees.');
         return false;
     }
-    const minElevation = parseFloat(document.querySelector('[name="min_elevation_deg"]')?.value || '');
-    if (!Number.isFinite(minElevation) || minElevation < 0 || minElevation > 90) {
-        alert('Minimum elevation angle must be between 0 and 90 degrees.');
-        return false;
-    }
     const targets = readEarthFixedTargets();
     if (!targets.length) {
         alert('Add at least one earth-fixed target before running the analysis.');
@@ -2876,19 +2871,6 @@ document.getElementById('target-import-file')?.addEventListener('change', async 
     }
 });
 
-function syncEarthFixedMinElevationDefault() {
-    const input = document.getElementById('min_elevation_deg');
-    if (!input || input.dataset.userEdited === 'true') return;
-    const analysisMode = document.querySelector('input[name="analysis_mode"]:checked')?.value;
-    const source = analysisMode === 'point' ? '[name="point_min_el"]' : '[name="coverage_min_el"]';
-    const value = document.querySelector(source)?.value;
-    if (value !== undefined) input.value = value;
-}
-
-document.getElementById('min_elevation_deg')?.addEventListener('input', event => {
-    event.target.dataset.userEdited = 'true';
-});
-
 function updateEarthFixedControls() {
     const mode = document.getElementById('pointing_mode')?.value || 'nadir';
     const earthFixed = mode === 'earth_fixed';
@@ -2896,13 +2878,12 @@ function updateEarthFixedControls() {
     const multibeam = document.getElementById('multibeam_enabled')?.checked || false;
     const supportsEarthFixed = (analysisMode === 'point' || analysisMode === 'coverage') && !multibeam;
     const showEarthFixed = earthFixed && supportsEarthFixed;
-    ['assignment-rule-field', 'max-steer-field', 'min-elevation-field'].forEach(id => {
+    ['assignment-rule-field', 'max-steer-field'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.style.display = showEarthFixed ? '' : 'none';
     });
     const targetsField = document.getElementById('earth-fixed-targets-field');
     if (targetsField) targetsField.style.display = showEarthFixed ? '' : 'none';
-    syncEarthFixedMinElevationDefault();
     const phased = document.querySelector('#antenna_model option[value="phased_array"]');
     if (phased) {
         phased.disabled = earthFixed;
@@ -3440,12 +3421,10 @@ if (runBtn) {
         if (pointingMode === 'earth_fixed') {
             params.set('assignment_rule', document.querySelector('[name="assignment_rule"]')?.value || 'highest_elevation');
             params.set('max_steer_deg', document.querySelector('[name="max_steer_deg"]')?.value || '60');
-            params.set('min_elevation_deg', document.querySelector('[name="min_elevation_deg"]')?.value || '');
             params.set('targets_json', JSON.stringify(readEarthFixedTargets()));
         } else {
             params.delete('assignment_rule');
             params.delete('max_steer_deg');
-            params.delete('min_elevation_deg');
             params.delete('targets_json');
         }
         params.set('beamwidth_deg', document.querySelector('[name="beamwidth_deg"]').value);

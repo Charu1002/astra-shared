@@ -851,10 +851,6 @@
                     <label>Max steering angle (deg)</label>
                     <input type="number" name="max_steer_deg" value="60" min="0" max="90" step="0.1">
                 </div>
-                <div class="field" id="min-elevation-field" style="display:none;">
-                    <label>Min elevation angle (deg)</label>
-                    <input type="number" name="min_elevation_deg" id="min_elevation_deg" value="5" min="0" max="90" step="0.1">
-                </div>
                 <div class="field" id="earth-fixed-targets-field" style="display:none; grid-column: 1 / -1;">
                     <label>Targets</label>
                     <div class="earth-fixed-target-actions geo-sat-actions">
@@ -1024,19 +1020,21 @@
             </div>
 
             <div class="digital-link-dependent digital-link-auto" style="display: none;">
-                <details id="mcs-table-details">
+                <details id="mcs-table-details" class="reference-table-panel">
                     <summary>SE-to-MCS table: {{ config.MCS_TABLE_VERSION }} (read-only)</summary>
                     <div class="field-hint">SE = α·log₂(1 + SINR); current α: <span id="mcs-current-alpha">0.6</span>. Rows 28–31 are reserved.</div>
-                    <table class="clutter-table" id="mcs-selection-table">
-                        <thead><tr><th>MCS index</th><th>Modulation</th><th>Code rate × 1024</th><th>Spectral efficiency</th><th>SINR threshold (dB)</th></tr></thead>
-                        <tbody>
-                            {% for row in config.MCS_TABLE %}
-                            <tr data-qm="{{ row.qm }}" data-r="{{ row.r_x1024 }}">
-                                <td>{{ row.index }}</td><td>{{ row.modulation }}</td><td>{{ row.r_x1024 }}</td><td>{{ row.printed_se }}</td><td class="mcs-threshold"></td>
-                            </tr>
-                            {% endfor %}
-                        </tbody>
-                    </table>
+                    <div class="reference-table-scroll">
+                        <table class="reference-table reference-table--wide" id="mcs-selection-table">
+                            <thead><tr><th>MCS index</th><th>Modulation</th><th>Code rate × 1024</th><th>Spectral efficiency</th><th>SINR threshold (dB)</th></tr></thead>
+                            <tbody>
+                                {% for row in config.MCS_TABLE %}
+                                <tr data-qm="{{ row.qm }}" data-r="{{ row.r_x1024 }}">
+                                    <td>{{ row.index }}</td><td>{{ row.modulation }}</td><td>{{ row.r_x1024 }}</td><td>{{ row.printed_se }}</td><td class="mcs-threshold"></td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
                 </details>
             </div>
 
@@ -1099,17 +1097,19 @@
                 </div>
             </div>
             <div class="field" id="clutter-routing-section">
-                <details id="clutter-routing-details">
+                <details id="clutter-routing-details" class="reference-table-panel">
                     <summary>Clutter Class Routing</summary>
-                    <table class="clutter-table">
-                        <thead><tr><th>Land Cover Class</th><th>Model</th></tr></thead>
-                        <tbody>
-                            {% for row in config.CLUTTER_ROUTING_ROWS %}
-                            <tr><td>{{ row.class_label }} ({{ row.class_id }})</td><td>{{ row.model }}</td></tr>
-                            {% endfor %}
-                            <tr><td>Fallback (no data or tile)</td><td>None (0 dB)</td></tr>
-                        </tbody>
-                    </table>
+                    <div class="reference-table-scroll">
+                        <table class="reference-table">
+                            <thead><tr><th>Land Cover Class</th><th>Model</th></tr></thead>
+                            <tbody>
+                                {% for row in config.CLUTTER_ROUTING_ROWS %}
+                                <tr><td>{{ row.class_label }} ({{ row.class_id }})</td><td>{{ row.model }}</td></tr>
+                                {% endfor %}
+                                <tr><td>Fallback (no data or tile)</td><td>None (0 dB)</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
                 </details>
             </div>
             <div id="clutter-notice-band" class="field-hint" role="status" aria-live="polite" hidden></div>
@@ -1200,7 +1200,8 @@
                     </div>
                     <div class="field">
                         <label>Min Elevation (deg)</label>
-                        <input type="number" name="point_min_el" value="10" min="0" max="90" step="any">
+                        <input type="number" name="point_min_el" value="10" min="0" max="90" step="any" required>
+                        <div class="field-hint">In Earth-fixed mode, this value also limits target assignment.</div>
                     </div>
                 </div>
 
@@ -1354,6 +1355,7 @@
                     <div class="field">
                         <label>Min Elevation (deg)</label>
                         <input type="number" name="coverage_min_el" value="10" min="0" max="90" step="any" required>
+                        <div class="field-hint">In Earth-fixed mode, this value also limits target assignment.</div>
                     </div>
                 </div>
                 <!-- Playback Settings - HIDDEN but kept for backend/project compatibility -->

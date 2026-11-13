@@ -2051,86 +2051,78 @@ a:hover {
     border-left-color: #f0a030;
 }
 
-/* Clutter Values Section */
-#clutter-values-section {
-    margin: 10px 0 4px;
+#clutter-routing-section {
+    margin-top: 12px;
 }
-#clutter-values-section details,
-#clutter-routing-section details {
-    display: inline-block;
-    background: var(--clutter-panel-bg, color-mix(in srgb, var(--color-bg-elevated, #070f1f) 92%, var(--color-bg, #050816) 8%));
-    border: 1px solid var(--clutter-panel-border, var(--color-border-subtle, #101827));
+
+#mcs-table-details {
+    margin-top: 12px;
+}
+
+/* Shared presentation for the read-only SE-to-MCS and Clutter Class Routing tables. */
+.reference-table-panel {
+    align-self: flex-start;
+    width: min(100%, 720px);
+    box-sizing: border-box;
+    background: var(--color-bg-elevated, #070f1f);
+    border: 1px solid var(--color-border-subtle, #101827);
     border-radius: 6px;
-    box-shadow: var(--clutter-panel-shadow, 0 8px 18px rgba(15, 23, 42, 0.08));
+    box-shadow: 0 8px 18px rgba(15, 23, 42, 0.08);
+    overflow: hidden;
 }
-#clutter-values-section summary,
-#clutter-routing-section summary {
+.reference-table-panel summary {
     padding: 8px 12px;
     cursor: pointer;
     font-size: 12px;
     font-weight: 600;
-    color: var(--clutter-summary-text, var(--color-text-muted, #8b9ab4));
-    display: flex;
-    align-items: center;
-    gap: 8px;
+    color: var(--color-text-muted, #8b9ab4);
     user-select: none;
     transition: color 0.15s ease, background-color 0.15s ease;
 }
-#clutter-values-section summary:hover,
-#clutter-routing-section summary:hover {
-    color: var(--clutter-summary-hover-text, var(--color-text, #e5f0ff));
-    background: var(--clutter-summary-hover-bg, transparent);
+.reference-table-panel summary:hover {
+    color: var(--color-text, #e5f0ff);
+    background: var(--color-accent-soft, rgba(38, 198, 218, 0.14));
 }
-.clutter-reset-btn {
-    margin-left: 24px;
-    background: var(--clutter-reset-bg, var(--color-accent-soft, rgba(38, 198, 218, 0.14)));
-    border: 1px solid var(--clutter-reset-border, color-mix(in srgb, var(--color-accent, #26c6da) 28%, var(--color-border-subtle, #101827)));
-    color: var(--clutter-reset-text, var(--color-text-muted, #8b9ab4));
-    font-size: 10px;
-    padding: 2px 8px;
-    border-radius: 3px;
-    cursor: pointer;
-    transition: all 0.15s ease;
+.reference-table-panel summary:focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: -2px;
 }
-.clutter-reset-btn:hover {
-    background: var(--clutter-reset-hover-bg, color-mix(in srgb, var(--color-accent-soft, rgba(38, 198, 218, 0.14)) 70%, var(--color-bg-elevated, #070f1f) 30%));
-    color: var(--clutter-reset-hover-text, var(--color-text, #e5f0ff));
+.reference-table-panel[open] summary {
+    border-bottom: 1px solid var(--color-border-subtle, #101827);
 }
-.clutter-table {
-    width: auto;
-    max-width: 420px;
-    border-collapse: collapse;
+.reference-table-panel .field-hint {
     margin: 0;
+    padding: 8px 12px 0;
+}
+.reference-table-scroll {
+    max-width: 100%;
+    overflow-x: auto;
+}
+.reference-table {
+    width: 100%;
+    border-collapse: collapse;
     font-size: 12px;
 }
-.clutter-table th {
-    text-align: left;
+.reference-table--wide {
+    min-width: 620px;
+}
+.reference-table th {
     padding: 6px 12px;
-    color: var(--clutter-header-text, var(--color-text-muted, #8b9ab4));
-    font-weight: 600;
+    text-align: left;
+    color: var(--color-text-muted, #8b9ab4);
     font-size: 10px;
+    font-weight: 600;
     letter-spacing: 0.25px;
-    border-bottom: 1px solid var(--clutter-panel-border, var(--color-border-subtle, #101827));
+    border-bottom: 1px solid var(--color-border-subtle, #101827);
 }
-.clutter-table td {
+.reference-table td {
     padding: 4px 12px;
-    border-bottom: 1px solid var(--clutter-row-border, color-mix(in srgb, var(--color-border-subtle, #101827) 70%, transparent));
+    text-align: left;
+    color: var(--color-text, #e5f0ff);
+    border-bottom: 1px solid var(--color-border-subtle, #101827);
 }
-.clutter-table td:first-child {
-    color: var(--clutter-label-text, var(--color-text, #e5f0ff));
-}
-#clutter-routing-section {
-    margin-top: 12px;
-}
-#clutter-routing-section details {
-    /* .field is a flex column; without this the panel stretches to full width. */
-    align-self: flex-start;
-    /* Keeps the collapsed header from shrinking to just the summary text. */
-    min-width: 320px;
-}
-#clutter-routing-section summary {
-    /* Keep the disclosure marker: no header controls here to signal expandability. */
-    display: list-item;
+.reference-table tbody tr:last-child td {
+    border-bottom: 0;
 }
 #clutter-notice-band:not([hidden]) {
     margin: 10px 0;
@@ -2144,40 +2136,6 @@ a:hover {
 #clutter-notice-band div + div {
     margin-top: 5px;
 }
-.clutter-table tfoot td {
-    border-top: 1px solid var(--clutter-panel-border, var(--color-border-subtle, #101827));
-    font-weight: 600;
-    color: var(--clutter-footer-text, var(--color-text-muted, #8b9ab4));
-}
-.clutter-table input[type="number"] {
-    width: 70px;
-    background: var(--clutter-input-bg, color-mix(in srgb, var(--color-bg, #050816) 30%, var(--color-bg-elevated, #070f1f) 70%));
-    border: 1px solid var(--clutter-input-border, var(--color-border-subtle, #101827));
-    color: var(--clutter-input-text, var(--color-text, #e5f0ff));
-    padding: 3px 6px;
-    border-radius: 3px;
-    font-size: 12px;
-    text-align: right;
-    transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
-}
-.clutter-table input[type="number"]:hover {
-    border-color: var(--clutter-input-hover-border, var(--color-border-strong, #1f2937));
-}
-.clutter-table input[type="number"]:focus {
-    border-color: var(--color-accent, #26c6da);
-    box-shadow: 0 0 0 3px var(--color-accent-soft, rgba(38, 198, 218, 0.14));
-    outline: none;
-}
-.clutter-table input[type="number"] {
-    appearance: textfield;
-    -moz-appearance: textfield;
-}
-.clutter-table input[type="number"]::-webkit-inner-spin-button,
-.clutter-table input[type="number"]::-webkit-outer-spin-button {
-    -webkit-appearance: none;
-    display: none;
-}
-
 #custom-upload-field .custom-pattern-file-input,
 #polygon-import-fields .custom-pattern-file-input {
     max-width: 240px;
