@@ -1044,10 +1044,14 @@ function updateSaveProgress(messages) {
     const textEl = document.getElementById('saveText');
     if (!progressEl || !messages || messages.length === 0) return;
 
-    // Update progress message list
-    progressEl.innerHTML = messages
-        .map(m => '<div class="save-progress-msg">' + m + '</div>')
-        .join('');
+    // Update progress message list. textContent, not innerHTML: messages
+    // include server text built from the user's own input (review 156-G).
+    progressEl.replaceChildren(...messages.map(m => {
+        const row = document.createElement('div');
+        row.className = 'save-progress-msg';
+        row.textContent = m;
+        return row;
+    }));
 
     // Update main text with latest message
     if (textEl && messages.length > 0) {
@@ -1088,7 +1092,15 @@ function handleSaveSuccess(result, projectName) {
     currentProjectName = projectName;
     savedFormState = JSON.stringify(collectFormData());
     updateProjectDisplay();
-    showProjectMessage('Saved');
+    // Save warnings (e.g. the Custom Antenna pattern file was not saved) must
+    // outlive the progress overlay, which closes right here: keep them on
+    // screen, as Open does for its load notices (review 156-G).
+    const saveWarnings = (result && Array.isArray(result.warnings)) ? result.warnings.filter(Boolean) : [];
+    if (saveWarnings.length > 0) {
+        showProjectMessage('Saved: ' + projectName + ' — ' + saveWarnings.join(' — '), true, true);
+    } else {
+        showProjectMessage('Saved');
+    }
     refreshProjectList();
     if (typeof window.refreshProjectManagerPanel === 'function') {
         window.refreshProjectManagerPanel();

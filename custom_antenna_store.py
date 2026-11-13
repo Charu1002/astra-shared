@@ -2,14 +2,19 @@
 
 veeresh (2026-11-11): a custom antenna pattern used to be persisted as the
 parsed payload (custom_antenna.json). It is now persisted as the file the user
-uploaded, under one of two fixed names, plus a small meta file recording what
-the upload passed to the parser. Every reader parses the source file again
-with the same parser and the same inputs, so the payload is identical to what
-the upload produced.
+uploaded, byte for byte, under one of two fixed names, plus a small meta file
+recording what the upload passed to the parser. Every reader parses the
+source file again with the same parser and the same inputs, so the payload is
+identical to what the upload produced.
 
 Fixed names only: config.json is untrusted input on the import path, so a
 stored reference is accepted only if it is exactly one of
 CUSTOM_ANTENNA_PATTERN_NAMES -- never a path, never a user-supplied name.
+
+The older custom_antenna.json format is neither read nor written (Issue #149,
+"Compatibility"): a project that references it opens and imports with its
+pattern reported as not restored. A stale copy left in a folder is only ever
+deleted.
 
 Shared by satellite_planner.py and cli_config.py; keep this module free of
 Flask imports.
@@ -17,9 +22,14 @@ Flask imports.
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import math
 import os
+import tempfile
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 from astra_shared.custom_antenna_csv_parser import CustomAntennaCsvError, parse_custom_antenna_csv_text
@@ -40,8 +50,9 @@ CUSTOM_ANTENNA_REF_BY_FORMAT: dict[str, str] = {fmt: name for name, fmt in CUSTO
 # autosave rewrites Current/config.json wholesale.
 CUSTOM_ANTENNA_META_NAME = "custom_antenna_meta.json"
 
-# Older projects stored the parsed payload. Never produced from an upload;
-# only an existing one is carried forward (carry_forward_legacy_custom_antenna).
+# The older format (the parsed payload as JSON). Not supported: the name is
+# kept only to recognise an old reference (reported as not restored) and to
+# delete a stale copy.
 LEGACY_CUSTOM_ANTENNA_JSON = "custom_antenna.json"
 
 # Same cap the upload routes apply.
@@ -56,13 +67,25 @@ META_KEYS = (REF_KEY, FILENAME_KEY, FREQUENCY_KEY)
 
 CustomAntennaParseError = (CustomAntennaCsvError, CustomAntennaFfdError)
 
+# Parsed-pattern cache (Issue #149, "Points to check": a 2 MB file takes about
+# 0.3 s to parse, and Open, Save, run start and every viewer request without
+# a handle parse it). Keyed by the file's content hash plus the parser inputs,
+# not by path and modification time: the key then cannot go stale when a
+# file is replaced within the clock's resolution, and a project's file and
+# its copy in Current share one entry. Callers get a deep copy.
+_PARSE_CACHE_MAX_ENTRIES = 8
+_PARSE_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_PARSE_CACHE_LOCK = threading.Lock()
+
 
 def parse_custom_antenna_pattern_text(text: str, ref: str, *, filename, frequency_hz) -> dict:
     """Parse pattern text with the parser that matches `ref`.
 
-    `frequency_hz` must be the value the upload passed to the parser, unchanged
-    (the CSV parser copies it into the payload as given). Raises ValueError for
-    an unknown ref, or the parser's own error type for a rejected file.
+    `text` is the file decoded as the upload decodes it (UTF-8, a leading BOM
+    removed). `frequency_hz` must be the value the upload passed to the
+    parser, unchanged (the CSV parser copies it into the payload as given).
+    Raises ValueError for an unknown ref, or the parser's own error type for
+    a rejected file.
     """
     source_format = CUSTOM_ANTENNA_PATTERN_NAMES.get(ref)
     if source_format == "csv":
@@ -113,57 +136,155 @@ def validate_custom_antenna_meta(meta) -> list[str]:
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    tmp_path = path.with_name(path.name + ".tmp")
+    # A unique temp file per write (review 156-D): two uploads at once must
+    # not share one temp name.
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    tmp_path = Path(tmp_name)
     try:
-        with open(tmp_path, "wb") as fp:
+        with os.fdopen(fd, "wb") as fp:
             fp.write(data)
         os.replace(tmp_path, path)
     finally:
         tmp_path.unlink(missing_ok=True)
 
 
-def write_custom_antenna_pattern(
-    folder: Path, ref: str, text: str, *, filename, frequency_hz, write_meta: bool = True
-) -> dict:
-    """Store an accepted pattern's source text in `folder` under `ref`.
+def _content_bytes(content) -> bytes:
+    """Stored bytes for `content`: bytes as given; text (a source record's
+    "text") encoded as UTF-8, which restores the original bytes because that
+    text was decoded from them as plain UTF-8 (a BOM kept as U+FEFF)."""
+    return content if isinstance(content, bytes) else content.encode("utf-8")
 
-    Removes the other fixed name and any legacy custom_antenna.json, so the
-    folder holds exactly one pattern. Writes the meta record when write_meta
-    is True (the Current folder); a saved project folder records the same
-    keys in its config.json instead, so it gets no meta file. The caller must
-    already have parsed `text` successfully. Returns the meta record.
+
+def _source_text(raw: bytes) -> str:
+    """A source record's "text": the stored bytes as plain UTF-8, so a BOM is
+    kept (as U+FEFF) and encoding it again gives the same bytes."""
+    return raw.decode("utf-8")
+
+
+def write_custom_antenna_pattern(
+    folder: Path, ref: str, content, *, filename, frequency_hz, write_meta: bool = True
+) -> dict:
+    """Store an accepted pattern's file in `folder` under `ref`.
+
+    `content` is the uploaded file's bytes (stored unchanged), or a source
+    record's text (see _source_text). Removes the other fixed name and any
+    stale custom_antenna.json, so the folder holds exactly one pattern.
+    Writes the meta record when write_meta is True (the Current folder); a
+    saved project folder records the same keys in its config.json instead,
+    so it gets no meta file. The caller must already have parsed the content
+    successfully. Returns the meta record.
     """
     meta = {REF_KEY: ref, FILENAME_KEY: filename, FREQUENCY_KEY: frequency_hz}
     errors = validate_custom_antenna_meta(meta)
     if errors:
         raise ValueError("; ".join(errors))
     folder.mkdir(parents=True, exist_ok=True)
-    # Bytes, not text mode: no newline translation, so re-reading gives the
-    # parser exactly the text the upload gave it.
-    _atomic_write_bytes(folder / ref, text.encode("utf-8"))
+    # Meta first out, last in (review 156-D): a failure part way leaves no
+    # meta, never the new file paired with the previous upload's meta.
+    (folder / CUSTOM_ANTENNA_META_NAME).unlink(missing_ok=True)
+    _atomic_write_bytes(folder / ref, _content_bytes(content))
     for other in CUSTOM_ANTENNA_PATTERN_NAMES:
         if other != ref:
             (folder / other).unlink(missing_ok=True)
     (folder / LEGACY_CUSTOM_ANTENNA_JSON).unlink(missing_ok=True)
     if write_meta:
         _atomic_write_bytes(folder / CUSTOM_ANTENNA_META_NAME, json.dumps(meta).encode("utf-8"))
-    else:
-        (folder / CUSTOM_ANTENNA_META_NAME).unlink(missing_ok=True)
     return meta
+
+
+def _read_stored_bytes(folder: Path, ref: str) -> bytes:
+    """A stored pattern file's bytes. Raises ValueError/OSError with a reason."""
+    if ref not in CUSTOM_ANTENNA_PATTERN_NAMES:
+        raise ValueError(f"unsupported pattern reference {ref!r}")
+    path = folder / ref
+    if not path.is_file():
+        raise FileNotFoundError(f"pattern file {ref} is missing")
+    if path.stat().st_size > CUSTOM_ANTENNA_UPLOAD_MAX_BYTES:
+        raise ValueError(f"pattern file {ref} is too large")
+    raw = path.read_bytes()
+    if len(raw) > CUSTOM_ANTENNA_UPLOAD_MAX_BYTES:
+        raise ValueError(f"pattern file {ref} is too large")
+    return raw
+
+
+def _parse_pattern_bytes(raw: bytes, meta: dict) -> tuple[dict | None, str | None]:
+    """Parse a pattern file's bytes as the upload does, through the cache.
+
+    `meta` must already be valid. Returns (payload, None) for an accepted,
+    valid pattern -- a deep copy the caller may change -- or (None, reason).
+    """
+    ref = meta[REF_KEY]
+    filename = meta.get(FILENAME_KEY)
+    frequency = meta.get(FREQUENCY_KEY)
+    key = (
+        ref,
+        filename,
+        type(frequency).__name__,
+        repr(frequency),
+        hashlib.sha256(raw).hexdigest(),
+    )
+    with _PARSE_CACHE_LOCK:
+        cached = _PARSE_CACHE.get(key)
+        if cached is not None:
+            _PARSE_CACHE.move_to_end(key)
+    if cached is not None:
+        return copy.deepcopy(cached), None
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None, f"pattern file {ref} is not UTF-8 text"
+    try:
+        payload = parse_custom_antenna_pattern_text(text, ref, filename=filename, frequency_hz=frequency)
+    except CustomAntennaParseError as exc:
+        return None, f"pattern file {ref} was rejected: {getattr(exc, 'detail', None) or exc}"
+    payload = normalize_custom_antenna(payload)
+    if not (payload.get("enabled") and payload.get("validation", {}).get("is_valid")):
+        return None, f"pattern file {ref} is not a valid pattern"
+    with _PARSE_CACHE_LOCK:
+        _PARSE_CACHE[key] = payload
+        _PARSE_CACHE.move_to_end(key)
+        while len(_PARSE_CACHE) > _PARSE_CACHE_MAX_ENTRIES:
+            _PARSE_CACHE.popitem(last=False)
+    return copy.deepcopy(payload), None
+
+
+def _load_pattern(folder: Path, meta) -> tuple[dict | None, bytes | None, str | None]:
+    """(payload, the file's bytes, None), or (None, None, reason). The file is
+    read once, so the bytes are exactly the ones that were parsed."""
+    errors = validate_custom_antenna_meta(meta)
+    if errors:
+        return None, None, "; ".join(errors)
+    try:
+        raw = _read_stored_bytes(folder, meta[REF_KEY])
+    except (OSError, ValueError) as exc:
+        return None, None, str(exc)
+    payload, reason = _parse_pattern_bytes(raw, meta)
+    if payload is None:
+        return None, None, reason
+    return payload, raw, None
+
+
+def load_custom_antenna_pattern(folder: Path, meta) -> tuple[dict | None, str | None]:
+    """Parse the pattern `meta` names from `folder`.
+
+    Returns (payload, None) on success, or (None, reason) when the record is
+    invalid, the file is missing/unreadable, or the parser rejects it.
+    """
+    payload, _raw, reason = _load_pattern(folder, meta)
+    return payload, reason
 
 
 def read_custom_antenna_source(folder: Path, meta) -> tuple[dict | None, dict | None, str | None]:
     """The pattern in `folder` as a self-contained source record.
 
     Returns (source, payload, None) where source is the meta record plus the
-    file's "text" -- what a run records and a save writes -- or
-    (None, None, reason) if the file is not an accepted pattern.
+    file's "text" (see _source_text) -- what a run records and a save writes
+    -- or (None, None, reason) if the file is not an accepted pattern.
     """
-    payload, reason = load_custom_antenna_pattern(folder, meta)
+    payload, raw, reason = _load_pattern(folder, meta)
     if payload is None:
         return None, None, reason
-    text = read_custom_antenna_pattern_text(folder, meta[REF_KEY])
-    return {**{key: meta.get(key) for key in META_KEYS}, "text": text}, payload, None
+    return {**{key: meta.get(key) for key in META_KEYS}, "text": _source_text(raw)}, payload, None
 
 
 def write_custom_antenna_source(folder: Path, source, *, write_meta: bool) -> tuple[dict | None, str | None]:
@@ -176,18 +297,18 @@ def write_custom_antenna_source(folder: Path, source, *, write_meta: bool) -> tu
     if errors:
         return None, "; ".join(errors)
     try:
-        payload = parse_custom_antenna_pattern_text(
-            source["text"], meta[REF_KEY], filename=meta.get(FILENAME_KEY), frequency_hz=meta.get(FREQUENCY_KEY)
-        )
-    except CustomAntennaParseError as exc:
-        return None, f"pattern file {meta[REF_KEY]} was rejected: {getattr(exc, 'detail', None) or exc}"
-    payload = normalize_custom_antenna(payload)
-    if not (payload.get("enabled") and payload.get("validation", {}).get("is_valid")):
-        return None, f"pattern file {meta[REF_KEY]} is not a valid pattern"
+        raw = _content_bytes(source["text"])
+    except UnicodeEncodeError:
+        return None, f"pattern file {meta[REF_KEY]} is not UTF-8 text"
+    if len(raw) > CUSTOM_ANTENNA_UPLOAD_MAX_BYTES:
+        return None, f"pattern file {meta[REF_KEY]} is too large"
+    payload, reason = _parse_pattern_bytes(raw, meta)
+    if payload is None:
+        return None, reason
     written = write_custom_antenna_pattern(
         folder,
         meta[REF_KEY],
-        source["text"],
+        raw,
         filename=meta.get(FILENAME_KEY),
         frequency_hz=meta.get(FREQUENCY_KEY),
         write_meta=write_meta,
@@ -208,60 +329,29 @@ def read_custom_antenna_meta(folder: Path) -> dict | None:
 
 
 def read_custom_antenna_pattern_text(folder: Path, ref: str) -> str:
-    """Read a stored pattern's text. Raises ValueError/OSError with a reason."""
-    if ref not in CUSTOM_ANTENNA_PATTERN_NAMES:
-        raise ValueError(f"unsupported pattern reference {ref!r}")
-    path = folder / ref
-    if not path.is_file():
-        raise FileNotFoundError(f"pattern file {ref} is missing")
-    if path.stat().st_size > CUSTOM_ANTENNA_UPLOAD_MAX_BYTES:
-        raise ValueError(f"pattern file {ref} is too large")
+    """A stored pattern's text as the parser gets it (UTF-8, BOM removed).
+    Raises ValueError/OSError with a reason."""
+    raw = _read_stored_bytes(folder, ref)
     try:
-        return path.read_bytes().decode("utf-8-sig")
+        return raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ValueError(f"pattern file {ref} is not UTF-8 text") from exc
 
 
-def load_custom_antenna_pattern(folder: Path, meta) -> tuple[dict | None, str | None]:
-    """Parse the pattern `meta` names from `folder`.
-
-    Returns (payload, None) on success, or (None, reason) when the record is
-    invalid, the file is missing/unreadable, or the parser rejects it.
-    """
-    errors = validate_custom_antenna_meta(meta)
-    if errors:
-        return None, "; ".join(errors)
-    ref = meta[REF_KEY]
-    try:
-        text = read_custom_antenna_pattern_text(folder, ref)
-    except (OSError, ValueError) as exc:
-        return None, str(exc)
-    try:
-        payload = parse_custom_antenna_pattern_text(
-            text, ref, filename=meta.get(FILENAME_KEY), frequency_hz=meta.get(FREQUENCY_KEY)
-        )
-    except CustomAntennaParseError as exc:
-        return None, f"pattern file {ref} was rejected: {getattr(exc, 'detail', None) or exc}"
-    payload = normalize_custom_antenna(payload)
-    if not (payload.get("enabled") and payload.get("validation", {}).get("is_valid")):
-        return None, f"pattern file {ref} is not a valid pattern"
-    return payload, None
-
-
 def copy_custom_antenna_pattern(src_dir: Path, dst_dir: Path, meta) -> tuple[dict | None, str | None]:
     """Copy the pattern `meta` names from `src_dir` to `dst_dir`, replacing
-    whatever pattern `dst_dir` held.
+    whatever pattern `dst_dir` held, with a meta record.
 
-    The source is parsed first (load_custom_antenna_pattern) and only copied
-    if it is accepted, so a missing, oversized or rejected file is never
-    propagated. Returns (meta written to dst_dir, None) or (None, reason).
+    The source is parsed first and only copied if it is accepted, so a
+    missing, oversized or rejected file is never propagated. The bytes copied
+    are the ones parsed. Returns (meta written to dst_dir, None) or
+    (None, reason).
     """
-    payload, reason = load_custom_antenna_pattern(src_dir, meta)
+    payload, raw, reason = _load_pattern(src_dir, meta)
     if payload is None:
         return None, reason
-    text = read_custom_antenna_pattern_text(src_dir, meta[REF_KEY])
     written = write_custom_antenna_pattern(
-        dst_dir, meta[REF_KEY], text, filename=meta.get(FILENAME_KEY), frequency_hz=meta.get(FREQUENCY_KEY)
+        dst_dir, meta[REF_KEY], raw, filename=meta.get(FILENAME_KEY), frequency_hz=meta.get(FREQUENCY_KEY)
     )
     return written, None
 
@@ -273,48 +363,8 @@ def meta_from_rf(rf) -> dict:
     return {key: rf.get(key) for key in META_KEYS}
 
 
-def _is_valid_payload(payload) -> bool:
-    return isinstance(payload, dict) and bool(
-        payload.get("enabled") and (payload.get("validation") or {}).get("is_valid")
-    )
-
-
-def read_legacy_custom_antenna_payload(folder: Path) -> dict | None:
-    """The normalized payload in `folder`/custom_antenna.json, or None if it is
-    absent, unreadable, oversized or not a valid pattern."""
-    path = folder / LEGACY_CUSTOM_ANTENNA_JSON
-    try:
-        if not path.is_file() or path.stat().st_size > 4 * CUSTOM_ANTENNA_UPLOAD_MAX_BYTES:
-            return None
-        with open(path, encoding="utf-8") as fp:
-            payload = normalize_custom_antenna(json.load(fp))
-    except (OSError, ValueError):
-        return None
-    return payload if _is_valid_payload(payload) else None
-
-
-def carry_forward_legacy_custom_antenna(folder: Path, payload) -> bool:
-    """Write an existing legacy pattern's payload as `folder`/custom_antenna.json.
-
-    veeresh (2026-11-11), Stage 5: the legacy format is never produced from a
-    new upload. This is used only to keep a pattern that already came from a
-    legacy project -- its working copy in Current while it is open, and the
-    project's own file when it is saved again -- so re-saving such a project
-    does not drop its pattern. Removes any CSV/FFD and meta in `folder`, so
-    the folder holds exactly one pattern. Returns False (writing nothing) for
-    an invalid payload.
-    """
-    payload = normalize_custom_antenna(payload) if isinstance(payload, dict) else None
-    if not _is_valid_payload(payload):
-        return False
-    folder.mkdir(parents=True, exist_ok=True)
-    _atomic_write_bytes(folder / LEGACY_CUSTOM_ANTENNA_JSON, json.dumps(payload).encode("utf-8"))
-    for name in (*CUSTOM_ANTENNA_PATTERN_NAMES, CUSTOM_ANTENNA_META_NAME):
-        (folder / name).unlink(missing_ok=True)
-    return True
-
-
 def clear_custom_antenna_pattern(folder: Path) -> None:
-    """Remove every stored pattern file, the meta record and any legacy JSON."""
+    """Remove every stored pattern file, the meta record and any stale
+    custom_antenna.json."""
     for name in (*CUSTOM_ANTENNA_PATTERN_NAMES, CUSTOM_ANTENNA_META_NAME, LEGACY_CUSTOM_ANTENNA_JSON):
         (folder / name).unlink(missing_ok=True)

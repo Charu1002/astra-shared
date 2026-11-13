@@ -55,9 +55,9 @@ def test_csv_upload_stores_source_text_and_reparses_identically(current_dir, tmp
     body = response.get_json()
 
     folder = _find_current(tmp_path)
-    # Text exactly as the parser received it: BOM stripped by the upload's
-    # utf-8-sig decode, CRLF line endings untouched.
-    assert (folder / store.CUSTOM_ANTENNA_CSV_NAME).read_bytes() == CSV_TEXT.encode("utf-8")
+    # The uploaded file byte for byte (review 156-H, Issue #149 "content
+    # unchanged"): BOM and CRLF line endings kept.
+    assert (folder / store.CUSTOM_ANTENNA_CSV_NAME).read_bytes() == raw
     assert not (folder / store.CUSTOM_ANTENNA_FFD_NAME).exists()
     assert not (folder / store.LEGACY_CUSTOM_ANTENNA_JSON).exists()
 
@@ -73,6 +73,9 @@ def test_csv_upload_stores_source_text_and_reparses_identically(current_dir, tmp
     payload, reason = store.load_custom_antenna_pattern(folder, meta)
     assert reason is None
     assert payload == satellite_planner.normalize_custom_antenna(body["custom_antenna"])
+    # The run/save source record round-trips to the same bytes.
+    source, _, _ = store.read_custom_antenna_source(folder, meta)
+    assert source["text"].encode("utf-8") == raw
 
 
 def test_ffd_after_csv_replaces_it_and_header_less_ffd_reparses_with_recorded_frequency(current_dir, tmp_path):
@@ -123,6 +126,42 @@ def test_upload_parsed_but_marked_invalid_keeps_the_previous_pattern(current_dir
     assert store.read_custom_antenna_meta(folder)["custom_antenna_filename"] == "good.csv"
 
 
+@pytest.mark.parametrize("endpoint, ext", [("upload_csv", "csv"), ("upload_ffd", "ffd")])
+@pytest.mark.parametrize("frequency_hz", ["-12000000000", "abc", "NaN", "inf", "Infinity", "0"])
+def test_upload_with_a_frequency_the_store_rejects_is_refused_before_parsing(
+    current_dir, tmp_path, endpoint, ext, frequency_hz
+):
+    # Review 156-B: a CSV parses with a negative frequency, but the store
+    # cannot record it -- refused with 422 rather than a success the server
+    # never stored. The previous pattern stays.
+    with APP.test_client() as client:
+        assert _upload(client, "upload_csv", CSV_TEXT.encode(), "good.csv").status_code == 200
+        content = CSV_TEXT.encode() if ext == "csv" else FFD_NO_HEADER.encode()
+        response = _upload(client, endpoint, content, f"bad.{ext}", frequency_hz=frequency_hz)
+    assert response.status_code == 422, response.get_json()
+    assert response.get_json()["error"]["code"] == "ca_upload_invalid_input"
+    assert store.read_custom_antenna_meta(_find_current(tmp_path))["custom_antenna_filename"] == "good.csv"
+
+
+def test_upload_with_an_overlong_file_name_is_refused(current_dir, tmp_path):
+    with APP.test_client() as client:
+        response = _upload(client, "upload_csv", CSV_TEXT.encode(), "x" * 300 + ".csv")
+    assert response.status_code == 422
+    assert response.get_json()["error"]["code"] == "ca_upload_invalid_input"
+
+
+def test_upload_the_server_could_not_store_is_an_error(current_dir, tmp_path, monkeypatch):
+    # Review 156-B: Save and runs read the stored file, so a valid pattern
+    # that could not be stored must not be reported as loaded.
+    monkeypatch.setattr(satellite_planner, "_store_uploaded_custom_antenna_pattern", lambda *a, **k: None)
+    with APP.test_client() as client:
+        response = _upload(client, "upload_csv", CSV_TEXT.encode(), "a.csv")
+    assert response.status_code == 500
+    body = response.get_json()
+    assert body["success"] is False
+    assert body["error"]["code"] == "ca_upload_store_failed"
+
+
 def test_current_loader_reads_the_stored_source_file(current_dir, tmp_path, monkeypatch):
     with APP.test_client() as client:
         response = _upload(client, "upload_csv", CSV_TEXT.encode(), "a.csv", frequency_hz="12000000000")
@@ -145,8 +184,9 @@ def test_clear_current_keeps_the_pattern_but_still_clears_run_output(current_dir
     assert (folder / store.CUSTOM_ANTENNA_META_NAME).is_file()
     assert not (folder / "coverage_grid.csv").exists()
     assert not (folder / "config.json").exists()
-    # Stage 5: an opened legacy project's working copy is user input too.
-    assert (folder / store.LEGACY_CUSTOM_ANTENNA_JSON).is_file()
+    # The older format is not supported (Issue #149): a stale copy is just
+    # another .json to clear.
+    assert not (folder / store.LEGACY_CUSTOM_ANTENNA_JSON).exists()
 
 
 def test_clear_route_removes_the_stored_pattern(current_dir, tmp_path):
@@ -404,6 +444,12 @@ def _save_messages():
     return list(satellite_planner.get_user_state(USER_ID).save_progress.get("messages") or [])
 
 
+def _save_result_warnings():
+    """The warnings the last save returned for the page (review 156-G)."""
+    result = satellite_planner.get_user_state(USER_ID).save_progress.get("result") or {}
+    return list(result.get("warnings") or [])
+
+
 def _project_files(project_dir: Path) -> set[str]:
     return {p.name for p in project_dir.iterdir() if p.is_file()}
 
@@ -428,7 +474,20 @@ def test_config_only_save_writes_currents_pattern_file_not_the_browsers_payload(
     monkeypatch.setattr(satellite_planner, "PROJECTS_DIR", tmp_path)
     _store_in_current(tmp_path, CSV_TEXT, "My Pattern.csv")
 
-    satellite_planner._do_save_project(_custom_save_payload("SaveCsv", **FORGED_BROWSER_RF), user_id=USER_ID)
+    # Review 156-A: a page pattern that is not Current's file saves no file
+    # (and says so) -- the page's pattern is only compared, never written.
+    satellite_planner._do_save_project(_custom_save_payload("SaveForged", **FORGED_BROWSER_RF), user_id=USER_ID)
+    forged_dir = satellite_planner.get_project_dir("SaveForged", user_id=USER_ID)
+    assert not (_project_files(forged_dir) & {"custom_antenna.csv", "custom_antenna.ffd"})
+    assert _save_result_warnings() and "pattern file was not saved" in _save_result_warnings()[0]
+
+    # The page showing Current's pattern: Current's file is written, and the
+    # page-sent reference/filename/frequency are still ignored.
+    page = _current_payload()
+    satellite_planner._do_save_project(
+        _custom_save_payload("SaveCsv", **{**FORGED_BROWSER_RF, "custom_antenna": page}), user_id=USER_ID
+    )
+    assert _save_result_warnings() == []
 
     project_dir = satellite_planner.get_project_dir("SaveCsv", user_id=USER_ID)
     assert (project_dir / "custom_antenna.csv").read_bytes() == CSV_TEXT.encode("utf-8")
@@ -487,11 +546,13 @@ def test_non_custom_save_writes_no_pattern_even_if_current_has_one(tmp_path, mon
 def test_overwrite_save_replaces_the_other_format(tmp_path, monkeypatch):
     monkeypatch.setattr(satellite_planner, "PROJECTS_DIR", tmp_path)
     _store_in_current(tmp_path, FFD_NO_HEADER, "a.ffd", ref="custom_antenna.ffd")
-    satellite_planner._do_save_project(_custom_save_payload("SaveSwap"), user_id=USER_ID)
+    satellite_planner._do_save_project(
+        _custom_save_payload("SaveSwap", custom_antenna=_current_payload()), user_id=USER_ID
+    )
     assert "custom_antenna.ffd" in _project_files(satellite_planner.get_project_dir("SaveSwap", user_id=USER_ID))
 
     _store_in_current(tmp_path, CSV_TEXT, "b.csv")
-    payload = _custom_save_payload("SaveSwap")
+    payload = _custom_save_payload("SaveSwap", custom_antenna=_current_payload())
     payload["overwrite"] = True
     satellite_planner._do_save_project(payload, user_id=USER_ID)
 
@@ -601,8 +662,9 @@ def test_autosave_records_currents_reference_and_writes_no_json_pattern(tmp_path
 
 
 # ---------------------------------------------------------------------------
-# Stage 5: a legacy custom_antenna.json project keeps its pattern through
-# Open -> run -> Save, and Open says it is in the older format.
+# The older custom_antenna.json format is not supported (Issue #149,
+# "Compatibility"): Open reports the pattern as not restored, and nothing
+# writes that format.
 # ---------------------------------------------------------------------------
 
 LEGACY_PAYLOAD = satellite_planner.normalize_custom_antenna(
@@ -612,79 +674,60 @@ LEGACY_PAYLOAD = satellite_planner.normalize_custom_antenna(
 )
 
 
-def _legacy_project(tmp_path, monkeypatch, name, write_json=True):
+def _legacy_project(tmp_path, monkeypatch, name):
     project_dir = _saved_project(
         tmp_path, monkeypatch, name, antenna_model="custom", custom_antenna_ref="custom_antenna.json"
     )
-    if write_json:
-        (project_dir / "custom_antenna.json").write_text(json.dumps(LEGACY_PAYLOAD), encoding="utf-8")
+    (project_dir / "custom_antenna.json").write_text(json.dumps(LEGACY_PAYLOAD), encoding="utf-8")
     return project_dir
 
 
-def test_open_legacy_project_keeps_a_working_copy_and_says_it_is_the_older_format(tmp_path, monkeypatch):
+def test_open_legacy_project_reports_the_pattern_as_not_restored(tmp_path, monkeypatch):
     _legacy_project(tmp_path, monkeypatch, "LegacyOpen")
     _store_in_current(tmp_path, CSV_B, "previous.csv")
 
     with APP.test_client() as client:
         data = client.get("/load_project/LegacyOpen").get_json()
 
-    assert data["rf"]["custom_antenna"] == LEGACY_PAYLOAD
-    assert data["custom_antenna_restore_warning"] == satellite_planner.CUSTOM_ANTENNA_LEGACY_OPEN_NOTICE
-    assert "older custom_antenna.json format" in data["custom_antenna_restore_warning"]
+    assert data["rf"]["custom_antenna"]["enabled"] is False
+    assert data["custom_antenna_restore_warning"] == (
+        "The Custom Antenna pattern could not be loaded (the project does not include a pattern file). "
+        "Upload the pattern CSV or FFD file again."
+    )
+    # Nothing is kept in Current, not even the previous upload.
     current = _current(tmp_path)
-    assert {p.name for p in current.iterdir()} & {
+    assert not {p.name for p in current.iterdir()} & {
         *store.CUSTOM_ANTENNA_PATTERN_NAMES,
         store.CUSTOM_ANTENNA_META_NAME,
         store.LEGACY_CUSTOM_ANTENNA_JSON,
-    } == {store.LEGACY_CUSTOM_ANTENNA_JSON}
-    # Runs find it, and /clear_current (run before every simulation) keeps it.
-    with APP.test_client() as client:
-        assert client.post("/clear_current").status_code == 200
-    assert satellite_planner._load_current_custom_antenna_payload(USER_ID) == LEGACY_PAYLOAD
+    }
+    assert satellite_planner._load_current_custom_antenna_payload(USER_ID) is None
 
 
-def test_open_legacy_project_with_its_json_missing_warns_and_keeps_nothing(tmp_path, monkeypatch):
-    _legacy_project(tmp_path, monkeypatch, "LegacyMissing", write_json=False)
-    with APP.test_client() as client:
-        data = client.get("/load_project/LegacyMissing").get_json()
-    assert "could not be loaded" in data["custom_antenna_restore_warning"]
-    assert not (_current(tmp_path) / store.LEGACY_CUSTOM_ANTENNA_JSON).exists()
-
-
-def test_resaving_an_opened_legacy_project_keeps_its_pattern(tmp_path, monkeypatch):
+def test_resaving_an_opened_legacy_project_writes_no_json_pattern_and_warns(tmp_path, monkeypatch):
     _legacy_project(tmp_path, monkeypatch, "LegacyResave")
     with APP.test_client() as client:
         client.get("/load_project/LegacyResave")
 
-    payload = _custom_save_payload("LegacyResave", **FORGED_BROWSER_RF)
-    payload["overwrite"] = True  # the save path that rmtree's the project folder first
-    earlier = len(_save_messages())
+    payload = _custom_save_payload("LegacyResave", custom_antenna=LEGACY_PAYLOAD)  # a stale page
+    payload["overwrite"] = True
     satellite_planner._do_save_project(payload, user_id=USER_ID)
-    messages = _save_messages()[earlier:]
 
     project_dir = satellite_planner.get_project_dir("LegacyResave", user_id=USER_ID)
     files = _project_files(project_dir)
-    assert store.LEGACY_CUSTOM_ANTENNA_JSON in files
-    assert not files & {*store.CUSTOM_ANTENNA_PATTERN_NAMES, store.CUSTOM_ANTENNA_META_NAME}
+    assert not files & {*store.CUSTOM_ANTENNA_PATTERN_NAMES, store.LEGACY_CUSTOM_ANTENNA_JSON}
     rf = json.loads((project_dir / "config.json").read_text(encoding="utf-8"))["rf"]
-    assert rf["custom_antenna_ref"] == "custom_antenna.json"
-    assert "custom_antenna_filename" not in rf
-    assert rf["custom_antenna"] == satellite_planner.default_custom_antenna()
-    assert satellite_planner.CUSTOM_ANTENNA_LEGACY_SAVE_NOTICE in messages
-    assert not any("pattern file was not saved" in m for m in messages)
-
-    with APP.test_client() as client:
-        reopened = client.get("/load_project/LegacyResave").get_json()
-    assert reopened["rf"]["custom_antenna"] == LEGACY_PAYLOAD
+    assert not any(key in rf for key in store.META_KEYS)
+    assert any("pattern file was not saved" in m for m in _save_result_warnings())
 
 
-def test_uploading_a_file_after_opening_a_legacy_project_saves_the_file_instead(tmp_path, monkeypatch):
+def test_uploading_a_file_after_opening_a_legacy_project_saves_the_file(tmp_path, monkeypatch):
     _legacy_project(tmp_path, monkeypatch, "LegacyUpgrade")
     with APP.test_client() as client:
         client.get("/load_project/LegacyUpgrade")
         assert _upload(client, "upload_csv", CSV_B.encode(), "new.csv").status_code == 200
 
-    payload = _custom_save_payload("LegacyUpgrade")
+    payload = _custom_save_payload("LegacyUpgrade", custom_antenna=_current_payload())
     payload["overwrite"] = True
     satellite_planner._do_save_project(payload, user_id=USER_ID)
 
@@ -695,66 +738,90 @@ def test_uploading_a_file_after_opening_a_legacy_project_saves_the_file_instead(
     assert (rf["custom_antenna_ref"], rf["custom_antenna_filename"]) == ("custom_antenna.csv", "new.csv")
 
 
-def test_run_from_an_opened_legacy_project_saves_its_pattern_after_a_new_upload(tmp_path, monkeypatch):
-    _legacy_project(tmp_path, monkeypatch, "LegacyRun")
-    with APP.test_client() as client:
-        client.get("/load_project/LegacyRun")
-    record = {"custom_antenna": LEGACY_PAYLOAD}
-    satellite_planner._record_run_custom_antenna_source(record, {"antenna_model": "custom"}, USER_ID)
-    assert record.get("custom_antenna_legacy") is True
-    assert "custom_antenna_source" not in record
+# ---------------------------------------------------------------------------
+# Review 156-A: a save checks Current's file against the page's pattern, and
+# an overwrite keeps the project's own file when it is the pattern saved.
+# Current is one folder per account, so another tab or device can change it
+# between Open and Save.
+# ---------------------------------------------------------------------------
 
-    _store_in_current(tmp_path, CSV_B, "uploaded-later.csv")
-    satellite_planner._do_save_project(
-        _custom_save_payload("LegacyRunSaved"), user_id=USER_ID, run_binding=_binding(record)
+CSV_Z = "psi_deg,phi_deg,gain_dbi\n0,0,30\n0,90,25\n30,0,22\n30,90,19\n"
+
+
+def _opened_project_x(tmp_path, monkeypatch, name):
+    """Tab A: a project saved with pattern X, then opened (Current holds X).
+    Returns (project_dir, X's payload as the page holds it)."""
+    monkeypatch.setattr(satellite_planner, "PROJECTS_DIR", tmp_path)
+    _store_in_current(tmp_path, CSV_TEXT, "x.csv")
+    satellite_planner._do_save_project(_custom_save_payload(name, custom_antenna=_current_payload()), user_id=USER_ID)
+    with APP.test_client() as client:
+        page = client.get(f"/load_project/{name}").get_json()["rf"]["custom_antenna"]
+    # The browser's JSON round trip (integral floats come back as ints).
+    return satellite_planner.get_project_dir(name, user_id=USER_ID), json.loads(json.dumps(page))
+
+
+def _save_overwrite(name, page):
+    payload = _custom_save_payload(name, custom_antenna=page)
+    payload["overwrite"] = True
+    satellite_planner._do_save_project(payload, user_id=USER_ID)
+
+
+@pytest.mark.parametrize("other_tab", ["uploads_y", "clears_current"])
+def test_two_tab_overwrite_keeps_the_projects_own_pattern(tmp_path, monkeypatch, other_tab):
+    project_dir, page = _opened_project_x(tmp_path, monkeypatch, "TwoTabs")
+    if other_tab == "uploads_y":  # S1b (S1 leaves Current the same way)
+        _store_in_current(tmp_path, CSV_B, "other.csv")
+    else:  # S6: the other tab opens a non-custom project, or uses New Project / Clear
+        store.clear_custom_antenna_pattern(_current(tmp_path))
+
+    _save_overwrite("TwoTabs", page)
+
+    assert (project_dir / "custom_antenna.csv").read_bytes() == CSV_TEXT.encode("utf-8")
+    rf = json.loads((project_dir / "config.json").read_text(encoding="utf-8"))["rf"]
+    assert rf["custom_antenna_filename"] == "x.csv"
+    assert _save_result_warnings() == []
+
+
+def test_overwrite_with_a_different_page_pattern_does_not_keep_the_old_file(tmp_path, monkeypatch):
+    project_dir, _page = _opened_project_x(tmp_path, monkeypatch, "TwoTabsZ")
+    _store_in_current(tmp_path, CSV_B, "other.csv")  # the other tab's pattern
+    z = satellite_planner.normalize_custom_antenna(
+        store.parse_custom_antenna_pattern_text(CSV_Z, "custom_antenna.csv", filename="z.csv", frequency_hz="12000000000")
     )
-    project_dir = satellite_planner.get_project_dir("LegacyRunSaved", user_id=USER_ID)
-    assert store.LEGACY_CUSTOM_ANTENNA_JSON in _project_files(project_dir)
+
+    _save_overwrite("TwoTabsZ", z)
+
+    assert not (_project_files(project_dir) & {"custom_antenna.csv", "custom_antenna.ffd"})
+    assert any("pattern file was not saved" in m for m in _save_result_warnings())
+
+
+def test_two_tab_save_as_warns_and_writes_no_file(tmp_path, monkeypatch):
+    _project_dir, page = _opened_project_x(tmp_path, monkeypatch, "TwoTabsSrc")
+    _store_in_current(tmp_path, CSV_B, "other.csv")
+
+    satellite_planner._do_save_project(_custom_save_payload("TwoTabsCopy", custom_antenna=page), user_id=USER_ID)
+
+    copy_dir = satellite_planner.get_project_dir("TwoTabsCopy", user_id=USER_ID)
+    assert not (_project_files(copy_dir) & {"custom_antenna.csv", "custom_antenna.ffd"})
+    assert any("pattern file was not saved" in m for m in _save_result_warnings())
+
+
+def test_single_tab_open_then_save_keeps_the_pattern(tmp_path, monkeypatch):
+    project_dir, page = _opened_project_x(tmp_path, monkeypatch, "OneTab")
+    _save_overwrite("OneTab", page)
+    assert (project_dir / "custom_antenna.csv").read_bytes() == CSV_TEXT.encode("utf-8")
+    assert _save_result_warnings() == []
+
+
+def test_page_without_a_pattern_saves_no_file(tmp_path, monkeypatch):
+    # S2/S5: a rejected upload, an un-uploaded pick or a reload leaves the page
+    # with no pattern; Current's earlier upload is not saved in its place.
+    monkeypatch.setattr(satellite_planner, "PROJECTS_DIR", tmp_path)
+    _store_in_current(tmp_path, CSV_TEXT, "earlier.csv")
+    satellite_planner._do_save_project(_custom_save_payload("NoPagePattern"), user_id=USER_ID)
+    project_dir = satellite_planner.get_project_dir("NoPagePattern", user_id=USER_ID)
     assert "custom_antenna.csv" not in _project_files(project_dir)
-    with APP.test_client() as client:
-        assert client.get("/load_project/LegacyRunSaved").get_json()["rf"]["custom_antenna"] == LEGACY_PAYLOAD
-
-
-def test_run_not_using_the_legacy_working_copy_records_nothing(tmp_path, monkeypatch):
-    _legacy_project(tmp_path, monkeypatch, "LegacyOther")
-    with APP.test_client() as client:
-        client.get("/load_project/LegacyOther")
-    other = satellite_planner.normalize_custom_antenna(
-        store.parse_custom_antenna_pattern_text(CSV_B, "custom_antenna.csv", filename="b.csv", frequency_hz="12000000000")
-    )
-    record = {"custom_antenna": other}
-    satellite_planner._record_run_custom_antenna_source(record, {"antenna_model": "custom"}, USER_ID)
-    assert "custom_antenna_legacy" not in record and "custom_antenna_source" not in record
-    # A run recorded before Stage 5 falls back to Current's working copy only if it matches.
-    data = _custom_save_payload("x")
-    assert satellite_planner._project_save_custom_antenna_source(data, _binding(record), USER_ID) is None
-    assert satellite_planner._project_save_custom_antenna_source(
-        data, _binding({"custom_antenna": LEGACY_PAYLOAD}), USER_ID
-    ) == {"legacy_payload": LEGACY_PAYLOAD}
-
-
-def test_opening_a_source_file_project_removes_the_legacy_working_copy(tmp_path, monkeypatch):
-    _legacy_project(tmp_path, monkeypatch, "LegacyFirst")
-    project_dir = _saved_project(tmp_path, monkeypatch, "FileSecond", **FFD_META)
-    (project_dir / "custom_antenna.ffd").write_bytes(FFD_NO_HEADER.encode("utf-8"))
-    with APP.test_client() as client:
-        client.get("/load_project/LegacyFirst")
-        data = client.get("/load_project/FileSecond").get_json()
-    assert "custom_antenna_restore_warning" not in data
-    assert not (_current(tmp_path) / store.LEGACY_CUSTOM_ANTENNA_JSON).exists()
-
-
-def test_legacy_store_helpers_refuse_invalid_payloads(tmp_path):
-    assert store.carry_forward_legacy_custom_antenna(tmp_path, {"enabled": False}) is False
-    assert store.carry_forward_legacy_custom_antenna(tmp_path, None) is False
-    assert not (tmp_path / store.LEGACY_CUSTOM_ANTENNA_JSON).exists()
-    (tmp_path / store.LEGACY_CUSTOM_ANTENNA_JSON).write_text("{not json", encoding="utf-8")
-    assert store.read_legacy_custom_antenna_payload(tmp_path) is None
-
-    (tmp_path / "custom_antenna.csv").write_text(CSV_TEXT, encoding="utf-8")
-    assert store.carry_forward_legacy_custom_antenna(tmp_path, LEGACY_PAYLOAD) is True
-    assert store.read_legacy_custom_antenna_payload(tmp_path) == LEGACY_PAYLOAD
-    assert not (tmp_path / "custom_antenna.csv").exists()
+    assert any("pattern file was not saved" in m for m in _save_result_warnings())
 
 
 # ---------------------------------------------------------------------------
@@ -882,16 +949,29 @@ def test_pattern_counts_against_the_zip_content_cap(tmp_path, monkeypatch):
     assert "antenna pattern" in response.get_json()["error"]
 
 
+def test_an_oversized_pattern_member_does_not_count_against_the_zip_content_cap(tmp_path, monkeypatch):
+    # It is never read (reported as not restorable), so it must not make the
+    # import fail the content cap either.
+    monkeypatch.setattr(satellite_planner, "CUSTOM_ANTENNA_UPLOAD_MAX_BYTES", 20)
+    config = json.dumps(_import_config("ImpCapBig", **CSV_META))
+    monkeypatch.setattr(satellite_planner, "IMPORT_PROJECT_ZIP_CONTENT_MAX_BYTES", len(config) + 10)
+    body, _project_dir, _rf = _imported(
+        tmp_path, monkeypatch, "ImpCapBig", {"config.json": config, "custom_antenna.csv": CSV_TEXT}
+    )
+    assert "larger than" in body["custom_antenna_message"]
+
+
 @pytest.mark.parametrize(
     "rf_extra, members, expected",
     [
-        # Legacy pre-parsed pattern: never trusted on import.
+        # The older custom_antenna.json format is not supported (Issue #149):
+        # reported with the item-7 message.
         (
             {"custom_antenna_ref": "custom_antenna.json"},
             {"custom_antenna.json": json.dumps({"enabled": True})},
-            "older custom_antenna.json format",
+            "was not in the import",
         ),
-        ({}, {"custom_antenna.json": json.dumps({"enabled": True})}, "older custom_antenna.json format"),
+        ({}, {"custom_antenna.json": json.dumps({"enabled": True})}, "was not in the import"),
         # A reference that is not one of the fixed names.
         ({**CSV_META, "custom_antenna_ref": "../custom_antenna.csv"}, {}, "reference is invalid"),
         ({**CSV_META, "custom_antenna_frequency_hz": "-5"}, {"custom_antenna.csv": CSV_TEXT}, "reference is invalid"),
@@ -936,8 +1016,11 @@ def test_non_custom_import_reports_nothing_about_patterns(tmp_path, monkeypatch)
 
 def test_save_download_zip_import_round_trip(tmp_path, monkeypatch):
     monkeypatch.setattr(satellite_planner, "PROJECTS_DIR", tmp_path)
-    _store_in_current(tmp_path, FFD_NO_HEADER, "Round Trip.ffd", ref="custom_antenna.ffd")
-    satellite_planner._do_save_project(_custom_save_payload("RoundTrip"), user_id=USER_ID)
+    uploaded = b"\xef\xbb\xbf" + FFD_NO_HEADER.replace("\n", "\r\n").encode("utf-8")  # BOM + CRLF
+    _store_in_current(tmp_path, uploaded, "Round Trip.ffd", ref="custom_antenna.ffd")
+    satellite_planner._do_save_project(
+        _custom_save_payload("RoundTrip", custom_antenna=_current_payload()), user_id=USER_ID
+    )
     project_dir = satellite_planner.get_project_dir("RoundTrip", user_id=USER_ID)
     with APP.test_client() as client:
         before = client.get("/load_project/RoundTrip").get_json()["rf"]["custom_antenna"]
@@ -952,6 +1035,41 @@ def test_save_download_zip_import_round_trip(tmp_path, monkeypatch):
         assert response.get_json()["custom_antenna_restored"] is True
         after = client.get("/load_project/RoundTrip").get_json()["rf"]["custom_antenna"]
     assert after == before and after["validation"]["is_valid"] is True
+    # Issue #149 Test 3: the imported file is byte-identical to the upload.
+    assert (project_dir / "custom_antenna.ffd").read_bytes() == uploaded
+
+
+def test_zip_download_of_config_json_alone_carries_its_pattern_file(tmp_path, monkeypatch):
+    # Review 156-I / Issue #149 item 5.
+    monkeypatch.setattr(satellite_planner, "PROJECTS_DIR", tmp_path)
+    _store_in_current(tmp_path, CSV_TEXT, "Paired.csv")
+    satellite_planner._do_save_project(
+        _custom_save_payload("Paired", custom_antenna=_current_payload()), user_id=USER_ID
+    )
+    project_dir = satellite_planner.get_project_dir("Paired", user_id=USER_ID)
+    with APP.test_client() as client:
+        zipped = client.post("/user_files/Paired/download_zip", json={"filenames": ["config.json"]})
+        assert zipped.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(zipped.data)) as archive:
+            assert sorted(archive.namelist()) == ["config.json", "custom_antenna.csv"]
+        import shutil
+
+        shutil.rmtree(project_dir)
+        response = _import(client, zipped.data)
+        assert response.get_json()["custom_antenna_restored"] is True
+
+
+def test_zip_download_of_a_non_custom_config_adds_no_pattern_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(satellite_planner, "PROJECTS_DIR", tmp_path)
+    payload = _custom_save_payload("PairedGauss")
+    payload["rf"]["antenna_model"] = "gaussian"
+    satellite_planner._do_save_project(payload, user_id=USER_ID)
+    project_dir = satellite_planner.get_project_dir("PairedGauss", user_id=USER_ID)
+    (project_dir / "custom_antenna.csv").write_text(CSV_TEXT, encoding="utf-8")  # stray file
+    with APP.test_client() as client:
+        zipped = client.post("/user_files/PairedGauss/download_zip", json={"filenames": ["config.json"]})
+    with zipfile.ZipFile(io.BytesIO(zipped.data)) as archive:
+        assert archive.namelist() == ["config.json"]
 
 
 def _cli_config(tmp_path, **rf_extra):
@@ -993,21 +1111,12 @@ def test_cli_rejects_a_pattern_reference_it_cannot_load(tmp_path, rf_extra, file
         cli_config.load_config(path)
 
 
-def test_cli_still_reads_a_legacy_json_pattern(tmp_path):
-    payload = {
-        "enabled": True,
-        "source_format": "csv",
-        "frequency_hz": 12_000_000_000,
-        "psi_deg": [0, 30],
-        "phi_deg": [0, 90],
-        "gain_dbi": [[10, 9], [8, 7]],
-    }
-    (tmp_path / "custom_antenna.json").write_text(json.dumps(payload), encoding="utf-8")
+def test_cli_rejects_a_legacy_json_pattern_reference(tmp_path):
+    # Issue #149: the older custom_antenna.json format is not read.
+    (tmp_path / "custom_antenna.json").write_text(json.dumps(LEGACY_PAYLOAD), encoding="utf-8")
     path = _cli_config(tmp_path, custom_antenna_ref="custom_antenna.json")
-    # The legacy path hands back the file's JSON as-is (normalized later in
-    # the CLI, unchanged behavior); it must still be a usable pattern.
-    loaded = cli_config.load_config(path)["rf"]["custom_antenna"]
-    assert satellite_planner.normalize_custom_antenna(loaded)["validation"]["is_valid"] is True
+    with pytest.raises(ValueError, match="custom_antenna.json is no longer supported"):
+        cli_config.load_config(path)
 
 
 def test_pattern_file_label_is_wired_for_upload_open_and_clear():
@@ -1027,3 +1136,7 @@ def test_pattern_file_label_is_wired_for_upload_open_and_clear():
     assert "window.setCustomPatternLoadedName(rf.custom_antenna_filename" in project_js  # after Open
     assert "if (customPatternInput) customPatternInput.value = '';" in project_js  # Open drops an unsent choice
     assert "data.custom_antenna_message" in project_js  # import message
+    # Review 156-G: save warnings outlive the overlay; progress rows are text.
+    assert "result.warnings" in project_js
+    assert "row.textContent = m;" in project_js
+    assert "'<div class=\"save-progress-msg\">' + m" not in project_js

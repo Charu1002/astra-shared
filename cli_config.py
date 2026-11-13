@@ -24,7 +24,6 @@ from astra_shared.worldcover import get_geojson_bounding_box, load_city_boundary
 
 from config_ui import MAX_GRID_POINTS
 from custom_antenna_store import (
-    CUSTOM_ANTENNA_PATTERN_NAMES,
     LEGACY_CUSTOM_ANTENNA_JSON,
     load_custom_antenna_pattern,
     meta_from_rf,
@@ -64,10 +63,6 @@ BOUNDARIES_DIR = next(
     ),
     REPO_ROOT / "data" / "boundaries",
 )
-# Legacy (read-only) pattern file name; the stored CSV/FFD names and their
-# loader are shared with the GUI in custom_antenna_store.
-CUSTOM_ANTENNA_PROJECT_FILENAME = LEGACY_CUSTOM_ANTENNA_JSON
-
 REQUIRED_SECTIONS = ("constellation", "rf", "analysis")
 
 
@@ -149,28 +144,26 @@ def _hydrate_custom_antenna_reference(config: dict, project_dir: Path) -> None:
     frequency_hz -- the same loader the GUI uses -- and an inline
     rf.custom_antenna next to it is ignored. A reference that cannot be
     loaded raises ValueError naming the reason, rather than quietly running
-    without the pattern. A legacy custom_antenna.json reference is still read.
+    without the pattern. The older custom_antenna.json reference is not
+    supported (Issue #149) and is rejected the same way. A config with no
+    reference keeps its own rf.custom_antenna, as a hand-written CLI config
+    always could.
     """
     rf = config.get("rf")
     if not isinstance(rf, dict) or str(rf.get("antenna_model", "")).lower() != "custom":
         return
     ref = rf.get("custom_antenna_ref")
-    if ref in CUSTOM_ANTENNA_PATTERN_NAMES or (ref is not None and ref != CUSTOM_ANTENNA_PROJECT_FILENAME):
-        payload, reason = load_custom_antenna_pattern(project_dir, meta_from_rf(rf))
-        if payload is None:
-            raise ValueError(f"rf.custom_antenna_ref: custom antenna pattern could not be loaded ({reason})")
-        rf["custom_antenna"] = payload
+    if ref is None:
         return
-    if ref != CUSTOM_ANTENNA_PROJECT_FILENAME:
-        return
-    pattern_path = project_dir / CUSTOM_ANTENNA_PROJECT_FILENAME
-    if not pattern_path.is_file():
-        return
-    try:
-        with open(pattern_path, encoding="utf-8") as handle:
-            rf["custom_antenna"] = json.load(handle)
-    except (OSError, json.JSONDecodeError):
-        rf["custom_antenna"] = default_custom_antenna()
+    if ref == LEGACY_CUSTOM_ANTENNA_JSON:
+        raise ValueError(
+            "rf.custom_antenna_ref: custom_antenna.json is no longer supported; "
+            "upload the pattern CSV or FFD file in Astra and save the project again"
+        )
+    payload, reason = load_custom_antenna_pattern(project_dir, meta_from_rf(rf))
+    if payload is None:
+        raise ValueError(f"rf.custom_antenna_ref: custom antenna pattern could not be loaded ({reason})")
+    rf["custom_antenna"] = payload
 
 
 def _stable_polygon_id(rel_path: str, index_in_file: int) -> str:
