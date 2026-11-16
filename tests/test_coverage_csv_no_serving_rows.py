@@ -16,6 +16,7 @@ BLANK_COLUMNS = (
     "fspl_db",
     "pattern_db",
     "clutter_db",
+    "clutter_class",
     "atm_total_db",
     "atm_rain_db",
     "atm_gas_db",
@@ -57,6 +58,7 @@ def _earth_moving_unserved(**overrides):
         "fspl": 0.0,
         "pattern_db": 0.0,
         "clutter": 0.0,
+        "clutter_class": "urban",
         "atm_total_db": 0.0,
         "atm_rain_db": 0.0,
         "atm_gas_db": 0.0,
@@ -82,6 +84,7 @@ def _earth_fixed_unserved(reason):
         "sat_lon": None,
         "sat_alt": None,
         "clutter": 0.0,
+        "clutter_class": "urban",
         "assignment_index": -1,
         "pointing_mode": "earth_fixed",
         "serving_satellite_present": False,
@@ -155,3 +158,36 @@ def test_no_coverage_reason_sits_before_fspl_in_both_modes(tmp_path):
     # The Earth-fixed block ends with serving_beam_idle, directly before the shared column.
     assert fixed_header[fixed_header.index("no_coverage_reason") - 1] == "serving_beam_idle"
     assert fixed_header.count("no_coverage_reason") == 1
+
+
+def test_earth_fixed_cells_line_up_with_their_header(tmp_path):
+    """The Earth-fixed cells go into each row at the header's own index (issue #143)."""
+    served = {
+        "lat": 1.0,
+        "lon": 2.0,
+        "sat_id": "SAT-1",
+        "sat_lat": 3.0,
+        "off_axis_deg": 4.25,
+        "fspl": 180.5,
+        "clutter_class": "urban",
+        "assignment_index": 0,
+        "pointing_mode": "earth_fixed",
+        "serving_target_id": "T-1",
+        "serving_satellite_present": True,
+        "serving_beam_idle": False,
+    }
+    out = tmp_path / "fixed_served.csv"
+    write_coverage_grid_csv([{"time_iso": TIME, "grid": [served]}], out)
+    with out.open(newline="", encoding="utf-8") as f:
+        header, row = list(csv.reader(f))
+    assert len(row) == len(header)
+    cells = dict(zip(header, row))
+    assert cells["off_axis_deg"] == "4.25"
+    assert cells["assignment_index"] == "0"
+    assert cells["pointing_mode"] == "earth_fixed"
+    assert cells["serving_target_id"] == "T-1"
+    assert cells["serving_satellite_present"] == "true"
+    assert cells["serving_beam_idle"] == "false"
+    assert cells["no_coverage_reason"] == ""
+    assert cells["fspl_db"] == "180.50"
+    assert cells["clutter_class"] == "urban"

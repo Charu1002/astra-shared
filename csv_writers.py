@@ -444,9 +444,11 @@ def write_coverage_grid_csv(
     ]
     # no_coverage_reason is shared by both pointing modes; the Earth-fixed block goes
     # directly before it, so the Earth-fixed column order is unchanged (issue #143).
+    # The rows insert their Earth-fixed cells at this same index, so a column added
+    # before no_coverage_reason (such as sat_name) keeps the header and rows aligned.
+    earth_fixed_insert_at = headers.index("no_coverage_reason")
     if earth_fixed:
-        insert_at = headers.index("no_coverage_reason")
-        headers[insert_at:insert_at] = [
+        headers[earth_fixed_insert_at:earth_fixed_insert_at] = [
             "assignment_index", "pointing_mode", "serving_target_id", "serving_target",
             "serving_target_index", "target_lat", "target_lon", "target_alt_km",
             "steering_deg", "target_elevation_deg", "in_for", "serving_satellite_present",
@@ -539,7 +541,7 @@ def write_coverage_grid_csv(
                     _link_cell("fspl", ".2f"),
                     _link_cell("pattern_db", ".2f"),
                     _link_cell("clutter", ".2f"),
-                    "" if pt.get("clutter_class") is None else str(pt["clutter_class"]),
+                    "" if no_serving or pt.get("clutter_class") is None else str(pt["clutter_class"]),
                     _link_cell("atm_total_db", ".2f"),
                     _link_cell("atm_rain_db", ".2f"),
                     _link_cell("atm_gas_db", ".2f"),
@@ -553,7 +555,7 @@ def write_coverage_grid_csv(
                     f"{g_over_t:.3f}" if g_over_t is not None else "",
                 ]
                 if earth_fixed:
-                    row[11:11] = [
+                    row[earth_fixed_insert_at:earth_fixed_insert_at] = [
                         "-1" if no_serving else ("" if assignment_index is None else str(assignment_index)),
                         pt.get("pointing_mode", ""),
                         "" if no_serving else _sanitize_csv_field(pt.get("serving_target_id", "")),
