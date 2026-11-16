@@ -570,9 +570,7 @@ def test_cli_rf_params_use_analysis_min_elevation_in_engine_payload(
     config["analysis"][analysis_mode]["min_el"] = analysis_min_el
     analysis_mode, _analysis_params = cli_engine.extract_analysis_params(config)
 
-    rf_params = cli_engine._extract_cli_rf_params(
-        config, analysis_mode, lambda _message: None
-    )
+    rf_params = cli_engine._extract_cli_rf_params(config, analysis_mode, lambda _message: None)
 
     assert _rf_to_payload(rf_params)["min_elevation_deg"] == analysis_min_el
 
@@ -585,9 +583,7 @@ def test_cli_rf_params_ignore_legacy_rf_min_elevation_and_log_notice():
     notices: list[str] = []
     analysis_mode, _analysis_params = cli_engine.extract_analysis_params(config)
 
-    rf_params = cli_engine._extract_cli_rf_params(
-        config, analysis_mode, notices.append
-    )
+    rf_params = cli_engine._extract_cli_rf_params(config, analysis_mode, notices.append)
 
     assert _rf_to_payload(rf_params)["min_elevation_deg"] == 10.0
     assert notices == ["Ignoring rf.min_elevation_deg; using analysis.point.min_el."]
@@ -601,9 +597,7 @@ def test_cli_rf_params_keep_point_default_when_analysis_min_elevation_is_missing
     notices: list[str] = []
     analysis_mode, _analysis_params = cli_engine.extract_analysis_params(config)
 
-    rf_params = cli_engine._extract_cli_rf_params(
-        config, analysis_mode, notices.append
-    )
+    rf_params = cli_engine._extract_cli_rf_params(config, analysis_mode, notices.append)
 
     assert _rf_to_payload(rf_params)["min_elevation_deg"] == 10.0
     assert notices == ["Ignoring rf.min_elevation_deg; using analysis.point.min_el."]
@@ -622,9 +616,7 @@ def test_cli_rf_params_use_analysis_min_elevation_for_earth_fixed_point():
     )
     analysis_mode, _analysis_params = cli_engine.extract_analysis_params(config)
 
-    rf_params = cli_engine._extract_cli_rf_params(
-        config, analysis_mode, lambda _message: None
-    )
+    rf_params = cli_engine._extract_cli_rf_params(config, analysis_mode, lambda _message: None)
 
     assert _rf_to_payload(rf_params)["min_elevation_deg"] == 20.0
 
@@ -822,20 +814,21 @@ def test_validate_config_reports_non_string_analysis_mode(bad_mode):
     assert any(error.startswith("analysis.mode must be one of") for error in errors), errors
 
 
-@pytest.mark.parametrize("bad_section", ["bad", 5, True])
-def test_validate_config_reports_non_object_point_section(bad_section):
-    """A string, number or boolean Point section is named, not an AttributeError."""
-    config = _make_config("point")
-    config["analysis"]["point"] = bad_section
+@pytest.mark.parametrize("analysis_mode", ["point", "coverage"])
+@pytest.mark.parametrize("bad_section", ["bad", 5, True, ["x"]])
+def test_validate_config_reports_non_object_analysis_section(analysis_mode, bad_section):
+    """A non-empty non-object section is named, not an AttributeError (135-I)."""
+    config = _make_config(analysis_mode)
+    config["analysis"][analysis_mode] = bad_section
 
     errors = validate_config(config)
 
-    assert f"analysis.point must be an object (got {type(bad_section).__name__})" in errors, errors
+    assert f"analysis.{analysis_mode} must be an object (got {type(bad_section).__name__})" in errors, errors
 
 
-@pytest.mark.parametrize("empty_section", [None, [], {}])
-def test_validate_config_keeps_null_or_empty_point_section_as_defaults(empty_section):
-    """A null or empty Point section still means the defaults, as on main."""
+@pytest.mark.parametrize("empty_section", [None, [], {}, 0, False, ""])
+def test_validate_config_keeps_falsy_point_section_as_defaults(empty_section):
+    """A falsy Point section still means the defaults, as on main."""
     config = _make_config("point")
     config["analysis"]["point"] = empty_section
 
@@ -872,10 +865,11 @@ def test_extract_cli_rf_params_parses_the_rf_copy_it_logs():
 def test_extract_rf_params_uses_a_prepared_rf_copy():
     """extract_rf_params parses the prepared copy it is given."""
     config = _make_config("point")
+    config["analysis"]["point"]["min_el"] = 12.0
     prepared = {**config["rf"], "min_elevation_deg": 33.0}
 
     assert _rf_to_payload(extract_rf_params(config, prepared_rf=prepared))["min_elevation_deg"] == 33.0
-    assert _rf_to_payload(extract_rf_params(config))["min_elevation_deg"] == config["analysis"]["point"]["min_el"]
+    assert _rf_to_payload(extract_rf_params(config))["min_elevation_deg"] == 12.0
 
 
 class TestCliRunner:
@@ -934,6 +928,7 @@ class TestCliRunner:
             ({"mode": []}, "analysis.mode must be one of"),
             ({"mode": {}}, "analysis.mode must be one of"),
             ({"point": "bad"}, "analysis.point must be an object (got str)"),
+            ({"mode": "coverage", "coverage": "bad"}, "analysis.coverage must be an object (got str)"),
         ],
     )
     def test_project_import_reports_malformed_analysis_section(self, change, expected):
@@ -991,6 +986,7 @@ class TestCliRunner:
         [
             ({"mode": []}, "analysis.mode must be one of"),
             ({"point": "bad"}, "analysis.point must be an object (got str)"),
+            ({"mode": "coverage", "coverage": "bad"}, "analysis.coverage must be an object (got str)"),
         ],
     )
     def test_satplan_run_reports_malformed_analysis_section(self, tmp_path: Path, change, expected):

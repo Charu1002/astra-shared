@@ -98,16 +98,16 @@ def rf_with_analysis_min_elevation(config: dict) -> tuple[dict, list[str]]:
     which ones were ignored to the CLI progress log.
     """
     rf = dict(config.get("rf") or {})
-    analysis = config.get("analysis")
-    analysis = analysis if isinstance(analysis, dict) else {}
+    analysis = config.get("analysis") or {}
     mode = analysis.get("mode", "point")
-    # validate_config reports a bad mode or section; this helper must not
-    # raise on one first (a list or dict mode cannot be a dict key).
+    # Only Point and Coverage have an Analysis mask (Footprint keeps its own
+    # path default). Checked before the lookup: validate_config reports a
+    # list or object mode, and this helper must not raise on it first.
     if mode not in ("point", "coverage"):
         return rf, []
     section = analysis.get(mode)
     section = section if isinstance(section, dict) else {}
-    if mode == "point" or (mode == "coverage" and not section.get("multibeam_enabled")):
+    if mode == "point" or not section.get("multibeam_enabled"):
         ignored = [key for key in ("min_elevation_deg", "min_el_deg") if key in rf]
         for key in ignored:
             rf.pop(key)
@@ -551,7 +551,7 @@ def normalize_config(config: dict) -> dict:
     if cov is None and config.get("analysis", {}).get("mode") == "coverage":
         config.setdefault("analysis", {})["coverage"] = {}
         cov = config["analysis"]["coverage"]
-    if cov is not None and geo.get("multibeam_enabled") and not cov.get("multibeam_enabled"):
+    if isinstance(cov, dict) and geo.get("multibeam_enabled") and not cov.get("multibeam_enabled"):
         for key in ("multibeam_enabled", "multibeam_bandwidth_mhz", "freq_reuse_factor", "beams", "cinr_floor_db"):
             if key in geo and key not in cov:
                 cov[key] = geo[key]
@@ -671,8 +671,9 @@ def validate_config(config: dict) -> list[str]:
         if amode == "footprint" and "footprint" not in a:
             errors.append("analysis.mode is 'footprint' but no 'footprint' section")
 
-        # A null or empty section still means "use the defaults" (as the
-        # page loader treats it); any other non-object is reported by name.
+        # A falsy section (null, [], 0, false, "") still means "use the
+        # defaults", as `a.get(amode) or {}` below and the page loader
+        # (project-manager.js) treat it; any other non-object is named.
         if amode in ("point", "coverage") and a.get(amode) and not isinstance(a[amode], dict):
             errors.append(f"analysis.{amode} must be an object (got {type(a[amode]).__name__})")
         elif amode in ("point", "coverage"):
@@ -695,7 +696,7 @@ def validate_config(config: dict) -> list[str]:
         # per-polygon manual-entry ceiling (PUT /polygon/<id>), confirmed
         # too narrow here by real GUI-exported configs using up to 100.
         if amode == "coverage":
-            granularity_km = a.get("coverage", {}).get("granularity_km")
+            granularity_km = (a["coverage"] if isinstance(a.get("coverage"), dict) else {}).get("granularity_km")
             if granularity_km is not None:
                 if not isinstance(granularity_km, (int, float)) or isinstance(granularity_km, bool):
                     errors.append(
@@ -723,7 +724,7 @@ def validate_config(config: dict) -> list[str]:
                 errors.append("analysis.coverage.city_preset is required when preset_type is 'city'")
 
         # Multibeam CINR validation (sub-mode of coverage)
-        if amode == "coverage" and a.get("coverage", {}).get("multibeam_enabled"):
+        if amode == "coverage" and isinstance(a.get("coverage"), dict) and a["coverage"].get("multibeam_enabled"):
             cov = a["coverage"]
             try:
                 multibeam_min_elevation(cov.get("min_el"))
