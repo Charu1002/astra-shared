@@ -4104,6 +4104,11 @@ def _ready_run_error_page(
     title: str = "Point Analysis unavailable",
     heading: str = "Point Analysis needs to be prepared again",
 ):
+    # Messages can quote user input (e.g. the Analysis min elevation), so all
+    # three strings are escaped: this page is plain text, never markup (#170).
+    title = html.escape(str(title))
+    heading = html.escape(str(heading))
+    message = html.escape(str(message))
     return Response(
         "<!doctype html><html lang='en'><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
@@ -7904,7 +7909,7 @@ def _render_antenna_pattern(params: dict) -> str:
         return f"""<html><body style="background:#0a0f1a;color:#e8f0ff;padding:40px;font-family:Arial;">
             <h3 style='color:#ff6b6b;'>Plotly is not installed</h3>
             <p>Install with: <code>pip install plotly</code></p>
-            <p>Error: {exc}</p>
+            <p>Error: {html.escape(str(exc))}</p>
         </body></html>"""
 
     # Parse parameters
@@ -7969,8 +7974,8 @@ def _render_antenna_pattern(params: dict) -> str:
     if "error" in _ap_result:
         return f"""<html><body style="background:#0a0f1a;color:#e8f0ff;padding:40px;font-family:Arial;">
             <h3 style='color:#ff6b6b;'>Radio engine unavailable</h3>
-            <p>{_ap_result["error"]}</p>
-            <p>{_ap_result.get("detail", "")}</p>
+            <p>{html.escape(str(_ap_result["error"]))}</p>
+            <p>{html.escape(str(_ap_result.get("detail", "")))}</p>
         </body></html>"""
     angles = _ap_result["angles"]
     gains = _ap_result["gains"]
@@ -9689,7 +9694,7 @@ def view():
                 us.progress.complete = True
                 if prepare_mode:
                     return jsonify({"ready": False, "error": geo_errors[0], "validation_errors": geo_errors})
-                return f"<html><body><h3 style='color:red;'>{geo_errors[0]}</h3></body></html>", 400
+                return f"<html><body><h3 style='color:red;'>{html.escape(str(geo_errors[0]))}</h3></body></html>", 400
 
             epoch_raw = _get_str(params, "epoch", "")
             try:
@@ -9726,7 +9731,10 @@ def view():
                 us.progress.complete = True
                 if prepare_mode:
                     return jsonify({"ready": False, "error": us.progress.error})
-                return f"<html><body><h3 style='color:red;'>{us.progress.error}</h3></body></html>", 503
+                return (
+                    f"<html><body><h3 style='color:red;'>{html.escape(str(us.progress.error))}</h3></body></html>",
+                    503,
+                )
             period, start_iso, sat_data, plane_meta, ring_series = (
                 _geo_result["period_s"],
                 _geo_result["start_iso"],
@@ -9753,7 +9761,7 @@ def view():
             us.progress.complete = True
             if prepare_mode:
                 return jsonify({"ready": False, "error": total_sat_error})
-            return f"<html><body><h3 style='color:red;'>{total_sat_error}</h3></body></html>", 400
+            return f"<html><body><h3 style='color:red;'>{html.escape(str(total_sat_error))}</h3></body></html>", 400
         alt_km = _get_float(params, "altitude_km", 550.0, min_val=100.0, max_val=36000.0)
         inc_deg = _get_float(params, "inclination_deg", 53.0)
         raan_spacing = _get_float(params, "raan_spacing", 0.0, min_val=0.0, max_val=360.0)
