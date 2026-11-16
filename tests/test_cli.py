@@ -568,10 +568,10 @@ def test_cli_rf_params_use_analysis_min_elevation_in_engine_payload(
     """Point and Coverage payloads use the Analysis minimum elevation."""
     config = _make_config(analysis_mode)
     config["analysis"][analysis_mode]["min_el"] = analysis_min_el
-    analysis_mode, analysis_params = cli_engine.extract_analysis_params(config)
+    analysis_mode, _analysis_params = cli_engine.extract_analysis_params(config)
 
     rf_params = cli_engine._extract_cli_rf_params(
-        config, analysis_mode, analysis_params, lambda _message: None
+        config, analysis_mode, lambda _message: None
     )
 
     assert _rf_to_payload(rf_params)["min_elevation_deg"] == analysis_min_el
@@ -583,10 +583,10 @@ def test_cli_rf_params_ignore_legacy_rf_min_elevation_and_log_notice():
     config["analysis"]["point"]["min_el"] = 10.0
     config["rf"]["min_elevation_deg"] = 20.0
     notices: list[str] = []
-    analysis_mode, analysis_params = cli_engine.extract_analysis_params(config)
+    analysis_mode, _analysis_params = cli_engine.extract_analysis_params(config)
 
     rf_params = cli_engine._extract_cli_rf_params(
-        config, analysis_mode, analysis_params, notices.append
+        config, analysis_mode, notices.append
     )
 
     assert _rf_to_payload(rf_params)["min_elevation_deg"] == 10.0
@@ -599,10 +599,10 @@ def test_cli_rf_params_keep_point_default_when_analysis_min_elevation_is_missing
     del config["analysis"]["point"]["min_el"]
     config["rf"]["min_elevation_deg"] = 20.0
     notices: list[str] = []
-    analysis_mode, analysis_params = cli_engine.extract_analysis_params(config)
+    analysis_mode, _analysis_params = cli_engine.extract_analysis_params(config)
 
     rf_params = cli_engine._extract_cli_rf_params(
-        config, analysis_mode, analysis_params, notices.append
+        config, analysis_mode, notices.append
     )
 
     assert _rf_to_payload(rf_params)["min_elevation_deg"] == 10.0
@@ -620,10 +620,10 @@ def test_cli_rf_params_use_analysis_min_elevation_for_earth_fixed_point():
             "targets": [{"target_lat": 12.97, "target_lon": 77.59}],
         }
     )
-    analysis_mode, analysis_params = cli_engine.extract_analysis_params(config)
+    analysis_mode, _analysis_params = cli_engine.extract_analysis_params(config)
 
     rf_params = cli_engine._extract_cli_rf_params(
-        config, analysis_mode, analysis_params, lambda _message: None
+        config, analysis_mode, lambda _message: None
     )
 
     assert _rf_to_payload(rf_params)["min_elevation_deg"] == 20.0
@@ -811,6 +811,73 @@ class TestCliConfig:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("bad_mode", [[], {}, ["point"], {"x": 1}])
+def test_validate_config_reports_non_string_analysis_mode(bad_mode):
+    """A list or object mode gets the mode message, not a TypeError (review 135-I)."""
+    config = _make_config("point")
+    config["analysis"]["mode"] = bad_mode
+
+    errors = validate_config(config)
+
+    assert any(error.startswith("analysis.mode must be one of") for error in errors), errors
+
+
+@pytest.mark.parametrize("bad_section", ["bad", 5, True])
+def test_validate_config_reports_non_object_point_section(bad_section):
+    """A string, number or boolean Point section is named, not an AttributeError."""
+    config = _make_config("point")
+    config["analysis"]["point"] = bad_section
+
+    errors = validate_config(config)
+
+    assert f"analysis.point must be an object (got {type(bad_section).__name__})" in errors, errors
+
+
+@pytest.mark.parametrize("empty_section", [None, [], {}])
+def test_validate_config_keeps_null_or_empty_point_section_as_defaults(empty_section):
+    """A null or empty Point section still means the defaults, as on main."""
+    config = _make_config("point")
+    config["analysis"]["point"] = empty_section
+
+    assert validate_config(config) == []
+
+
+def test_extract_cli_rf_params_parses_the_rf_copy_it_logs():
+    """The batch helper builds the Analysis RF copy once (review 135-J)."""
+    import cli_config
+
+    config = _make_config("point")
+    config["analysis"]["point"]["min_el"] = 12.0
+    config["rf"]["min_el_deg"] = 30.0
+    calls: list[dict] = []
+    real = cli_config.rf_with_analysis_min_elevation
+
+    def counting(cfg):
+        calls.append(cfg)
+        return real(cfg)
+
+    notices: list[str] = []
+    analysis_mode, _analysis_params = cli_engine.extract_analysis_params(config)
+    with (
+        patch("cli_config.rf_with_analysis_min_elevation", side_effect=counting),
+        patch("cli_engine.rf_with_analysis_min_elevation", side_effect=counting),
+    ):
+        rf_params = cli_engine._extract_cli_rf_params(config, analysis_mode, notices.append)
+
+    assert len(calls) == 1
+    assert notices == ["Ignoring rf.min_el_deg; using analysis.point.min_el."]
+    assert _rf_to_payload(rf_params)["min_elevation_deg"] == 12.0
+
+
+def test_extract_rf_params_uses_a_prepared_rf_copy():
+    """extract_rf_params parses the prepared copy it is given."""
+    config = _make_config("point")
+    prepared = {**config["rf"], "min_elevation_deg": 33.0}
+
+    assert _rf_to_payload(extract_rf_params(config, prepared_rf=prepared))["min_elevation_deg"] == 33.0
+    assert _rf_to_payload(extract_rf_params(config))["min_elevation_deg"] == config["analysis"]["point"]["min_el"]
+
+
 class TestCliRunner:
     """Tests for the Click CLI entry point error paths."""
 
@@ -862,6 +929,25 @@ class TestCliRunner:
         assert any("analysis.point.min_el" in error for error in errors), errors
 
     @pytest.mark.parametrize(
+        ("change", "expected"),
+        [
+            ({"mode": []}, "analysis.mode must be one of"),
+            ({"mode": {}}, "analysis.mode must be one of"),
+            ({"point": "bad"}, "analysis.point must be an object (got str)"),
+        ],
+    )
+    def test_project_import_reports_malformed_analysis_section(self, change, expected):
+        """Import gets a named message for a malformed mode or section, not an exception (135-I)."""
+        import satellite_planner
+
+        config = _make_config("point")
+        config["analysis"].update(change)
+
+        errors = satellite_planner._import_validation_errors(config)
+
+        assert any(error.startswith(expected) for error in errors), errors
+
+    @pytest.mark.parametrize(
         ("analysis_min_el", "rf_overrides", "expected_field"),
         [
             (20, {"min_elevation_deg": 95, "max_steer_deg": 95}, "max_steer"),
@@ -899,6 +985,39 @@ class TestCliRunner:
         output = result.output + (result.stderr or "")
         assert result.exit_code == 1, output
         assert expected_field in output
+
+    @pytest.mark.parametrize(
+        ("change", "expected"),
+        [
+            ({"mode": []}, "analysis.mode must be one of"),
+            ({"point": "bad"}, "analysis.point must be an object (got str)"),
+        ],
+    )
+    def test_satplan_run_reports_malformed_analysis_section(self, tmp_path: Path, change, expected):
+        """A malformed Analysis mode or section stops the run with its message, not a traceback."""
+        from click.testing import CliRunner
+
+        from cli import satplan
+
+        config = _make_config("point")
+        config["analysis"].update(change)
+        config_path = tmp_path / "malformed-analysis.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        def fail_http(*_args, **_kwargs):
+            raise AssertionError("invalid config must not make an engine request")
+
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=fail_http),
+            patch("cli_engine._constellation_positions_http", side_effect=fail_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=fail_http),
+        ):
+            result = CliRunner().invoke(satplan, ["run", str(config_path), "--output-dir", str(tmp_path / "out")])
+
+        output = result.output + (result.stderr or "")
+        assert result.exit_code == 1, output
+        assert expected in output
+        assert result.exception is None or isinstance(result.exception, SystemExit), repr(result.exception)
 
     def test_cli_error_handling(self, tmp_path: Path):
         """satplan run returns correct exit codes for various error cases."""

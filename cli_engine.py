@@ -1302,14 +1302,16 @@ def run_multibeam_cinr(
 def _extract_cli_rf_params(
     config: dict,
     analysis_mode: str,
-    analysis_params: dict,
     log: ProgressCb,
 ) -> dict:
-    """Parse UI-CLI RF parameters with the Analysis elevation mask applied."""
-    _rf, ignored = rf_with_analysis_min_elevation(config)
+    """Parse UI-CLI RF parameters with the Analysis elevation mask applied.
+
+    The RF copy whose ignored keys are logged is the one that is parsed.
+    """
+    rf, ignored = rf_with_analysis_min_elevation(config)
     for key in ignored:
         log(f"Ignoring rf.{key}; using analysis.{analysis_mode}.min_el.")
-    return extract_rf_params(config)
+    return extract_rf_params(config, prepared_rf=rf)
 
 
 def run_batch(
@@ -1334,7 +1336,7 @@ def run_batch(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     analysis_mode, analysis_params = extract_analysis_params(config)
-    rf_params = _extract_cli_rf_params(config, analysis_mode, analysis_params, log)
+    rf_params = _extract_cli_rf_params(config, analysis_mode, log)
 
     # N9: validate_config() already rejects multibeam_enabled + polygons
     # together, but run_batch() is a public function any caller (tests,

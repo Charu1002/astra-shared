@@ -98,9 +98,15 @@ def rf_with_analysis_min_elevation(config: dict) -> tuple[dict, list[str]]:
     which ones were ignored to the CLI progress log.
     """
     rf = dict(config.get("rf") or {})
-    analysis = config.get("analysis") or {}
+    analysis = config.get("analysis")
+    analysis = analysis if isinstance(analysis, dict) else {}
     mode = analysis.get("mode", "point")
-    section = analysis.get(mode) or {}
+    # validate_config reports a bad mode or section; this helper must not
+    # raise on one first (a list or dict mode cannot be a dict key).
+    if mode not in ("point", "coverage"):
+        return rf, []
+    section = analysis.get(mode)
+    section = section if isinstance(section, dict) else {}
     if mode == "point" or (mode == "coverage" and not section.get("multibeam_enabled")):
         ignored = [key for key in ("min_elevation_deg", "min_el_deg") if key in rf]
         for key in ignored:
@@ -665,7 +671,11 @@ def validate_config(config: dict) -> list[str]:
         if amode == "footprint" and "footprint" not in a:
             errors.append("analysis.mode is 'footprint' but no 'footprint' section")
 
-        if amode in ("point", "coverage"):
+        # A null or empty section still means "use the defaults" (as the
+        # page loader treats it); any other non-object is reported by name.
+        if amode in ("point", "coverage") and a.get(amode) and not isinstance(a[amode], dict):
+            errors.append(f"analysis.{amode} must be an object (got {type(a[amode]).__name__})")
+        elif amode in ("point", "coverage"):
             try:
                 analysis_min_elevation((a.get(amode) or {}).get("min_el"), f"analysis.{amode}.min_el")
             except ValueError as exc:
@@ -886,17 +896,20 @@ def validate_config(config: dict) -> list[str]:
     return list(dict.fromkeys(errors))
 
 
-def extract_rf_params(config: dict) -> dict:
+def extract_rf_params(config: dict, *, prepared_rf: dict | None = None) -> dict:
     """Extract canonical RF parameters from config via parse_rf_params.
 
     Args:
         config: Full config dict (must contain 'rf' section).
+        prepared_rf: The RF copy that rf_with_analysis_min_elevation(config)
+            already returned, so a caller that logs its ignored keys parses
+            that same copy. Built here when omitted.
 
     Returns:
         Canonical RF params dict from parse_rf_params().
     """
     analysis_mode = (config.get("analysis") or {}).get("mode", "point")
-    rf, _ = rf_with_analysis_min_elevation(config)
+    rf = prepared_rf if prepared_rf is not None else rf_with_analysis_min_elevation(config)[0]
     return parse_rf_params(
         rf,
         path_default_min_elevation_deg=10.0 if analysis_mode == "coverage" else 5.0,
