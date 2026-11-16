@@ -466,6 +466,16 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
         if (byCanonicalId) return byCanonicalId;
         return canonicalSatellites.find(sat => !sat?.canonical_sat_id && String(sat?.id || '').trim() === satId) || null;
     }
+    // HTML for the serving-satellite line of the click pop-up: the id the CSV
+    // writes as `sat_id`, then the satellite name in brackets only when it says
+    // something more. A Walker satellite's id is its name (PL-17-SAT-3), so it
+    // shows once, not as "PL-17-SAT-3 (PL-17-SAT-3)".
+    function satelliteDisplayLabel(satId, satellite) {
+        const id = String(satId ?? '').trim();
+        if (!id) return '';
+        const name = String(satellite?.name ?? '').trim();
+        return name && name !== id ? `${escapeHtml(id)} (${escapeHtml(name)})` : escapeHtml(id);
+    }
     // Calculate viewing altitude based on satellite altitude and coverage size
     const altKm = data.altKm || 550;  // Default to 550km if not set
     let flyAltitude;
@@ -1002,9 +1012,9 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const satelliteName = multibeamConfig?.satellite_name || multibeamConfig?.satellite_id || 'GEO-1';
             lines.push(clickInfoHeader(title));
             lines.push(`<div class="coords">Lat: ${nearest.lat.toFixed(4)}, Lon: ${nearest.lon.toFixed(4)}</div>`);
-            lines.push(`<div class="coords">Satellite: ${satelliteName}</div>`);
+            lines.push(`<div class="coords">Satellite: ${escapeHtml(satelliteName)}</div>`);
             if (nearest.serving_beam) {
-                lines.push(`<div class="coords">Beam: ${nearest.serving_beam} (G${nearest.serving_freq_group || '?'})</div>`);
+                lines.push(`<div class="coords">Beam: ${escapeHtml(nearest.serving_beam)} (G${escapeHtml(nearest.serving_freq_group || '?')})</div>`);
             }
             const cinrVal = nearest.cinr_db;
             const hasCinr = cinrVal !== null && cinrVal !== undefined && !isNaN(cinrVal) && cinrVal > -900;
@@ -1036,7 +1046,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const satellite = resolveSatellite(nearest, assignment);
             const displayedSatId = assignment.sat_id || nearest.sat_id || satellite?.id;
             if (displayedSatId) {
-                lines.push(`<div class="coords">${satLabel}: ${escapeHtml(String(displayedSatId))}${satellite?.name ? ` (${escapeHtml(String(satellite.name))})` : ''}</div>`);
+                lines.push(`<div class="coords">${satLabel}: ${satelliteDisplayLabel(displayedSatId, satellite)}</div>`);
             }
             addTextMetric(lines, 'Pointing mode', assignment.pointing_mode);
             addTextMetric(lines, 'Serving target ID', assignment.serving_target_id);
