@@ -187,6 +187,7 @@ from astra_shared.geo_math import (
     teme_state_to_ecef as _teme_state_to_ecef,
 )
 from astra_shared.mcs_table import MCS_TABLE, MCS_TABLE_VERSION
+from astra_shared.param_parsing import RfParamParseError
 from astra_shared.rf_schema import (
     RfConfigError,
     RfKeyError,
@@ -245,7 +246,13 @@ from csv_writers import (
     write_export_manifest,
     write_run_window,
 )
-from engine_client import bind_engine_cancel_event, engine_failures, get_retry_status
+from engine_client import (
+    EngineInputError,
+    RadioValidationError,
+    bind_engine_cancel_event,
+    engine_failures,
+    get_retry_status,
+)
 from engine_client import constellation_build as _constellation_build_http
 from engine_client import constellation_coverage_positions as _constellation_positions_http
 from engine_client import constellation_fetch_tles as _constellation_fetch_tles_http
@@ -700,6 +707,23 @@ def login_required(fn):
         return fn(*args, **kwargs)
 
     return wrapper
+
+
+@APP.errorhandler(RfParamParseError)
+def _handle_rf_param_parse_error(exc):
+    if isinstance(exc, RfKeyError):
+        return _handle_rf_config_error(exc)
+    return jsonify(request_validation_error_envelope(exc.codes)), 400
+
+
+@APP.errorhandler(RadioValidationError)
+def _handle_radio_validation_error(exc):
+    return jsonify(exc.envelope), 400
+
+
+@APP.errorhandler(EngineInputError)
+def _handle_engine_input_error(exc):
+    return jsonify(exc.envelope), exc.status_code
 
 
 @APP.errorhandler(ClutterConfigError)
@@ -1359,6 +1383,8 @@ def _record_run_failure(execution, exc: BaseException, analysis_mode: str, us: U
         error_envelope = request_validation_error_envelope(exc.codes)
     elif isinstance(exc, CoverageMergeError):
         error_envelope = coverage_assignment_merge_error_envelope(exc.codes)
+    elif isinstance(exc, RadioValidationError):
+        error_envelope = exc.envelope
     elif isinstance(exc_payload, dict) and exc_payload.get("error"):
         error_envelope = exc_payload
     elif getattr(exc, "code", None) is not None:
@@ -7927,8 +7953,19 @@ def _render_antenna_pattern(params: dict) -> str:
     if model == "custom":
         radio_payload["custom_antenna"] = params.get("custom_antenna")
 
-    # Fetch pattern data from radio engine
-    _ap_result = _radio_antenna_pattern(radio_payload)
+    # Fetch pattern data from radio engine. Typed input/configuration errors
+    # are user-facing validation feedback, not an engine outage.
+    try:
+        _ap_result = _radio_antenna_pattern(radio_payload)
+    except (RadioValidationError, ClutterConfigError, RfConfigError) as exc:
+        envelope = getattr(exc, "envelope", None) or {}
+        errors = envelope.get("errors") or []
+        text = (errors[0].get("message") if errors else None) or envelope.get("detail") or str(exc)
+        text = html.escape(str(text))
+        return f"""<html><body style="background:#0a0f1a;color:#e8f0ff;padding:40px;font-family:Arial;">
+            <h3 style='color:#ff6b6b;'>Invalid antenna parameters</h3>
+            <p>{text}</p>
+        </body></html>"""
     if "error" in _ap_result:
         return f"""<html><body style="background:#0a0f1a;color:#e8f0ff;padding:40px;font-family:Arial;">
             <h3 style='color:#ff6b6b;'>Radio engine unavailable</h3>
@@ -8006,7 +8043,7 @@ def _render_antenna_pattern(params: dict) -> str:
     # Generate self-contained HTML (includes Plotly.js inline)
     div = plot(fig, include_plotlyjs=True, output_type="div")
 
-    html = f"""<!doctype html>
+    page_html = f"""<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Antenna Pattern - {model_display}</title></head>
 <body style="background:#0a0f1a;color:#e8f0ff;font-family:'Segoe UI',Arial,sans-serif;padding:12px;">
@@ -8016,7 +8053,7 @@ def _render_antenna_pattern(params: dict) -> str:
   {div}
 </body>
 </html>"""
-    return html
+    return page_html
 
 
 # =============================================================================
@@ -11976,7 +12013,7 @@ def globe():
                         ),
                         coverage_envelope=coverage_metadata,
                     )
-                except (EarthFixedRuntimeError, CoverageMergeError):
+                except (RfParamParseError, RadioValidationError, EarthFixedRuntimeError, CoverageMergeError):
                     # Typed Earth-fixed runtime/propagation failures reach the
                     # dedicated 500 error handler as the exact envelope.
                     raise
@@ -12133,7 +12170,7 @@ def globe():
                         ),
                         coverage_envelope=coverage_metadata,
                     )
-                except (EarthFixedRuntimeError, CoverageMergeError):
+                except (RfParamParseError, RadioValidationError, EarthFixedRuntimeError, CoverageMergeError):
                     # Typed Earth-fixed runtime/propagation failures reach the
                     # dedicated 500 error handler as the exact envelope.
                     raise
@@ -12307,7 +12344,7 @@ def globe():
                     grid_kwargs=grid_kwargs,
                     user_id=user_id,
                 )
-            except (EarthFixedRuntimeError, CoverageMergeError):
+            except (RfParamParseError, RadioValidationError, EarthFixedRuntimeError, CoverageMergeError):
                 # Typed Earth-fixed runtime/propagation failures reach the
                 # dedicated 500 error handler as the exact envelope.
                 raise
@@ -12428,6 +12465,8 @@ def globe():
                     assignment_rule=rf.get("assignment_rule", "highest_elevation"),
                     max_steer_deg=rf.get("max_steer_deg", 60.0),
                 )
+            except (RfParamParseError, RadioValidationError):
+                raise
             except ValueError as e:
                 us.progress.error = str(e)
                 return jsonify({"ready": False, "error": str(e)})
@@ -12862,7 +12901,7 @@ def poll():
                 ),
                 coverage_envelope=coverage_metadata,
             )
-        except (EarthFixedRuntimeError, CoverageMergeError):
+        except (RfParamParseError, RadioValidationError, EarthFixedRuntimeError, CoverageMergeError):
             # A typed Earth-fixed runtime/propagation failure must reach the
             # dedicated 500 error handler as the exact envelope, not be
             # downgraded to a 200 with an ad-hoc error string.
@@ -19171,6 +19210,8 @@ def footprint():
                         or completed == num_timesteps
                     ):
                         us.progress.add_message(f"[Footprint] Computing timestep {completed}/{num_timesteps}... {pct}%")
+        except (RfParamParseError, RadioValidationError):
+            raise
         except Exception as e:
             # REV4-05: the run fails at the failing timestep and the timesteps
             # finished before it stay readable through /footprint_timestep. The

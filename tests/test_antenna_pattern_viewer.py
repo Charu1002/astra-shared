@@ -17,6 +17,7 @@ os.environ["TESTING"] = "1"
 import numpy as np
 import pytest
 
+import engine_client
 import satellite_planner as sp
 
 # Known angles and gains. Several gains lie below the Bessel/Phased Array axis range
@@ -64,6 +65,35 @@ def _render(model, max_gain_dbi):
     assert "Plotly is not installed" not in html
     assert "Radio engine unavailable" not in html
     return _plotly_figure(html)
+
+
+def test_typed_antenna_validation_error_renders_html_without_recording_failure(monkeypatch):
+    """Typed engine input errors are user feedback, not an engine outage."""
+
+    envelope = {
+        "error": "request_validation_failed",
+        "detail": "LN <must> be finite.",
+    }
+    monkeypatch.setattr(
+        sp,
+        "_radio_antenna_pattern",
+        lambda _payload: (_ for _ in ()).throw(engine_client.EngineInputError(envelope)),
+    )
+    recorded = []
+    monkeypatch.setattr(
+        engine_client,
+        "record_engine_failure",
+        lambda *args: recorded.append(args),
+    )
+
+    response = sp.APP.test_client().get("/antenna_pattern?model=itu_s672&ln_db=-20")
+
+    assert response.status_code == 200
+    assert response.content_type.startswith("text/html")
+    assert b"Invalid antenna parameters" in response.data
+    assert b"LN &lt;must&gt; be finite." in response.data
+    assert b"Radio engine unavailable" not in response.data
+    assert recorded == []
 
 
 @pytest.mark.parametrize("model", FIXED_RANGE_MODELS + AUTORANGE_MODELS)

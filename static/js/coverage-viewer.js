@@ -1706,6 +1706,12 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             }
         }
 
+        function pollErrorMessage(payload) {
+            if (!payload || typeof payload !== 'object') return String(payload || '');
+            const first = Array.isArray(payload.errors) ? payload.errors[0] : null;
+            return (first && first.message) || payload.detail || payload.error || '';
+        }
+
         async function poll() {
             const pollStartTime = Date.now();
             const pollT0 = ANIM_DEBUG ? performance.now() : 0;
@@ -1779,7 +1785,7 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
                 // Check for errors (e.g., CSV locked)
                 if (pollData.error) {
                     console.error('Poll error:', pollData.error);
-                    showStopped(formatElapsed(pollData.elapsed_seconds || 0), pollData.error);
+                    showStopped(formatElapsed(pollData.elapsed_seconds || 0), pollErrorMessage(pollData));
                     sessionActive = false;
                 }
             } catch (e) {
