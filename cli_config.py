@@ -672,7 +672,7 @@ def validate_config(config: dict) -> list[str]:
             errors.append("analysis.mode is 'footprint' but no 'footprint' section")
 
         # A falsy section (null, [], 0, false, "") still means "use the
-        # defaults", as `a.get(amode) or {}` below and the page loader
+        # defaults", as extract_analysis_params and the page loader
         # (project-manager.js) treat it; any other non-object is named.
         if amode in ("point", "coverage") and a.get(amode) and not isinstance(a[amode], dict):
             errors.append(f"analysis.{amode} must be an object (got {type(a[amode]).__name__})")
@@ -695,8 +695,10 @@ def validate_config(config: dict) -> list[str]:
         # MIN/MAX_GRANULARITY_KM (0.25-25), which is specifically the
         # per-polygon manual-entry ceiling (PUT /polygon/<id>), confirmed
         # too narrow here by real GUI-exported configs using up to 100.
+        # The Coverage section, or {} when it is not an object (reported above).
+        coverage_section = a.get("coverage") if isinstance(a.get("coverage"), dict) else {}
         if amode == "coverage":
-            granularity_km = (a["coverage"] if isinstance(a.get("coverage"), dict) else {}).get("granularity_km")
+            granularity_km = coverage_section.get("granularity_km")
             if granularity_km is not None:
                 if not isinstance(granularity_km, (int, float)) or isinstance(granularity_km, bool):
                     errors.append(
@@ -706,8 +708,8 @@ def validate_config(config: dict) -> list[str]:
                     errors.append(
                         f"analysis.coverage.granularity_km must be between 0.25 and 100.0 km (got {granularity_km!r})"
                     )
-        if amode == "coverage" and isinstance(a.get("coverage"), dict):
-            cov = a["coverage"]
+        if amode == "coverage" and coverage_section:
+            cov = coverage_section
             preset_type = cov.get("preset_type", "country")
             # veeresh (2026-09-30): "polygon" has been a real, GUI-saved value
             # here since Polygon-Based Coverage Prediction shipped
@@ -724,8 +726,8 @@ def validate_config(config: dict) -> list[str]:
                 errors.append("analysis.coverage.city_preset is required when preset_type is 'city'")
 
         # Multibeam CINR validation (sub-mode of coverage)
-        if amode == "coverage" and isinstance(a.get("coverage"), dict) and a["coverage"].get("multibeam_enabled"):
-            cov = a["coverage"]
+        if amode == "coverage" and coverage_section.get("multibeam_enabled"):
+            cov = coverage_section
             try:
                 multibeam_min_elevation(cov.get("min_el"))
             except ValueError as exc:
@@ -942,7 +944,9 @@ def extract_analysis_params(config: dict) -> tuple[str, dict]:
     """
     a = config["analysis"]
     mode = a["mode"]
-    return mode, a.get(mode, {})
+    # A falsy section (null, [], 0, false, "") means the defaults, as
+    # validate_config and the page loader treat it.
+    return mode, a.get(mode) or {}
 
 
 def resolve_boundary(

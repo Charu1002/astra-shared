@@ -366,3 +366,41 @@ class TestAppWideUploadCap:
         error = resp.get_json()["error"]
         assert "csv" in error.lower()
         assert "config.json" in error
+
+
+class TestImportMalformedAnalysisSection:
+    """Review 135-I: a malformed Analysis mode or section is a named 400, and nothing is written."""
+
+    @pytest.mark.parametrize(
+        ("change", "expected"),
+        [
+            ({"mode": []}, "analysis.mode must be one of"),
+            ({"point": "bad"}, "analysis.point must be an object (got str)"),
+            ({"mode": "coverage", "coverage": 5}, "analysis.coverage must be an object (got int)"),
+        ],
+    )
+    def test_import_route_reports_malformed_analysis_section(self, change, expected):
+        name = "ImportMalformedAnalysisProject"
+        project_dir = sp.get_project_dir(name, user_id=DEV_USER_ID)
+        shutil.rmtree(project_dir, ignore_errors=True)
+        config = {
+            "name": name,
+            "constellation": {"mode": "fixed", "fixed": {"lat": 0.0, "lon": 77.0, "alt_km": 550.0}},
+            "rf": dict(MINIMAL_RF),
+            "analysis": {"mode": "point", "point": {"lat": 12.97, "lon": 77.59, "min_el": 10}},
+        }
+        config["analysis"].update(change)
+        try:
+            with APP.test_client() as client:
+                resp = client.post(
+                    "/import_project",
+                    data={"config_file": (io.BytesIO(json.dumps(config).encode("utf-8")), "config.json")},
+                    content_type="multipart/form-data",
+                )
+            body = resp.get_json()
+            assert resp.status_code == 400, body
+            assert any(message.startswith(expected) for message in body.get("messages", [])), body
+            assert not (project_dir / "config.json").exists()
+        finally:
+            shutil.rmtree(project_dir, ignore_errors=True)
+

@@ -826,13 +826,29 @@ def test_validate_config_reports_non_object_analysis_section(analysis_mode, bad_
     assert f"analysis.{analysis_mode} must be an object (got {type(bad_section).__name__})" in errors, errors
 
 
+@pytest.mark.parametrize("analysis_mode", ["point", "coverage"])
 @pytest.mark.parametrize("empty_section", [None, [], {}, 0, False, ""])
-def test_validate_config_keeps_falsy_point_section_as_defaults(empty_section):
-    """A falsy Point section still means the defaults, as on main."""
-    config = _make_config("point")
-    config["analysis"]["point"] = empty_section
+def test_validate_config_keeps_falsy_analysis_section_as_defaults(analysis_mode, empty_section):
+    """A falsy Point or Coverage section still means the defaults."""
+    config = _make_config(analysis_mode)
+    config["analysis"][analysis_mode] = empty_section
 
     assert validate_config(config) == []
+
+
+@pytest.mark.parametrize("bad_section", ["bad", 5, True, ["x"]])
+def test_normalize_config_geo_multibeam_copy_skips_a_non_object_coverage_section(bad_section):
+    """normalize_config's multibeam copy must not raise before validate_config names the section."""
+    from cli_config import normalize_config
+
+    config = _make_config("coverage")
+    config["constellation"]["geo"] = {"multibeam_enabled": True, "multibeam_bandwidth_mhz": 10}
+    config["analysis"]["coverage"] = bad_section
+
+    normalize_config(config)
+
+    assert config["analysis"]["coverage"] == bad_section
+    assert f"analysis.coverage must be an object (got {type(bad_section).__name__})" in validate_config(config)
 
 
 def test_extract_cli_rf_params_parses_the_rf_copy_it_logs():
@@ -1170,6 +1186,36 @@ class TestCliBatchRun:
         """A blank active mask reaches the engine as the 10° default."""
         config = _make_config(analysis_mode)
         config["analysis"][analysis_mode]["min_el"] = analysis_min_el
+        captured: list[float] = []
+
+        def capture_point(_satellites, _lat, _lon, rf_params):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return {"columns": [], "rows": []}
+
+        def capture_coverage(*, rf_params, **_kwargs):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return [], {}
+
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=capture_point),
+            patch("cli_engine._radio_coverage_http", side_effect=capture_coverage),
+        ):
+            cli_engine.run_batch(config, tmp_path)
+
+        assert captured
+        assert all(value == 10.0 for value in captured)
+
+    @pytest.mark.parametrize("analysis_mode", ["point", "coverage"])
+    @pytest.mark.parametrize("empty_section", [None, [], 0, False, ""])
+    def test_run_batch_runs_a_falsy_analysis_section_with_defaults(
+        self, tmp_path: Path, analysis_mode: str, empty_section
+    ):
+        """A falsy Analysis section passes validation and runs with the 10° default (135-K)."""
+        config = _make_config(analysis_mode)
+        config["analysis"][analysis_mode] = empty_section
+        assert validate_config(config) == []
         captured: list[float] = []
 
         def capture_point(_satellites, _lat, _lon, rf_params):
