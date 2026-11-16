@@ -15194,7 +15194,7 @@ SAVE_RUN_UNAVAILABLE_MESSAGE = (
     "The results of the run you last opened are no longer available (the run has expired "
     "or is not one of yours), so they cannot be saved with this project."
 )
-SAVE_NO_RUN_MESSAGE = "No run has been opened since this page loaded, so only the project configuration was saved."
+SAVE_NO_RUN_MESSAGE = "No run is linked to this save, so only the project configuration was saved."
 SAVE_RUN_UNREADABLE_MESSAGE = "The run's saved record could not be read right now. Try again."
 SAVE_RUN_EXPIRED_WARNING = "Warning: this run's replay is no longer in memory, so only its output files were saved."
 SAVE_OVERWRITE_RESULTS_REMOVED_WARNING = (

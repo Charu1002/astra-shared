@@ -152,7 +152,7 @@ async function loadedMessage(data) {
     const loadProject = new Function(
         'fetch', 'document', 'showProjectMessage', 'populateForm', 'collectFormData',
         'updateProjectDisplay', 'showSaveOverlay', 'hideSaveOverlay', 'console',
-        `let currentProjectName = ''; let savedFormState = ''; ${extractFunction('loadProject')}; return loadProject;`,
+        `let currentProjectName = ''; let savedFormState = ''; function forgetCurrentRun() {} ${extractFunction('loadProject')}; return loadProject;`,
     )(
         async () => ({ok: true, json: async () => data}),
         {getElementById: () => projectNameInput},
