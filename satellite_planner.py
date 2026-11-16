@@ -205,6 +205,7 @@ from custom_antenna_store import (
     LEGACY_CUSTOM_ANTENNA_JSON,
     clear_custom_antenna_pattern,
     copy_custom_antenna_pattern,
+    is_pattern_ref,
     load_custom_antenna_pattern,
     read_custom_antenna_meta,
     read_custom_antenna_source,
@@ -2085,7 +2086,7 @@ def _normalize_project_custom_antenna_payload(
     payload = normalize_custom_antenna(rf.get("custom_antenna"))
     if hydrate:
         ref = rf.get("custom_antenna_ref")
-        if ref not in CUSTOM_ANTENNA_PATTERN_NAMES:
+        if not is_pattern_ref(ref):
             payload, reason = default_custom_antenna(), CUSTOM_ANTENNA_NO_PATTERN_FILE_REASON
         elif project_dir is None:
             payload, reason = default_custom_antenna(), "no project folder to read the pattern file from"
@@ -2187,7 +2188,7 @@ def _existing_project_custom_antenna_source(project_dir: Path) -> tuple[dict | N
     rf = config.get("rf") if isinstance(config, dict) else None
     if not isinstance(rf, dict) or str(rf.get("antenna_model") or "").strip().lower() != "custom":
         return None, None
-    if rf.get("custom_antenna_ref") not in CUSTOM_ANTENNA_PATTERN_NAMES:
+    if not is_pattern_ref(rf.get("custom_antenna_ref")):
         return None, None
     try:
         source, payload, _reason = read_custom_antenna_source(project_dir, custom_antenna_meta_from_rf(rf))
@@ -2246,7 +2247,7 @@ def _restore_custom_antenna_pattern_to_current(data: dict, project_dir: Path, pr
     try:
         current_dir = _current_custom_antenna_dir()
         clear_custom_antenna_pattern(current_dir)
-        if is_custom and rf.get("custom_antenna_ref") in CUSTOM_ANTENNA_PATTERN_NAMES and not problems:
+        if is_custom and is_pattern_ref(rf.get("custom_antenna_ref")) and not problems:
             _meta, reason = copy_custom_antenna_pattern(project_dir, current_dir, custom_antenna_meta_from_rf(rf))
             if reason:
                 problems.append(reason)
@@ -3064,7 +3065,7 @@ def _project_config_custom_antenna_ref(config_path: Path) -> str | None:
     if not isinstance(rf, dict) or str(rf.get("antenna_model") or "").strip().lower() != "custom":
         return None
     ref = rf.get("custom_antenna_ref")
-    return ref if ref in CUSTOM_ANTENNA_PATTERN_NAMES else None
+    return ref if is_pattern_ref(ref) else None
 
 
 @APP.route("/user_files/<project_name>/download_zip", methods=["POST"])

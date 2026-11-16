@@ -45,6 +45,17 @@ CUSTOM_ANTENNA_PATTERN_NAMES: dict[str, str] = {
 }
 CUSTOM_ANTENNA_REF_BY_FORMAT: dict[str, str] = {fmt: name for name, fmt in CUSTOM_ANTENNA_PATTERN_NAMES.items()}
 
+
+def is_pattern_ref(value) -> bool:
+    """True if value is one of the fixed stored pattern-file names.
+
+    A reference read from a config or meta file is untrusted. A list or dict
+    cannot be looked up in CUSTOM_ANTENNA_PATTERN_NAMES (TypeError), so check
+    the type first (review 156-L).
+    """
+    return isinstance(value, str) and value in CUSTOM_ANTENNA_PATTERN_NAMES
+
+
 # Server-side record of {ref, original filename, frequency_hz} for the
 # pattern in a folder. Kept separate from config.json because browser
 # autosave rewrites Current/config.json wholesale.
@@ -87,7 +98,7 @@ def parse_custom_antenna_pattern_text(text: str, ref: str, *, filename, frequenc
     Raises ValueError for an unknown ref, or the parser's own error type for
     a rejected file.
     """
-    source_format = CUSTOM_ANTENNA_PATTERN_NAMES.get(ref)
+    source_format = CUSTOM_ANTENNA_PATTERN_NAMES.get(ref) if is_pattern_ref(ref) else None
     if source_format == "csv":
         return parse_custom_antenna_csv_text(text, filename=filename, frequency_hz=frequency_hz)
     if source_format == "ffd":
@@ -107,7 +118,7 @@ def validate_custom_antenna_meta(meta) -> list[str]:
         return ["custom antenna pattern record must be an object"]
     errors: list[str] = []
     ref = meta.get(REF_KEY)
-    if ref not in CUSTOM_ANTENNA_PATTERN_NAMES:
+    if not is_pattern_ref(ref):
         errors.append(
             f"{REF_KEY} must be one of: {', '.join(sorted(CUSTOM_ANTENNA_PATTERN_NAMES))} (got {ref!r})"
         )
@@ -194,7 +205,7 @@ def write_custom_antenna_pattern(
 
 def _read_stored_bytes(folder: Path, ref: str) -> bytes:
     """A stored pattern file's bytes. Raises ValueError/OSError with a reason."""
-    if ref not in CUSTOM_ANTENNA_PATTERN_NAMES:
+    if not is_pattern_ref(ref):
         raise ValueError(f"unsupported pattern reference {ref!r}")
     path = folder / ref
     if not path.is_file():

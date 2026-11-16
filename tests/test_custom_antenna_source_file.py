@@ -228,6 +228,9 @@ def test_store_viewer_payload_does_not_write_to_current(current_dir, tmp_path):
         {"custom_antenna_ref": "../custom_antenna.csv"},
         {"custom_antenna_ref": "pattern.csv"},
         {"custom_antenna_ref": None},
+        {"custom_antenna_ref": []},  # review 156-L: unhashable, must not raise
+        {"custom_antenna_ref": {}},
+        {"custom_antenna_ref": 5},
         {"custom_antenna_ref": "custom_antenna.csv", "custom_antenna_filename": "../x.csv"},
         {"custom_antenna_ref": "custom_antenna.csv", "custom_antenna_filename": "a\\b.csv"},
         {"custom_antenna_ref": "custom_antenna.csv", "custom_antenna_filename": "x" * 300},
@@ -240,6 +243,22 @@ def test_store_viewer_payload_does_not_write_to_current(current_dir, tmp_path):
 )
 def test_meta_validation_rejects_anything_but_the_fixed_names(meta):
     assert store.validate_custom_antenna_meta(meta)
+
+
+@pytest.mark.parametrize("value", [[], {}, 5, 5.0, True, None, "", "custom_antenna.json", "../custom_antenna.csv"])
+def test_is_pattern_ref_rejects_anything_but_the_fixed_names(value):
+    # Review 156-L: a list or dict must give False, not TypeError.
+    assert store.is_pattern_ref(value) is False
+
+
+def test_is_pattern_ref_accepts_both_fixed_names():
+    assert all(store.is_pattern_ref(name) for name in store.CUSTOM_ANTENNA_PATTERN_NAMES)
+
+
+@pytest.mark.parametrize("ref", [[], {}])
+def test_parsing_with_a_non_string_reference_is_a_value_error(ref):
+    with pytest.raises(ValueError, match="Unsupported custom antenna pattern reference"):
+        store.parse_custom_antenna_pattern_text(CSV_TEXT, ref, filename="x.csv", frequency_hz=None)
 
 
 def test_load_reports_missing_oversized_and_rejected_files(tmp_path, monkeypatch):
@@ -1007,6 +1026,41 @@ def test_overwrite_import_removes_the_previous_projects_pattern(tmp_path, monkey
     assert not (_project_files(project_dir) & {"custom_antenna.csv", "custom_antenna.ffd"})
 
 
+@pytest.mark.parametrize("bad_ref", [[], {}])
+def test_overwrite_import_with_a_non_string_reference_completes_without_the_pattern(tmp_path, monkeypatch, bad_ref):
+    # Review 156-L: this used to return 500 after the old pattern was deleted,
+    # leaving the old config.json pointing at a missing file.
+    first = _import_config("ImpNonStr", **CSV_META)
+    _body, project_dir, _rf = _imported(
+        tmp_path, monkeypatch, "ImpNonStr", {"config.json": json.dumps(first), "custom_antenna.csv": CSV_TEXT}
+    )
+    (project_dir / "notes.txt").write_text("kept", encoding="utf-8")
+
+    second = _import_config("ImpNonStr", **{**CSV_META, "custom_antenna_ref": bad_ref})
+    body, project_dir, rf = _imported(
+        tmp_path, monkeypatch, "ImpNonStr", {"config.json": json.dumps(second), "custom_antenna.csv": CSV_TEXT}
+    )
+    assert body["success"] is True
+    assert body["custom_antenna_restored"] is False
+    assert "could not be restored" in body["custom_antenna_message"]
+    assert "reference is invalid" in body["custom_antenna_message"]
+    assert "custom_antenna_ref" not in rf
+    files = _project_files(project_dir)
+    assert not (files & {"custom_antenna.csv", "custom_antenna.ffd"})
+    assert "notes.txt" in files
+
+
+def test_fresh_import_with_a_non_string_reference_completes_without_the_pattern(tmp_path, monkeypatch):
+    config = _import_config("ImpNonStrNew", **{**CSV_META, "custom_antenna_ref": []})
+    body, project_dir, rf = _imported(
+        tmp_path, monkeypatch, "ImpNonStrNew", {"config.json": json.dumps(config), "custom_antenna.csv": CSV_TEXT}
+    )
+    assert body["success"] is True
+    assert "reference is invalid" in body["custom_antenna_message"]
+    assert "custom_antenna_ref" not in rf
+    assert not (_project_files(project_dir) & {"custom_antenna.csv", "custom_antenna.ffd"})
+
+
 def test_non_custom_import_reports_nothing_about_patterns(tmp_path, monkeypatch):
     config = _import_config("ImpGauss")
     config["rf"]["antenna_model"] = "gaussian"
@@ -1072,6 +1126,24 @@ def test_zip_download_of_a_non_custom_config_adds_no_pattern_file(tmp_path, monk
         assert archive.namelist() == ["config.json"]
 
 
+@pytest.mark.parametrize("bad_ref", [[], {}])
+def test_open_and_zip_download_survive_a_hand_edited_non_string_reference(tmp_path, monkeypatch, bad_ref):
+    # Review 156-L, other lookups: a bad reference on disk must not give 500.
+    project_dir = _saved_project(tmp_path, monkeypatch, "HandEdited", **{**FFD_META, "custom_antenna_ref": bad_ref})
+    (project_dir / "custom_antenna.ffd").write_bytes(FFD_NO_HEADER.encode("utf-8"))
+    with APP.test_client() as client:
+        opened = client.get("/load_project/HandEdited")
+        assert opened.status_code == 200, opened.get_json()
+        data = opened.get_json()
+        assert data["rf"]["custom_antenna"]["enabled"] is False
+        assert data.get("custom_antenna_restore_warning")
+
+        zipped = client.post("/user_files/HandEdited/download_zip", json={"filenames": ["config.json"]})
+        assert zipped.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(zipped.data)) as archive:
+            assert archive.namelist() == ["config.json"]
+
+
 def _cli_config(tmp_path, **rf_extra):
     config = _import_config("Cli", **rf_extra)
     path = tmp_path / "config.json"
@@ -1101,6 +1173,9 @@ def test_cli_parses_the_referenced_pattern_file_and_ignores_an_inline_one(tmp_pa
         (CSV_META, None, "missing"),
         (CSV_META, "not,a,pattern\n", "rejected"),
         ({**CSV_META, "custom_antenna_ref": "../custom_antenna.csv"}, CSV_TEXT, "custom_antenna_ref must be one of"),
+        # Review 156-L: the CLI's own message, not a TypeError.
+        ({**CSV_META, "custom_antenna_ref": []}, CSV_TEXT, r"^rf\.custom_antenna_ref: .*must be one of"),
+        ({**CSV_META, "custom_antenna_ref": {}}, CSV_TEXT, r"^rf\.custom_antenna_ref: .*must be one of"),
     ],
 )
 def test_cli_rejects_a_pattern_reference_it_cannot_load(tmp_path, rf_extra, file_text, match):
