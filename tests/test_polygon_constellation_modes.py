@@ -115,7 +115,7 @@ class TestSyntheticPolygonRun:
             assert ready_resp.status_code == 200
             assert b"SyntheticModeTest" in ready_resp.data
             html = ready_resp.data.decode("utf-8")
-            match = re.search(r'data-config=\'(.*?)\'\s+cesium-token', html) or re.search(r"data-config='(.*?)'", html)
+            match = re.search(r"data-config=\'(.*?)\'\s+cesium-token", html) or re.search(r"data-config='(.*?)'", html)
             assert match, "coverage config not found in rendered polygon viewer"
             config = json.loads(match.group(1))
             assert config["polygons"][0]["boundary"]["type"] == "FeatureCollection"
@@ -132,7 +132,11 @@ class TestSyntheticPolygonRun:
         # test_polygon_geometry.py / _build_polygon_regions()'s docstring.
         far_part = [[10.0, 10.0], [10.1, 10.0], [10.1, 10.1], [10.0, 10.1], [10.0, 10.0]]
         near_part = [
-            [77.50, 12.90], [77.60, 12.90], [77.60, 13.00], [77.50, 13.00], [77.50, 12.90],
+            [77.50, 12.90],
+            [77.60, 12.90],
+            [77.60, 13.00],
+            [77.50, 13.00],
+            [77.50, 12.90],
         ]
         mp = {"type": "MultiPolygon", "coordinates": [[near_part], [far_part]]}
         with APP.test_client() as client:
@@ -157,7 +161,7 @@ class TestSyntheticPolygonRun:
         assert ready_resp.status_code == 200
 
         html = ready_resp.data.decode("utf-8")
-        match = re.search(r'data-config=\'(.*?)\'\s+cesium-token', html) or re.search(r"data-config='(.*?)'", html)
+        match = re.search(r"data-config=\'(.*?)\'\s+cesium-token", html) or re.search(r"data-config='(.*?)'", html)
         assert match, "data-config attribute not found in rendered page"
         config = json.loads(match.group(1))
 
@@ -234,16 +238,37 @@ class TestPolygonSatelliteMovement:
         assert err is None, err
 
         grid_kwargs = dict(
-            eirp_dbw=40.0, rx_gain_dbi=30.0, beamwidth_deg=10.0, frequency_hz=12e9,
-            aperture_radius_m=None, antenna_model="isotropic", max_gain_dbi=30.0,
-            ln_db=-20.0, ellipticity_ratio=1.0, atmospheric_mode="disable",
-            availability_percent=99.5, aperture_radius_wl=0.5,
-            rf_schema_version=1, clutter_mode="disabled", clutter_percentile=None,
-            num_elements_x=8, num_elements_y=8, spacing_wl=0.5, element_exponent=1.3,
-            additional_losses_db=2.0, polarization_loss_db=0.0,
-            system_noise_temp_k=290.0, bandwidth_hz=1e7, modulation="bpsk",
-            data_rate_bps=None, code_rate=1.0, compute_pfd=False, pfd_limit_band="none",
-            pfd_ref_bw_hz=4000.0, pfd_l0_dbw_m2=None, pfd_l25_dbw_m2=None,
+            eirp_dbw=40.0,
+            rx_gain_dbi=30.0,
+            beamwidth_deg=10.0,
+            frequency_hz=12e9,
+            aperture_radius_m=None,
+            antenna_model="isotropic",
+            max_gain_dbi=30.0,
+            ln_db=-20.0,
+            ellipticity_ratio=1.0,
+            atmospheric_mode="disable",
+            availability_percent=99.5,
+            aperture_radius_wl=0.5,
+            rf_schema_version=1,
+            clutter_mode="disabled",
+            clutter_percentile=None,
+            num_elements_x=8,
+            num_elements_y=8,
+            spacing_wl=0.5,
+            element_exponent=1.3,
+            additional_losses_db=2.0,
+            polarization_loss_db=0.0,
+            system_noise_temp_k=290.0,
+            bandwidth_hz=1e7,
+            modulation="bpsk",
+            data_rate_bps=None,
+            code_rate=1.0,
+            compute_pfd=False,
+            pfd_limit_band="none",
+            pfd_ref_bw_hz=4000.0,
+            pfd_l0_dbw_m2=None,
+            pfd_l25_dbw_m2=None,
             custom_antenna=None,
         )
 
@@ -415,7 +440,9 @@ class TestPolygonComputeErrorHandling:
         monkeypatch.setattr(
             sp, "build_live_coverage_constellation", lambda *a, **k: [{"id": "fake", "lat": 0, "lon": 0, "alt_km": 550}]
         )
-        monkeypatch.setattr(sp, "propagate_satellite_positions", lambda *a, **k: [{"id": "fake", "lat": 0, "lon": 0, "alt_km": 550}])
+        monkeypatch.setattr(
+            sp, "propagate_satellite_positions", lambda *a, **k: [{"id": "fake", "lat": 0, "lon": 0, "alt_km": 550}]
+        )
         with APP.test_client() as client:
             _save_polygon(client, name="LiveBoom")
             resp = client.get(
@@ -466,6 +493,55 @@ class TestPolygonComputeErrorHandling:
         assert body.get("ready") is False
         assert "simulated engine failure" in body.get("error", ""), body
 
+    @pytest.mark.parametrize(
+        ("const_mode", "patched_call", "extra"),
+        [
+            (
+                "fixed",
+                "_compute_polygon_snapshot",
+                {"fixed_sat_lat": "0", "fixed_sat_lon": "77.5", "fixed_sat_alt_km": "550"},
+            ),
+            (
+                "synthetic",
+                "_compute_polygon_coverage",
+                {
+                    "num_planes": "1",
+                    "sats_per_plane": "1",
+                    "altitude_km": "550",
+                    "coverage_duration_h": "0.05",
+                    "coverage_step_s": "60",
+                },
+            ),
+        ],
+    )
+    def test_polygon_typed_engine_error_reaches_flask_handler(self, monkeypatch, const_mode, patched_call, extra):
+        envelope = {
+            "error": "request_validation_failed",
+            "errors": [{"code": "frequency_ghz_invalid", "field": "frequency_ghz", "message": "must be finite"}],
+        }
+
+        def _typed_error(*args, **kwargs):
+            raise sp.RadioValidationError(envelope)
+
+        monkeypatch.setattr(sp, patched_call, _typed_error)
+        with APP.test_client() as client:
+            _save_polygon(client, name="TypedError")
+            response = client.get(
+                "/globe",
+                query_string={
+                    "prepare": "1",
+                    "const_mode": const_mode,
+                    "area_of_interest_mode": "polygon",
+                    "rf_schema_version": "1",
+                    "clutter_mode": "disabled",
+                    "clutter_percentile": "",
+                    **extra,
+                },
+            )
+
+        assert response.status_code == 400
+        assert response.get_json() == envelope
+
     def test_poll_polygon_compute_failure_returns_clean_error_not_500(self, monkeypatch):
         # poll()'s own response shape differs from /globe's (no "ready" key —
         # matches the existing region_error precedent just above this call
@@ -478,7 +554,9 @@ class TestPolygonComputeErrorHandling:
             raise RuntimeError("simulated engine failure")
 
         monkeypatch.setattr(sp, "_compute_polygon_snapshot", _boom)
-        monkeypatch.setattr(sp, "propagate_satellite_positions", lambda *a, **k: [{"id": "fake", "lat": 0, "lon": 0, "alt_km": 550}])
+        monkeypatch.setattr(
+            sp, "propagate_satellite_positions", lambda *a, **k: [{"id": "fake", "lat": 0, "lon": 0, "alt_km": 550}]
+        )
 
         us = sp.get_user_state(DEV_USER_ID)
         try:
