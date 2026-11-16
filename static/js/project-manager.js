@@ -708,11 +708,19 @@ function populateForm(data) {
         document.querySelector('[name="antenna_model"]').value = rf.antenna_model;
         document.getElementById('antenna_model').dispatchEvent(new Event('change'));
     }
+    // Drop a file chosen earlier but never uploaded: the Pattern File name
+    // below shows the opened project's pattern, so Upload must not send that
+    // earlier file. (Setting value does not fire 'change'.)
+    const customPatternInput = document.getElementById('custom_pattern_file');
+    if (customPatternInput) customPatternInput.value = '';
     if (rf.antenna_model === 'custom' && rf.custom_antenna && rf.custom_antenna.enabled === true) {
         window.customAntennaData = rf.custom_antenna;
         window.customAntennaPatternId = null;
         if (typeof renderCustomAntennaUploadStatus === 'function') {
             renderCustomAntennaUploadStatus('Custom pattern loaded from project.');
+        }
+        if (typeof window.setCustomPatternLoadedName === 'function') {
+            window.setCustomPatternLoadedName(rf.custom_antenna_filename || rf.custom_antenna.filename || null);
         }
         if (typeof updateAntennaModelFields === 'function') {
             updateAntennaModelFields('custom');
@@ -720,6 +728,9 @@ function populateForm(data) {
     } else {
         window.customAntennaData = null;
         window.customAntennaPatternId = null;
+        if (typeof window.setCustomPatternLoadedName === 'function') {
+            window.setCustomPatternLoadedName(null);
+        }
         if (typeof updateAntennaModelFields === 'function') {
             updateAntennaModelFields(rf.antenna_model || 'gaussian');
         }
@@ -1033,10 +1044,14 @@ function updateSaveProgress(messages) {
     const textEl = document.getElementById('saveText');
     if (!progressEl || !messages || messages.length === 0) return;
 
-    // Update progress message list
-    progressEl.innerHTML = messages
-        .map(m => '<div class="save-progress-msg">' + m + '</div>')
-        .join('');
+    // Update progress message list. textContent, not innerHTML: messages
+    // include server text built from the user's own input (review 156-G).
+    progressEl.replaceChildren(...messages.map(m => {
+        const row = document.createElement('div');
+        row.className = 'save-progress-msg';
+        row.textContent = m;
+        return row;
+    }));
 
     // Update main text with latest message
     if (textEl && messages.length > 0) {
@@ -1077,7 +1092,15 @@ function handleSaveSuccess(result, projectName) {
     currentProjectName = projectName;
     savedFormState = JSON.stringify(collectFormData());
     updateProjectDisplay();
-    showProjectMessage('Saved');
+    // Save warnings (e.g. the Custom Antenna pattern file was not saved) must
+    // outlive the progress overlay, which closes right here: keep them on
+    // screen, as Open does for its load notices (review 156-G).
+    const saveWarnings = (result && Array.isArray(result.warnings)) ? result.warnings.filter(Boolean) : [];
+    if (saveWarnings.length > 0) {
+        showProjectMessage('Saved: ' + projectName + ' — ' + saveWarnings.join(' — '), true, true);
+    } else {
+        showProjectMessage('Saved');
+    }
     refreshProjectList();
     if (typeof window.refreshProjectManagerPanel === 'function') {
         window.refreshProjectManagerPanel();
@@ -1237,7 +1260,11 @@ function loadProject(filename) {
             // geometry file) — the polygon list itself also visually flags
             // the affected entries (see polygon-drawing.js), this makes the
             // problem visible even without looking closely at that list.
-            const loadNotices = [data.rf_conversion_notice, data.polygon_restore_warning].filter(Boolean);
+            const loadNotices = [
+                data.rf_conversion_notice,
+                data.polygon_restore_warning,
+                data.custom_antenna_restore_warning,
+            ].filter(Boolean);
             if (loadNotices.length > 0) {
                 showProjectMessage('Loaded: ' + currentProjectName + ' — ' + loadNotices.join(' — '), true, true);
             } else {
@@ -1372,6 +1399,12 @@ async function newProject(skipConfirmation = false) {
 
     // Reset form to defaults
     resetFormToDefaults();
+    // A new project starts without a custom antenna pattern; drop the one
+    // stored server-side in Current too (resetFormToDefaults() only clears
+    // the browser copy, since it also runs on page load).
+    if (typeof window.clearStoredCustomAntennaPattern === 'function') {
+        window.clearStoredCustomAntennaPattern();
+    }
 
     // Update UI
     document.getElementById('projectNameInput').value = '';
@@ -2227,7 +2260,13 @@ refreshProjectList();
 
             if (typeof showProjectMessage === "function") {
                 const importNotice = data.rf_conversion_notice ? ` ${data.rf_conversion_notice}` : "";
-                showProjectMessage("Project imported. Run simulation to generate results." + importNotice);
+                if (data.custom_antenna_message) {
+                    // The import succeeded but its antenna pattern did not:
+                    // keep it on screen, as Open does for its restore warnings.
+                    showProjectMessage(data.custom_antenna_message + importNotice, true, true);
+                } else {
+                    showProjectMessage("Project imported. Run simulation to generate results." + importNotice);
+                }
             }
         })
         .catch((err) => {

@@ -197,6 +197,24 @@ from astra_shared.rf_schema import (
 
 import usage_log
 from cli_config import analysis_min_elevation, normalize_config, validate_config
+from custom_antenna_store import (
+    CUSTOM_ANTENNA_META_NAME,
+    CUSTOM_ANTENNA_PATTERN_NAMES,
+    CUSTOM_ANTENNA_REF_BY_FORMAT,
+    CUSTOM_ANTENNA_UPLOAD_MAX_BYTES,
+    LEGACY_CUSTOM_ANTENNA_JSON,
+    clear_custom_antenna_pattern,
+    copy_custom_antenna_pattern,
+    is_pattern_ref,
+    load_custom_antenna_pattern,
+    read_custom_antenna_meta,
+    read_custom_antenna_source,
+    validate_custom_antenna_meta,
+    write_custom_antenna_pattern,
+    write_custom_antenna_source,
+)
+from custom_antenna_store import META_KEYS as CUSTOM_ANTENNA_META_KEYS
+from custom_antenna_store import meta_from_rf as custom_antenna_meta_from_rf
 from config_ui import (
     CITY_PRESET_GROUPS,
     CITY_PRESETS,
@@ -437,7 +455,8 @@ if not APP.secret_key:
 
 PUBLIC_SCHEME = os.environ.get("PUBLIC_SCHEME", "https").lower()
 
-CUSTOM_ANTENNA_UPLOAD_MAX_BYTES = 2 * 1024 * 1024
+# CUSTOM_ANTENNA_UPLOAD_MAX_BYTES now lives in custom_antenna_store (imported
+# above) so the upload, the stored-file readers and the CLI share one cap.
 CUSTOM_ANTENNA_VIEWER_TTL_S = 30 * 60
 CUSTOM_ANTENNA_VIEWER_CACHE_MAX_ENTRIES = 128
 CUSTOM_ANTENNA_VIEWER_CACHE_MAX_DISK_ENTRIES = 256
@@ -447,7 +466,6 @@ CUSTOM_ANTENNA_VIEWER_CACHE: OrderedDict[str, dict] = OrderedDict()
 _CUSTOM_ANTENNA_RATE_WINDOWS: dict[str, deque[float]] = {}
 _CUSTOM_ANTENNA_RATE_LOCK = threading.Lock()
 CUSTOM_ANTENNA_VIEWER_CACHE_DIRNAME = "_custom_antenna_cache"
-CUSTOM_ANTENNA_PROJECT_FILENAME = "custom_antenna.json"
 _CUSTOM_ANTENNA_HANDLE_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 _CUSTOM_ANTENNA_CSRF_SESSION_KEY = "custom_antenna_csrf_token"
 
@@ -1836,7 +1854,7 @@ def _read_custom_pattern_upload(expected_suffixes: set[str]):
             status=400,
             filename=filename,
         )
-    return (filename, text), None
+    return (filename, text, raw), None
 
 
 def _custom_antenna_summary(payload: dict, filename: str) -> dict:
@@ -1998,10 +2016,6 @@ def _upgrade_legacy_rf_settings_for_read(block: dict | None) -> dict:
     return upgraded
 
 
-def _project_custom_antenna_path(project_dir: Path) -> Path:
-    return project_dir / CUSTOM_ANTENNA_PROJECT_FILENAME
-
-
 def _current_custom_antenna_dir(user_id: str | None = None) -> Path:
     if user_id:
         return get_project_dir(CURRENT_PROJECT_FOLDER, user_id=user_id)
@@ -2011,24 +2025,20 @@ def _current_custom_antenna_dir(user_id: str | None = None) -> Path:
         return PROJECTS_DIR / CURRENT_PROJECT_FOLDER
 
 
-def _persist_current_custom_antenna_payload(payload: dict, user_id: str | None = None) -> None:
-    normalized = normalize_custom_antenna(payload)
-    if not _custom_antenna_payload_is_valid(normalized):
-        return
-    current_dir = _current_custom_antenna_dir(user_id)
-    current_dir.mkdir(parents=True, exist_ok=True)
-    with open(_project_custom_antenna_path(current_dir), "w", encoding="utf-8") as fp:
-        json.dump(normalized, fp)
-
-
 def _load_current_custom_antenna_payload(user_id: str | None = None) -> dict | None:
+    """The pattern stored in the user's Current folder, parsed.
+
+    veeresh (2026-11-11): Current holds the uploaded source file
+    (custom_antenna.csv/.ffd + custom_antenna_meta.json, written by the upload
+    routes), parsed again here with the recorded inputs. The older
+    custom_antenna.json format is not read (Issue #149, "Compatibility").
+    """
     current_dir = _current_custom_antenna_dir(user_id)
-    try:
-        with open(_project_custom_antenna_path(current_dir), encoding="utf-8") as fp:
-            payload = normalize_custom_antenna(json.load(fp))
-    except (OSError, json.JSONDecodeError):
+    meta = read_custom_antenna_meta(current_dir)
+    if meta is None:
         return None
-    return payload if _custom_antenna_payload_is_valid(payload) else None
+    payload, _reason = load_custom_antenna_pattern(current_dir, meta)
+    return payload
 
 
 def _custom_antenna_payload_is_valid(payload: object) -> bool:
@@ -2038,12 +2048,29 @@ def _custom_antenna_payload_is_valid(payload: object) -> bool:
     return bool(normalized.get("enabled") and normalized.get("validation", {}).get("is_valid"))
 
 
+# Why a custom-antenna config has no pattern to restore: no reference, the
+# older custom_antenna.json reference, or only an inline rf.custom_antenna.
+CUSTOM_ANTENNA_NO_PATTERN_FILE_REASON = "the project does not include a pattern file"
+
+
 def _normalize_project_custom_antenna_payload(
     config: dict,
     *,
     hydrate: bool = False,
     project_dir: Path | None = None,
+    problems: list[str] | None = None,
 ) -> dict:
+    """Normalize rf.custom_antenna; with hydrate=True, resolve it from the
+    pattern file the config references in `project_dir`.
+
+    veeresh (2026-11-11): with hydrate=True the pattern comes only from the
+    custom_antenna.csv/.ffd file the config references, parsed with the
+    config's recorded filename and frequency_hz. Anything else -- the older
+    custom_antenna.json reference, no reference, or an inline
+    rf.custom_antenna (config.json is untrusted on the import path) -- is not
+    restored (Issue #149, "Compatibility"). When hydration leaves no valid
+    pattern, the reason is appended to `problems` if the caller passed a list.
+    """
     rf = config.setdefault("rf", {})
     if not isinstance(rf, dict):
         rf = {}
@@ -2052,43 +2079,186 @@ def _normalize_project_custom_antenna_payload(
     antenna_model = str(rf.get("antenna_model") or "gaussian").strip().lower()
     if antenna_model != "custom":
         rf["custom_antenna"] = default_custom_antenna()
-        rf.pop("custom_antenna_ref", None)
+        for key in CUSTOM_ANTENNA_META_KEYS:
+            rf.pop(key, None)
         return config
 
     payload = normalize_custom_antenna(rf.get("custom_antenna"))
-    if hydrate and not _custom_antenna_payload_is_valid(payload):
+    if hydrate:
         ref = rf.get("custom_antenna_ref")
-        if project_dir is not None and ref == CUSTOM_ANTENNA_PROJECT_FILENAME:
-            pattern_path = _project_custom_antenna_path(project_dir)
-            try:
-                with open(pattern_path, encoding="utf-8") as fp:
-                    payload = normalize_custom_antenna(json.load(fp))
-            except (OSError, json.JSONDecodeError):
-                payload = default_custom_antenna()
+        if not is_pattern_ref(ref):
+            payload, reason = default_custom_antenna(), CUSTOM_ANTENNA_NO_PATTERN_FILE_REASON
+        elif project_dir is None:
+            payload, reason = default_custom_antenna(), "no project folder to read the pattern file from"
+        else:
+            loaded, reason = load_custom_antenna_pattern(project_dir, custom_antenna_meta_from_rf(rf))
+            payload = loaded if loaded is not None else default_custom_antenna()
+        if reason and problems is not None:
+            problems.append(reason)
 
     rf["custom_antenna"] = payload
     return config
 
 
-def _externalize_project_custom_antenna_payload(config: dict, project_dir: Path) -> None:
+def _is_custom_antenna_config(config: dict) -> bool:
+    rf = config.get("rf") if isinstance(config, dict) else None
+    return isinstance(rf, dict) and str(rf.get("antenna_model") or "").strip().lower() == "custom"
+
+
+def _reset_saved_custom_antenna_fields(config: dict) -> dict:
+    """Drop the pattern fields a request supplied: on disk rf.custom_antenna is
+    always the default (the pattern lives in its file), and the ref/filename/
+    frequency keys are only ever set by the server from a stored file."""
     rf = config.setdefault("rf", {})
     if not isinstance(rf, dict):
-        return
-    if str(rf.get("antenna_model") or "gaussian").strip().lower() != "custom":
-        rf["custom_antenna"] = default_custom_antenna()
-        rf.pop("custom_antenna_ref", None)
-        return
-    payload = normalize_custom_antenna(rf.get("custom_antenna"))
-    if not _custom_antenna_payload_is_valid(payload):
-        rf["custom_antenna"] = payload
-        rf.pop("custom_antenna_ref", None)
-        return
-
-    project_dir.mkdir(parents=True, exist_ok=True)
-    with open(_project_custom_antenna_path(project_dir), "w", encoding="utf-8") as fp:
-        json.dump(payload, fp)
-    rf["custom_antenna_ref"] = CUSTOM_ANTENNA_PROJECT_FILENAME
+        rf = {}
+        config["rf"] = rf
     rf["custom_antenna"] = default_custom_antenna()
+    for key in CUSTOM_ANTENNA_META_KEYS:
+        rf.pop(key, None)
+    return rf
+
+
+def _current_custom_antenna_source(user_id: str | None = None) -> tuple[dict | None, dict | None, str]:
+    """The pattern stored in Current as a source record (meta + text), its
+    parsed payload, or a reason it is not available."""
+    current_dir = _current_custom_antenna_dir(user_id)
+    meta = read_custom_antenna_meta(current_dir)
+    if meta is None:
+        return None, None, "no pattern file has been uploaded"
+    source, payload, reason = read_custom_antenna_source(current_dir, meta)
+    return source, payload, reason or ""
+
+
+def _project_save_custom_antenna_source(data: dict, run_binding: dict | None, user_id: str | None) -> dict | None:
+    """Which stored pattern a Save Project writes, or None.
+
+    Run-bound save: the run's own copy (record["custom_antenna_source"]). A
+    run recorded before that copy existed falls back to Current's file only
+    if it parses to exactly the payload the run used.
+
+    Configuration-only save (review 156-A, step 1): Current's stored file,
+    but only when it parses to the pattern the page shows. Current is one
+    folder per account, so another tab or device, a file chosen but not
+    uploaded, or a rejected upload can leave it holding a different pattern.
+    data["rf"]["custom_antenna"] (the page's pattern) is only compared here,
+    never written; the browser must keep sending it.
+    """
+    if not _is_custom_antenna_config(data):
+        return None
+    run_inputs = (run_binding or {}).get("inputs")
+    try:
+        if isinstance(run_inputs, dict):
+            source = run_inputs.get("custom_antenna_source")
+            if isinstance(source, dict):
+                return source
+            run_payload = run_inputs.get("custom_antenna")
+            if not isinstance(run_payload, dict):
+                return None
+            run_payload = normalize_custom_antenna(run_payload)
+            current_source, current_payload, _ = _current_custom_antenna_source(user_id)
+            if current_source is not None and run_payload == current_payload:
+                return current_source
+            return None
+        page_payload = normalize_custom_antenna((data.get("rf") or {}).get("custom_antenna"))
+        if not _custom_antenna_payload_is_valid(page_payload):
+            return None
+        current_source, current_payload, _ = _current_custom_antenna_source(user_id)
+        if current_source is not None and current_payload == page_payload:
+            return current_source
+        return None
+    except OSError:
+        logging.exception("Could not read the stored custom antenna pattern for save")
+        return None
+
+
+def _existing_project_custom_antenna_source(project_dir: Path) -> tuple[dict | None, dict | None]:
+    """(source, payload) of the pattern a saved project already holds, read
+    through its own config.json reference, or (None, None).
+
+    Review 156-A, step 2: read before an overwrite removes the folder, so a
+    save whose pattern is the project's own keeps it even when Current no
+    longer holds it (another tab changed Current).
+    """
+    try:
+        with open(project_dir / "config.json", encoding="utf-8") as fp:
+            config = json.load(fp)
+    except (OSError, ValueError):
+        return None, None
+    rf = config.get("rf") if isinstance(config, dict) else None
+    if not isinstance(rf, dict) or str(rf.get("antenna_model") or "").strip().lower() != "custom":
+        return None, None
+    if not is_pattern_ref(rf.get("custom_antenna_ref")):
+        return None, None
+    try:
+        source, payload, _reason = read_custom_antenna_source(project_dir, custom_antenna_meta_from_rf(rf))
+    except OSError:
+        logging.exception("Could not read the overwritten project's custom antenna pattern")
+        return None, None
+    return source, payload
+
+
+def _save_project_custom_antenna_pattern(config: dict, project_dir: Path, source: dict | None) -> str | None:
+    """Write a project's custom antenna pattern (replaces the old
+    _externalize_project_custom_antenna_payload, which wrote the parsed
+    payload as custom_antenna.json).
+
+    veeresh (2026-11-11): `source` is a server-side record -- the run's own
+    copy, Current's stored file, or the overwritten project's own file --
+    never the pattern the browser sent. Its text is parsed again before it is
+    written (write_custom_antenna_source). On success the pattern file is
+    written to project_dir and rf gets custom_antenna_ref/_filename/
+    _frequency_hz with the default payload; otherwise rf gets no reference
+    and the returned warning says why. Non-custom configs just get the
+    fields cleared.
+    """
+    rf = _reset_saved_custom_antenna_fields(config)
+    if str(rf.get("antenna_model") or "").strip().lower() != "custom":
+        return None
+    reason = "no pattern file is available"
+    if source is not None:
+        meta, reason = write_custom_antenna_source(project_dir, source, write_meta=False)
+        if meta is not None:
+            rf.update(meta)
+            return None
+    return (
+        f"Warning: the Custom Antenna pattern file was not saved ({reason}). "
+        "Upload the pattern CSV or FFD file again, then save the project."
+    )
+
+
+def _restore_custom_antenna_pattern_to_current(data: dict, project_dir: Path, problems: list[str]) -> None:
+    """On Open: make Current's stored pattern match the opened project.
+
+    veeresh (2026-11-11): runs, autosave and later saves read the pattern
+    from Current, so Open must put the project's pattern file there --
+    otherwise an opened-then-rerun/resaved project has no pattern, or worse,
+    silently keeps the previously opened project's one. Current's pattern is
+    always cleared first; then the project's custom_antenna.csv/.ffd (already
+    parsed successfully by _normalize_project_custom_antenna_payload) is
+    copied in. A project without such a file (including one that references
+    the older custom_antenna.json) is reported as not restored.
+
+    Any reason the pattern could not be restored becomes
+    data["custom_antenna_restore_warning"] for the Open message.
+    """
+    rf = data.get("rf") if isinstance(data.get("rf"), dict) else {}
+    is_custom = str(rf.get("antenna_model") or "").strip().lower() == "custom"
+    try:
+        current_dir = _current_custom_antenna_dir()
+        clear_custom_antenna_pattern(current_dir)
+        if is_custom and is_pattern_ref(rf.get("custom_antenna_ref")) and not problems:
+            _meta, reason = copy_custom_antenna_pattern(project_dir, current_dir, custom_antenna_meta_from_rf(rf))
+            if reason:
+                problems.append(reason)
+    except OSError as exc:
+        logging.exception("Failed to restore custom antenna pattern to Current on project load")
+        problems.append(f"could not copy the pattern file to the working folder ({exc.strerror or exc})")
+    if is_custom and problems:
+        data["custom_antenna_restore_warning"] = (
+            f"The Custom Antenna pattern could not be loaded ({problems[0]}). "
+            "Upload the pattern CSV or FFD file again."
+        )
 
 
 def _hydrate_current_custom_antenna_params(params: dict, *, user_id: str | None = None) -> dict:
@@ -2883,6 +3053,21 @@ def user_files(project_name: str, filename: str):
     )
 
 
+def _project_config_custom_antenna_ref(config_path: Path) -> str | None:
+    """The pattern file a saved config.json references (one of the two fixed
+    names), or None for a non-custom or unreadable config."""
+    try:
+        with open(config_path, encoding="utf-8") as fp:
+            config = json.load(fp)
+    except (OSError, ValueError):
+        return None
+    rf = config.get("rf") if isinstance(config, dict) else None
+    if not isinstance(rf, dict) or str(rf.get("antenna_model") or "").strip().lower() != "custom":
+        return None
+    ref = rf.get("custom_antenna_ref")
+    return ref if is_pattern_ref(ref) else None
+
+
 @APP.route("/user_files/<project_name>/download_zip", methods=["POST"])
 @login_required
 def user_files_zip(project_name: str):
@@ -2952,6 +3137,19 @@ def user_files_zip(project_name: str):
             sidecar_path = _contained_project_file(sidecar_name)
             if sidecar_path is not None:
                 selected_files.append((sidecar_path, sidecar_name))
+
+    # veeresh (2026-11-13), review 156-I / Issue #149 item 5: config.json
+    # travels with the Custom Antenna pattern file its rf.custom_antenna_ref
+    # names, so a ZIP of config.json alone imports with its pattern. Only the
+    # two fixed names qualify, validated like a ticked member.
+    config_entry = next((path for path, name in selected_files if name == "config.json"), None)
+    if config_entry is not None:
+        pattern_name = _project_config_custom_antenna_ref(config_entry)
+        if pattern_name is not None and pattern_name not in seen:
+            seen.add(pattern_name)
+            pattern_path = _contained_project_file(pattern_name)
+            if pattern_path is not None:
+                selected_files.append((pattern_path, pattern_name))
 
     if not selected_files:
         return jsonify({"error": "No downloadable files selected"}), 400
@@ -8512,10 +8710,9 @@ def store_custom_antenna_viewer_payload():
         )
 
     normalized = normalize_custom_antenna(payload)
-    try:
-        _persist_current_custom_antenna_payload(normalized)
-    except OSError:
-        APP.logger.warning("Failed to persist current custom antenna payload", exc_info=True)
+    # veeresh (2026-11-11): viewer cache only. This payload comes from the
+    # browser, so it is never written to Current as the user's pattern --
+    # only the upload routes store a pattern, as the parsed source file.
     handle = _store_custom_antenna_viewer_payload(normalized)
     return jsonify(
         {
@@ -8527,6 +8724,108 @@ def store_custom_antenna_viewer_payload():
     )
 
 
+def _store_uploaded_custom_antenna_pattern(
+    source_format: str, raw: bytes, filename: str, frequency_hz, payload: dict
+) -> dict | None:
+    """Keep an accepted upload's file in Current (custom_antenna.csv or
+    custom_antenna.ffd) with its meta record; replaces any earlier pattern.
+    `raw` is the uploaded bytes, stored unchanged (a BOM included, review
+    156-H; Issue #149 asks for the file "with its content unchanged").
+
+    Only a usable pattern is stored, as with the JSON persistence this
+    replaces: a parse can succeed yet be marked invalid (e.g. a CSV sent
+    without frequency_hz -> missing_frequency_hz), and storing that would
+    replace the user's previous working pattern with an unusable one.
+
+    veeresh (2026-11-11): `frequency_hz` is stored exactly as the request sent
+    it to the parser (a string from the form, or None) -- not converted -- so
+    parsing the stored file again yields the identical payload. A write
+    failure is logged and returns None; the upload route then reports an
+    error (review 156-B), since Save and runs read the stored file.
+    Returns the meta record, or None if it was not stored.
+    """
+    if not _custom_antenna_payload_is_valid(payload):
+        return None
+    try:
+        return write_custom_antenna_pattern(
+            _current_custom_antenna_dir(),
+            CUSTOM_ANTENNA_REF_BY_FORMAT[source_format],
+            raw,
+            filename=filename,
+            frequency_hz=frequency_hz,
+        )
+    except (OSError, ValueError):
+        APP.logger.warning("Failed to store uploaded custom antenna %s pattern", source_format, exc_info=True)
+        return None
+
+
+def _custom_antenna_upload_input_error(source_format: str, filename: str, frequency_hz):
+    """Review 156-B: refuse, before parsing, an upload whose file name or
+    frequency the store would reject -- otherwise the parse succeeds, the
+    pattern cannot be stored, and the page holds a pattern Save never sees.
+    Returns an error response, or None."""
+    meta_errors = validate_custom_antenna_meta(
+        {
+            "custom_antenna_ref": CUSTOM_ANTENNA_REF_BY_FORMAT[source_format],
+            "custom_antenna_filename": filename,
+            "custom_antenna_frequency_hz": frequency_hz,
+        }
+    )
+    if not meta_errors:
+        return None
+    return _custom_antenna_error_response(
+        code="ca_upload_invalid_input",
+        message="Custom antenna upload rejected: check the file name and the frequency.",
+        detail="; ".join(meta_errors),
+        filename=filename,
+        source_format=source_format,
+        status=422,
+    )
+
+
+def _custom_antenna_upload_response(source_format: str, raw: bytes, filename: str, frequency_hz, payload: dict):
+    """Store an accepted upload and build the route's response.
+
+    Review 156-B: a valid pattern the server could not store is an error, not
+    a success -- Save and runs read the stored file, not this response. A
+    pattern that parsed but is marked invalid (e.g. a CSV with no frequency)
+    is not stored and still returns 200 with its validation, as before.
+    """
+    pattern_file = _store_uploaded_custom_antenna_pattern(source_format, raw, filename, frequency_hz, payload)
+    if pattern_file is None and _custom_antenna_payload_is_valid(payload):
+        return _custom_antenna_error_response(
+            code="ca_upload_store_failed",
+            message="The custom antenna pattern could not be stored on the server. Upload it again.",
+            filename=filename,
+            source_format=source_format,
+            status=500,
+        )
+    handle = _store_custom_antenna_viewer_payload(payload)
+    return jsonify(
+        {
+            "success": True,
+            "custom_pattern_id": handle,
+            "custom_antenna": payload,
+            "summary": _custom_antenna_summary(payload, filename),
+            "pattern_file": pattern_file,
+        }
+    )
+
+
+@APP.route("/api/custom_antenna/clear", methods=["POST"])
+@login_required
+@custom_antenna_csrf_required
+def clear_custom_antenna_pattern_route():
+    """Remove the stored pattern from the user's Current folder (the form's
+    Clear button, and a new/reset project), so a later save cannot pick up a
+    pattern the user removed."""
+    try:
+        clear_custom_antenna_pattern(_current_custom_antenna_dir())
+    except OSError as exc:
+        return _filesystem_error("Failed to clear the custom antenna pattern", exc)
+    return jsonify({"success": True})
+
+
 @APP.route("/api/custom_antenna/upload_csv", methods=["POST"])
 @login_required
 @custom_antenna_csrf_required
@@ -8535,8 +8834,11 @@ def upload_custom_antenna_csv():
     uploaded, error_response = _read_custom_pattern_upload({".csv"})
     if error_response is not None:
         return error_response
-    filename, text = uploaded
+    filename, text, raw = uploaded
     frequency_hz = request.form.get("frequency_hz") or request.args.get("frequency_hz")
+    input_error = _custom_antenna_upload_input_error("csv", filename, frequency_hz)
+    if input_error is not None:
+        return input_error
     try:
         payload = parse_custom_antenna_csv_text(text, filename=filename, frequency_hz=frequency_hz)
     except CustomAntennaCsvError as exc:
@@ -8550,19 +8852,7 @@ def upload_custom_antenna_csv():
             status=422,
         )
 
-    handle = _store_custom_antenna_viewer_payload(payload)
-    try:
-        _persist_current_custom_antenna_payload(payload)
-    except OSError:
-        APP.logger.warning("Failed to persist current custom antenna CSV payload", exc_info=True)
-    return jsonify(
-        {
-            "success": True,
-            "custom_pattern_id": handle,
-            "custom_antenna": payload,
-            "summary": _custom_antenna_summary(payload, filename),
-        }
-    )
+    return _custom_antenna_upload_response("csv", raw, filename, frequency_hz, payload)
 
 
 @APP.route("/api/custom_antenna/upload_ffd", methods=["POST"])
@@ -8573,8 +8863,11 @@ def upload_custom_antenna_ffd():
     uploaded, error_response = _read_custom_pattern_upload({".ffd"})
     if error_response is not None:
         return error_response
-    filename, text = uploaded
+    filename, text, raw = uploaded
     frequency_hz = request.form.get("frequency_hz") or request.args.get("frequency_hz")
+    input_error = _custom_antenna_upload_input_error("ffd", filename, frequency_hz)
+    if input_error is not None:
+        return input_error
     try:
         payload = parse_custom_antenna_ffd_text(text, filename=filename, frequency_hz=frequency_hz)
     except CustomAntennaFfdError as exc:
@@ -8588,19 +8881,7 @@ def upload_custom_antenna_ffd():
             status=422,
         )
 
-    handle = _store_custom_antenna_viewer_payload(payload)
-    try:
-        _persist_current_custom_antenna_payload(payload)
-    except OSError:
-        APP.logger.warning("Failed to persist current custom antenna FFD payload", exc_info=True)
-    return jsonify(
-        {
-            "success": True,
-            "custom_pattern_id": handle,
-            "custom_antenna": payload,
-            "summary": _custom_antenna_summary(payload, filename),
-        }
-    )
+    return _custom_antenna_upload_response("ffd", raw, filename, frequency_hz, payload)
 
 
 @APP.route("/view")
@@ -15235,6 +15516,36 @@ def _snapshot_run_polygons(
     return entries
 
 
+def _record_run_custom_antenna_source(record: dict, params: dict, user_id: str | None) -> None:
+    """Record the pattern file a custom-antenna run used (R6-01 for patterns).
+
+    veeresh (2026-11-11): a run-bound save must write the pattern the run
+    used, not whatever Current holds by save time (the user may upload a
+    different one after the run). Like the polygons' geometry, the run keeps
+    its own copy: Current's file text + ref/filename/frequency_hz, as
+    record["custom_antenna_source"].
+
+    Recorded only when Current's file parses to exactly the payload the run
+    computes with (the custom_pattern_id payload, when the run has one).
+    Anything else records nothing, and its save says so instead of writing a
+    file that does not match the run.
+    """
+    if str(params.get("antenna_model") or "").strip().lower() != "custom":
+        return
+    try:
+        source, payload, _reason = _current_custom_antenna_source(user_id)
+    except OSError:
+        return
+    if source is None:
+        return
+    run_payload = record.get("custom_antenna")
+    if run_payload is not None and normalize_custom_antenna(run_payload) != payload:
+        return
+    record["custom_antenna_source"] = source
+    if run_payload is None:
+        record["custom_antenna"] = payload
+
+
 def _record_run_inputs(execution: RunExecution, params: dict, us: UserState) -> None:
     """Record a run's inputs as its loading route starts it (see above). The
     record is kept on the execution as well, so a run whose folder cannot be
@@ -15250,6 +15561,7 @@ def _record_run_inputs(execution: RunExecution, params: dict, us: UserState) -> 
         custom_antenna = _get_custom_antenna_viewer_payload(params.get("custom_pattern_id"))
         if custom_antenna is not None:
             record["custom_antenna"] = custom_antenna
+        _record_run_custom_antenna_source(record, params, execution.user_id)
         run_dir = resolve_run_output_dir(execution.run_id)
         if run_dir is not None:
             if execution.analysis_mode == "coverage" and record["params"].get("area_of_interest_mode") == "polygon":
@@ -15554,6 +15866,13 @@ def _config_from_run_inputs(base: dict, record: dict) -> dict:
         _set_config_value(config, ("rf", "tx_power_dbw"), eirp - peak)
     if params.get("antenna_model") == "custom" and isinstance(record.get("custom_antenna"), dict):
         _set_config_value(config, ("rf", "custom_antenna"), copy.deepcopy(record["custom_antenna"]))
+    # The pattern file itself is written from record["custom_antenna_source"]
+    # by the save thread; drop any page-supplied reference so it cannot stand
+    # in for the run's own.
+    rf_block = config.get("rf")
+    if isinstance(rf_block, dict):
+        for key in CUSTOM_ANTENNA_META_KEYS:
+            rf_block.pop(key, None)
 
     apply(_RUN_INPUT_ANALYSIS_FIELDS.get(analysis_mode, ()))
     if analysis_mode == "coverage":
@@ -15823,6 +16142,11 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
         # user-wide cache. Validate it before removing an existing project so
         # an invalid replay cannot destroy the previous saved project.
         replay_src = run_binding.get("replay") if run_binding is not None else None
+        # Warnings the user must act on after the overlay closes (review
+        # 156-G): the progress list is gone by then, so they go in the result
+        # too. Only the Custom Antenna one for now; the run-binding notes
+        # below stay progress-only, as before.
+        save_warnings: list[str] = []
         for warning in (run_binding or {}).get("warnings") or []:
             update_progress(warning)
         replay_rf_settings = None
@@ -15852,7 +16176,12 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
                 replay_src.get("footprint_rf_params") or (replay_src.get("run_settings") or {}).get("rf")
             )
 
+        # Review 156-A, step 2: the project's own pattern, read before the
+        # overwrite removes it (used below only if it is the pattern saved).
+        previous_custom_antenna: tuple[dict | None, dict | None] = (None, None)
         if overwrite and project_dir.exists():
+            if _is_custom_antenna_config(data):
+                previous_custom_antenna = _existing_project_custom_antenna_source(project_dir)
             update_progress("Overwriting existing project: removing old files...")
             bound = run_binding or {}
             if not (bound.get("exports_dir") or bound.get("replay")) and _project_has_saved_results(project_dir):
@@ -16112,7 +16441,18 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
 
         # Finalize config first, then recompute size so config.json itself is included.
         update_progress("Writing configuration...")
-        _externalize_project_custom_antenna_payload(data, project_dir)
+        antenna_source = _project_save_custom_antenna_source(data, run_binding, user_id)
+        if antenna_source is None and previous_custom_antenna[0] is not None:
+            # data["rf"]["custom_antenna"] is the page's pattern, or, for a
+            # run-bound save, the run's own (_config_from_run_inputs).
+            # Compared only; the file written is the project's own.
+            wanted = normalize_custom_antenna((data.get("rf") or {}).get("custom_antenna"))
+            if _custom_antenna_payload_is_valid(wanted) and previous_custom_antenna[1] == wanted:
+                antenna_source = previous_custom_antenna[0]
+        antenna_warning = _save_project_custom_antenna_pattern(data, project_dir, antenna_source)
+        if antenna_warning:
+            update_progress(antenna_warning)
+            save_warnings.append(antenna_warning)
         _atomic_write_config("READY")
 
         # Compute total project size (in MB) based on all files in the folder,
@@ -16146,6 +16486,8 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
                 "filename": safe_name,
                 "message": f"Project '{project_name}' saved",
                 "csv_files_copied": csv_files_copied,
+                # Shown after the overlay closes; the progress list is not.
+                "warnings": save_warnings,
             }
 
     except Exception as e:  # noqa: BLE001
@@ -16240,7 +16582,14 @@ def save_run_config():
             current_dir = PROJECTS_DIR / CURRENT_PROJECT_FOLDER
         config_path = current_dir / "config.json"
         current_dir.mkdir(parents=True, exist_ok=True)
-        _externalize_project_custom_antenna_payload(data, current_dir)
+        # veeresh (2026-11-11): the pattern file is already in Current (the
+        # upload, or Open, put it there) -- record its reference, never the
+        # browser's payload or reference, and write no custom_antenna.json.
+        rf_block = _reset_saved_custom_antenna_fields(data)
+        if _is_custom_antenna_config(data):
+            meta = read_custom_antenna_meta(current_dir)
+            if meta is not None:
+                rf_block.update(meta)
         with open(config_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
         return jsonify({"success": True})
@@ -16433,6 +16782,76 @@ def save_project():
     return jsonify({"started": True, "message": "Save started"})
 
 
+_IMPORT_PATTERN_NOT_IN_IMPORT = "not in the import"
+
+
+def _import_custom_antenna_pattern(
+    payload: dict,
+    project_dir: Path,
+    pattern_bytes_by_name: dict,
+    *,
+    is_zip: bool,
+) -> str | None:
+    """Restore an imported project's custom antenna pattern file.
+
+    veeresh (2026-11-11): config.json is untrusted here. The pattern is
+    restored only from the zip member that rf.custom_antenna_ref names (one of
+    the two fixed names), within CUSTOM_ANTENNA_UPLOAD_MAX_BYTES, decoded as
+    UTF-8 and parsed with the same parser as an upload, using the config's
+    recorded filename and frequency_hz -- and written only if the parser
+    accepts it, byte for byte. A pre-parsed pattern (an inline
+    rf.custom_antenna, or an older custom_antenna.json member or reference)
+    is not restored (Issue #149, "Compatibility"): the response gives the
+    item-7 message, as for a pattern file missing from the import.
+
+    Clears any pattern files already in project_dir first (an overwrite
+    import must not leave the previous project's pattern behind), and leaves
+    rf with the default payload plus the reference only when the file was
+    written. Returns None when restored or not a custom-antenna config;
+    otherwise the reason it was not restored.
+    """
+    clear_custom_antenna_pattern(project_dir)
+    rf = payload.get("rf") if isinstance(payload.get("rf"), dict) else None
+    is_custom = rf is not None and str(rf.get("antenna_model") or "").strip().lower() == "custom"
+    meta = custom_antenna_meta_from_rf(rf) if is_custom else {}
+    if rf is not None:
+        _reset_saved_custom_antenna_fields(payload)
+    if not is_custom:
+        return None
+
+    ref = meta.get("custom_antenna_ref")
+    if ref is None or ref == LEGACY_CUSTOM_ANTENNA_JSON:
+        return _IMPORT_PATTERN_NOT_IN_IMPORT
+    meta_errors = validate_custom_antenna_meta(meta)
+    if meta_errors:
+        return f"the config's pattern reference is invalid: {meta_errors[0]}"
+    if not is_zip or ref not in pattern_bytes_by_name:
+        return _IMPORT_PATTERN_NOT_IN_IMPORT
+    raw = pattern_bytes_by_name[ref]
+    if raw is None:
+        return f"{ref} is larger than {CUSTOM_ANTENNA_UPLOAD_MAX_BYTES // (1024 * 1024)} MB"
+    try:
+        # Plain UTF-8, so a BOM survives as U+FEFF and the file is written
+        # back byte for byte (the parser still gets it without the BOM).
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return f"{ref} is not UTF-8 text"
+    written, reason = write_custom_antenna_source(project_dir, {**meta, "text": text}, write_meta=False)
+    if written is None:
+        return reason
+    payload["rf"].update(written)
+    return None
+
+
+def _import_custom_antenna_message(reason: str) -> str:
+    if reason == _IMPORT_PATTERN_NOT_IN_IMPORT:
+        return "Imported. The Custom Antenna pattern file was not in the import. Upload the pattern CSV or FFD file again."
+    return (
+        f"Imported. The Custom Antenna pattern file could not be restored ({reason}). "
+        "Upload the pattern CSV or FFD file again."
+    )
+
+
 @APP.route("/import_project", methods=["POST"])
 @login_required
 def import_project():
@@ -16481,6 +16900,10 @@ def import_project():
     # every top-level *.geojson entry, matched to a polygon (or discarded)
     # further down once the config itself has been parsed and validated.
     geojson_bytes_by_member_name: dict[str, bytes] = {}
+    # Also .zip only: {fixed pattern name -> raw bytes, or None when the
+    # member exceeds CUSTOM_ANTENNA_UPLOAD_MAX_BYTES and was not read}.
+    pattern_infos: dict = {}
+    pattern_bytes_by_name: dict[str, bytes | None] = {}
 
     if is_zip:
         # No cap on the raw upload's own size here, deliberately: a real
@@ -16516,15 +16939,29 @@ def import_project():
             member_name = Path(info.filename).name
             if member_name == info.filename and member_name.lower().endswith(".geojson"):
                 geojson_infos[member_name] = info
+            # veeresh (2026-11-11): the custom antenna pattern -- only the two
+            # fixed names, exact case, as bare top-level members. Which one
+            # (if either) is used is decided once config.json is parsed.
+            if member_name == info.filename and member_name in CUSTOM_ANTENNA_PATTERN_NAMES:
+                pattern_infos[member_name] = info
 
         # The real size gate: only what /import_project actually reads --
-        # config.json plus every candidate .geojson member -- counts against
-        # it. A bundled CSV/other file the import ignores never does.
-        relevant_content_bytes = config_info.file_size + sum(info.file_size for info in geojson_infos.values())
+        # config.json plus every candidate .geojson member and pattern file
+        # -- counts against it. A bundled CSV/other file the import ignores
+        # never does. A pattern member over the upload cap is not read at all
+        # (it is reported as not restorable below), so it doesn't count.
+        readable_pattern_infos = {
+            name: info for name, info in pattern_infos.items() if info.file_size <= CUSTOM_ANTENNA_UPLOAD_MAX_BYTES
+        }
+        relevant_content_bytes = (
+            config_info.file_size
+            + sum(info.file_size for info in geojson_infos.values())
+            + sum(info.file_size for info in readable_pattern_infos.values())
+        )
         if relevant_content_bytes > IMPORT_PROJECT_ZIP_CONTENT_MAX_BYTES:
             return jsonify(
                 {
-                    "error": "config.json + polygon geometry in this zip is too large "
+                    "error": "config.json + polygon geometry + antenna pattern in this zip is too large "
                     f"(max {IMPORT_PROJECT_ZIP_CONTENT_MAX_BYTES // (1024 * 1024)} MB)"
                 }
             ), 413
@@ -16537,6 +16974,14 @@ def import_project():
         for member_name, info in geojson_infos.items():
             try:
                 geojson_bytes_by_member_name[member_name] = archive.read(info)
+            except (zipfile.BadZipFile, OSError):
+                continue
+        for member_name, info in pattern_infos.items():
+            if member_name not in readable_pattern_infos:
+                pattern_bytes_by_name[member_name] = None  # present but over the size cap
+                continue
+            try:
+                pattern_bytes_by_name[member_name] = archive.read(info)
             except (zipfile.BadZipFile, OSError):
                 continue
     else:
@@ -16610,6 +17055,15 @@ def import_project():
         # existing files in the saved project path.
         project_dir.mkdir(parents=True, exist_ok=True)
 
+        # Before config.json is written: the pattern reference it records is
+        # set only once the pattern file itself has been accepted and written.
+        custom_antenna_reason = _import_custom_antenna_pattern(
+            payload,
+            project_dir,
+            pattern_bytes_by_name,
+            is_zip=is_zip,
+        )
+
         # Attach basic metadata expected by /list_projects and viewers
         now_iso = _dt.datetime.now(_dt.timezone.utc).isoformat()
         payload.setdefault("version", _PROJECT_FILE_VERSION)
@@ -16658,6 +17112,10 @@ def import_project():
         return _filesystem_error(f"Failed to create project '{safe_name}'", exc)
 
     response = {"success": True, "name": safe_name, "geometry_restored": geometry_restored}
+    if _is_custom_antenna_config(payload):
+        response["custom_antenna_restored"] = custom_antenna_reason is None
+        if custom_antenna_reason is not None:
+            response["custom_antenna_message"] = _import_custom_antenna_message(custom_antenna_reason)
     if conversion is not None and conversion.converted and conversion.digital_link:
         response["rf_conversion_notice"] = _RF_IMPORT_NOTICE
     return jsonify(response)
@@ -16710,7 +17168,11 @@ def load_project(name):
             return jsonify(_rf_error_payload(exc)), 422
         if rf_conversion.converted and rf_conversion.digital_link:
             data["rf_conversion_notice"] = _RF_CONVERSION_NOTICE
-        _normalize_project_custom_antenna_payload(data, hydrate=True, project_dir=project_dir)
+        custom_antenna_problems: list[str] = []
+        _normalize_project_custom_antenna_payload(
+            data, hydrate=True, project_dir=project_dir, problems=custom_antenna_problems
+        )
+        _restore_custom_antenna_pattern_to_current(data, project_dir, custom_antenna_problems)
 
         # Polygon-Based Coverage Prediction: config.json only ever stores each
         # polygon's geojson_file name (see _do_save_project's copy step). Loading
@@ -17046,6 +17508,12 @@ def clear_current():
     try:
         for p in current_dir.iterdir():
             if not p.is_file():
+                continue
+            # veeresh (2026-11-11): the stored custom antenna pattern
+            # (custom_antenna.csv/.ffd + its meta .json) is user input, not
+            # run output -- this runs before every simulation, so deleting it
+            # here would drop the pattern on the first run.
+            if p.name in CUSTOM_ANTENNA_PATTERN_NAMES or p.name == CUSTOM_ANTENNA_META_NAME:
                 continue
             should_delete = p.suffix.lower() in {".csv", ".json"} or (
                 p.suffix.lower() == ".geojson" and p.stem not in active_polygon_file_stems
