@@ -693,6 +693,8 @@ def login_required(fn):
 
 @APP.errorhandler(RfParamParseError)
 def _handle_rf_param_parse_error(exc):
+    if isinstance(exc, RfKeyError):
+        return _handle_rf_config_error(exc)
     return jsonify(request_validation_error_envelope(exc.codes)), 400
 
 
@@ -7747,8 +7749,19 @@ def _render_antenna_pattern(params: dict) -> str:
     if model == "custom":
         radio_payload["custom_antenna"] = params.get("custom_antenna")
 
-    # Fetch pattern data from radio engine
-    _ap_result = _radio_antenna_pattern(radio_payload)
+    # Fetch pattern data from radio engine. Typed input/configuration errors
+    # are user-facing validation feedback, not an engine outage.
+    try:
+        _ap_result = _radio_antenna_pattern(radio_payload)
+    except (RadioValidationError, ClutterConfigError, RfConfigError) as exc:
+        envelope = getattr(exc, "envelope", None) or {}
+        errors = envelope.get("errors") or []
+        text = (errors[0].get("message") if errors else None) or envelope.get("detail") or str(exc)
+        text = html.escape(str(text))
+        return f"""<html><body style="background:#0a0f1a;color:#e8f0ff;padding:40px;font-family:Arial;">
+            <h3 style='color:#ff6b6b;'>Invalid antenna parameters</h3>
+            <p>{text}</p>
+        </body></html>"""
     if "error" in _ap_result:
         return f"""<html><body style="background:#0a0f1a;color:#e8f0ff;padding:40px;font-family:Arial;">
             <h3 style='color:#ff6b6b;'>Radio engine unavailable</h3>
@@ -7826,7 +7839,7 @@ def _render_antenna_pattern(params: dict) -> str:
     # Generate self-contained HTML (includes Plotly.js inline)
     div = plot(fig, include_plotlyjs=True, output_type="div")
 
-    html = f"""<!doctype html>
+    page_html = f"""<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Antenna Pattern - {model_display}</title></head>
 <body style="background:#0a0f1a;color:#e8f0ff;font-family:'Segoe UI',Arial,sans-serif;padding:12px;">
@@ -7836,7 +7849,7 @@ def _render_antenna_pattern(params: dict) -> str:
   {div}
 </body>
 </html>"""
-    return html
+    return page_html
 
 
 # =============================================================================
