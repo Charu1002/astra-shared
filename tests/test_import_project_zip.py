@@ -376,6 +376,7 @@ class TestImportMalformedAnalysisSection:
         [
             ({"mode": []}, "analysis.mode must be one of"),
             ({"point": "bad"}, "analysis.point must be an object (got str)"),
+            ({"coverage": "bad"}, "analysis.coverage must be an object (got str)"),
             ({"mode": "coverage", "coverage": 5}, "analysis.coverage must be an object (got int)"),
         ],
     )
@@ -404,3 +405,20 @@ class TestImportMalformedAnalysisSection:
         finally:
             shutil.rmtree(project_dir, ignore_errors=True)
 
+    @pytest.mark.parametrize("mode", ["point", "coverage"])
+    def test_empty_coverage_section_imports_and_opens(self, mode):
+        config = {
+            "name": TEST_PROJECT_NAME,
+            "constellation": {"mode": "fixed", "fixed": {"lat": 0, "lon": 77, "alt_km": 550}},
+            "rf": dict(MINIMAL_RF),
+            "analysis": {"mode": mode, "point": {}, "coverage": []},
+        }
+        with APP.test_client() as client:
+            imported = client.post(
+                "/import_project",
+                data={"config_file": (io.BytesIO(json.dumps(config).encode()), "config.json")},
+            )
+            assert imported.status_code == 200, imported.get_json()
+            opened = client.get(f"/load_project/{TEST_PROJECT_NAME}")
+            assert opened.status_code == 200, opened.get_json()
+            assert isinstance(opened.get_json()["analysis"]["coverage"], dict)

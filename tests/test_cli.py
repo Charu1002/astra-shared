@@ -851,6 +851,38 @@ def test_normalize_config_geo_multibeam_copy_skips_a_non_object_coverage_section
     assert f"analysis.coverage must be an object (got {type(bad_section).__name__})" in validate_config(config)
 
 
+@pytest.mark.parametrize("key", ["point", "coverage"])
+@pytest.mark.parametrize("value", [None, [], 0, False, ""])
+def test_normalize_config_stores_empty_analysis_sections_as_objects(key, value):
+    from cli_config import normalize_config
+
+    config = _make_config("point")
+    config["analysis"][key] = value
+    normalize_config(config)
+    assert config["analysis"][key] == {}
+
+
+@pytest.mark.parametrize("value", [[], 0])
+def test_normalize_empty_coverage_copies_geo_multibeam_settings(value):
+    from cli_config import normalize_config
+
+    config = _make_multibeam_config()
+    config["constellation"]["geo"]["multibeam_enabled"] = True
+    config["analysis"]["coverage"] = value
+    normalize_config(config)
+    assert config["analysis"]["coverage"]["multibeam_enabled"] is True
+
+
+def test_point_multibeam_flag_does_not_override_point_elevation():
+    config = _make_config("point")
+    config["analysis"]["point"].update(min_el=23, multibeam_enabled=True)
+    config["rf"]["min_elevation_deg"] = 40
+    notices = []
+    rf = cli_engine._extract_cli_rf_params(config, "point", notices.append)
+    assert _rf_to_payload(rf)["min_elevation_deg"] == 23
+    assert notices == ["Ignoring rf.min_elevation_deg; using analysis.point.min_el."]
+
+
 def test_extract_cli_rf_params_parses_the_rf_copy_it_logs():
     """The batch helper builds the Analysis RF copy once (review 135-J)."""
     import cli_config

@@ -546,6 +546,15 @@ def normalize_config(config: dict) -> dict:
     """
     geo = config.get("constellation", {}).get("geo", {})
 
+    # A falsy Analysis section (null, [], 0, false, "") means the defaults.
+    # Store it as {} so every later reader -- the multibeam copy below, a
+    # saved project's Open, the runners -- sees an object (review 135-I).
+    analysis = config.get("analysis")
+    if isinstance(analysis, dict):
+        for key in ("point", "coverage"):
+            if key in analysis and not analysis[key] and not isinstance(analysis[key], dict):
+                analysis[key] = {}
+
     # Gap 1: Copy multibeam params from constellation.geo → analysis.coverage
     cov = config.get("analysis", {}).get("coverage")
     if cov is None and config.get("analysis", {}).get("mode") == "coverage":
@@ -708,7 +717,7 @@ def validate_config(config: dict) -> list[str]:
                     errors.append(
                         f"analysis.coverage.granularity_km must be between 0.25 and 100.0 km (got {granularity_km!r})"
                     )
-        if amode == "coverage" and coverage_section:
+        if amode == "coverage":
             cov = coverage_section
             preset_type = cov.get("preset_type", "country")
             # veeresh (2026-09-30): "polygon" has been a real, GUI-saved value
