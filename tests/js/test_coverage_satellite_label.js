@@ -54,4 +54,10 @@ assert.strictEqual(label('<b>x</b>', { name: 'a&"b' }), '&lt;b&gt;x&lt;/b&gt; (a
 assert(/\$\{satLabel\}: \$\{satelliteDisplayLabel\(displayedSatId, satellite\)\}/.test(source),
     'the serving-satellite line builds its text with satelliteDisplayLabel');
 
+// The multibeam pop-up escapes the satellite name, the beam and the frequency group.
+assert(source.includes('Satellite: ${escapeHtml(satelliteName)}'),
+    'the multibeam Satellite line escapes the satellite name');
+assert(source.includes("Beam: ${escapeHtml(nearest.serving_beam)} (G${escapeHtml(nearest.serving_freq_group || '?')})"),
+    'the multibeam Beam line escapes the beam and the frequency group');
+
 console.log('test_coverage_satellite_label: ok');

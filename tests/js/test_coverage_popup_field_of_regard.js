@@ -24,7 +24,7 @@ function extractFunction(name) {
 const NAMES = [
     'hasFiniteNumber', 'escapeHtml', 'formatFixed', 'formatRate',
     'addTextMetric', 'addNumberMetric', 'addDigitalLinkMetrics',
-    'resolveAssignment', 'resolveSatellite', 'clickInfoHeader',
+    'resolveAssignment', 'resolveSatellite', 'satelliteDisplayLabel', 'clickInfoHeader',
     'formatRxPower', 'showPointInfo',
 ];
 
