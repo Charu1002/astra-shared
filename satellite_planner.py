@@ -3604,6 +3604,12 @@ def _import_validation_errors(payload: dict) -> list[str]:
             continue
         seen.add(error)
         errors.append(error)
+    # Open restores Coverage polygons even for a Point or Footprint project.
+    # A malformed inactive section cannot supply that metadata.
+    analysis = payload.get("analysis", {})
+    coverage = analysis.get("coverage")
+    if analysis.get("mode") != "coverage" and coverage and not isinstance(coverage, dict):
+        errors.append(f"analysis.coverage must be an object (got {type(coverage).__name__})")
     return errors
 
 

@@ -67,7 +67,11 @@ def run(
     # no channel for these at all, so a run could quietly cover less area
     # than the source file(s) described. Popped so it never reaches
     # normalize_config()/validate_config()/run_batch() as a real config field.
-    hydration_warnings = config.get("analysis", {}).get("coverage", {}).pop("polygon_hydration_warnings", None)
+    analysis_section = config.get("analysis")
+    coverage_section = analysis_section.get("coverage") if isinstance(analysis_section, dict) else None
+    hydration_warnings = (
+        coverage_section.pop("polygon_hydration_warnings", None) if isinstance(coverage_section, dict) else None
+    )
     if hydration_warnings:
         click.echo("Polygon hydration warnings:")
         for warning in hydration_warnings:
