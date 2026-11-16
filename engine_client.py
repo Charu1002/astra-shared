@@ -107,7 +107,6 @@ def _raise_structured_radio_error(response) -> None:
     if getattr(response, "status_code", None) in (400, 422) and body.get("error") in {
         "invalid_numeric_input",
         "invalid_custom_antenna",
-        "invalid_rf_config",
     }:
         raise EngineInputError(body, response.status_code)
     if body.get("error") == "invalid_clutter_config":
@@ -119,6 +118,8 @@ def _raise_structured_radio_error(response) -> None:
     # The constellation routes now emit the standard request_validation_failed
     # envelope for client_sat_id_invalid (handled above), so no client-side bridge
     # of a flat {error,codes,field} body is needed any more.
+
+
 # ---------------------------------------------------------------------------
 # Engine failure visibility
 #

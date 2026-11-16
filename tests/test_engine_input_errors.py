@@ -41,9 +41,7 @@ def fake_engine(monkeypatch, body, status=400):
 
 
 @pytest.mark.parametrize("operation", ["coverage", "multibeam", "footprint", "point"])
-@pytest.mark.parametrize(
-    "code,status", [("invalid_numeric_input", 400), ("invalid_rf_config", 400), ("invalid_custom_antenna", 422)]
-)
+@pytest.mark.parametrize("code,status", [("invalid_numeric_input", 400), ("invalid_custom_antenna", 422)])
 def test_typed_input_errors_propagate_without_health_failure(monkeypatch, operation, code, status):
     body = {"error": code, "detail": "step_km must be greater than 0"}
     session, failure = fake_engine(monkeypatch, body, status)

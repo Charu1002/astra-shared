@@ -1365,7 +1365,7 @@ def _record_run_failure(execution, exc: BaseException, analysis_mode: str, us: U
         error_envelope = request_validation_error_envelope(exc.codes)
     elif isinstance(exc, CoverageMergeError):
         error_envelope = coverage_assignment_merge_error_envelope(exc.codes)
-    elif isinstance(exc, EngineInputError):
+    elif isinstance(exc, RadioValidationError):
         error_envelope = exc.envelope
     elif isinstance(exc_payload, dict) and exc_payload.get("error"):
         error_envelope = exc_payload

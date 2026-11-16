@@ -4,6 +4,7 @@ import pytest
 from astra_shared.earth_fixed_validation import EarthFixedRuntimeError
 from astra_shared.rf_schema import RfKeyError
 
+import engine_client
 import satellite_planner as sp
 from satellite_planner import (
     _repair_point_csv_projection,
@@ -400,6 +401,38 @@ def test_rf_key_error_is_recorded_as_a_field_specific_validation_failure():
             "category": "request",
         }
     ]
+
+
+def test_radio_validation_error_keeps_the_engine_envelope_when_recorded():
+    import threading
+
+    class _State:
+        point_analysis_rf_params = {"pointing_mode": "earth_fixed"}
+        coverage_aoi = None
+        timesteps = []
+
+    execution = type(
+        "Execution",
+        (),
+        {
+            "state": _State(),
+            "lifecycle_state": "active",
+            "lock": threading.RLock(),
+            "durable_failure": False,
+            "persisted": False,
+            "run_id": "r",
+            "user_id": "u",
+            "failure": None,
+        },
+    )()
+    envelope = {
+        "error": "request_validation_failed",
+        "errors": [{"code": "frequency_ghz_invalid", "field": "frequency_ghz", "message": "Engine says finite."}],
+    }
+
+    sp._record_run_failure(execution, engine_client.RadioValidationError(envelope), "point", _State())
+
+    assert execution.failure["error_envelope"]["errors"][0]["message"] == "Engine says finite."
 
 
 @pytest.mark.parametrize(
