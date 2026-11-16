@@ -1046,6 +1046,36 @@ class TestCliBatchRun:
         assert all(value == analysis_min_el for value in captured)
         assert config == original_config
 
+    @pytest.mark.parametrize(
+        ("analysis_mode", "analysis_min_el"), [("point", None), ("point", ""), ("coverage", None), ("coverage", "")]
+    )
+    def test_run_batch_defaults_blank_active_analysis_mask_to_ten_degrees(
+        self, tmp_path: Path, analysis_mode: str, analysis_min_el: float | None | str
+    ):
+        """A blank active mask reaches the engine as the 10° default."""
+        config = _make_config(analysis_mode)
+        config["analysis"][analysis_mode]["min_el"] = analysis_min_el
+        captured: list[float] = []
+
+        def capture_point(_satellites, _lat, _lon, rf_params):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return {"columns": [], "rows": []}
+
+        def capture_coverage(*, rf_params, **_kwargs):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return [], {}
+
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=capture_point),
+            patch("cli_engine._radio_coverage_http", side_effect=capture_coverage),
+        ):
+            cli_engine.run_batch(config, tmp_path)
+
+        assert captured
+        assert all(value == 10.0 for value in captured)
+
     def test_synthetic_coverage_batch(self, tmp_path: Path):
         """Synthetic coverage produces a valid coverage_grid.csv."""
 

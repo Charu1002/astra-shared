@@ -518,6 +518,31 @@ def _mock_radio_coverage_http_in_and_out(satellites, rf_params, **kwargs):
 
 
 class TestPolygonCoverageBatchRun:
+    @pytest.mark.parametrize("analysis_min_el", [None, ""])
+    def test_run_batch_defaults_blank_analysis_mask_to_ten_degrees(self, tmp_path: Path, analysis_min_el: None | str):
+        from cli_engine import run_batch
+        from engine_client import _rf_to_payload
+
+        _write_geojson(tmp_path / "a.geojson", SQUARE_A)
+        cfg_path = tmp_path / "config.json"
+        cfg_path.write_text(json.dumps(_base_config(["a.geojson"], min_el=analysis_min_el)), encoding="utf-8")
+        config = load_config(cfg_path)
+        captured: list[float] = []
+
+        def capture_coverage(satellites, rf_params, **kwargs):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return _mock_radio_coverage_http_in_and_out(satellites, rf_params, **kwargs)
+
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._radio_coverage_http", side_effect=capture_coverage),
+        ):
+            run_batch(config, tmp_path / "out")
+
+        assert captured
+        assert all(value == 10.0 for value in captured)
+
     def test_run_batch_filters_points_outside_shape(self, tmp_path: Path):
         from cli_engine import run_batch
 
