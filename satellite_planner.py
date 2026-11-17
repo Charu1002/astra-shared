@@ -3221,6 +3221,7 @@ COUNTRY_PRESETS = {
     "chile": {"lat": -35.6751, "lon": -71.5430, "step_km": 25},
     "indonesia": {"lat": -0.7893, "lon": 113.9213, "step_km": 25},
     "philippines": {"lat": 12.8797, "lon": 121.7740, "step_km": 25},
+    "brazil": {"lat": -14.2350, "lon": -51.9253, "step_km": 25},
 }
 
 COUNTRY_DISPLAY_NAMES = {
@@ -3230,6 +3231,7 @@ COUNTRY_DISPLAY_NAMES = {
     "chile": "Chile",
     "indonesia": "Indonesia",
     "philippines": "Philippines",
+    "brazil": "Brazil",
 }
 
 
