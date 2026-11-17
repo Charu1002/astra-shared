@@ -874,7 +874,11 @@ def test_zip_import_converts_v1_and_load_route_returns_notice_and_fixed_values()
                 content_type="multipart/form-data",
             )
             assert response.status_code == 200, response.get_json()
-            assert response.get_json()["rf_conversion_notice"]
+            assert response.get_json()["rf_conversion_notice"] == (
+                "This project is in an earlier file format. Astra converted it. The data rate now follows "
+                "the modulation, the code rate, and the bandwidth, so Eb/N0 and BER change. "
+                "Astra saved it in the current format."
+            )
             loaded_response = client.get(f"/load_project/{name}")
 
         assert loaded_response.status_code == 200, loaded_response.get_json()
