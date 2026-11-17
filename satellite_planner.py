@@ -3331,6 +3331,18 @@ def _live_payload_tles_origin(payload: dict | None, live_source: str) -> dict | 
     }
 
 
+def _live_tle_load_error(live_source: str, validated_tle_count: int, constellation_name: str, category_id: int) -> str:
+    """Return the actionable error for an empty live-TLE constellation."""
+    if not HAS_SGP4:
+        return "SGP4 is not installed on the server."
+    if live_source in {"tle_list", "ids_names"}:
+        return f"None of the {validated_tle_count} validated TLE records could be propagated."
+    return (
+        f"No satellites loaded for {constellation_name} (category {category_id}). "
+        "TLE fetch may have failed; check constellation engine logs."
+    )
+
+
 def build_live_coverage_constellation(
     category_id: int,
     max_sats: int,
@@ -3425,6 +3437,9 @@ def build_live_coverage_constellation(
 
     # Build Satrec objects
     satellites = []
+    skipped_records = 0
+    first_skipped_norad_id = None
+    first_skip_reason = None
     for tle_info in tles:
         norad_id = tle_info["norad_id"]
         satname = tle_info["satname"]
@@ -3433,8 +3448,12 @@ def build_live_coverage_constellation(
 
         try:
             satrec = Satrec.twoline2rv(line1, line2, WGS72)
-        except Exception:
-            continue  # Skip satellites with invalid TLEs
+        except Exception as exc:
+            skipped_records += 1
+            if first_skipped_norad_id is None:
+                first_skipped_norad_id = norad_id
+                first_skip_reason = str(exc) or exc.__class__.__name__
+            continue
 
         canonical_id = canonical_coverage_sat_id(
             {"norad_id": norad_id, "name": satname}, source="tle", order_index=len(satellites)
@@ -3449,6 +3468,15 @@ def build_live_coverage_constellation(
                 "base_raan_deg": 0.0,  # Not used for live satellites
             }
         )
+
+    if skipped_records:
+        record_word = "record" if skipped_records == 1 else "records"
+        skip_message = (
+            f"{skipped_records} {record_word} skipped during TLE propagation "
+            f"(first NORAD ID: {first_skipped_norad_id}; reason: {first_skip_reason})."
+        )
+        us.progress.add_message(skip_message)
+        APP.logger.warning(skip_message)
 
     us.constellation_sats = satellites
     us.constellation_params = None
@@ -9284,9 +9312,6 @@ def view():
             sat_data = cached["sat_data"]
         else:
             # Fetch live satellites with progress updates
-            if prepare_mode:
-                us.progress.add_message(f"Mode: Live {constellation_name} satellites")
-
             # Fetch TLEs and store in CONSTELLATION_SATS for polling
             # (reuses coverage constellation infrastructure)
             # Check if using saved TLEs from project
@@ -9321,6 +9346,9 @@ def view():
                 preloaded_tles = us.saved_project_tles.get("satellites")
                 preloaded_origin = _saved_project_tles_origin(us.saved_project_tles)
                 saved_epoch = _resolve_scenario_epoch(params, saved_tles=us.saved_project_tles, is_saved_replay=True)
+
+            if prepare_mode:
+                us.progress.add_message(f"Mode: Live {constellation_name} satellites")
 
             try:
                 satellites = build_live_coverage_constellation(
@@ -11470,9 +11498,11 @@ def globe():
                 preloaded_origin=preloaded_origin,
             )
             if not live_sats and not us.constellation_sats:
-                us.progress.error = (
-                    f"No satellites loaded for {constellation_name} (category {category_id}). "
-                    "TLE fetch may have failed; check constellation engine logs."
+                us.progress.error = _live_tle_load_error(
+                    live_source,
+                    len(preloaded_tles or []),
+                    constellation_name,
+                    category_id,
                 )
                 us.progress.complete = True
                 return jsonify({"ready": False, "error": us.progress.error})
