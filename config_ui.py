@@ -185,7 +185,7 @@ COUNTRY_PRESETS: dict[str, dict] = {
         "lat": -14.2350,
         "lon": -51.9253,
         "radius_km": 2700,
-        "step_km": 25,
+        "step_km": 50,
     },
 }
 
