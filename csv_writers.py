@@ -333,6 +333,24 @@ def _append_footprint_cn_cells(row: list, fp: dict) -> None:
     )
 
 
+def _coverage_sat_name(pt: dict) -> str:
+    """Return the sanitized globe label of a Coverage row's serving satellite.
+
+    The radio engine sends ``sat_name`` with every grid point: the name the UI
+    gave the satellite, or its id when it has none, which is also what the
+    globe draws (``sat.name || sat.id``). A row with no serving satellite
+    (``NO_VISIBLE_SAT``) has an empty name. A point without ``sat_name`` (an
+    older engine) falls back to its id, as the globe does.
+    """
+    sat_id = pt.get("sat_id")
+    if sat_id is None or str(sat_id).strip() in ("", NO_VISIBLE_SAT_ID):
+        return ""
+    name = pt.get("sat_name")
+    if name is None or str(name).strip() == "":
+        name = sat_id
+    return _sanitize_csv_field(name)
+
+
 def write_coverage_grid_csv(
     timesteps: list[dict] | dict,
     out_path: Path,
@@ -344,8 +362,13 @@ def write_coverage_grid_csv(
     """
     Write coverage grid data to CSV in RF log format (temporal format).
 
-    Each grid point contains its own satellite info (sat_id, sat_lat, sat_lon, sat_alt)
-    since each point independently selects the best satellite.
+    Each grid point contains its own satellite info (sat_id, sat_name, sat_lat,
+    sat_lon, sat_alt) since each point independently selects the best satellite.
+
+    Issue #161: sat_name sits right after sat_id. It is the satellite's globe
+    label (equal to sat_id for Walker, the TLE name for Live, the GEO name, or
+    FIXED_SAT) and is empty when no satellite serves the point. sat_id is
+    unchanged and stays the key that links this file to the others.
 
     Polygon-Based Coverage Prediction: each grid point dict may carry
     "polygon_id", "polygon_name", and "effective_granularity_km" (set by the
@@ -416,6 +439,9 @@ def write_coverage_grid_csv(
     headers = [
         "timestamp",
         "sat_id",
+        # Issue #161: the globe label of the serving satellite, right after its
+        # id. sat_id stays the key between files; sat_name is for reading.
+        "sat_name",
         "grid_lat",
         "grid_lon",
         "sat_lat",
@@ -512,6 +538,9 @@ def write_coverage_grid_csv(
                     # not replace stable ids), per §7.4 shared Coverage CSV contract.
                     sat_id = _sanitize_csv_field(pt.get("sat_id", ""))
 
+                # Issue #161: empty on every row without a serving satellite.
+                sat_name = "" if no_serving else _coverage_sat_name(pt)
+
                 def _link_cell(key, fmt, pt=pt, no_serving=no_serving):
                     return "" if no_serving else _format_optional_number(pt.get(key), fmt)
 
@@ -528,6 +557,7 @@ def write_coverage_grid_csv(
                 row = [
                     time_iso,
                     sat_id,
+                    sat_name,
                     _fmt_or_default(lat, 0, ".6f"),
                     _fmt_or_default(lon, 0, ".6f"),
                     _link_cell("sat_lat", ".6f"),

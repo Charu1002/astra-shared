@@ -353,8 +353,9 @@ class TestCoverageGridCsv:
             reader = csv.DictReader(f)
             row = next(reader)
 
-        assert reader.fieldnames[1:3] == ["sat_id", "grid_lat"]
+        assert reader.fieldnames[1:4] == ["sat_id", "sat_name", "grid_lat"]
         assert row["sat_id"] == "PL-4-SAT-1"
+        assert row["sat_name"] == "Display name for PL-4-SAT-1"
 
     def test_earth_fixed_coverage_csv_uses_millisecond_timestamp(self, tmp_path):
         out_path = tmp_path / "coverage_grid.csv"
