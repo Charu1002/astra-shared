@@ -226,3 +226,21 @@ def test_resolve_bbox_still_returns_the_padded_boundary_bbox(monkeypatch):
 
     assert cli_config.resolve_bbox({"country_preset": "japan"}) == pytest.approx((0.4, 0.4, 2.6, 2.6))
     assert cli_config.resolve_bbox({"country_preset": "none"}) is None
+
+
+def test_boundary_bbox_clamps_padded_latitude_at_the_north_pole():
+    boundary = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[0.0, 89.0], [1.0, 89.0], [1.0, 90.0], [0.0, 90.0], [0.0, 89.0]]],
+                },
+            }
+        ],
+    }
+
+    assert cli_config.boundary_bbox(boundary) == pytest.approx((-0.05, 88.95, 1.05, 90.0))

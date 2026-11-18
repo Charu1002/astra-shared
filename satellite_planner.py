@@ -197,7 +197,7 @@ from astra_shared.rf_schema import (
 )
 
 import usage_log
-from cli_config import analysis_min_elevation, normalize_config, validate_config
+from cli_config import analysis_min_elevation, boundary_bbox, normalize_config, validate_config
 from custom_antenna_store import (
     CUSTOM_ANTENNA_META_NAME,
     CUSTOM_ANTENNA_PATTERN_NAMES,
@@ -11299,23 +11299,14 @@ def globe():
                 boundary = None
 
             # Set active bounding box for clutter tile optimization and grid generation
-            coverage_bbox = None  # Will be set if boundary is loaded
-            if boundary:
-                bbox = get_geojson_bounding_box(boundary)
-                # Add 5% padding to bbox
-                padding_lat = (bbox[3] - bbox[1]) * 0.05
-                padding_lon = (bbox[2] - bbox[0]) * 0.05
-                coverage_bbox = (
-                    bbox[0] - padding_lon,  # min_lon
-                    bbox[1] - padding_lat,  # min_lat
-                    bbox[2] + padding_lon,  # max_lon
-                    bbox[3] + padding_lat,  # max_lat
-                )
+            coverage_bbox = boundary_bbox(boundary)
+            if coverage_bbox:
                 # Calculate center from bbox
                 center_lat = (coverage_bbox[1] + coverage_bbox[3]) / 2.0
                 center_lon = (coverage_bbox[0] + coverage_bbox[2]) / 2.0
                 us.progress.add_message(
-                    f"Using boundary bbox: {bbox[1]:.2f}°N to {bbox[3]:.2f}°N, {bbox[0]:.2f}°E to {bbox[2]:.2f}°E"
+                    f"Using boundary bbox: {coverage_bbox[1]:.2f}°N to {coverage_bbox[3]:.2f}°N, "
+                    f"{coverage_bbox[0]:.2f}°E to {coverage_bbox[2]:.2f}°E"
                 )
         # RF parameters
         invalid_rf_response = _reject_invalid_cn_rf_inputs(params)

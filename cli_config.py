@@ -1035,9 +1035,9 @@ def boundary_bbox(boundary: dict | None) -> tuple[float, float, float, float] | 
 
     return (
         min_lon - padding_lon,
-        min_lat - padding_lat,
+        max(-90.0, min_lat - padding_lat),
         max_lon + padding_lon,
-        max_lat + padding_lat,
+        min(90.0, max_lat + padding_lat),
     )
 
 
