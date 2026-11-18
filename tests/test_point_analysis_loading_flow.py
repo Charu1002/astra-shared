@@ -158,6 +158,31 @@ class TestReadyRestoresPreparedView:
         assert engine_calls["rf"] == 1
         assert _extract_config(html)["startIso"] == EPOCH
 
+    def test_geo_ready_page_restores_earth_fixed_assignment(self, engine_calls, monkeypatch):
+        def _rf_log(_sat_data, _lat, _lon, rf_params, **_kwargs):
+            engine_calls["rf"] += 1
+            assert rf_params["pointing_mode"] == "earth_fixed"
+            return {
+                "columns": [*RF_COLUMNS, "serving_target_id", "serving_target", "steering_deg"],
+                "rows": [[EPOCH, "GEO-1", -95.0, "T1", "Bengaluru", 2.5]],
+            }
+
+        monkeypatch.setattr(sp, "_radio_rf_log_http", _rf_log)
+        params = _params(
+            const_mode="geo",
+            geo_source="manual",
+            geo_satellites_json=json.dumps([{"name": "GEO-1", "lon": 74.0, "inc": 0.0}]),
+            pointing_mode="earth_fixed",
+            targets_json=json.dumps([{"target_id": "T1", "target_lat": 12.97, "target_lon": 77.59}]),
+        )
+        with APP.test_client() as client:
+            config = _extract_config(_prepare_then_ready(client, params))
+
+        assert config["pointAssignments"] == {
+            "GEO-1": {"serving_target_id": "T1", "serving_target": "Bengaluru", "steering_deg": 2.5}
+        }
+        assert engine_calls["rf"] == 1
+
     def test_fixed_restores_satellite_position(self, engine_calls):
         params = _params(const_mode="fixed", fixed_sat_lat="10.5", fixed_sat_lon="80.25", fixed_sat_alt_km="600")
         with APP.test_client() as client:

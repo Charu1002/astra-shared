@@ -9995,6 +9995,10 @@ def view():
             # Only the plotted series is kept, not the raw RF rows, which can
             # be large for a big constellation and are already in the CSV.
             prepared_view_data["rx_power_series"] = _rx_power_series_from_result(_http_result)
+            if isinstance(_http_result, dict):
+                prepared_view_data["point_assignments"] = summarize_point_assignments(
+                    _http_result.get("columns"), _http_result.get("rows")
+                )
         if const_mode == "fixed":
             prepared_view_data["fixed_sat_lat"] = fixed_sat_lat
             prepared_view_data["fixed_sat_lon"] = fixed_sat_lon
@@ -10035,6 +10039,7 @@ def view():
     point_assignments = {}
     if restored_view is not None:
         rx_power_series = restored_view.get("rx_power_series") or {}
+        point_assignments = restored_view.get("point_assignments") or {}
     elif const_mode != "live":
         rx_power_series = _rx_power_series_from_result(_http_result)
         if isinstance(_http_result, dict) and "columns" in _http_result:
