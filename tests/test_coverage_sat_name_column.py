@@ -128,3 +128,99 @@ def test_other_columns_keep_their_values(tmp_path):
     assert row["received_power_dbm"] == "-90.00"
     assert row["doppler_hz"] == "12.50"
     assert len(row) == len(header)
+
+
+EARTH_FIXED_COLUMNS = [
+    "assignment_index", "pointing_mode", "serving_target_id", "serving_target",
+    "serving_target_index", "target_lat", "target_lon", "target_alt_km",
+    "steering_deg", "target_elevation_deg", "in_for", "serving_satellite_present",
+    "serving_beam_idle",
+]
+
+
+def _earth_fixed_served(**overrides):
+    return _point(
+        sat_id="PL-1-SAT-1",
+        sat_name="PL-1-SAT-1",
+        distance_km=1200.0,
+        elevation_deg=40.0,
+        azimuth_deg=120.0,
+        off_axis_deg=4.25,
+        fspl=180.5,
+        assignment_index=2,
+        pointing_mode="earth_fixed",
+        serving_target_id="T-1",
+        serving_target="Delhi",
+        serving_target_index=3,
+        target_lat=28.6,
+        target_lon=77.2,
+        target_alt_km=0.2,
+        steering_deg=12.5,
+        target_elevation_deg=55.0,
+        in_field_of_regard=True,
+        serving_satellite_present=True,
+        serving_beam_idle=False,
+        **overrides,
+    )
+
+
+def test_earth_fixed_served_row_has_every_cell_under_its_own_header(tmp_path):
+    """W17: with sat_name in the row, the Earth-fixed cells still line up with their header."""
+    header, rows = _write(tmp_path, [_earth_fixed_served()])
+    row = rows[0]
+    assert len(row) == len(header)
+    assert (row["sat_id"], row["sat_name"]) == ("PL-1-SAT-1", "PL-1-SAT-1")
+    assert row["off_axis_deg"] == "4.25"
+    assert row["assignment_index"] == "2"
+    assert row["pointing_mode"] == "earth_fixed"
+    assert row["serving_target_id"] == "T-1"
+    assert row["serving_target"] == "Delhi"
+    assert row["serving_target_index"] == "3"
+    assert row["target_lat"] == "28.600000"
+    assert row["target_lon"] == "77.200000"
+    assert row["target_alt_km"] == "0.200"
+    assert row["steering_deg"] == "12.500"
+    assert row["target_elevation_deg"] == "55.000"
+    assert row["in_for"] == "true"
+    assert row["serving_satellite_present"] == "true"
+    assert row["serving_beam_idle"] == "false"
+    assert row["no_coverage_reason"] == ""
+    assert row["fspl_db"] == "180.50"
+
+
+@pytest.mark.parametrize(
+    "point",
+    [
+        # Earth-moving, no satellite above the mask
+        {"sat_id": "NO_VISIBLE_SAT", "no_coverage_reason": "no_visible_satellite"},
+        # Earth-moving, a satellite is visible but there is no finite link
+        {"sat_id": "NO_VISIBLE_SAT", "no_coverage_reason": "no_finite_link"},
+        # Earth-fixed, a satellite is visible but no active beam serves the point
+        {
+            "sat_id": None,
+            "pointing_mode": "earth_fixed",
+            "assignment_index": -1,
+            "serving_satellite_present": False,
+            "no_coverage_reason": "beam_idle",
+        },
+    ],
+    ids=["no_visible_satellite", "no_finite_link", "beam_idle"],
+)
+def test_sat_name_is_empty_for_every_reason_without_a_serving_satellite(tmp_path, point):
+    """W18: the name is empty on every row without a serving satellite, even if the point carries one."""
+    _, rows = _write(tmp_path, [_point(sat_name="GEO-1", **point)])
+    row = rows[0]
+    assert row["sat_name"] == ""
+    assert row["no_coverage_reason"] == point["no_coverage_reason"]
+
+
+def test_walker_earth_fixed_header_has_59_columns_in_the_spec_order(tmp_path):
+    """T19: 59 columns; sat_name 3rd; no_coverage_reason after the 13 Earth-fixed columns, before fspl_db."""
+    header, rows = _write(tmp_path, [_earth_fixed_served()])
+    assert len(header) == 59
+    assert header[2] == "sat_name"
+    reason_at = header.index("no_coverage_reason")
+    assert header[reason_at - len(EARTH_FIXED_COLUMNS):reason_at] == EARTH_FIXED_COLUMNS
+    assert header[reason_at + 1] == "fspl_db"
+    assert rows[0]["pointing_mode"] == "earth_fixed"
+    assert rows[0]["sat_name"] == rows[0]["sat_id"]  # Walker: the name is the id

@@ -378,14 +378,13 @@ def write_coverage_grid_csv(
     deliberately a column addition to the single existing CSV rather than a
     per-polygon file/writer.
 
-    N2 (2026-08-28): these columns are appended at the END of the row, after
-    every RF/PFD/digital-link column — not inserted mid-row. polygon_id/
-    polygon_name originally sat right after "timestamp", shifting every
-    existing column (sat_id onward) right by two positions for every run,
-    polygon or not. Any script reading this CSV positionally (by column
-    index rather than header name) would silently misread every column from
-    that point on. Appending preserves every pre-existing column's index
-    unconditionally.
+    N2 (2026-08-28, revised 2026-11 for Issues #161 and #143): column
+    positions are not fixed. Two columns sit mid-row on purpose: sat_name
+    right after sat_id (Issue #161) and no_coverage_reason right before
+    fspl_db (Issue #143); each moves every later column one place. Other new
+    columns, such as polygon_id/polygon_name/effective_granularity_km, are
+    appended after the RF/PFD/digital-link columns, and the Automatic MCS
+    pair stays last. Read this CSV by header name, not by column index.
 
     V3-02 (2026-08-28): effective_granularity_km is the step_km this point's
     polygon was ACTUALLY sampled at, which can differ from the polygon's
@@ -484,12 +483,13 @@ def write_coverage_grid_csv(
         headers.append("doppler_hz")
     headers.extend(DIGITAL_LINK_COLUMNS)
     headers.extend(COVERAGE_PFD_COLUMNS)
-    # N2: appended at the end, not inserted after "timestamp" — see the
-    # docstring above for why.
+    # N2: appended after the RF/PFD/digital-link columns, as new columns are
+    # unless the docstring above names a mid-row position (sat_name,
+    # no_coverage_reason). Readers use header names, not indices.
     # V3-02: effective_granularity_km is the step_km actually used to sample
     # this point — can differ from the polygon's requested granularity_km
     # after budget-coarsening/min-points-refinement. Appended alongside
-    # polygon_id/polygon_name for the same reason (N2): never insert mid-row.
+    # polygon_id/polygon_name under the same rule (N2).
     headers.extend(["polygon_id", "polygon_name", "effective_granularity_km"])
 
     # The radio engine adds these fields only for phased-array results. Keep
@@ -606,7 +606,8 @@ def write_coverage_grid_csv(
                     row.append(_link_cell("doppler_hz", ".2f"))
                 _append_digital_link_cells(row, pt)
                 _append_coverage_pfd_cells(row, pt)
-                # N2/N3: appended at the end (not mid-row) and both fields
+                # N2/N3: appended after the RF/PFD/digital-link cells (N2 rule
+                # in the docstring) and both fields
                 # sanitized against spreadsheet-formula injection —
                 # polygon_id previously bypassed the guard polygon_name
                 # already had, even though it's just as attacker-reachable

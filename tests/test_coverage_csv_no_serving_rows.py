@@ -65,6 +65,7 @@ def _earth_moving_unserved(**overrides):
         "atm_cloud_db": 0.0,
         "atm_scint_db": 0.0,
         "rx_dbm": -999.0,
+        "sat_name": "GEO-1",
         "cn0_db_hz": None,
         "cn_db": None,
         "doppler_hz": 0.0,
@@ -83,6 +84,7 @@ def _earth_fixed_unserved(reason):
         "sat_lat": None,
         "sat_lon": None,
         "sat_alt": None,
+        "sat_name": "GEO-1",
         "clutter": 0.0,
         "clutter_class": "urban",
         "assignment_index": -1,
@@ -114,6 +116,8 @@ def test_no_visible_satellite_rows_match_in_both_modes(tmp_path):
     assert moving["g_over_t_db_per_k"] == "-10.250"
     # No -1 placeholder in the assignment column (spec D19).
     assert fixed["assignment_index"] == ""
+    # Issue #161: no name without a serving satellite.
+    assert (moving["sat_name"], fixed["sat_name"]) == ("", "")
 
 
 def test_sat_id_is_blank_when_a_satellite_is_visible(tmp_path):
@@ -121,6 +125,7 @@ def test_sat_id_is_blank_when_a_satellite_is_visible(tmp_path):
     _, (no_link,) = _write(tmp_path, "moving.csv", [_earth_moving_unserved(no_coverage_reason="no_finite_link")])
     assert (idle["sat_id"], idle["no_coverage_reason"]) == ("", "beam_idle")
     assert idle["assignment_index"] == ""
+    assert (idle["sat_name"], no_link["sat_name"]) == ("", "")
     assert (no_link["sat_id"], no_link["no_coverage_reason"]) == ("", "no_finite_link")
     assert all(no_link[c] == "" for c in BLANK_COLUMNS)
 
