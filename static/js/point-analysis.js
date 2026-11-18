@@ -241,13 +241,22 @@ const PointAnalysis = {
         return bestRx;
     },
 
-    assignmentLabel(satId) {
+    assignmentLabel(satId, compact = false) {
         const assignment = this.config.pointAssignments?.[satId];
         if (!assignment) return '';
         const lines = [];
-        if (assignment.serving_target_id) lines.push(`Target ID: ${assignment.serving_target_id}`);
-        if (assignment.serving_target) lines.push(`Target: ${assignment.serving_target}`);
+        const { serving_target_id: targetId, serving_target: targetName } = assignment;
+        if (compact) {
+            const target = targetName && targetId && targetName !== targetId
+                ? `${targetName} (${targetId})`
+                : targetName || targetId;
+            if (target) lines.push(`Target: ${target}`);
+        } else {
+            if (targetId) lines.push(`Target ID: ${targetId}`);
+            if (targetName) lines.push(`Target: ${targetName}`);
+        }
         if (assignment.steering_deg !== null && assignment.steering_deg !== undefined) lines.push(`Steering: ${Number(assignment.steering_deg).toFixed(2)} deg`);
+        if (compact) return lines.join('\n');
         if (assignment.in_field_of_regard !== null && assignment.in_field_of_regard !== undefined) lines.push(`In Field of Regard: ${assignment.in_field_of_regard}`);
         if (assignment.beam_idle !== null && assignment.beam_idle !== undefined) lines.push(`Beam idle: ${assignment.beam_idle}`);
         if (assignment.assignment_changed !== null && assignment.assignment_changed !== undefined) lines.push(`Assignment changed: ${assignment.assignment_changed}`);
@@ -457,6 +466,9 @@ const PointAnalysis = {
         const self = this;
         const linkColor = CesiumHelpers.getSatelliteColor(idx, this.config.satellites.length);
         const satName = sat.name || sat.id || `SAT-${idx + 1}`;
+        const assignment = this.assignmentLabel(sat.id || sat.name, true);
+        // Leave a row of screen space for each multiline Earth-fixed label.
+        const labelSpacing = this.config.pointingMode === 'earth_fixed' ? 54 : 18;
 
         const linkPos = new Cesium.CallbackProperty(() => {
             const satPos = prop.getValue(self.viewer.clock.currentTime);
@@ -478,7 +490,6 @@ const PointAnalysis = {
             if (elev === null || elev < self.config.minElDeg || !satPos) return "";
             const receivedPowerDbm = self.getReceivedPowerDbm(sat, satPos);
             if (receivedPowerDbm === null) return "";
-            const assignment = self.assignmentLabel(sat.id || sat.name);
             return `${satName}: ${receivedPowerDbm.toFixed(1)} dBm${assignment ? `\n${assignment}` : ''}`;
         }, false);
 
@@ -491,7 +502,7 @@ const PointAnalysis = {
                 fillColor: linkColor,
                 showBackground: true,
                 backgroundColor: Cesium.Color.BLACK.withAlpha(0.6),
-                pixelOffset: new Cesium.Cartesian2(0, -10 - (idx % 5) * 18),
+                pixelOffset: new Cesium.Cartesian2(0, -10 - (idx % 5) * labelSpacing),
             }
         });
     },
