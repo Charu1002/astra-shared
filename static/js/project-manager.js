@@ -1494,6 +1494,12 @@ function resetFormToDefaults() {
         if (beamList) beamList.innerHTML = '<div class="geo-sat-empty">No beams defined. Click "+ Add Beam" to add one.</div>';
     }
 
+    // Earth-fixed target data lives in form-manager.js rather than form
+    // controls, so the generic form reset above cannot clear it.
+    if (typeof window.setEarthFixedTargets === 'function') {
+        window.setEarthFixedTargets([]);
+    }
+
     if (typeof window.clearCustomAntennaData === 'function') {
         window.clearCustomAntennaData();
     }

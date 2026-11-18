@@ -2655,6 +2655,11 @@ let earthFixedTargets = [];
 const retiredEarthFixedTargetIds = new Set();
 let nextEarthFixedTargetNumber = 1;
 
+function resetEarthFixedTargetIdLedger() {
+    retiredEarthFixedTargetIds.clear();
+    nextEarthFixedTargetNumber = 1;
+}
+
 function allocateEarthFixedTargetId() {
     while (retiredEarthFixedTargetIds.has(`target-${nextEarthFixedTargetNumber}`)) {
         nextEarthFixedTargetNumber += 1;
@@ -2711,6 +2716,10 @@ function readEarthFixedTargets() {
 }
 
 function setEarthFixedTargets(targets) {
+    // This replaces the target list for a project load (or a New Project), so
+    // IDs retired by the project previously open on this page must not leak
+    // into the replacement project's ID ledger.
+    resetEarthFixedTargetIdLedger();
     earthFixedTargets = [];
     const explicitIds = new Set((Array.isArray(targets) ? targets : []).map(target => String(target?.target_id || '').trim()).filter(Boolean));
     (Array.isArray(targets) ? targets : []).forEach((source, index) => {
