@@ -556,7 +556,9 @@ def write_coverage_grid_csv(
                 ]
                 if earth_fixed:
                     row[earth_fixed_insert_at:earth_fixed_insert_at] = [
-                        "-1" if no_serving else ("" if assignment_index is None else str(assignment_index)),
+                        # A row with no serving satellite has no assignment: empty cell, no -1
+                        # placeholder (issue #143, spec D19).
+                        "" if no_serving else ("" if assignment_index is None else str(assignment_index)),
                         pt.get("pointing_mode", ""),
                         "" if no_serving else _sanitize_csv_field(pt.get("serving_target_id", "")),
                         "" if no_serving else _sanitize_csv_field(pt.get("serving_target", "")),

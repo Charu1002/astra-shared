@@ -112,12 +112,15 @@ def test_no_visible_satellite_rows_match_in_both_modes(tmp_path):
     assert all(moving[c] == "" for c in BLANK_COLUMNS)
     assert (moving["additional_losses_db"], moving["polarization_loss_db"]) == ("1.50", "3.00")
     assert moving["g_over_t_db_per_k"] == "-10.250"
+    # No -1 placeholder in the assignment column (spec D19).
+    assert fixed["assignment_index"] == ""
 
 
 def test_sat_id_is_blank_when_a_satellite_is_visible(tmp_path):
     _, (idle,) = _write(tmp_path, "fixed.csv", [_earth_fixed_unserved("beam_idle")])
     _, (no_link,) = _write(tmp_path, "moving.csv", [_earth_moving_unserved(no_coverage_reason="no_finite_link")])
     assert (idle["sat_id"], idle["no_coverage_reason"]) == ("", "beam_idle")
+    assert idle["assignment_index"] == ""
     assert (no_link["sat_id"], no_link["no_coverage_reason"]) == ("", "no_finite_link")
     assert all(no_link[c] == "" for c in BLANK_COLUMNS)
 
