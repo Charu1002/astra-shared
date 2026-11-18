@@ -404,7 +404,7 @@ const PointAnalysis = {
                 const rx = self.getReceivedPowerDbm(entry.sat, satPos);
                 if (rx !== null && rx !== undefined && !isNaN(rx) && rx > bestRx) {
                     bestRx = rx;
-                    best = { satPos, rx };
+                    best = { sat: entry.sat, satPos, rx };
                 }
             });
 
@@ -423,7 +423,10 @@ const PointAnalysis = {
 
         const linkText = new Cesium.CallbackProperty(() => {
             const best = getBestVisibleSatellite();
-            return best ? `Rx Power: ${best.rx.toFixed(1)} dBm` : '';
+            if (!best) return '';
+            const satName = best.sat.name || best.sat.id || 'Satellite';
+            const assignment = self.assignmentLabel(best.sat.id || best.sat.name);
+            return `${satName}: ${best.rx.toFixed(1)} dBm${assignment ? `\n${assignment}` : ''}`;
         }, false);
 
         this.viewer.entities.add({
@@ -452,6 +455,8 @@ const PointAnalysis = {
      */
     addAnimatedLinkLine(prop, idx, sat) {
         const self = this;
+        const linkColor = CesiumHelpers.getSatelliteColor(idx, this.config.satellites.length);
+        const satName = sat.name || sat.id || `SAT-${idx + 1}`;
 
         const linkPos = new Cesium.CallbackProperty(() => {
             const satPos = prop.getValue(self.viewer.clock.currentTime);
@@ -464,7 +469,7 @@ const PointAnalysis = {
             const satPos = prop.getValue(self.viewer.clock.currentTime);
             const elev = self.calcElevDeg(satPos);
             if (elev === null || elev < self.config.minElDeg || !satPos) return undefined;
-            return Cesium.Cartesian3.midpoint(self.groundCart, satPos, new Cesium.Cartesian3());
+            return Cesium.Cartesian3.lerp(self.groundCart, satPos, 0.8, new Cesium.Cartesian3());
         }, false);
 
         const linkText = new Cesium.CallbackProperty(() => {
@@ -472,19 +477,21 @@ const PointAnalysis = {
             const elev = self.calcElevDeg(satPos);
             if (elev === null || elev < self.config.minElDeg || !satPos) return "";
             const receivedPowerDbm = self.getReceivedPowerDbm(sat, satPos);
-            return receivedPowerDbm !== null ? `Rx Power: ${receivedPowerDbm.toFixed(1)} dBm` : "";
+            if (receivedPowerDbm === null) return "";
+            const assignment = self.assignmentLabel(sat.id || sat.name);
+            return `${satName}: ${receivedPowerDbm.toFixed(1)} dBm${assignment ? `\n${assignment}` : ''}`;
         }, false);
 
         this.viewer.entities.add({
             position: linkMid,
-            polyline: { positions: linkPos, width: 2, material: Cesium.Color.LIME.withAlpha(0.7) },
+            polyline: { positions: linkPos, width: 2, material: linkColor.withAlpha(0.7) },
             label: {
                 text: linkText,
                 font: '11px sans-serif',
-                fillColor: Cesium.Color.LIME,
+                fillColor: linkColor,
                 showBackground: true,
                 backgroundColor: Cesium.Color.BLACK.withAlpha(0.6),
-                pixelOffset: new Cesium.Cartesian2(0, -10),
+                pixelOffset: new Cesium.Cartesian2(0, -10 - (idx % 5) * 18),
             }
         });
     },
