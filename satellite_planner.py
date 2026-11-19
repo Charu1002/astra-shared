@@ -8278,8 +8278,12 @@ RUN_LIST_FIELDS = {
     "targets_json": "targets",
 }
 # Decision D8 (astra-ui-app#157). astra-shared owns the rule and applies it on
-# every run (astra-shared#94); the upload route checks the same number.
-from astra_shared.param_parsing import MAX_EARTH_FIXED_TARGETS
+# every run; the fallback keeps this module importable against an astra-shared
+# that predates the constant.
+try:
+    from astra_shared.param_parsing import MAX_EARTH_FIXED_TARGETS
+except ImportError:  # pragma: no cover - older astra-shared
+    MAX_EARTH_FIXED_TARGETS = 1_000
 # The form has always stopped at 100 beams (addBeam). The URL used to cap a
 # scripted run as well (~60 beams before HTTP 414); with uploads it no longer
 # does, so the upload enforces the form's limit.
