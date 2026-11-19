@@ -1339,6 +1339,18 @@ const RUN_LIST_FIELDS = {
 };
 
 async function ensureRunListsForRun(params) {
+    // Beams are used only by Manual GEO with Multibeam on. Otherwise a stale beam
+    // list would make every GEO run depend on the upload, and more than 100 left
+    // in the form would refuse a single-beam run.
+    if (params.get('multibeam_enabled') !== '1' || params.get('geo_source') !== 'manual') {
+        params.delete('multibeam_json');
+    }
+    // Delete empty lists rather than skip them: any list key left in the URL turns
+    // off the server's 410 for a missing record (_run_lists_missing_response).
+    Object.keys(RUN_LIST_FIELDS).forEach(key => {
+        const value = (params.get(key) ?? '').trim();
+        if (params.has(key) && (value === '' || value === '[]')) params.delete(key);
+    });
     const keys = Object.keys(RUN_LIST_FIELDS).filter(key => params.has(key));
     if (!keys.length) return true;
     const body = {};

@@ -55,7 +55,7 @@ class TestRunListTransport:
 
         assert len(body["geo_satellites"]) == 150
         assert body["geo_satellites"][149]["name"] == "GEO-150"
-        assert body["multibeam_beams"] == []
+        assert "multibeam_beams" not in body  # single-beam run: beams are not sent
         assert "targets" not in body
         url = popup.url
         query = parse_qs(urlparse(url).query)

@@ -173,6 +173,14 @@ class TestStoreRoute:
         with APP.test_client() as client:
             assert _store(client, geo_satellites=sats).status_code == 200
 
+    def test_names_compare_like_the_form(self):
+        # The form compares with toLowerCase(); casefold() would also fold "ß" to
+        # "ss" and refuse a pair the form accepted.
+        assert sp._geo_name_errors([{"name": "STRASSE", "lon": 1}, {"name": "Straße", "lon": 2}]) == []
+        assert sp._geo_name_errors([{"name": "GEO-7", "lon": 1}, {"name": " geo-7 ", "lon": 2}]) == [
+            "Satellite 2: the name 'geo-7' is already used by satellite 1."
+        ]
+
     def test_cap_of_1000_satellites(self):
         with APP.test_client() as client:
             accepted = _store(client, geo_satellites=_geo_sats(1000))
@@ -311,6 +319,51 @@ class TestUnavailableLists:
             response = client.get("/view_loading", query_string=_geo_params(run_list_id=tle))
         assert response.status_code == 410
 
+    @pytest.mark.parametrize("route", ["/view_loading", "/globe_loading", "/footprint_loading"])
+    def test_expired_id_is_410_and_reserves_no_run(self, route):
+        expired = live_source_store.store_payload(
+            "run_lists",
+            {"owner": USER, "geo_satellites": _geo_sats(2), "multibeam_beams": None, "targets": None},
+            ttl_minutes=-1,
+        )
+        before = _registry_size()
+        with APP.test_client() as client:
+            response = client.get(route, query_string=_geo_params(run_list_id=expired))
+        assert response.status_code == 410
+        assert sp.RUN_LIST_UNAVAILABLE_MESSAGE in response.data.decode("utf-8")
+        assert _registry_size() == before
+
+
+class TestTlePayloadRoute:
+    """Run lists share the payload store with TLE imports. The TLE payload route
+    has no owner check, so it must not hand out run lists."""
+
+    def test_run_list_id_is_404(self, monkeypatch):
+        import engine_client
+
+        called = []
+        monkeypatch.setattr(engine_client, "live_tles_payload", lambda payload_id: called.append(payload_id) or {})
+        with APP.test_client() as client:
+            run_list_id = _store(client, geo_satellites=_geo_sats(2)).get_json()["run_list_id"]
+            response = client.get(f"/api/live-tles/payload/{run_list_id}")
+        assert response.status_code == 404
+        assert response.get_json()["error"]["code"] == "not_found"
+        assert called == []
+
+    @pytest.mark.parametrize("payload_id", ["tle", "unknown"])
+    def test_other_ids_still_reach_the_engine(self, monkeypatch, payload_id):
+        import engine_client
+
+        if payload_id == "tle":
+            payload_id = live_source_store.store_payload("tle_list", {"satellites": []})
+        monkeypatch.setattr(
+            engine_client, "live_tles_payload", lambda pid: {"success": True, "payload_id": pid}
+        )
+        with APP.test_client() as client:
+            response = client.get(f"/api/live-tles/payload/{payload_id}")
+        assert response.status_code == 200
+        assert response.get_json()["payload_id"] == payload_id
+
     def test_prepare_without_a_record_is_410_not_no_satellites(self, geo_engine):
         with APP.test_client() as client:
             run_list_id = _store(client, geo_satellites=_geo_sats(2)).get_json()["run_list_id"]
@@ -340,3 +393,56 @@ class TestOldUrlsStillWork:
             prepared = client.get("/view", query_string={**target_query, "prepare": "1"}).get_json()
         assert prepared.get("ready") is True, prepared
         assert geo_engine["geo"] == [sats]
+
+
+class TestFootprintReadyRedirect:
+    """S1-T14: a footprint prepare without the loading header redirects to the
+    ready URL. With a run_list_id the lists stay out of that URL (the ready
+    request gets them back from the run record); without one they stay in it."""
+
+    @staticmethod
+    def _prepare(monkeypatch, **overrides):
+        from tests import test_footprint_threshold_route as fp
+
+        monkeypatch.setattr(
+            sp,
+            "_constellation_build_http",
+            lambda **_kwargs: {
+                "sat_payload": [{"id": "SAT-1", "positions": ["2026-01-01T00:00:00Z", 42164000.0, 0.0, 0.0, 0, 0, 0]}],
+                "plane_meta": [],
+                "ring_series": [],
+            },
+        )
+        return fp._client().get("/footprint", query_string=fp._params(**fp.GEO_MANUAL, **overrides))
+
+    def test_ready_url_keeps_the_id_and_drops_the_lists(self, footprint_engine, monkeypatch):
+        response = self._prepare(monkeypatch, run_list_id="b" * 32, targets_json=json.dumps(_targets(60)))
+        assert response.status_code == 302
+        location = response.headers["Location"]
+        query = parse_qs(urlparse(location).query)
+        assert query["run_list_id"] == ["b" * 32]
+        assert query["ready"] == ["1"]
+        assert not set(query) & {"prepare", *sp.RUN_LIST_FIELDS}
+        assert len(location) < 2048
+
+    def test_old_url_without_an_id_keeps_its_lists(self, footprint_engine, monkeypatch):
+        response = self._prepare(monkeypatch)
+        assert response.status_code == 302
+        query = parse_qs(urlparse(response.headers["Location"]).query)
+        assert "geo_satellites_json" in query
+        assert "prepare" not in query
+
+
+@pytest.fixture
+def footprint_engine(monkeypatch, tmp_path):
+    """The fake radio and constellation engines of test_footprint_threshold_route."""
+    from tests import test_footprint_threshold_route as fp
+
+    def fake_footprint(satellites, rf_params, threshold_dbm, timestamp_iso, **kwargs):
+        return fp._footprint_result(satellites, threshold_dbm, lambda sat: True)
+
+    monkeypatch.setattr(sp, "USE_ENGINE_HTTP", True)
+    monkeypatch.setattr(sp, "resolve_output_dir", lambda: tmp_path)
+    monkeypatch.setattr(sp, "_radio_footprint_http", fake_footprint)
+    monkeypatch.setattr(sp, "_write_all_footprints_csv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sp, "Satrec", fp._FakeSatrec)

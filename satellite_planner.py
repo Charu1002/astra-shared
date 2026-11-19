@@ -3398,7 +3398,9 @@ def _geo_name_errors(satellites: list[dict] | None) -> list[str]:
         if not name:
             errors.append(f"Satellite {index}: a name is required.")
             continue
-        key = name.casefold()
+        # lower(), not casefold(): it matches the form's toLowerCase(), so a name
+        # the form accepts is never refused here (for example "Straße" / "STRASSE").
+        key = name.lower()
         if key in seen:
             errors.append(f"Satellite {index}: the name {name!r} is already used by satellite {seen[key]}.")
         else:
@@ -7995,6 +7997,13 @@ def proxy_live_tles_confirm():
 def proxy_live_tles_payload(payload_id: str):
     from engine_client import live_tles_payload
 
+    # Run lists (store_run_lists) share this payload store. They carry an owner
+    # and are only served through the loading routes, so this route refuses them.
+    # Only ids this process can see as run lists are refused: TLE payloads still
+    # pass even if the engine keeps its store somewhere else.
+    stored = live_source_store.retrieve_payload(payload_id, include_consumed=True)
+    if stored and stored.get("source") == _RUN_LIST_SOURCE:
+        return jsonify({"success": False, "error": {"code": "not_found", "message": "Payload not found."}}), 404
     return _proxy_engine_json(live_tles_payload, payload_id)
 
 

@@ -165,7 +165,7 @@
         return errors.length ? { rows: [], errors } : { rows, errors };
     }
 
-    /** Error lines for display: the first `limit`, then "and N more." (decision D3). */
+    /** Error lines for display: the first `limit`, then "and N more." (decision D6). */
     function formatCsvErrors(errors, limit = 50) {
         const lines = errors.slice(0, limit).map(error => {
             const message = error.message.charAt(0).toUpperCase() + error.message.slice(1);
@@ -175,7 +175,7 @@
         return lines;
     }
 
-    // Decision D6. Checked before the file is read.
+    // Decision D4. Checked before the file is read.
     const CSV_MAX_BYTES = 2 * 1024 * 1024;
 
     /** Returns an error message, or null when the file may be read. */
