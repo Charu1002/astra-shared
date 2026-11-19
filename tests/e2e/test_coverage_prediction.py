@@ -34,6 +34,7 @@ class TestCoverageForm:
             "chile",
             "indonesia",
             "philippines",
+            "brazil",
         ]
 
         # Center lat/lon are hidden inputs filled from the selected preset.

@@ -52,8 +52,11 @@ def run(
     CONFIG_PATH is a JSON config file (e.g. projects/myproject/config.json).
     """
     from astra_shared.clutter_config import ClutterConfigError
+    from astra_shared.param_parsing import RfParamParseError
+
     from cli_config import extract_rf_params, load_config, normalize_config, validate_config
     from cli_engine import run_batch
+    from engine_client import RadioValidationError
 
     # Load config
     try:
@@ -67,7 +70,11 @@ def run(
     # no channel for these at all, so a run could quietly cover less area
     # than the source file(s) described. Popped so it never reaches
     # normalize_config()/validate_config()/run_batch() as a real config field.
-    hydration_warnings = config.get("analysis", {}).get("coverage", {}).pop("polygon_hydration_warnings", None)
+    analysis_section = config.get("analysis")
+    coverage_section = analysis_section.get("coverage") if isinstance(analysis_section, dict) else None
+    hydration_warnings = (
+        coverage_section.pop("polygon_hydration_warnings", None) if isinstance(coverage_section, dict) else None
+    )
     if hydration_warnings:
         click.echo("Polygon hydration warnings:")
         for warning in hydration_warnings:
@@ -114,7 +121,7 @@ def run(
 
     try:
         result_csv = run_batch(config, out_path, progress_cb=_progress)
-    except ClutterConfigError as exc:
+    except (ClutterConfigError, RfParamParseError, RadioValidationError) as exc:
         click.echo(f"\nConfig error: {exc}", err=True)
         sys.exit(EXIT_CONFIG_ERROR)
     except ConnectionError as exc:

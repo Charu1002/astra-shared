@@ -23,6 +23,11 @@ from astra_shared.rf_schema import convert_rf_block
 from astra_shared.worldcover import get_geojson_bounding_box, load_city_boundary, load_country_boundary
 
 from config_ui import MAX_GRID_POINTS
+from custom_antenna_store import (
+    LEGACY_CUSTOM_ANTENNA_JSON,
+    load_custom_antenna_pattern,
+    meta_from_rf,
+)
 from polygon_geometry import (
     MIN_POLYGON_AREA_KM2,
     area_km2_multipart,
@@ -58,8 +63,6 @@ BOUNDARIES_DIR = next(
     ),
     REPO_ROOT / "data" / "boundaries",
 )
-CUSTOM_ANTENNA_PROJECT_FILENAME = "custom_antenna.json"
-
 REQUIRED_SECTIONS = ("constellation", "rf", "analysis")
 
 
@@ -87,6 +90,33 @@ def analysis_min_elevation(value: Any, field: str) -> float:
 def multibeam_min_elevation(value: Any) -> float:
     """Return the CLI Multibeam mask or reject an invalid supplied value."""
     return analysis_min_elevation(value, "analysis.coverage.min_el")
+
+
+def rf_with_analysis_min_elevation(config: dict) -> tuple[dict, list[str]]:
+    """Return copied RF settings with the applicable Analysis mask installed.
+
+    Point and non-multibeam Coverage runs have one authoritative elevation
+    mask: the active Analysis section.  Old project files may still carry RF
+    aliases, so remove both without changing the caller's config and report
+    which ones were ignored to the CLI progress log.
+    """
+    rf = dict(config.get("rf") or {})
+    analysis = config.get("analysis") or {}
+    mode = analysis.get("mode", "point")
+    # Only Point and Coverage have an Analysis mask (Footprint keeps its own
+    # path default). Checked before the lookup: validate_config reports a
+    # list or object mode, and this helper must not raise on it first.
+    if mode not in ("point", "coverage"):
+        return rf, []
+    section = analysis.get(mode)
+    section = section if isinstance(section, dict) else {}
+    if mode == "point" or not section.get("multibeam_enabled"):
+        ignored = [key for key in ("min_elevation_deg", "min_el_deg") if key in rf]
+        for key in ignored:
+            rf.pop(key)
+        rf["min_elevation_deg"] = analysis_min_elevation(section.get("min_el"), f"analysis.{mode}.min_el")
+        return rf, ignored
+    return rf, []
 
 
 def load_config(path: str | Path, overrides: list[str] | None = None) -> dict:
@@ -134,20 +164,33 @@ def load_config(path: str | Path, overrides: list[str] | None = None) -> dict:
 
 
 def _hydrate_custom_antenna_reference(config: dict, project_dir: Path) -> None:
-    """Resolve the durable, project-local custom antenna payload when present."""
+    """Resolve the durable, project-local custom antenna payload when present.
+
+    veeresh (2026-11-11): a custom_antenna.csv/.ffd reference is parsed from
+    that file in the config's folder with the recorded filename and
+    frequency_hz -- the same loader the GUI uses -- and an inline
+    rf.custom_antenna next to it is ignored. A reference that cannot be
+    loaded raises ValueError naming the reason, rather than quietly running
+    without the pattern. The older custom_antenna.json reference is not
+    supported (Issue #149) and is rejected the same way. A config with no
+    reference keeps its own rf.custom_antenna, as a hand-written CLI config
+    always could.
+    """
     rf = config.get("rf")
     if not isinstance(rf, dict) or str(rf.get("antenna_model", "")).lower() != "custom":
         return
-    if rf.get("custom_antenna_ref") != CUSTOM_ANTENNA_PROJECT_FILENAME:
+    ref = rf.get("custom_antenna_ref")
+    if ref is None:
         return
-    pattern_path = project_dir / CUSTOM_ANTENNA_PROJECT_FILENAME
-    if not pattern_path.is_file():
-        return
-    try:
-        with open(pattern_path, encoding="utf-8") as handle:
-            rf["custom_antenna"] = json.load(handle)
-    except (OSError, json.JSONDecodeError):
-        rf["custom_antenna"] = default_custom_antenna()
+    if ref == LEGACY_CUSTOM_ANTENNA_JSON:
+        raise ValueError(
+            "rf.custom_antenna_ref: custom_antenna.json is no longer supported; "
+            "upload the pattern CSV or FFD file in Astra and save the project again"
+        )
+    payload, reason = load_custom_antenna_pattern(project_dir, meta_from_rf(rf))
+    if payload is None:
+        raise ValueError(f"rf.custom_antenna_ref: custom antenna pattern could not be loaded ({reason})")
+    rf["custom_antenna"] = payload
 
 
 def _stable_polygon_id(rel_path: str, index_in_file: int) -> str:
@@ -519,12 +562,21 @@ def normalize_config(config: dict) -> dict:
     """
     geo = config.get("constellation", {}).get("geo", {})
 
+    # A falsy Analysis section (null, [], 0, false, "") means the defaults.
+    # Store it as {} so every later reader -- the multibeam copy below, a
+    # saved project's Open, the runners -- sees an object (review 135-I).
+    analysis = config.get("analysis")
+    if isinstance(analysis, dict):
+        for key in ("point", "coverage"):
+            if key in analysis and not analysis[key] and not isinstance(analysis[key], dict):
+                analysis[key] = {}
+
     # Gap 1: Copy multibeam params from constellation.geo → analysis.coverage
     cov = config.get("analysis", {}).get("coverage")
     if cov is None and config.get("analysis", {}).get("mode") == "coverage":
         config.setdefault("analysis", {})["coverage"] = {}
         cov = config["analysis"]["coverage"]
-    if cov is not None and geo.get("multibeam_enabled") and not cov.get("multibeam_enabled"):
+    if isinstance(cov, dict) and geo.get("multibeam_enabled") and not cov.get("multibeam_enabled"):
         for key in ("multibeam_enabled", "multibeam_bandwidth_mhz", "freq_reuse_factor", "beams", "cinr_floor_db"):
             if key in geo and key not in cov:
                 cov[key] = geo[key]
@@ -644,6 +696,17 @@ def validate_config(config: dict) -> list[str]:
         if amode == "footprint" and "footprint" not in a:
             errors.append("analysis.mode is 'footprint' but no 'footprint' section")
 
+        # A falsy section (null, [], 0, false, "") still means "use the
+        # defaults", as extract_analysis_params and the page loader
+        # (project-manager.js) treat it; any other non-object is named.
+        if amode in ("point", "coverage") and a.get(amode) and not isinstance(a[amode], dict):
+            errors.append(f"analysis.{amode} must be an object (got {type(a[amode]).__name__})")
+        elif amode in ("point", "coverage"):
+            try:
+                analysis_min_elevation((a.get(amode) or {}).get("min_el"), f"analysis.{amode}.min_el")
+            except ValueError as exc:
+                errors.append(str(exc))
+
         # N4: analysis.coverage.granularity_km was never validated — a
         # negative value is truthy, so it sailed straight through as
         # p_step_km. estimate_point_count() returns 0 for step<=0,
@@ -657,8 +720,10 @@ def validate_config(config: dict) -> list[str]:
         # MIN/MAX_GRANULARITY_KM (0.25-25), which is specifically the
         # per-polygon manual-entry ceiling (PUT /polygon/<id>), confirmed
         # too narrow here by real GUI-exported configs using up to 100.
+        # The Coverage section, or {} when it is not an object (reported above).
+        coverage_section = a.get("coverage") if isinstance(a.get("coverage"), dict) else {}
         if amode == "coverage":
-            granularity_km = a.get("coverage", {}).get("granularity_km")
+            granularity_km = coverage_section.get("granularity_km")
             if granularity_km is not None:
                 if not isinstance(granularity_km, (int, float)) or isinstance(granularity_km, bool):
                     errors.append(
@@ -668,8 +733,8 @@ def validate_config(config: dict) -> list[str]:
                     errors.append(
                         f"analysis.coverage.granularity_km must be between 0.25 and 100.0 km (got {granularity_km!r})"
                     )
-        if amode == "coverage" and isinstance(a.get("coverage"), dict):
-            cov = a["coverage"]
+        if amode == "coverage":
+            cov = coverage_section
             preset_type = cov.get("preset_type", "country")
             # veeresh (2026-09-30): "polygon" has been a real, GUI-saved value
             # here since Polygon-Based Coverage Prediction shipped
@@ -686,8 +751,8 @@ def validate_config(config: dict) -> list[str]:
                 errors.append("analysis.coverage.city_preset is required when preset_type is 'city'")
 
         # Multibeam CINR validation (sub-mode of coverage)
-        if amode == "coverage" and a.get("coverage", {}).get("multibeam_enabled"):
-            cov = a["coverage"]
+        if amode == "coverage" and coverage_section.get("multibeam_enabled"):
+            cov = coverage_section
             try:
                 multibeam_min_elevation(cov.get("min_el"))
             except ValueError as exc:
@@ -726,7 +791,16 @@ def validate_config(config: dict) -> list[str]:
                 errors.append(f"cinr_floor_db must be between -60 and 0 (got {cinr_floor!r})")
 
     rf = config.get("rf", {})
-    parsed_rf = _parse_rf_for_pointing_validation(rf)
+    try:
+        pointing_rf, _ = rf_with_analysis_min_elevation(config)
+    except ValueError:
+        # The Analysis error above is the useful diagnostic.  Still run the
+        # pointing checks against an RF copy that cannot be poisoned by an
+        # ignored legacy mask.
+        pointing_rf = dict(rf or {})
+        pointing_rf.pop("min_elevation_deg", None)
+        pointing_rf.pop("min_el_deg", None)
+    parsed_rf = _parse_rf_for_pointing_validation(pointing_rf)
     validation_mode = config.get("analysis", {}).get("mode", "point")
     parser_codes = set(parsed_rf.get("parser_errors", []))
     errors.extend(
@@ -850,18 +924,22 @@ def validate_config(config: dict) -> list[str]:
     return list(dict.fromkeys(errors))
 
 
-def extract_rf_params(config: dict) -> dict:
+def extract_rf_params(config: dict, *, prepared_rf: dict | None = None) -> dict:
     """Extract canonical RF parameters from config via parse_rf_params.
 
     Args:
         config: Full config dict (must contain 'rf' section).
+        prepared_rf: The RF copy that rf_with_analysis_min_elevation(config)
+            already returned, so a caller that logs its ignored keys parses
+            that same copy. Built here when omitted.
 
     Returns:
         Canonical RF params dict from parse_rf_params().
     """
-    analysis_mode = config.get("analysis", {}).get("mode", "point")
+    analysis_mode = (config.get("analysis") or {}).get("mode", "point")
+    rf = prepared_rf if prepared_rf is not None else rf_with_analysis_min_elevation(config)[0]
     return parse_rf_params(
-        config.get("rf", {}),
+        rf,
         path_default_min_elevation_deg=10.0 if analysis_mode == "coverage" else 5.0,
     )
 
@@ -891,7 +969,9 @@ def extract_analysis_params(config: dict) -> tuple[str, dict]:
     """
     a = config["analysis"]
     mode = a["mode"]
-    return mode, a.get(mode, {})
+    # A falsy section (null, [], 0, false, "") means the defaults, as
+    # validate_config and the page loader treat it.
+    return mode, a.get(mode) or {}
 
 
 def resolve_boundary(

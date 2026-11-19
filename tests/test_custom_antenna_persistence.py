@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
 
+import json
 from pathlib import Path
 
 from astra_shared.custom_antenna_schema import default_custom_antenna
 
 import satellite_planner as sp
-from satellite_planner import (
-    CUSTOM_ANTENNA_PROJECT_FILENAME,
-    _externalize_project_custom_antenna_payload,
-    _normalize_project_custom_antenna_payload,
-)
+from custom_antenna_store import LEGACY_CUSTOM_ANTENNA_JSON
+from satellite_planner import _normalize_project_custom_antenna_payload
+
+
+def _write_legacy_project_pattern(config: dict, project_dir: Path) -> None:
+    """Lay out a project the way releases before 2026-11-11 saved it: the
+    parsed payload in custom_antenna.json, referenced from config.json.
+    Nothing reads or writes this layout any more (Issue #149)."""
+    rf = config["rf"]
+    (project_dir / LEGACY_CUSTOM_ANTENNA_JSON).write_text(json.dumps(rf["custom_antenna"]), encoding="utf-8")
+    rf["custom_antenna_ref"] = LEGACY_CUSTOM_ANTENNA_JSON
+    rf["custom_antenna"] = default_custom_antenna()
 
 
 def test_project_manager_persistence_key_path_is_rf_custom_antenna_contract():
@@ -103,39 +111,8 @@ def test_server_normalization_keeps_realistic_large_custom_pattern():
     assert len(payload["gain_dbi"][0]) == 36
 
 
-def test_project_storage_externalizes_and_hydrates_custom_pattern(tmp_path):
-    config = {
-        "rf": {
-            "antenna_model": "custom",
-            "custom_antenna": {
-                "enabled": True,
-                "source_format": "csv",
-                "frequency_hz": 12_000_000_000,
-                "psi_deg": [0, 30],
-                "phi_deg": [0, 90],
-                "gain_dbi": [[10, 9], [8, 7]],
-            },
-        }
-    }
-
-    _externalize_project_custom_antenna_payload(config, tmp_path)
-
-    assert config["rf"]["custom_antenna_ref"] == CUSTOM_ANTENNA_PROJECT_FILENAME
-    assert config["rf"]["custom_antenna"] == default_custom_antenna()
-    assert (tmp_path / CUSTOM_ANTENNA_PROJECT_FILENAME).is_file()
-
-    _normalize_project_custom_antenna_payload(config, hydrate=True, project_dir=tmp_path)
-    assert config["rf"]["custom_antenna"]["validation"]["is_valid"] is True
-    assert config["rf"]["custom_antenna"]["gain_dbi"] == [[10.0, 9.0], [8.0, 7.0]]
-
-
-def test_current_coverage_params_hydrate_external_custom_pattern(tmp_path, monkeypatch):
-    monkeypatch.setattr(sp, "PROJECTS_DIR", tmp_path)
-    user_id = "dev-local-user"
-    current_dir = tmp_path / user_id / "Current"
-    current_dir.mkdir(parents=True)
-
-    valid_pattern = {
+def _valid_inline_pattern() -> dict:
+    return {
         "enabled": True,
         "source_format": "csv",
         "frequency_hz": 12_000_000_000,
@@ -143,55 +120,46 @@ def test_current_coverage_params_hydrate_external_custom_pattern(tmp_path, monke
         "phi_deg": [0, 90],
         "gain_dbi": [[10, 9], [8, 7]],
     }
+
+
+def test_legacy_project_json_pattern_is_not_restored(tmp_path):
+    # Issue #149, "Compatibility": the older custom_antenna.json format is not
+    # read. Open reports the pattern as not restored instead.
+    config = {"rf": {"antenna_model": "custom", "custom_antenna": _valid_inline_pattern()}}
+    _write_legacy_project_pattern(config, tmp_path)
+
+    problems: list[str] = []
+    _normalize_project_custom_antenna_payload(config, hydrate=True, project_dir=tmp_path, problems=problems)
+    assert config["rf"]["custom_antenna"] == default_custom_antenna()
+    assert problems == [sp.CUSTOM_ANTENNA_NO_PATTERN_FILE_REASON]
+
+
+def test_inline_payload_without_a_reference_is_not_restored(tmp_path):
+    # A pattern written inline in config.json, with no reference, is not
+    # trusted on Open either (config.json is untrusted on the import path).
+    config = {"rf": {"antenna_model": "custom", "custom_antenna": _valid_inline_pattern()}}
+
+    problems: list[str] = []
+    _normalize_project_custom_antenna_payload(config, hydrate=True, project_dir=tmp_path, problems=problems)
+    assert config["rf"]["custom_antenna"] == default_custom_antenna()
+    assert problems == [sp.CUSTOM_ANTENNA_NO_PATTERN_FILE_REASON]
+
+
+def test_current_params_ignore_a_legacy_json_pattern(tmp_path, monkeypatch):
+    monkeypatch.setattr(sp, "PROJECTS_DIR", tmp_path)
+    user_id = "dev-local-user"
+    current_dir = tmp_path / user_id / "Current"
+    current_dir.mkdir(parents=True)
     config = {
         "rf": {
             "antenna_model": "custom",
             "custom_antenna": default_custom_antenna(),
-            "custom_antenna_ref": CUSTOM_ANTENNA_PROJECT_FILENAME,
+            "custom_antenna_ref": LEGACY_CUSTOM_ANTENNA_JSON,
         }
     }
-    (current_dir / "config.json").write_text(__import__("json").dumps(config), encoding="utf-8")
-    (current_dir / CUSTOM_ANTENNA_PROJECT_FILENAME).write_text(
-        __import__("json").dumps(valid_pattern),
-        encoding="utf-8",
-    )
+    (current_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (current_dir / LEGACY_CUSTOM_ANTENNA_JSON).write_text(json.dumps(_valid_inline_pattern()), encoding="utf-8")
 
-    params = sp._hydrate_current_custom_antenna_params(
-        {"antenna_model": "custom"},
-        user_id=user_id,
-    )
+    params = sp._hydrate_current_custom_antenna_params({"antenna_model": "custom"}, user_id=user_id)
 
-    assert params["custom_antenna"]["validation"]["is_valid"] is True
-    assert params["custom_antenna"]["gain_dbi"] == [[10.0, 9.0], [8.0, 7.0]]
-
-
-def test_project_storage_round_trips_a_large_pattern_without_bloating_config(tmp_path):
-    psi = [float(value) for value in range(200)]
-    phi = [float(value) for value in range(360)]
-    gain = [[float(-(row + column) / 10.0) for column in range(360)] for row in range(200)]
-    config = {
-        "rf": {
-            "antenna_model": "custom",
-            "custom_antenna": {
-                "enabled": True,
-                "source_format": "csv",
-                "frequency_hz": 12_000_000_000,
-                "psi_deg": psi,
-                "phi_deg": phi,
-                "gain_dbi": gain,
-            },
-        }
-    }
-
-    _externalize_project_custom_antenna_payload(config, tmp_path)
-
-    pattern_path = tmp_path / CUSTOM_ANTENNA_PROJECT_FILENAME
-    assert config["rf"]["custom_antenna"]["gain_dbi"] == []
-    assert pattern_path.stat().st_size > 200_000
-
-    _normalize_project_custom_antenna_payload(config, hydrate=True, project_dir=tmp_path)
-    restored = config["rf"]["custom_antenna"]
-    assert restored["validation"]["is_valid"] is True
-    assert len(restored["psi_deg"]) == 200
-    assert len(restored["phi_deg"]) == 360
-    assert len(restored["gain_dbi"]) == 200
+    assert "custom_antenna" not in params or not params["custom_antenna"].get("enabled")

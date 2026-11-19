@@ -228,6 +228,126 @@ function settings(eirp, extra = {}) {
     await context.whenRunSettingsRecorded('unknown-token');
     context.fetch = realFetch;
 
+    // 11. New Project forgets the run opened before it: saving the new project
+    //     under another name, without running, writes only its own settings,
+    //     with no question and no run id.
+    form = settings(40);
+    const tokenJ = context.rememberRunConfig(context.collectFormData());
+    context.storeCurrentRunId('runJ', tokenJ);
+    assert.strictEqual(context.currentProjectRunId, 'runJ');
+    vm.runInContext('isSaving = false', context);  // an earlier save in this script left it set
+    vm.runInContext('newProject(true)', context);
+    await settle();
+    assert.strictEqual(context.currentProjectRunId, null);
+    assert.strictEqual(context.currentProjectRunConfig, null);
+    form = settings(55);
+    reset();
+    await save('NewProject1');
+    assert.strictEqual(confirms.length, 0);
+    assert.strictEqual(requests.length, 1);
+    assert.strictEqual(requests[0].body.rf.eirp_dbw, 55);
+    assert.ok(!('run_id' in requests[0].body));
+    assert.ok(!('config_only' in requests[0].body));
+
+    // 12. A viewer of the old run that is still open (or reloaded) reports its
+    //     id after New Project: it does not bind that run to the new project.
+    context.storeCurrentRunId('runJ', tokenJ);
+    assert.strictEqual(context.currentProjectRunId, null);
+    reset();
+    await save('NewProject2');
+    assert.strictEqual(confirms.length, 0);
+    assert.ok(!('run_id' in requests[0].body));
+
+    // 13. A run started after New Project binds as usual, and a change to the
+    //     form after that run is still asked about.
+    form = settings(61);
+    const tokenK = context.rememberRunConfig(context.collectFormData());
+    context.storeCurrentRunId('runK', tokenK);
+    assert.strictEqual(context.currentProjectRunId, 'runK');
+    form = settings(62);
+    reset();
+    answers = [true];
+    await save('NewProject3');
+    assert.strictEqual(confirms[0].title, 'Settings Changed Since This Run');
+    assert.strictEqual(requests[0].body.run_id, 'runK');
+    assert.strictEqual(requests[0].body.rf.eirp_dbw, 61);
+
+    // 14. The overwrite question is one line with the project's name, without
+    //     project details; the data-loss warning stays when the save has no
+    //     results and the existing project has some.
+    vm.runInContext('isSaving = false', context);  // an earlier save in this script left it set
+    vm.runInContext('newProject(true)', context);
+    await settle();
+    reset();
+    responses = [{ status: 409, data: { error: 'duplicate', existing: {
+        has_results: true, analysis_mode: 'point', constellation_mode: 'synthetic',
+        antenna_model: 'gaussian', country: 'India', modified_at: '2026-11-02T15:12:00Z',
+    } } }];
+    await save('Point-analysis-case1');
+    assert.strictEqual(confirms[0].title, 'Overwrite Project');
+    const overwriteText = confirms[0].message;
+    assert.ok(!overwriteText.includes('\n'), overwriteText);
+    assert.ok(!overwriteText.includes('Existing project'), overwriteText);
+    assert.ok(!overwriteText.includes('Analysis mode'), overwriteText);
+    assert.strictEqual(
+        overwriteText,
+        "Project 'Point-analysis-case1' already exists. This save has no run results, "
+        + "so the existing project's saved results will be deleted. Do you want to overwrite it?",
+    );
+
+    reset();
+    responses = [{ status: 409, data: { error: 'duplicate', existing: { has_results: false } } }];
+    await save('Point-analysis-case1');
+    assert.strictEqual(confirms[0].message, "Project 'Point-analysis-case1' already exists. Do you want to overwrite it?");
+
+    // 15. Load Project forgets the run opened for the previous project: run A,
+    //     load B, save B writes only B's settings, with no question and no run
+    //     id, and a later report from A's viewer does not bind A's run to B.
+    vm.runInContext('populateForm = () => {}; updateProjectDisplay = () => {};', context);
+    form = settings(40);
+    const tokenP = context.rememberRunConfig(context.collectFormData());
+    context.storeCurrentRunId('runP', tokenP);
+    assert.strictEqual(context.currentProjectRunId, 'runP');
+    reset();
+    responses = [{ status: 200, data: { name: 'B' } }];
+    await vm.runInContext('loadProject("B")', context);
+    assert.strictEqual(context.currentProjectRunId, null);
+    assert.strictEqual(context.currentProjectRunConfig, null);
+    form = settings(55);
+    reset();
+    await save('B');
+    assert.strictEqual(confirms.length, 0);
+    assert.strictEqual(requests.length, 1);
+    assert.strictEqual(requests[0].body.rf.eirp_dbw, 55);
+    assert.ok(!('run_id' in requests[0].body));
+    context.storeCurrentRunId('runP', tokenP);
+    assert.strictEqual(context.currentProjectRunId, null);
+
+    // 16. Deleting the loaded project resets the page once the delete is done:
+    //     its name and run are cleared and the backend's active project too.
+    //     Deleting a different project leaves the page as it was.
+    form = settings(40);
+    const tokenQ = context.rememberRunConfig(context.collectFormData());
+    context.storeCurrentRunId('runQ', tokenQ);
+    vm.runInContext('isSaving = false; isDeleting = false; currentProjectName = "Q";', context);
+    reset();
+    responses = [{ status: 200, data: { success: true, deleted_files: [] } }];
+    await vm.runInContext('deleteProject("Other.json", "Other")', context);
+    for (let i = 0; i < 6; i += 1) await settle();
+    assert.strictEqual(vm.runInContext('currentProjectName', context), 'Q');
+    assert.strictEqual(context.currentProjectRunId, 'runQ');
+    assert.ok(!requests.some(r => r.url === '/clear_active_project'));
+
+    reset();
+    responses = [{ status: 200, data: { success: true, deleted_files: [] } }];
+    await vm.runInContext('deleteProject("Q.json", "Q")', context);
+    for (let i = 0; i < 6; i += 1) await settle();
+    assert.strictEqual(vm.runInContext('currentProjectName', context), null);
+    assert.strictEqual(context.currentProjectRunId, null);
+    assert.ok(requests.some(r => r.url === '/clear_active_project'));
+    context.storeCurrentRunId('runQ', tokenQ);
+    assert.strictEqual(context.currentProjectRunId, null);
+
     console.log('ok');
 })().catch(err => {
     console.error(err);

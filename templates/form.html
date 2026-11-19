@@ -927,7 +927,15 @@
                 </div>
                 <div class="field" id="custom-upload-field" style="display: none;">
                     <label>Pattern File</label>
-                    <input type="file" id="custom_pattern_file" class="custom-pattern-file-input" accept=".csv,.ffd,text/csv,text/plain">
+                    <!-- A file input cannot be filled in by script, so after an Open the
+                         browser's own text would say "No file chosen" although a pattern is
+                         loaded. The native input is visually hidden; the label is its button
+                         and #custom_pattern_loaded_name shows the chosen or loaded file. -->
+                    <div class="custom-pattern-file-row">
+                        <input type="file" id="custom_pattern_file" class="custom-pattern-file-native" accept=".csv,.ffd,text/csv,text/plain">
+                        <label for="custom_pattern_file" class="custom-pattern-choose-btn">Choose File</label>
+                        <span id="custom_pattern_loaded_name" class="custom-pattern-file-name" aria-live="polite">No file chosen</span>
+                    </div>
                     <div class="custom-pattern-actions">
                         <button type="button" id="custom_pattern_upload_btn" class="custom-pattern-btn custom-pattern-btn-primary">Upload</button>
                         <button type="button" id="custom_pattern_clear_btn" class="custom-pattern-btn custom-pattern-btn-secondary">Clear</button>
@@ -1244,6 +1252,7 @@
                                 <option value="chile">Chile</option>
                                 <option value="indonesia">Indonesia</option>
                                 <option value="philippines">Philippines</option>
+                                <option value="brazil">Brazil</option>
                             </select>
                         </div>
                     </div>

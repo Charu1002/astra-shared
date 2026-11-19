@@ -1571,3 +1571,89 @@ def test_json_safe_rf_values_keep_the_parser_reading_of_a_boolean_key(value):
     assert safe["digital_link"] is parse_bool_value(value, False)
     assert safe["compute_pfd"] is parse_bool_value(value, False)
     json.dumps(safe, allow_nan=False)
+
+
+# Custom Antenna pattern file (PR #156 review): the run records its own copy
+# of the pattern file, a run-bound save writes it, and save warnings reach
+# the page in the save result.
+
+PATTERN_CSV = "psi_deg,phi_deg,gain_dbi\n0,0,10\n0,90,9\n30,0,8\n30,90,7\n"
+OTHER_PATTERN_CSV = "psi_deg,phi_deg,gain_dbi\n0,0,20\n0,90,15\n30,0,12\n30,90,9\n"
+
+
+def _pattern_in(folder: Path, text: str, filename: str, *, write_meta: bool = True) -> dict:
+    import custom_antenna_store
+
+    meta = custom_antenna_store.write_custom_antenna_pattern(
+        folder, "custom_antenna.csv", text, filename=filename, frequency_hz="12000000000", write_meta=write_meta
+    )
+    payload, reason = custom_antenna_store.load_custom_antenna_pattern(folder, meta)
+    assert reason is None, reason
+    return payload
+
+
+def test_loading_route_records_the_runs_pattern_file(env, monkeypatch):
+    # Review 156-C: the loading route records the run's own copy of the
+    # pattern file, which is what a run-bound save writes after a later upload.
+    client, tmp_path = env
+    payload = _pattern_in(_current(tmp_path), PATTERN_CSV, "used.csv")
+    monkeypatch.setattr(sp, "_get_custom_antenna_viewer_payload", lambda h: payload if h == "h1" else None)
+    query = {**_live_point_params(), "antenna_model": "custom", "custom_pattern_id": "h1", "run_token": "tok"}
+    assert client.get("/view_loading", query_string=query).status_code == 200
+
+    base = _base()
+    with base.run_registry_lock:
+        (execution,) = [e for e in base.run_registry.values() if e.analysis_mode == "point"]
+    record = _json(_current(tmp_path) / "runs" / execution.run_id / sp.RUN_INPUTS_FILENAME)
+    assert record["custom_antenna_source"]["text"] == PATTERN_CSV
+    assert record["custom_antenna_source"]["custom_antenna_filename"] == "used.csv"
+
+
+def test_two_tab_run_bound_overwrite_keeps_the_projects_own_pattern(env):
+    # Review 156-A, step 2, through /save_project: the run used the project's
+    # pattern X but recorded no source (another tab's Y was in Current when it
+    # started). The page sends no pattern; the run's payload comes from the
+    # run record (_config_from_run_inputs). The project's own X is kept.
+    client, tmp_path = env
+    project = _project(tmp_path, "custom-p1")
+    run_payload = _pattern_in(project, PATTERN_CSV, "x.csv", write_meta=False)
+    (project / "config.json").write_text(
+        json.dumps(
+            {
+                "name": "custom-p1",
+                "rf": {
+                    "antenna_model": "custom",
+                    "custom_antenna_ref": "custom_antenna.csv",
+                    "custom_antenna_filename": "x.csv",
+                    "custom_antenna_frequency_hz": "12000000000",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _pattern_in(_current(tmp_path), OTHER_PATTERN_CSV, "other.csv")  # the other tab's upload
+    _run_folder(tmp_path, "runA", "A")
+    inputs = _inputs("runA", **_live_point_params(antenna_model="custom"))
+    inputs["custom_antenna"] = run_payload  # no custom_antenna_source
+    _reserve("runA", "point", _run_state("A", EPOCH_A, 3.0, 41.5), inputs=inputs)
+
+    response, progress = _save(client, _payload("custom-p1", run_id="runA", overwrite=True))
+    assert response.status_code == 200, response.get_json()
+
+    assert (project / "custom_antenna.csv").read_text(encoding="utf-8") == PATTERN_CSV
+    rf = _json(project / "config.json")["rf"]
+    assert (rf["custom_antenna_ref"], rf["custom_antenna_filename"]) == ("custom_antenna.csv", "x.csv")
+    assert progress["result"]["warnings"] == []
+
+
+def test_a_save_returns_its_custom_antenna_warning_in_the_result(env):
+    # Review 156-G: the progress list closes with the overlay, so the warning
+    # the user must act on is returned in the result as well.
+    client, tmp_path = env
+    body = _payload("custom-no-pattern")
+    body["rf"] = {**RF, "antenna_model": "custom"}
+    response, progress = _save(client, body)
+    assert response.status_code == 200, response.get_json()
+    warnings = progress["result"]["warnings"]
+    assert len(warnings) == 1 and "Custom Antenna pattern file was not saved" in warnings[0]
+    assert warnings[0] in progress["messages"]

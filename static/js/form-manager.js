@@ -2543,6 +2543,19 @@ async function parseCustomAntennaJsonResponse(response) {
 function discardCustomAntennaPattern() {
     window.customAntennaData = null;
     window.customAntennaPatternId = null;
+    setCustomPatternLoadedName(null);
+}
+
+// Pattern File's file-name text. Script cannot fill in a file input, so the
+// browser's own text would say "No file chosen" after an Open even though a
+// pattern is loaded; the native input is hidden and this text is shown
+// instead: the loaded pattern's original file name (after an upload or an
+// Open), the file just chosen (not uploaded yet), or "No file chosen".
+function setCustomPatternLoadedName(filename) {
+    const el = document.getElementById('custom_pattern_loaded_name');
+    if (!el) return;
+    el.textContent = filename || 'No file chosen';
+    el.title = filename || '';
 }
 
 function updateCustomModelStatusNote(model) {
@@ -2554,6 +2567,15 @@ function updateCustomModelStatusNote(model) {
             ? 'Custom pattern loaded and ready for simulation.'
             : 'Load a custom .csv or .ffd pattern with a complete rectangular psi/phi grid.';
     }
+}
+
+// The uploaded pattern file is kept server-side in Current. Remove it only on
+// an explicit user action (the Clear button, New Project) -- not from
+// clearCustomAntennaData(), which also runs on every page load via
+// resetFormToDefaults() and must not delete the user's stored pattern.
+function clearStoredCustomAntennaPattern() {
+    return fetch('/api/custom_antenna/clear', {method: 'POST', headers: customAntennaCsrfHeaders()})
+        .catch(err => console.warn('[Form Manager] custom antenna clear failed:', err));
 }
 
 function clearCustomAntennaData() {
@@ -2612,6 +2634,7 @@ async function uploadCustomAntennaPattern() {
         if (!response.ok || !data.success) {
             const err = data?.error;
             discardCustomAntennaPattern();
+            setCustomPatternLoadedName(file.name);  // still chosen; Upload can be retried
             renderCustomAntennaUploadStatus(err?.message || err?.code || 'Custom pattern upload failed.', true);
             updateCustomModelStatusNote('custom');
             return;
@@ -2619,6 +2642,9 @@ async function uploadCustomAntennaPattern() {
         window.customAntennaData = data.custom_antenna;
         window.customAntennaPatternId = data.custom_pattern_id || null;
         const summary = data.summary || {};
+        setCustomPatternLoadedName(
+            (data.pattern_file && data.pattern_file.custom_antenna_filename) || summary.filename || file.name
+        );
         renderCustomAntennaUploadStatus(
             `Loaded ${summary.filename || file.name}: psi=${summary.num_psi || 0}, phi=${summary.num_phi || 0}`
         );
@@ -2917,16 +2943,22 @@ updateEarthFixedControls();
 document.getElementById('custom_pattern_upload_btn')?.addEventListener('click', () => {
     uploadCustomAntennaPattern().catch(err => renderCustomAntennaUploadStatus(String(err), true));
 });
-document.getElementById('custom_pattern_file')?.addEventListener('change', () => {
+document.getElementById('custom_pattern_file')?.addEventListener('change', (event) => {
     discardCustomAntennaPattern();
+    setCustomPatternLoadedName(event.target.files?.[0]?.name || null);
     renderCustomAntennaUploadStatus('Upload the selected custom pattern before running simulation.');
     updateCustomModelStatusNote(document.querySelector('[name="antenna_model"]')?.value || 'gaussian');
 });
-document.getElementById('custom_pattern_clear_btn')?.addEventListener('click', clearCustomAntennaData);
+document.getElementById('custom_pattern_clear_btn')?.addEventListener('click', () => {
+    clearCustomAntennaData();
+    clearStoredCustomAntennaPattern();
+});
 window.isCustomAntennaReady = isCustomAntennaReady;
 window.renderCustomAntennaUploadStatus = renderCustomAntennaUploadStatus;
 window.updateAntennaModelFields = updateAntennaModelFields;
 window.clearCustomAntennaData = clearCustomAntennaData;
+window.clearStoredCustomAntennaPattern = clearStoredCustomAntennaPattern;
+window.setCustomPatternLoadedName = setCustomPatternLoadedName;
 updateAntennaModelFields(document.getElementById('antenna_model')?.value || 'gaussian');
 
 // EIRP auto-calculation from TX Power + Max Antenna Gain

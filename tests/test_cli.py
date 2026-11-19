@@ -8,6 +8,7 @@ All tests use synthetic constellations (no network) and tmp_path for output.
 from __future__ import annotations
 
 import csv
+import copy
 import datetime as _dt
 import json
 import math
@@ -21,9 +22,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import cli_engine
-from cli_config import load_config, validate_config
+from cli_config import extract_rf_params, load_config, validate_config
 from csv_writers import export_manifest_path, write_export_manifest
-from engine_client import GridResult
+from engine_client import GridResult, _rf_to_payload
 
 ISS_L1 = "1 25544U 98067A   24168.55834491  .00016717  00000+0  30443-3 0  9998"
 ISS_L2 = "2 25544  51.6416  16.4891 0005051 113.7533  12.0918 15.49515343457566"
@@ -556,6 +557,119 @@ def _make_config(analysis_mode: str = "coverage") -> dict:
     return config
 
 
+@pytest.mark.parametrize(
+    ("analysis_mode", "analysis_min_el"),
+    [("point", 10.0), ("coverage", 15.0)],
+)
+def test_cli_rf_params_use_analysis_min_elevation_in_engine_payload(
+    analysis_mode: str,
+    analysis_min_el: float,
+):
+    """Point and Coverage payloads use the Analysis minimum elevation."""
+    config = _make_config(analysis_mode)
+    config["analysis"][analysis_mode]["min_el"] = analysis_min_el
+    analysis_mode, _analysis_params = cli_engine.extract_analysis_params(config)
+
+    rf_params = cli_engine._extract_cli_rf_params(config, analysis_mode, lambda _message: None)
+
+    assert _rf_to_payload(rf_params)["min_elevation_deg"] == analysis_min_el
+
+
+def test_cli_rf_params_ignore_legacy_rf_min_elevation_and_log_notice():
+    """A legacy RF value cannot override Analysis minimum elevation."""
+    config = _make_config("point")
+    config["analysis"]["point"]["min_el"] = 10.0
+    config["rf"]["min_elevation_deg"] = 20.0
+    notices: list[str] = []
+    analysis_mode, _analysis_params = cli_engine.extract_analysis_params(config)
+
+    rf_params = cli_engine._extract_cli_rf_params(config, analysis_mode, notices.append)
+
+    assert _rf_to_payload(rf_params)["min_elevation_deg"] == 10.0
+    assert notices == ["Ignoring rf.min_elevation_deg; using analysis.point.min_el."]
+
+
+def test_cli_rf_params_keep_point_default_when_analysis_min_elevation_is_missing():
+    """Point retains its established 10-degree default without an Analysis value."""
+    config = _make_config("point")
+    del config["analysis"]["point"]["min_el"]
+    config["rf"]["min_elevation_deg"] = 20.0
+    notices: list[str] = []
+    analysis_mode, _analysis_params = cli_engine.extract_analysis_params(config)
+
+    rf_params = cli_engine._extract_cli_rf_params(config, analysis_mode, notices.append)
+
+    assert _rf_to_payload(rf_params)["min_elevation_deg"] == 10.0
+    assert notices == ["Ignoring rf.min_elevation_deg; using analysis.point.min_el."]
+
+
+def test_cli_rf_params_use_analysis_min_elevation_for_earth_fixed_point():
+    """Earth-Fixed Point runs use the same Analysis minimum elevation rule."""
+    config = _make_config("point")
+    config["analysis"]["point"]["min_el"] = 20.0
+    config["rf"].update(
+        {
+            "pointing_mode": "earth_fixed",
+            "min_elevation_deg": 5.0,
+            "targets": [{"target_lat": 12.97, "target_lon": 77.59}],
+        }
+    )
+    analysis_mode, _analysis_params = cli_engine.extract_analysis_params(config)
+
+    rf_params = cli_engine._extract_cli_rf_params(config, analysis_mode, lambda _message: None)
+
+    assert _rf_to_payload(rf_params)["min_elevation_deg"] == 20.0
+
+
+@pytest.mark.parametrize("analysis_mode", ["point", "coverage"])
+@pytest.mark.parametrize("value", [95, -0.1, float("nan"), True, "abc", "  "])
+def test_validate_config_rejects_invalid_active_analysis_minimum_elevation(analysis_mode: str, value):
+    """The active CLI Analysis mask is rejected before parsing can clamp it."""
+    config = _make_config(analysis_mode)
+    config["analysis"][analysis_mode]["min_el"] = value
+
+    errors = validate_config(config)
+
+    assert any(f"analysis.{analysis_mode}.min_el" in error for error in errors), errors
+
+
+@pytest.mark.parametrize("analysis_mode", ["point", "coverage"])
+def test_validate_config_ignores_invalid_inactive_analysis_minimum_elevation(analysis_mode: str):
+    """A stale inactive Analysis section cannot block the selected mode."""
+    config = _make_config(analysis_mode)
+    inactive_mode = "coverage" if analysis_mode == "point" else "point"
+    config["analysis"][inactive_mode] = {"min_el": 95}
+
+    errors = validate_config(config)
+
+    assert not any(f"analysis.{inactive_mode}.min_el" in error for error in errors), errors
+
+
+@pytest.mark.parametrize("analysis_mode", ["point", "coverage"])
+@pytest.mark.parametrize("value", [0, 90])
+def test_validate_config_accepts_active_analysis_minimum_elevation_boundaries(analysis_mode: str, value):
+    """Both endpoints of the active Analysis mask range remain valid."""
+    config = _make_config(analysis_mode)
+    config["analysis"][analysis_mode]["min_el"] = value
+
+    errors = validate_config(config)
+    rf_params = extract_rf_params(config)
+
+    assert not any(f"analysis.{analysis_mode}.min_el" in error for error in errors), errors
+    assert rf_params["min_elevation_deg"] == float(value)
+
+
+@pytest.mark.parametrize("analysis_mode, value", [("point", None), ("point", ""), ("coverage", None), ("coverage", "")])
+def test_extract_rf_params_uses_ten_degree_default_for_blank_analysis_minimum_elevation(analysis_mode: str, value):
+    """Missing or blank active Analysis masks resolve to the common 10° default."""
+    config = _make_config(analysis_mode)
+    config["analysis"][analysis_mode]["min_el"] = value
+
+    rf_params = extract_rf_params(config)
+
+    assert rf_params["min_elevation_deg"] == 10.0
+
+
 # ---------------------------------------------------------------------------
 # Class 1: Config validation and loading
 # ---------------------------------------------------------------------------
@@ -689,8 +803,265 @@ class TestCliConfig:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("bad_mode", [[], {}, ["point"], {"x": 1}])
+def test_validate_config_reports_non_string_analysis_mode(bad_mode):
+    """A list or object mode gets the mode message, not a TypeError (review 135-I)."""
+    config = _make_config("point")
+    config["analysis"]["mode"] = bad_mode
+
+    errors = validate_config(config)
+
+    assert any(error.startswith("analysis.mode must be one of") for error in errors), errors
+
+
+@pytest.mark.parametrize("analysis_mode", ["point", "coverage"])
+@pytest.mark.parametrize("bad_section", ["bad", 5, True, ["x"]])
+def test_validate_config_reports_non_object_analysis_section(analysis_mode, bad_section):
+    """A non-empty non-object section is named, not an AttributeError (135-I)."""
+    config = _make_config(analysis_mode)
+    config["analysis"][analysis_mode] = bad_section
+
+    errors = validate_config(config)
+
+    assert f"analysis.{analysis_mode} must be an object (got {type(bad_section).__name__})" in errors, errors
+
+
+@pytest.mark.parametrize("analysis_mode", ["point", "coverage"])
+@pytest.mark.parametrize("empty_section", [None, [], {}, 0, False, ""])
+def test_validate_config_keeps_falsy_analysis_section_as_defaults(analysis_mode, empty_section):
+    """A falsy Point or Coverage section still means the defaults."""
+    config = _make_config(analysis_mode)
+    config["analysis"][analysis_mode] = empty_section
+
+    assert validate_config(config) == []
+
+
+@pytest.mark.parametrize("bad_section", ["bad", 5, True, ["x"]])
+def test_normalize_config_geo_multibeam_copy_skips_a_non_object_coverage_section(bad_section):
+    """normalize_config's multibeam copy must not raise before validate_config names the section."""
+    from cli_config import normalize_config
+
+    config = _make_config("coverage")
+    config["constellation"]["geo"] = {"multibeam_enabled": True, "multibeam_bandwidth_mhz": 10}
+    config["analysis"]["coverage"] = bad_section
+
+    normalize_config(config)
+
+    assert config["analysis"]["coverage"] == bad_section
+    assert f"analysis.coverage must be an object (got {type(bad_section).__name__})" in validate_config(config)
+
+
+@pytest.mark.parametrize("key", ["point", "coverage"])
+@pytest.mark.parametrize("value", [None, [], 0, False, ""])
+def test_normalize_config_stores_empty_analysis_sections_as_objects(key, value):
+    from cli_config import normalize_config
+
+    config = _make_config("point")
+    config["analysis"][key] = value
+    normalize_config(config)
+    assert config["analysis"][key] == {}
+
+
+@pytest.mark.parametrize("value", [[], 0])
+def test_normalize_empty_coverage_copies_geo_multibeam_settings(value):
+    from cli_config import normalize_config
+
+    config = _make_multibeam_config()
+    config["constellation"]["geo"]["multibeam_enabled"] = True
+    config["analysis"]["coverage"] = value
+    normalize_config(config)
+    assert config["analysis"]["coverage"]["multibeam_enabled"] is True
+
+
+def test_point_multibeam_flag_does_not_override_point_elevation():
+    config = _make_config("point")
+    config["analysis"]["point"].update(min_el=23, multibeam_enabled=True)
+    config["rf"]["min_elevation_deg"] = 40
+    notices = []
+    rf = cli_engine._extract_cli_rf_params(config, "point", notices.append)
+    assert _rf_to_payload(rf)["min_elevation_deg"] == 23
+    assert notices == ["Ignoring rf.min_elevation_deg; using analysis.point.min_el."]
+
+
+def test_extract_cli_rf_params_parses_the_rf_copy_it_logs():
+    """The batch helper builds the Analysis RF copy once (review 135-J)."""
+    import cli_config
+
+    config = _make_config("point")
+    config["analysis"]["point"]["min_el"] = 12.0
+    config["rf"]["min_el_deg"] = 30.0
+    calls: list[dict] = []
+    real = cli_config.rf_with_analysis_min_elevation
+
+    def counting(cfg):
+        calls.append(cfg)
+        return real(cfg)
+
+    notices: list[str] = []
+    analysis_mode, _analysis_params = cli_engine.extract_analysis_params(config)
+    with (
+        patch("cli_config.rf_with_analysis_min_elevation", side_effect=counting),
+        patch("cli_engine.rf_with_analysis_min_elevation", side_effect=counting),
+    ):
+        rf_params = cli_engine._extract_cli_rf_params(config, analysis_mode, notices.append)
+
+    assert len(calls) == 1
+    assert notices == ["Ignoring rf.min_el_deg; using analysis.point.min_el."]
+    assert _rf_to_payload(rf_params)["min_elevation_deg"] == 12.0
+
+
+def test_extract_rf_params_uses_a_prepared_rf_copy():
+    """extract_rf_params parses the prepared copy it is given."""
+    config = _make_config("point")
+    config["analysis"]["point"]["min_el"] = 12.0
+    prepared = {**config["rf"], "min_elevation_deg": 33.0}
+
+    assert _rf_to_payload(extract_rf_params(config, prepared_rf=prepared))["min_elevation_deg"] == 33.0
+    assert _rf_to_payload(extract_rf_params(config))["min_elevation_deg"] == 12.0
+
+
 class TestCliRunner:
     """Tests for the Click CLI entry point error paths."""
+
+    @pytest.mark.parametrize("legacy_value", [95, "bad"])
+    def test_satplan_run_earth_fixed_ignores_invalid_legacy_analysis_mask(self, tmp_path: Path, legacy_value):
+        """The real CLI ignores old RF masks but still sends the valid Analysis mask."""
+        from click.testing import CliRunner
+
+        from cli import satplan
+
+        config = _make_config("point")
+        config["analysis"]["point"]["min_el"] = 20
+        config["rf"].update(
+            {
+                "pointing_mode": "earth_fixed",
+                "targets_json": json.dumps([{"target_id": "T1", "target_lat": 12.97, "target_lon": 77.59}]),
+                "min_elevation_deg": legacy_value,
+            }
+        )
+        config_path = tmp_path / "earth-fixed.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        captured: list[float] = []
+
+        def capture_point(_satellites, _lat, _lon, rf_params):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return {"columns": [], "rows": []}
+
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=capture_point),
+        ):
+            result = CliRunner().invoke(satplan, ["run", str(config_path), "--output-dir", str(tmp_path / "out")])
+
+        output = result.output + (result.stderr or "")
+        assert result.exit_code == 0, output
+        assert captured == [20.0]
+        assert "Ignoring rf.min_elevation_deg" in output
+
+    def test_project_import_reports_invalid_active_point_analysis_mask(self):
+        """Import rejects an invalid active Point mask, like an invalid multibeam mask."""
+        import satellite_planner
+
+        config = _make_config("point")
+        config["analysis"]["point"]["min_el"] = 95
+
+        errors = satellite_planner._import_validation_errors(config)
+
+        assert any("analysis.point.min_el" in error for error in errors), errors
+
+    @pytest.mark.parametrize(
+        ("change", "expected"),
+        [
+            ({"mode": []}, "analysis.mode must be one of"),
+            ({"mode": {}}, "analysis.mode must be one of"),
+            ({"point": "bad"}, "analysis.point must be an object (got str)"),
+            ({"mode": "coverage", "coverage": "bad"}, "analysis.coverage must be an object (got str)"),
+        ],
+    )
+    def test_project_import_reports_malformed_analysis_section(self, change, expected):
+        """Import gets a named message for a malformed mode or section, not an exception (135-I)."""
+        import satellite_planner
+
+        config = _make_config("point")
+        config["analysis"].update(change)
+
+        errors = satellite_planner._import_validation_errors(config)
+
+        assert any(error.startswith(expected) for error in errors), errors
+
+    @pytest.mark.parametrize(
+        ("analysis_min_el", "rf_overrides", "expected_field"),
+        [
+            (20, {"min_elevation_deg": 95, "max_steer_deg": 95}, "max_steer"),
+            (95, {}, "analysis.point.min_el"),
+        ],
+    )
+    def test_satplan_run_keeps_unrelated_rf_and_analysis_mask_errors(self, tmp_path: Path, analysis_min_el, rf_overrides, expected_field):
+        """Ignoring only the legacy mask never suppresses other invalid input."""
+        from click.testing import CliRunner
+
+        from cli import satplan
+
+        config = _make_config("point")
+        config["analysis"]["point"]["min_el"] = analysis_min_el
+        config["rf"].update(
+            {
+                "pointing_mode": "earth_fixed",
+                "targets_json": json.dumps([{"target_id": "T1", "target_lat": 12.97, "target_lon": 77.59}]),
+                **rf_overrides,
+            }
+        )
+        config_path = tmp_path / "invalid-earth-fixed.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        def fail_http(*_args, **_kwargs):
+            raise AssertionError("invalid config must not make an engine request")
+
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=fail_http),
+            patch("cli_engine._constellation_positions_http", side_effect=fail_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=fail_http),
+        ):
+            result = CliRunner().invoke(satplan, ["run", str(config_path), "--output-dir", str(tmp_path / "out")])
+
+        output = result.output + (result.stderr or "")
+        assert result.exit_code == 1, output
+        assert expected_field in output
+
+    @pytest.mark.parametrize(
+        ("change", "expected"),
+        [
+            ({"mode": []}, "analysis.mode must be one of"),
+            ({"point": "bad"}, "analysis.point must be an object (got str)"),
+            ({"mode": "coverage", "coverage": "bad"}, "analysis.coverage must be an object (got str)"),
+        ],
+    )
+    def test_satplan_run_reports_malformed_analysis_section(self, tmp_path: Path, change, expected):
+        """A malformed Analysis mode or section stops the run with its message, not a traceback."""
+        from click.testing import CliRunner
+
+        from cli import satplan
+
+        config = _make_config("point")
+        config["analysis"].update(change)
+        config_path = tmp_path / "malformed-analysis.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        def fail_http(*_args, **_kwargs):
+            raise AssertionError("invalid config must not make an engine request")
+
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=fail_http),
+            patch("cli_engine._constellation_positions_http", side_effect=fail_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=fail_http),
+        ):
+            result = CliRunner().invoke(satplan, ["run", str(config_path), "--output-dir", str(tmp_path / "out")])
+
+        output = result.output + (result.stderr or "")
+        assert result.exit_code == 1, output
+        assert expected in output
+        assert result.exception is None or isinstance(result.exception, SystemExit), repr(result.exception)
 
     def test_cli_error_handling(self, tmp_path: Path):
         """satplan run returns correct exit codes for various error cases."""
@@ -773,6 +1144,130 @@ class TestCliRunner:
 class TestCliBatchRun:
     """Integration tests that exercise the full computation stack
     (SGP4 → RF → CSV) via run_batch()."""
+
+    @pytest.mark.parametrize(("analysis_mode", "analysis_min_el"), [("point", 12.0), ("coverage", 17.0)])
+    def test_run_batch_captures_active_analysis_mask_and_ignores_legacy_aliases(
+        self, tmp_path: Path, analysis_mode: str, analysis_min_el: float
+    ):
+        """The engine request, not a helper result, carries the active Analysis mask."""
+        config = _make_config(analysis_mode)
+        config["analysis"][analysis_mode]["min_el"] = analysis_min_el
+        config["rf"].update({"min_elevation_deg": 20.0, "min_el_deg": 30.0})
+        original_config = copy.deepcopy(config)
+        captured: list[float] = []
+        notices: list[str] = []
+
+        def capture_point(_satellites, _lat, _lon, rf_params):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return {"columns": [], "rows": []}
+
+        def capture_coverage(*, rf_params, **_kwargs):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return [], {}
+
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=capture_point),
+            patch("cli_engine._radio_coverage_http", side_effect=capture_coverage),
+        ):
+            cli_engine.run_batch(config, tmp_path, progress_cb=notices.append)
+
+        assert captured
+        assert all(value == analysis_min_el for value in captured)
+        assert config == original_config
+        assert f"Ignoring rf.min_elevation_deg; using analysis.{analysis_mode}.min_el." in notices
+        assert f"Ignoring rf.min_el_deg; using analysis.{analysis_mode}.min_el." in notices
+
+    @pytest.mark.parametrize(("analysis_mode", "analysis_min_el"), [("point", 12.0), ("coverage", 17.0)])
+    def test_run_batch_captures_active_analysis_mask_without_legacy_rf_key(
+        self, tmp_path: Path, analysis_mode: str, analysis_min_el: float
+    ):
+        """A clean project sends its Analysis mask through the actual batch runner."""
+        config = _make_config(analysis_mode)
+        config["analysis"][analysis_mode]["min_el"] = analysis_min_el
+        original_config = copy.deepcopy(config)
+        captured: list[float] = []
+
+        def capture_point(_satellites, _lat, _lon, rf_params):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return {"columns": [], "rows": []}
+
+        def capture_coverage(*, rf_params, **_kwargs):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return [], {}
+
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=capture_point),
+            patch("cli_engine._radio_coverage_http", side_effect=capture_coverage),
+        ):
+            cli_engine.run_batch(config, tmp_path)
+
+        assert captured
+        assert all(value == analysis_min_el for value in captured)
+        assert config == original_config
+
+    @pytest.mark.parametrize(
+        ("analysis_mode", "analysis_min_el"), [("point", None), ("point", ""), ("coverage", None), ("coverage", "")]
+    )
+    def test_run_batch_defaults_blank_active_analysis_mask_to_ten_degrees(
+        self, tmp_path: Path, analysis_mode: str, analysis_min_el: float | None | str
+    ):
+        """A blank active mask reaches the engine as the 10° default."""
+        config = _make_config(analysis_mode)
+        config["analysis"][analysis_mode]["min_el"] = analysis_min_el
+        captured: list[float] = []
+
+        def capture_point(_satellites, _lat, _lon, rf_params):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return {"columns": [], "rows": []}
+
+        def capture_coverage(*, rf_params, **_kwargs):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return [], {}
+
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=capture_point),
+            patch("cli_engine._radio_coverage_http", side_effect=capture_coverage),
+        ):
+            cli_engine.run_batch(config, tmp_path)
+
+        assert captured
+        assert all(value == 10.0 for value in captured)
+
+    @pytest.mark.parametrize("analysis_mode", ["point", "coverage"])
+    @pytest.mark.parametrize("empty_section", [None, [], 0, False, ""])
+    def test_run_batch_runs_a_falsy_analysis_section_with_defaults(
+        self, tmp_path: Path, analysis_mode: str, empty_section
+    ):
+        """A falsy Analysis section passes validation and runs with the 10° default (135-K)."""
+        config = _make_config(analysis_mode)
+        config["analysis"][analysis_mode] = empty_section
+        assert validate_config(config) == []
+        captured: list[float] = []
+
+        def capture_point(_satellites, _lat, _lon, rf_params):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return {"columns": [], "rows": []}
+
+        def capture_coverage(*, rf_params, **_kwargs):
+            captured.append(_rf_to_payload(rf_params)["min_elevation_deg"])
+            return [], {}
+
+        with (
+            patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+            patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+            patch("cli_engine._radio_rf_log_http", side_effect=capture_point),
+            patch("cli_engine._radio_coverage_http", side_effect=capture_coverage),
+        ):
+            cli_engine.run_batch(config, tmp_path)
+
+        assert captured
+        assert all(value == 10.0 for value in captured)
 
     def test_synthetic_coverage_batch(self, tmp_path: Path):
         """Synthetic coverage produces a valid coverage_grid.csv."""
