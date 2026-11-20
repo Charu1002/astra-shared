@@ -118,6 +118,37 @@ def test_builder_returns_empty_when_every_record_has_an_sgp4_error():
     assert satellites == []
 
 
+@pytest.mark.skipif(not sp.HAS_SGP4, reason="requires sgp4")
+def test_coverage_route_reports_when_real_invalid_tle_cannot_propagate(monkeypatch):
+    """Coverage must expose the builder's real SGP4 rejection to User TLE runs."""
+    user_id = "issue-165-coverage-real-sgp4-error"
+    monkeypatch.setattr(
+        sp,
+        "_load_new_live_payload",
+        lambda _params: {"provider": "user_tle", "satellites": [INVALID_ECCENTRICITY_TLE]},
+    )
+    sp._USER_STATES.pop(user_id, None)
+
+    with sp.APP.test_client() as client:
+        with client.session_transaction() as session:
+            session["user"] = {"sub": user_id}
+        response = client.get(
+            "/globe",
+            query_string={
+                **FIXED_COVERAGE_PARAMS,
+                "const_mode": "live",
+                "live_constellation": "52",
+                "live_source": "tle_list",
+                "tle_source": "celestrak",
+                "max_sats": "10",
+                "prepare": "1",
+            },
+            headers={"X-Astra-Loading-Prepare": "1"},
+        )
+
+    assert response.get_json()["error"] == "None of the 1 validated TLE records could be propagated."
+
+
 @pytest.mark.parametrize(
     ("live_source", "expected"),
     [
