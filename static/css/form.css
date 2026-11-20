@@ -339,12 +339,14 @@ body {
     padding: 6px 8px;
     border-radius: 4px;
 }
-.project-message.info {
-    background: rgba(33, 150, 243, 0.15);
-    color: #90caf9;
+.project-message.persistent {
     display: flex;
     align-items: flex-start;
     gap: 6px;
+}
+.project-message.info {
+    background: var(--color-accent-soft, rgba(33, 150, 243, 0.15));
+    color: var(--color-text, #e5e7eb);
 }
 .project-message-close {
     margin-left: auto;
@@ -359,7 +361,7 @@ body {
 }
 .project-message-close:hover,
 .project-message-close:focus-visible {
-    color: #ffffff;
+    color: var(--color-accent, #26c6da);
 }
 
 /* Save Progress Overlay */

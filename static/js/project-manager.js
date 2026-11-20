@@ -1144,6 +1144,20 @@ function dismissProjectMessage(msgEl, force = false) {
     }
 }
 
+function importResultMessageArgs(data) {
+    const conversionNotice = data.rf_conversion_notice || '';
+    const suffix = conversionNotice ? ` ${conversionNotice}` : '';
+    if (data.custom_antenna_message) {
+        return [data.custom_antenna_message + suffix, true, true, false];
+    }
+    return [
+        'Project imported. Run simulation to generate results.' + suffix,
+        false,
+        Boolean(conversionNotice),
+        Boolean(conversionNotice),
+    ];
+}
+
 function showProjectMessage(message, isError = false, persistent = false, isInformation = false) {
     const msgEl = document.getElementById('projectMessage');
     msgEl.textContent = message;
@@ -1162,17 +1176,15 @@ function showProjectMessage(message, isError = false, persistent = false, isInfo
     // Keep only truly persistent messages
     if (persistent) {
         msgEl.classList.add('persistent');
-        if (isInformation) {
-            const closeButton = document.createElement('button');
-            closeButton.type = 'button';
-            closeButton.className = 'project-message-close';
-            closeButton.textContent = '×';
-            closeButton.setAttribute('aria-label', 'Close message');
-            closeButton.addEventListener('click', () => {
-                dismissProjectMessage(msgEl, true);
-            });
-            msgEl.appendChild(closeButton);
-        }
+        const closeButton = document.createElement('button');
+        closeButton.type = 'button';
+        closeButton.className = 'project-message-close';
+        closeButton.textContent = '×';
+        closeButton.setAttribute('aria-label', 'Close message');
+        closeButton.addEventListener('click', () => {
+            dismissProjectMessage(msgEl, true);
+        });
+        msgEl.appendChild(closeButton);
         return;
     }
 
@@ -1279,17 +1291,19 @@ function loadProject(filename) {
             // the affected entries (see polygon-drawing.js), this makes the
             // problem visible even without looking closely at that list.
             const loadNotices = [
-                data.rf_conversion_notice,
                 data.polygon_restore_warning,
                 data.custom_antenna_restore_warning,
+                data.rf_conversion_notice,
             ].filter(Boolean);
             if (loadNotices.length > 0) {
-                const isConversionNotice = Boolean(data.rf_conversion_notice);
+                const hasRestoreWarning = Boolean(
+                    data.polygon_restore_warning || data.custom_antenna_restore_warning,
+                );
                 showProjectMessage(
                     'Loaded: ' + currentProjectName + ' — ' + loadNotices.join(' — '),
-                    !isConversionNotice,
+                    hasRestoreWarning,
                     true,
-                    isConversionNotice,
+                    !hasRestoreWarning,
                 );
             } else {
                 showProjectMessage('Loaded: ' + currentProjectName);
@@ -2288,20 +2302,7 @@ refreshProjectList();
             }
 
             if (typeof showProjectMessage === "function") {
-                const importNotice = data.rf_conversion_notice ? ` ${data.rf_conversion_notice}` : "";
-                const isConversionNotice = Boolean(data.rf_conversion_notice);
-                if (data.custom_antenna_message && !isConversionNotice) {
-                    // The import succeeded but its antenna pattern did not:
-                    // keep it on screen, as Open does for its restore warnings.
-                    showProjectMessage(data.custom_antenna_message, true, true);
-                } else {
-                    showProjectMessage(
-                        "Project imported. Run simulation to generate results." + importNotice,
-                        false,
-                        isConversionNotice,
-                        isConversionNotice,
-                    );
-                }
+                showProjectMessage(...importResultMessageArgs(data));
             }
         })
         .catch((err) => {

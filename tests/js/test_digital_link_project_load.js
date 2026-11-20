@@ -146,6 +146,27 @@ delete controls.shannon_attenuation_factor.dataset.savedRawJson;
 controls.shannon_attenuation_factor.value = '0.7';
 assert.strictEqual(savedNumberOrRaw(controls.shannon_attenuation_factor, 0.6), 0.7);
 
+const importMessageContext = {};
+vm.runInNewContext(
+    `${extractTopLevel('importResultMessageArgs')}; this.importResultMessageArgs = importResultMessageArgs;`,
+    importMessageContext,
+);
+assert.deepEqual(
+    importMessageContext.importResultMessageArgs({
+        custom_antenna_message: 'Custom Antenna pattern missing.',
+        rf_conversion_notice: 'RF configuration converted.',
+    }),
+    ['Custom Antenna pattern missing. RF configuration converted.', true, true, false],
+);
+assert.deepEqual(
+    importMessageContext.importResultMessageArgs({rf_conversion_notice: 'RF configuration converted.'}),
+    ['Project imported. Run simulation to generate results. RF configuration converted.', false, true, true],
+);
+assert.deepEqual(
+    importMessageContext.importResultMessageArgs({}),
+    ['Project imported. Run simulation to generate results.', false, false, false],
+);
+
 async function loadedMessage(data) {
     const messages = [];
     const projectNameInput = element('');
@@ -172,7 +193,13 @@ async function loadedMessage(data) {
     });
     assert.match(converted[0], /RF configuration converted to Version 2/);
     assert.match(converted[0], /One polygon could not be restored/);
-    assert.deepEqual(converted.slice(1), [false, true, true]);
+    assert.deepEqual(converted.slice(1), [true, true, false]);
+
+    const conversionOnly = await loadedMessage({
+        name: 'Converted',
+        rf_conversion_notice: 'RF configuration converted to Version 2.',
+    });
+    assert.deepEqual(conversionOnly.slice(1), [false, true, true]);
 
     const current = await loadedMessage({name: 'Current'});
     assert.equal(current[0], 'Loaded: Current');
@@ -211,6 +238,13 @@ assert.equal(messageElement.classList.contains('persistent'), true);
 assert.equal(messageElement.children.length, 1);
 assert.equal(messageElement.children[0].attributes['aria-label'], 'Close message');
 messageElement.children[0].listeners.click();
+assert.equal(messageElement.className, 'project-message');
+assert.equal(messageElement.textContent, '');
+messageContext.showProjectMessage('Restore warning', true, true, false);
+assert.equal(messageElement.className, 'project-message show error');
+assert.equal(messageElement.classList.contains('persistent'), true);
+assert.equal(messageElement.children.length, 2);
+messageElement.children[1].listeners.click();
 assert.equal(messageElement.className, 'project-message');
 assert.equal(messageElement.textContent, '');
 const dismissContext = {clearTimeout() {}};
