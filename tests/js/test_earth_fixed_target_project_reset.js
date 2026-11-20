@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-// Issue #142: Earth-fixed targets belong to the current project.  Replacing
-// the list for New Project or Load Project must also replace its ID ledger.
+// Issue #142: New Project and Load Project reset the target ID ledger before
+// replacing the list; a replacement within a project keeps that ledger.
 'use strict';
 
 const assert = require('assert');
@@ -33,7 +33,9 @@ function createTargetsApi() {
         'add-earth-fixed-target': new Element(),
     };
     const document = { getElementById: id => elements[id] || null };
-    const api = new Function('document', `${implementation}\nreturn { setEarthFixedTargets, addEarthFixedTarget, readEarthFixedTargets };`)(document);
+    const api = new Function('document', 'createBulkSelection', 'setEarthFixedStatus', 'window',
+        `${implementation}\nreturn { resetEarthFixedTargetIdLedger, setEarthFixedTargets, addEarthFixedTarget, readEarthFixedTargets };`,
+    )(document, () => ({ isSelected: () => false, update() {}, reset() {} }), () => {}, {});
     return { ...api, elements };
 }
 
@@ -41,11 +43,12 @@ function ids(api) {
     return api.readEarthFixedTargets().map(target => target.target_id);
 }
 
-// New Project calls setEarthFixedTargets([]).  Its first fresh target must be
-// target-1, not an ID inherited from the previous project.
+// New Project resets the ledger before replacing the list. Its first fresh
+// target must be target-1, not an ID inherited from the previous project.
 {
     const api = createTargetsApi();
     api.setEarthFixedTargets([1, 2, 3, 4].map(number => ({ target_id: `target-${number}` })));
+    api.resetEarthFixedTargetIdLedger();
     api.setEarthFixedTargets([]);
     api.addEarthFixedTarget();
     assert.deepStrictEqual(ids(api), ['target-1']);
@@ -56,6 +59,7 @@ function ids(api) {
 {
     const api = createTargetsApi();
     api.setEarthFixedTargets([{ target_id: 'target-8' }]);
+    api.resetEarthFixedTargetIdLedger();
     api.setEarthFixedTargets([{ target_id: 'target-1' }]);
     api.addEarthFixedTarget();
     assert.deepStrictEqual(ids(api), ['target-1', 'target-2']);
@@ -74,6 +78,22 @@ function ids(api) {
     api.elements['earth-fixed-targets-body'].listeners.click[0]({ target });
     api.addEarthFixedTarget();
     assert.deepStrictEqual(ids(api), ['target-1', 'target-3']);
+}
+
+// CSV import's in-project Replace may update the list, but it must not forget
+// IDs retired earlier in that same project.
+{
+    const api = createTargetsApi();
+    api.addEarthFixedTarget();
+    api.addEarthFixedTarget();
+    api.addEarthFixedTarget();
+    const row = { dataset: { targetId: 'target-3' } };
+    const button = { closest: selector => selector === 'tr[data-target-id]' ? row : null };
+    const target = { closest: selector => selector === '[data-remove-target]' ? button : null };
+    api.elements['earth-fixed-targets-body'].listeners.click[0]({ target });
+    api.setEarthFixedTargets([{ target_id: 'target-1' }, { target_id: 'target-2' }]);
+    api.addEarthFixedTarget();
+    assert.deepStrictEqual(ids(api), ['target-1', 'target-2', 'target-4']);
 }
 
 console.log('test_earth_fixed_target_project_reset: ok');

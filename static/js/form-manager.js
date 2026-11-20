@@ -2716,10 +2716,6 @@ function readEarthFixedTargets() {
 }
 
 function setEarthFixedTargets(targets) {
-    // This replaces the target list for a project load (or a New Project), so
-    // IDs retired by the project previously open on this page must not leak
-    // into the replacement project's ID ledger.
-    resetEarthFixedTargetIdLedger();
     earthFixedTargets = [];
     const explicitIds = new Set((Array.isArray(targets) ? targets : []).map(target => String(target?.target_id || '').trim()).filter(Boolean));
     (Array.isArray(targets) ? targets : []).forEach((source, index) => {
@@ -2792,6 +2788,7 @@ document.getElementById('pointing_mode')?.addEventListener('change', updateEarth
 document.querySelectorAll('input[name="analysis_mode"]').forEach(input => input.addEventListener('change', updateEarthFixedControls));
 document.getElementById('multibeam_enabled')?.addEventListener('change', updateEarthFixedControls);
 window.readEarthFixedTargets = readEarthFixedTargets;
+window.resetEarthFixedTargetIdLedger = resetEarthFixedTargetIdLedger;
 window.setEarthFixedTargets = setEarthFixedTargets;
 window.renderEarthFixedTargets = renderEarthFixedTargets;
 window.updateEarthFixedControls = updateEarthFixedControls;

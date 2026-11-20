@@ -749,6 +749,10 @@ function populateForm(data) {
         if (!Array.isArray(targets) && rf.targets_json) {
             try { targets = JSON.parse(rf.targets_json); } catch (error) { targets = []; }
         }
+        // The loaded project starts its own target ID ledger.
+        if (typeof window.resetEarthFixedTargetIdLedger === 'function') {
+            window.resetEarthFixedTargetIdLedger();
+        }
         window.setEarthFixedTargets(targets || []);
     }
     // Earth-fixed uses the Analysis tab min elevation (issue #131). Older
@@ -1496,6 +1500,10 @@ function resetFormToDefaults() {
 
     // Earth-fixed target data lives in form-manager.js rather than form
     // controls, so the generic form reset above cannot clear it.
+    // A new project starts its own target ID ledger (issue #142).
+    if (typeof window.resetEarthFixedTargetIdLedger === 'function') {
+        window.resetEarthFixedTargetIdLedger();
+    }
     if (typeof window.setEarthFixedTargets === 'function') {
         window.setEarthFixedTargets([]);
     }
