@@ -6339,6 +6339,38 @@ def summarize_point_assignments(columns: list[str] | None, rows: list[list] | No
     return assignments
 
 
+def _build_point_assignment_series(columns: list[str] | None, rows: list[list] | None) -> dict[str, list[list]]:
+    """Build per-satellite [timestamp, assignment] rows for clock-synced labels."""
+    if not columns or not rows or "timestamp" not in columns or "sat_id" not in columns:
+        return {}
+    assignment_fields = (
+        "serving_target_id",
+        "serving_target",
+        "steering_deg",
+        "in_field_of_regard",
+        "beam_idle",
+        "assignment_changed",
+        "previous_serving_target",
+        "assignment_reason",
+    )
+    indices = {name: columns.index(name) for name in assignment_fields if name in columns}
+    if not indices:
+        return {}
+    ts_idx, sat_idx = columns.index("timestamp"), columns.index("sat_id")
+    series: dict[str, list[list]] = {}
+    for row in rows:
+        if max(ts_idx, sat_idx, *indices.values()) >= len(row):
+            continue
+        sat_id, timestamp = str(row[sat_idx]).strip(), str(row[ts_idx])
+        if not sat_id or not timestamp:
+            continue
+        assignment = {name: row[index] for name, index in indices.items()}
+        series.setdefault(sat_id, []).append([timestamp, assignment])
+    for entries in series.values():
+        entries.sort(key=lambda item: item[0])
+    return series
+
+
 def _build_rx_power_series(columns: list[str] | None, rows: list[list] | None) -> dict[str, list[list]]:
     """Build per-satellite [timestamp, rx_dbm] series from point-analysis CSV rows."""
     if not columns or not rows:
@@ -6353,7 +6385,7 @@ def _build_rx_power_series(columns: list[str] | None, rows: list[list] | None) -
     for row in rows:
         if max(ts_idx, sat_idx, rx_idx) >= len(row):
             continue
-        sat_id = str(row[sat_idx])
+        sat_id = str(row[sat_idx]).strip()
         ts = str(row[ts_idx])
         rx = _to_float_or_none(row[rx_idx])
         if rx is None:
@@ -9999,6 +10031,9 @@ def view():
                 prepared_view_data["point_assignments"] = summarize_point_assignments(
                     _http_result.get("columns"), _http_result.get("rows")
                 )
+                prepared_view_data["point_assignment_series"] = _build_point_assignment_series(
+                    _http_result.get("columns"), _http_result.get("rows")
+                )
         if const_mode == "fixed":
             prepared_view_data["fixed_sat_lat"] = fixed_sat_lat
             prepared_view_data["fixed_sat_lon"] = fixed_sat_lon
@@ -10037,13 +10072,18 @@ def view():
     rx_power_series = {}
     satellite_rx_map = {}
     point_assignments = {}
+    point_assignment_series = {}
     if restored_view is not None:
         rx_power_series = restored_view.get("rx_power_series") or {}
         point_assignments = restored_view.get("point_assignments") or {}
+        point_assignment_series = restored_view.get("point_assignment_series") or {}
     elif const_mode != "live":
         rx_power_series = _rx_power_series_from_result(_http_result)
         if isinstance(_http_result, dict) and "columns" in _http_result:
             point_assignments = summarize_point_assignments(_http_result.get("columns"), _http_result.get("rows"))
+            point_assignment_series = _build_point_assignment_series(
+                _http_result.get("columns"), _http_result.get("rows")
+            )
     elif initial_point_result:
         satellite_rx_map = _extract_satellite_rx_map(
             initial_point_result.get("columns"), initial_point_result.get("rows")
@@ -10108,6 +10148,7 @@ def view():
         "rxPowerSeries": rx_power_series,
         "satelliteRx": satellite_rx_map,
         "pointAssignments": point_assignments,
+        "pointAssignmentSeries": point_assignment_series,
         "clutter": point_clutter_envelope,
     }
 
