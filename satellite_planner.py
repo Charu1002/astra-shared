@@ -101,7 +101,7 @@ from server_common import (
 
 # SGP4 for orbit propagation
 try:
-    from sgp4.api import WGS72, Satrec, jday
+    from sgp4.api import SGP4_ERRORS, WGS72, Satrec, jday
     from sgp4.propagation import gstime
 
     HAS_SGP4 = True
@@ -3335,7 +3335,7 @@ def _live_tle_load_error(live_source: str, validated_tle_count: int, constellati
     """Return the actionable error for an empty live-TLE constellation."""
     if not HAS_SGP4:
         return "SGP4 is not installed on the server."
-    if live_source in {"tle_list", "ids_names"}:
+    if live_source in {"tle_list", "ids_names"} or validated_tle_count:
         return f"None of the {validated_tle_count} validated TLE records could be propagated."
     return (
         f"No satellites loaded for {constellation_name} (category {category_id}). "
@@ -3449,10 +3449,16 @@ def build_live_coverage_constellation(
         try:
             satrec = Satrec.twoline2rv(line1, line2, WGS72)
         except Exception as exc:
+            skip_reason = (str(exc).strip().splitlines() or [exc.__class__.__name__])[0]
+        else:
+            error_code = getattr(satrec, "error", 0)
+            skip_reason = SGP4_ERRORS.get(error_code, f"SGP4 error {error_code}") if error_code else None
+
+        if skip_reason is not None:
             skipped_records += 1
             if first_skipped_norad_id is None:
                 first_skipped_norad_id = norad_id
-                first_skip_reason = str(exc) or exc.__class__.__name__
+                first_skip_reason = skip_reason
             continue
 
         canonical_id = canonical_coverage_sat_id(
@@ -9386,11 +9392,17 @@ def view():
                 </body></html>"""
 
             if not satellites:
+                load_error = _live_tle_load_error(
+                    live_source,
+                    len(preloaded_tles or []),
+                    constellation_name,
+                    category_id,
+                )
                 if prepare_mode:
-                    us.progress.error = "No satellites found"
+                    us.progress.error = load_error
                     us.progress.complete = True
-                    return jsonify({"ready": False, "error": "No satellites found"})
-                return "<html><body><h3 style='color:red;'>No satellites found. Check constellation selection.</h3></body></html>"
+                    return jsonify({"ready": False, "error": load_error})
+                return f"<html><body><h3 style='color:red;'>{html.escape(load_error)}</h3></body></html>"
 
             # Propagate to appropriate time for initial display (live mode uses polling)
             # For TLE reproducibility: use saved epoch if available, otherwise current time
