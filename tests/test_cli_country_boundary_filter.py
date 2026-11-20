@@ -244,3 +244,8 @@ def test_boundary_bbox_clamps_padded_latitude_at_the_north_pole():
     }
 
     assert cli_config.boundary_bbox(boundary) == pytest.approx((-0.05, 88.95, 1.05, 90.0))
+
+
+@pytest.mark.parametrize("boundary", [{}, []])
+def test_boundary_bbox_ignores_empty_or_malformed_boundary_values(boundary):
+    assert cli_config.boundary_bbox(boundary) is None

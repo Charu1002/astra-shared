@@ -360,6 +360,59 @@ def test_multibeam_footprint_prepare_merges_cinr_clutter_counts(monkeypatch, tmp
     assert "min_elevation_deg" not in captured["rf_params"]
 
 
+@pytest.mark.parametrize(
+    ("target_lat", "expected_south", "expected_north"),
+    [(89.5, 88.5, 90.0), (-89.5, -90.0, -88.5)],
+)
+def test_multibeam_footprint_overlay_clamps_padded_pole_bbox(
+    monkeypatch, tmp_path, target_lat, expected_south, expected_north
+):
+    """The footprint overlay never asks the engine for latitudes past a pole."""
+    client = _client()
+    captured = {}
+    params = {
+        "const_mode": "geo",
+        "analysis_mode": "footprint",
+        "geo_source": "manual",
+        "geo_satellites_json": json.dumps(
+            [{"id": "GEO-1", "name": "GEO-1", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}]
+        ),
+        "multibeam_enabled": "1",
+        "multibeam_json": json.dumps([{"label": "B1", "target_lat": target_lat, "target_lon": 77.0}]),
+        "freq_reuse_factor": "1",
+        "rf_schema_version": "1",
+        "clutter_mode": "disabled",
+        "eirp": "70",
+        "rx_gain": "0",
+        "frequency": "12",
+        "antenna_model": "gaussian",
+        "beamwidth": "3",
+        "prepare": "1",
+    }
+
+    monkeypatch.setattr(
+        satellite_planner,
+        "_radio_footprint_http",
+        lambda *args, **kwargs: {"footprints": [{"sat_id": "GEO-1", "boundary": [], "has_footprint": False}]},
+    )
+    monkeypatch.setattr(satellite_planner, "USE_ENGINE_HTTP", True)
+
+    def fake_multibeam(**kwargs):
+        captured.update(kwargs)
+        return GridResult([], {})
+
+    monkeypatch.setattr(satellite_planner, "_radio_multibeam_cinr_http", fake_multibeam)
+    monkeypatch.setattr(satellite_planner, "resolve_output_dir", lambda: tmp_path)
+    monkeypatch.setattr("csv_writers.write_multibeam_footprint_csv", lambda *args, **kwargs: None)
+    monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+
+    response = client.get("/footprint", query_string=params)
+
+    assert response.status_code == 302
+    assert captured["bbox"][1] == expected_south
+    assert captured["bbox"][3] == expected_north
+
+
 def test_multibeam_footprint_fallback_sends_fixed_five_degree_mask(monkeypatch, tmp_path, radio_engine_session):
     """The Footprint CINR fallback call keeps its fixed 5 degree mask and sends no rf mask."""
     client = _client()

@@ -18810,9 +18810,9 @@ def footprint():
                     padding = 1.0
                     bbox = (
                         min(all_lons) - padding,
-                        min(all_lats) - padding,
+                        max(-90.0, min(all_lats) - padding),
                         max(all_lons) + padding,
-                        max(all_lats) + padding,
+                        min(90.0, max(all_lats) + padding),
                     )
 
                     # 3. Compute CINR overlay

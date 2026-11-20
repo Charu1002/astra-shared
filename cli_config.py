@@ -1022,7 +1022,7 @@ def preset_label(analysis_params: dict) -> str:
 
 def boundary_bbox(boundary: dict | None) -> tuple[float, float, float, float] | None:
     """The boundary's bounding box with the same 5% padding /globe uses, or None."""
-    if boundary is None:
+    if not isinstance(boundary, dict) or not boundary:
         return None
 
     bbox = get_geojson_bounding_box(boundary)
