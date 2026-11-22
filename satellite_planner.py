@@ -197,7 +197,7 @@ from astra_shared.rf_schema import (
 )
 
 import usage_log
-from cli_config import analysis_min_elevation, normalize_config, validate_config
+from cli_config import analysis_min_elevation, boundary_bbox, normalize_config, validate_config
 from custom_antenna_store import (
     CUSTOM_ANTENNA_META_NAME,
     CUSTOM_ANTENNA_PATTERN_NAMES,
@@ -5032,11 +5032,17 @@ def build_na_grid(
     requested_for_grid = step_km if requested_step_km is None else requested_step_km
     lat_km_to_deg = 1.0 / 110.574
     lon_km_to_deg = 1.0 / (111.320 * math.cos(math.radians(center_lat)) + 1e-6)
+    capped_lon_span = False
 
     if bbox is not None:
         lon_start, lat_start, lon_end, lat_end = bbox
     else:
         span_km = radius_km if radius_km else 500
+        # Issue #64: mirror the engine's span-grid pole rules (generate_grid_arrays).
+        # Near a pole, cap the longitude conversion at one complete world wrap.
+        if span_km > 0 and lon_km_to_deg > 180.0 / span_km:
+            lon_km_to_deg = 180.0 / span_km
+            capped_lon_span = True
         lat_start = center_lat - span_km * lat_km_to_deg
         lon_start = center_lon - span_km * lon_km_to_deg
         lat_end = center_lat + span_km * lat_km_to_deg
@@ -5059,11 +5065,30 @@ def build_na_grid(
             f"Grid points ({total_pts:,}) exceeds limit of {MAX_GRID_POINTS:,}. Step size adjusted from {original_step:.2f} km to {step_km:.2f} km ({new_total:,} points)."
         )
 
+    lat_values = [lat_start + i * step_km * lat_km_to_deg for i in range(lat_steps)]
+    lon_values = [lon_start + j * step_km * lon_km_to_deg for j in range(lon_steps)]
+    south, north = lat_start, lat_end
+    if bbox is None:
+        # Issue #64 (61-G): rows beyond a pole are not distinct ground points.
+        # Drop them, snapping only float representations of the pole itself.
+        lat_values = [min(90.0, max(-90.0, lat)) for lat in lat_values if -90.0 - 1e-9 <= lat <= 90.0 + 1e-9]
+        if not lat_values:
+            lat_values = [float(center_lat)]
+        # The endpoints of a capped full-world span name the same meridian.
+        if capped_lon_span and len(lon_values) > 1 and abs(lon_values[-1] - lon_values[0] - 360.0) < 1e-9:
+            lon_values = lon_values[:-1]
+        south = lat_start if lat_start >= -90.0 else lat_values[0]
+        north = lat_end if lat_end <= 90.0 else lat_values[-1]
+        if south > north:
+            north = lat_values[-1]
+        lat_steps = len(lat_values)
+        lon_steps = len(lon_values)
+
     bounds = {
         "west": lon_start,
-        "south": lat_start,
+        "south": south,
         "east": lon_end,
-        "north": lat_end,
+        "north": north,
         "latSteps": lat_steps,
         "lonSteps": lon_steps,
         "effectiveLatStepDeg": step_km * lat_km_to_deg,
@@ -5075,10 +5100,8 @@ def build_na_grid(
     }
 
     points = []
-    for i in range(lat_steps):
-        lat = lat_start + i * step_km * lat_km_to_deg
-        for j in range(lon_steps):
-            lon = lon_start + j * step_km * lon_km_to_deg
+    for lat in lat_values:
+        for lon in lon_values:
             points.append(
                 {
                     "lat": lat,
@@ -11385,23 +11408,14 @@ def globe():
                 boundary = None
 
             # Set active bounding box for clutter tile optimization and grid generation
-            coverage_bbox = None  # Will be set if boundary is loaded
-            if boundary:
-                bbox = get_geojson_bounding_box(boundary)
-                # Add 5% padding to bbox
-                padding_lat = (bbox[3] - bbox[1]) * 0.05
-                padding_lon = (bbox[2] - bbox[0]) * 0.05
-                coverage_bbox = (
-                    bbox[0] - padding_lon,  # min_lon
-                    bbox[1] - padding_lat,  # min_lat
-                    bbox[2] + padding_lon,  # max_lon
-                    bbox[3] + padding_lat,  # max_lat
-                )
+            coverage_bbox = boundary_bbox(boundary)
+            if coverage_bbox:
                 # Calculate center from bbox
                 center_lat = (coverage_bbox[1] + coverage_bbox[3]) / 2.0
                 center_lon = (coverage_bbox[0] + coverage_bbox[2]) / 2.0
                 us.progress.add_message(
-                    f"Using boundary bbox: {bbox[1]:.2f}°N to {bbox[3]:.2f}°N, {bbox[0]:.2f}°E to {bbox[2]:.2f}°E"
+                    f"Using boundary bbox: {coverage_bbox[1]:.2f}°N to {coverage_bbox[3]:.2f}°N, "
+                    f"{coverage_bbox[0]:.2f}°E to {coverage_bbox[2]:.2f}°E"
                 )
         # RF parameters
         invalid_rf_response = _reject_invalid_cn_rf_inputs(params)
@@ -18907,9 +18921,9 @@ def footprint():
                     padding = 1.0
                     bbox = (
                         min(all_lons) - padding,
-                        min(all_lats) - padding,
+                        max(-90.0, min(all_lats) - padding),
                         max(all_lons) + padding,
-                        max(all_lats) + padding,
+                        min(90.0, max(all_lats) + padding),
                     )
 
                     # 3. Compute CINR overlay

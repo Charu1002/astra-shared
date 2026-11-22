@@ -119,6 +119,46 @@ def test_build_na_grid_without_coarsening_is_not_adjusted():
     assert bounds["requestedStepKm"] == 50.0
 
 
+@pytest.mark.parametrize(
+    ("center_lat", "expected_south", "expected_north"),
+    [
+        (89.9, 88.99562826704289, 89.9),
+        (-90.0, -90.0, -89.09562826704289),
+    ],
+)
+def test_build_na_grid_span_mode_follows_the_engine_pole_rules(center_lat, expected_south, expected_north):
+    # Issue #64 (61-G): the N/A grid must match the engine's span grid at a pole
+    # (generate_grid_arrays gives 5 rows x 8 distinct meridians for these inputs).
+    user = "na-grid-pole-test"
+    sp.get_user_state(user).coverage_aoi = None
+
+    points, bounds = sp.build_na_grid(center_lat, 0.0, 25.0, radius_km=100.0, user_id=user)
+
+    lats = [p["lat"] for p in points]
+    lons = [p["lon"] for p in points]
+    assert all(-90.0 <= lat <= 90.0 for lat in lats)
+    assert all(-180.0 <= lon <= 180.0 for lon in lons)
+    assert (bounds["latSteps"], bounds["lonSteps"]) == (5, 8)
+    assert len(points) == bounds["latSteps"] * bounds["lonSteps"]
+    assert len({(round(lat, 9), round(lon, 9)) for lat, lon in zip(lats, lons)}) == len(points)
+    assert bounds["south"] == pytest.approx(expected_south)
+    assert bounds["north"] == pytest.approx(expected_north)
+    assert -180.0 <= bounds["west"] <= bounds["east"] <= 180.0
+
+
+@pytest.mark.parametrize("center_lat", [30.0, -30.0])
+def test_build_na_grid_keeps_the_centre_when_every_row_crosses_a_pole(center_lat):
+    user = "na-grid-fallback-test"
+    sp.get_user_state(user).coverage_aoi = None
+
+    points, bounds = sp.build_na_grid(center_lat, 0.0, 30000.0, radius_km=15000.0, user_id=user)
+
+    assert points
+    assert all(p["lat"] == center_lat for p in points)
+    assert bounds["latSteps"] == 1
+    assert bounds["south"] == bounds["north"] == center_lat
+
+
 @pytest.mark.parametrize("present", [True, False])
 def test_live_replay_forwarder_preserves_the_schema_and_its_absence(present):
     # CR-08 / GA-012: live replay is a forwarding path. It copies the five schema fields
