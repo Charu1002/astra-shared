@@ -997,7 +997,9 @@ class TestCliRunner:
             (95, {}, "analysis.point.min_el"),
         ],
     )
-    def test_satplan_run_keeps_unrelated_rf_and_analysis_mask_errors(self, tmp_path: Path, analysis_min_el, rf_overrides, expected_field):
+    def test_satplan_run_keeps_unrelated_rf_and_analysis_mask_errors(
+        self, tmp_path: Path, analysis_min_el, rf_overrides, expected_field
+    ):
         """Ignoring only the legacy mask never suppresses other invalid input."""
         from click.testing import CliRunner
 
@@ -1565,7 +1567,7 @@ class TestCliMultibeamConfig:
         errors = validate_config(cfg)
         assert any("bandwidth" in e.lower() for e in errors)
 
-    @pytest.mark.parametrize("value", [True, "abc", float("nan"), 95, 90.5, -1, -0.5, "  "])
+    @pytest.mark.parametrize("value", [True, "abc", float("nan"), 95, 90.5, -1, -0.5, "  ", [], {}])
     def test_multibeam_minimum_elevation_must_be_finite_and_in_range(self, value):
         cfg = _make_multibeam_config()
         cfg["analysis"]["coverage"]["min_el"] = value
@@ -2287,7 +2289,7 @@ def test_cli_multibeam_cinr_passes_the_envelope_to_the_writer(monkeypatch, tmp_p
 # Multibeam elevation mask: CLI boundary, runner backstop, project import
 # ---------------------------------------------------------------------------
 
-INVALID_MULTIBEAM_MASKS = [float("nan"), 95, 90.5, -1, -0.5, True, "abc", "  "]
+INVALID_MULTIBEAM_MASKS = [float("nan"), 95, 90.5, -1, -0.5, True, "abc", "  ", [], {}]
 
 
 def _fail_http(*args, **kwargs):
@@ -2296,7 +2298,9 @@ def _fail_http(*args, **kwargs):
 
 class TestCliMultibeamMask:
     @pytest.mark.parametrize(
-        "value", INVALID_MULTIBEAM_MASKS, ids=["nan", "95", "90.5", "-1", "-0.5", "true", "abc", "whitespace"]
+        "value",
+        INVALID_MULTIBEAM_MASKS,
+        ids=["nan", "95", "90.5", "-1", "-0.5", "true", "abc", "whitespace", "list", "dict"],
     )
     def test_satplan_run_rejects_invalid_mask_before_any_http(self, tmp_path: Path, value):
         """an invalid min_el fails config validation (exit 1) and nothing is sent."""
