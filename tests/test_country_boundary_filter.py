@@ -319,6 +319,58 @@ def test_run_without_a_boundary_writes_the_whole_grid(monkeypatch):
     assert not any("could not be applied" in m for m in messages)
 
 
+POLAR_SQUARE = {
+    "type": "FeatureCollection",
+    "features": [
+        {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[0.0, 89.0], [1.0, 89.0], [1.0, 90.0], [0.0, 90.0], [0.0, 89.0]]],
+            },
+        }
+    ],
+}
+
+
+def _record_coverage_grid_calls(monkeypatch):
+    calls = []
+
+    def fake_build_coverage_grid(*args, **kwargs):
+        calls.append((args, kwargs))
+        return _bbox_grid(), _bounds()
+
+    monkeypatch.setattr(sp, "build_coverage_grid", fake_build_coverage_grid)
+    monkeypatch.setattr(sp, "write_coverage_grid_csv", lambda ts, *a, **k: None)
+    return calls
+
+
+def test_globe_sends_the_pole_clamped_preset_bbox_to_the_engine(monkeypatch):
+    """Issue #64: /globe must pass the preset's padded bbox, clamped at the pole."""
+    calls = _record_coverage_grid_calls(monkeypatch)
+    _stub_boundary(monkeypatch, POLAR_SQUARE)
+
+    _prepare("globe-polar-bbox", FIXED_COVERAGE_PARAMS)
+
+    assert calls
+    args, kwargs = calls[0]
+    assert kwargs["bbox"] == pytest.approx((-0.05, 88.95, 1.05, 90.0))
+    assert tuple(args[:2]) == pytest.approx((89.475, 0.5))
+
+
+def test_globe_falls_back_to_the_manual_centre_for_an_empty_boundary(monkeypatch):
+    calls = _record_coverage_grid_calls(monkeypatch)
+    _stub_boundary(monkeypatch, {})
+
+    _prepare("globe-empty-boundary", FIXED_COVERAGE_PARAMS)
+
+    assert calls
+    args, kwargs = calls[0]
+    assert kwargs.get("bbox") is None
+    assert tuple(args[:2]) == (1.5, 1.5)
+
+
 def test_polygon_mode_does_not_apply_the_preset_filter(monkeypatch):
     """Polygon mode filters per region inside _compute_polygon_snapshot; the preset
     filter must stay out of its way."""
