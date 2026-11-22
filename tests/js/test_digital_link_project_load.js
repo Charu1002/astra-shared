@@ -191,9 +191,24 @@ async function loadedMessage(data) {
         rf_conversion_notice: 'RF configuration converted to Version 2.',
         polygon_restore_warning: 'One polygon could not be restored.',
     });
-    assert.match(converted[0], /RF configuration converted to Version 2/);
-    assert.match(converted[0], /One polygon could not be restored/);
+    // D-1: the restore warning comes first and the conversion notice after it.
+    assert.equal(
+        converted[0],
+        'Loaded: Converted — One polygon could not be restored. — RF configuration converted to Version 2.',
+    );
     assert.deepEqual(converted.slice(1), [true, true, false]);
+
+    // A Custom Antenna restore warning also keeps the message red.
+    const antennaConverted = await loadedMessage({
+        name: 'Converted',
+        rf_conversion_notice: 'RF configuration converted to Version 2.',
+        custom_antenna_restore_warning: 'The Custom Antenna pattern could not be loaded.',
+    });
+    assert.equal(
+        antennaConverted[0],
+        'Loaded: Converted — The Custom Antenna pattern could not be loaded. — RF configuration converted to Version 2.',
+    );
+    assert.deepEqual(antennaConverted.slice(1), [true, true, false]);
 
     const conversionOnly = await loadedMessage({
         name: 'Converted',
