@@ -1132,12 +1132,38 @@ function beforeUnloadHandler(e) {
     return e.returnValue;
 }
 
-function showProjectMessage(message, isError = false, persistent = false) {
+function dismissProjectMessage(msgEl, force = false) {
+    if (!force && msgEl.classList.contains('persistent')) return;
+
+    msgEl.className = 'project-message';
+    msgEl.textContent = '';
+
+    if (msgEl._hideTimer) {
+        clearTimeout(msgEl._hideTimer);
+        msgEl._hideTimer = null;
+    }
+}
+
+function importResultMessageArgs(data) {
+    const conversionNotice = data.rf_conversion_notice || '';
+    const suffix = conversionNotice ? ` ${conversionNotice}` : '';
+    if (data.custom_antenna_message) {
+        return [data.custom_antenna_message + suffix, true, true, false];
+    }
+    return [
+        'Project imported. Run simulation to generate results.' + suffix,
+        false,
+        Boolean(conversionNotice),
+        Boolean(conversionNotice),
+    ];
+}
+
+function showProjectMessage(message, isError = false, persistent = false, isInformation = false) {
     const msgEl = document.getElementById('projectMessage');
     msgEl.textContent = message;
 
     // Show message with proper class
-    msgEl.className = 'project-message show ' + (isError ? 'error' : 'success');
+    msgEl.className = 'project-message show ' + (isInformation ? 'info' : (isError ? 'error' : 'success'));
 
     // Remove persistent class first
     msgEl.classList.remove('persistent');
@@ -1150,6 +1176,15 @@ function showProjectMessage(message, isError = false, persistent = false) {
     // Keep only truly persistent messages
     if (persistent) {
         msgEl.classList.add('persistent');
+        const closeButton = document.createElement('button');
+        closeButton.type = 'button';
+        closeButton.className = 'project-message-close';
+        closeButton.textContent = '×';
+        closeButton.setAttribute('aria-label', 'Close message');
+        closeButton.addEventListener('click', () => {
+            dismissProjectMessage(msgEl, true);
+        });
+        msgEl.appendChild(closeButton);
         return;
     }
 
@@ -1168,13 +1203,7 @@ document.getElementById('projectNameInput').addEventListener('input', () => {
 
     if (!msgEl) return;
 
-    msgEl.className = 'project-message';
-    msgEl.textContent = '';
-
-    if (msgEl._hideTimer) {
-        clearTimeout(msgEl._hideTimer);
-        msgEl._hideTimer = null;
-    }
+    dismissProjectMessage(msgEl);
 });
 
 function updateProjectDisplay() {
@@ -1262,12 +1291,20 @@ function loadProject(filename) {
             // the affected entries (see polygon-drawing.js), this makes the
             // problem visible even without looking closely at that list.
             const loadNotices = [
-                data.rf_conversion_notice,
                 data.polygon_restore_warning,
                 data.custom_antenna_restore_warning,
+                data.rf_conversion_notice,
             ].filter(Boolean);
             if (loadNotices.length > 0) {
-                showProjectMessage('Loaded: ' + currentProjectName + ' — ' + loadNotices.join(' — '), true, true);
+                const hasRestoreWarning = Boolean(
+                    data.polygon_restore_warning || data.custom_antenna_restore_warning,
+                );
+                showProjectMessage(
+                    'Loaded: ' + currentProjectName + ' — ' + loadNotices.join(' — '),
+                    hasRestoreWarning,
+                    true,
+                    !hasRestoreWarning,
+                );
             } else {
                 showProjectMessage('Loaded: ' + currentProjectName);
             }
@@ -2265,14 +2302,7 @@ refreshProjectList();
             }
 
             if (typeof showProjectMessage === "function") {
-                const importNotice = data.rf_conversion_notice ? ` ${data.rf_conversion_notice}` : "";
-                if (data.custom_antenna_message) {
-                    // The import succeeded but its antenna pattern did not:
-                    // keep it on screen, as Open does for its restore warnings.
-                    showProjectMessage(data.custom_antenna_message + importNotice, true, true);
-                } else {
-                    showProjectMessage("Project imported. Run simulation to generate results." + importNotice);
-                }
+                showProjectMessage(...importResultMessageArgs(data));
             }
         })
         .catch((err) => {

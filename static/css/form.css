@@ -339,6 +339,30 @@ body {
     padding: 6px 8px;
     border-radius: 4px;
 }
+.project-message.persistent {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+}
+.project-message.info {
+    background: var(--color-accent-soft, rgba(33, 150, 243, 0.15));
+    color: var(--color-text, #e5e7eb);
+}
+.project-message-close {
+    margin-left: auto;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+}
+.project-message-close:hover,
+.project-message-close:focus-visible {
+    color: var(--color-accent, #26c6da);
+}
 
 /* Save Progress Overlay */
 .save-overlay {

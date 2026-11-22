@@ -1843,7 +1843,7 @@ function parseDigitalLinkParams() {
 
     if (digitalLink && selection === 'auto' && ((!alphaRetained && String(alphaRaw).trim() === '') || !Number.isFinite(alpha) || alpha <= 0 || alpha > 1)) {
         if (alphaInput) {
-            alphaInput.setCustomValidity('shannon_attenuation_factor must be in (0, 1]');
+            alphaInput.setCustomValidity('Shannon Attenuation Factor must satisfy 0 < α ≤ 1.');
             alphaInput.reportValidity();
             alphaInput.focus();
         }
@@ -1853,7 +1853,7 @@ function parseDigitalLinkParams() {
 
     if (digitalLink && ((!overheadRetained && String(overheadRaw).trim() === '') || !Number.isFinite(overhead) || overhead < 0 || overhead >= 50)) {
         if (overheadInput) {
-            overheadInput.setCustomValidity('overhead_percent must be in [0, 50)');
+            overheadInput.setCustomValidity('Overhead (%) must be at least 0 and less than 50.');
             overheadInput.reportValidity();
             overheadInput.focus();
         }
@@ -1914,7 +1914,7 @@ function updateMcsThresholds() {
     const alpha = Number(alphaInput?.value);
     const valid = Number.isFinite(alpha) && alpha > 0 && alpha <= 1;
     if (alphaInput) {
-        alphaInput.setCustomValidity(valid ? '' : 'shannon_attenuation_factor must be in (0, 1]');
+        alphaInput.setCustomValidity(valid ? '' : 'Shannon Attenuation Factor must satisfy 0 < α ≤ 1.');
     }
     const current = document.getElementById('mcs-current-alpha');
     if (current) current.textContent = valid ? String(alpha) : '—';

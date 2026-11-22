@@ -89,7 +89,7 @@ assert.ok(thresholdCells.every(cell => /^-?\d+\.\d{2}$/.test(cell.textContent)))
 inputs.shannon_attenuation_factor.value = 'invalid';
 context.updateMcsThresholds();
 assert.ok(thresholdCells.every(cell => cell.textContent === ''));
-assert.equal(inputs.shannon_attenuation_factor.validity, 'shannon_attenuation_factor must be in (0, 1]');
+assert.equal(inputs.shannon_attenuation_factor.validity, 'Shannon Attenuation Factor must satisfy 0 < α ≤ 1.');
 
 console.log('digital link visibility behavior passed');
 
@@ -129,14 +129,14 @@ vm.runInNewContext([savedNumberLine, extractTopLevel(projectSource, 'savedRawNum
 vm.runInNewContext(`function parseDigitalLinkParams${parseSource}`, parseContext);
 parseInputs.mcs_selection.value = 'auto';
 assert.equal(parseContext.parseDigitalLinkParams(), null);
-assert.equal(parseInputs.shannon_attenuation_factor.validity, 'shannon_attenuation_factor must be in (0, 1]');
+assert.equal(parseInputs.shannon_attenuation_factor.validity, 'Shannon Attenuation Factor must satisfy 0 < α ≤ 1.');
 
 // Review R11-U1: a retained raw value blocks the run when its field is used,
 // even if JavaScript's wider numeric grammar would accept it ("0x1" -> 1).
 parseInputs.shannon_attenuation_factor.dataset.savedRawValue = '0x1';
 parseInputs.shannon_attenuation_factor.validity = '';
 assert.equal(parseContext.parseDigitalLinkParams(), null);
-assert.equal(parseInputs.shannon_attenuation_factor.validity, 'shannon_attenuation_factor must be in (0, 1]');
+assert.equal(parseInputs.shannon_attenuation_factor.validity, 'Shannon Attenuation Factor must satisfy 0 < α ≤ 1.');
 // Unused (Fixed mode) it is kept and does not block the run.
 parseInputs.mcs_selection.value = 'fixed';
 const fixedParams = parseContext.parseDigitalLinkParams();
@@ -145,7 +145,7 @@ assert.equal(fixedParams.shannon_attenuation_factor, '0x1');
 // A retained overhead blocks a link-on run.
 parseInputs.overhead_percent.dataset.savedRawValue = '0x10';
 assert.equal(parseContext.parseDigitalLinkParams(), null);
-assert.equal(parseInputs.overhead_percent.validity, 'overhead_percent must be in [0, 50)');
+assert.equal(parseInputs.overhead_percent.validity, 'Overhead (%) must be at least 0 and less than 50.');
 // A retained JSON array blocks too (savedRawJson carries the type).
 parseInputs.overhead_percent.dataset.savedRawValue = '[16]';
 parseInputs.overhead_percent.dataset.savedRawJson = '[16]';

@@ -3741,11 +3741,11 @@ def _validate_project_rf_on_write(data: dict) -> None:
 
 _STALE_BROWSER_SAVE_ERROR = "This page is from an older Astra version. Reload the page and save again."
 _RF_CONVERSION_NOTICE = (
-    "This project used RF settings version 1. Astra converted it: the data rate now follows the modulation, "
-    "the code rate, and the bandwidth, so Eb/N0 and BER change. Save the project to store it as version 2."
+    "This project is in an earlier file format. Astra converted it. The data rate now follows the modulation, "
+    "the code rate, and the bandwidth, so Eb/N0 and BER change. Save the project to update it to the current format."
 )
-_RF_IMPORT_NOTICE = _RF_CONVERSION_NOTICE.rsplit("Save the project to store it as version 2.", 1)[0] + (
-    "Astra stored it as version 2."
+_RF_IMPORT_NOTICE = _RF_CONVERSION_NOTICE.rsplit("Save the project to update it to the current format.", 1)[0] + (
+    "Astra saved it in the current format."
 )
 
 
