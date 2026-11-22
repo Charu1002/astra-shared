@@ -34,6 +34,13 @@ RF_COLUMNS = ["timestamp", "sat_id", "received_power_dbm"]
 RF_ROWS = [[EPOCH, "SAT-1", -95.0]]
 
 
+def test_rx_power_series_normalizes_satellite_keys():
+    assert sp._build_rx_power_series(
+        RF_COLUMNS,
+        [[EPOCH, " SAT-1 ", -95.0]],
+    ) == {"SAT-1": [[EPOCH, -95.0]]}
+
+
 def _extract_config(html: str) -> dict:
     match = re.search(r"data-config='(.*?)'\s+cesium-token", html) or re.search(r"data-config='(.*?)'", html)
     assert match, "data-config attribute not found in rendered point analysis page"
@@ -157,6 +164,39 @@ class TestReadyRestoresPreparedView:
         assert engine_calls["geo"] == 1
         assert engine_calls["rf"] == 1
         assert _extract_config(html)["startIso"] == EPOCH
+
+    def test_geo_ready_page_restores_earth_fixed_assignment(self, engine_calls, monkeypatch):
+        def _rf_log(_sat_data, _lat, _lon, rf_params, **_kwargs):
+            engine_calls["rf"] += 1
+            assert rf_params["pointing_mode"] == "earth_fixed"
+            next_epoch = "2020-03-15T00:01:00Z"
+            return {
+                "columns": [*RF_COLUMNS, "serving_target_id", "serving_target", "steering_deg", "beam_idle"],
+                "rows": [
+                    [EPOCH, "GEO-1", -95.0, "", "", None, True],
+                    [next_epoch, "GEO-1", -96.0, "T2", "Mysuru", 4.25, False],
+                ],
+            }
+
+        monkeypatch.setattr(sp, "_radio_rf_log_http", _rf_log)
+        params = _params(
+            const_mode="geo",
+            geo_source="manual",
+            geo_satellites_json=json.dumps([{"name": "GEO-1", "lon": 74.0, "inc": 0.0}]),
+            pointing_mode="earth_fixed",
+            targets_json=json.dumps([{"target_id": "T1", "target_lat": 12.97, "target_lon": 77.59}]),
+        )
+        with APP.test_client() as client:
+            config = _extract_config(_prepare_then_ready(client, params))
+
+        assert config["pointAssignments"] == {
+            "GEO-1": {"serving_target_id": "", "serving_target": "", "steering_deg": None, "beam_idle": True}
+        }
+        assert config["pointAssignmentSeries"]["GEO-1"] == [
+            [EPOCH, {"serving_target_id": "", "serving_target": "", "steering_deg": None, "beam_idle": True}],
+            ["2020-03-15T00:01:00Z", {"serving_target_id": "T2", "serving_target": "Mysuru", "steering_deg": 4.25, "beam_idle": False}],
+        ]
+        assert engine_calls["rf"] == 1
 
     def test_fixed_restores_satellite_position(self, engine_calls):
         params = _params(const_mode="fixed", fixed_sat_lat="10.5", fixed_sat_lon="80.25", fixed_sat_alt_km="600")

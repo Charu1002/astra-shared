@@ -60,7 +60,7 @@ jobs:
       # These are dependency-free node scripts — no package.json, no install step.
       - name: Check JS syntax
         run: |
-          for f in static/js/clutter-notices.js static/js/clutter-thresholds.js static/js/coverage-viewer.js static/js/form-manager.js static/js/project-manager.js static/js/heatmap-generator.js static/js/heatmap-worker.js static/js/loading-progress.js; do
+          for f in static/js/clutter-notices.js static/js/clutter-thresholds.js static/js/coverage-viewer.js static/js/form-manager.js static/js/project-manager.js static/js/heatmap-generator.js static/js/heatmap-worker.js static/js/loading-progress.js static/js/point-analysis.js; do
             node --check "$f"
           done
 
@@ -84,6 +84,8 @@ jobs:
           node tests/js/test_earth_fixed_target_markers.js
           node tests/js/test_earth_fixed_target_project_reset.js
           node tests/js/test_point_analysis_target_markers.js
+          node tests/js/test_point_assignment_timeline.js
+          node tests/js/test_point_analysis_link_label_behavior.js
           node tests/js/test_coverage_popup_field_of_regard.js
           node tests/js/test_coverage_satellite_label.js
           node tests/js/test_project_save_run_settings.js

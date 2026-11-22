@@ -14,6 +14,8 @@ const PointAnalysis = {
     sessionActive: true,
     DEBUG_SATELLITES: false,
     satelliteRx: null,
+    pointAssignmentTimeline: {},
+    rxPowerTimeline: {},
 
     updateClutterNotices(envelope) {
         const container = document.getElementById('clutter-notices');
@@ -37,6 +39,8 @@ const PointAnalysis = {
             console.error('Failed to parse point analysis config:', e);
             return;
         }
+        this.pointAssignmentTimeline = this.parsePointAssignmentSeries(this.config.pointAssignmentSeries);
+        this.rxPowerTimeline = this.parseRxPowerSeries(this.config.rxPowerSeries);
         this.updateClutterNotices(this.config.clutter);
         this.updateRunScopedLinks();
         const openedParams = new URLSearchParams(window.location.search);
@@ -207,47 +211,102 @@ const PointAnalysis = {
         return String(iso || '').replace('+00:00', 'Z');
     },
 
+    parsePointAssignmentSeries(seriesBySat) {
+        const timeline = {};
+        Object.entries(seriesBySat || {}).forEach(([satId, series]) => {
+            const parsed = (series || [])
+                .map(([iso, assignment]) => [Date.parse(this.normalizeIso(iso)), assignment])
+                .filter(([timestamp, assignment]) => Number.isFinite(timestamp) && assignment)
+                .sort((a, b) => a[0] - b[0]);
+            if (parsed.length) timeline[String(satId).trim()] = parsed;
+        });
+        return timeline;
+    },
+
+    parseRxPowerSeries(seriesBySat) {
+        const timeline = {};
+        Object.entries(seriesBySat || {}).forEach(([satId, series]) => {
+            const parsed = (series || [])
+                .map(([iso, rxDbm]) => [Date.parse(this.normalizeIso(iso)), rxDbm])
+                .filter(([timestamp, rxDbm]) => (
+                    Number.isFinite(timestamp)
+                    && rxDbm !== null
+                    && rxDbm !== undefined
+                    && rxDbm !== ''
+                    && Number.isFinite(Number(rxDbm))
+                ))
+                .map(([timestamp, rxDbm]) => [timestamp, Number(rxDbm)])
+                .sort((a, b) => a[0] - b[0]);
+            if (parsed.length) timeline[String(satId).trim()] = parsed;
+        });
+        return timeline;
+    },
+
     /**
      * Look up received power (dBm) from backend CSV series for a satellite at the current time.
      * @param {string} satId
      * @returns {number|null}
      */
     lookupRxPowerDbm(satId) {
-        const series = this.config.rxPowerSeries?.[satId];
-        if (!series || !series.length || !this.viewer) return null;
-
-        const currentIso = this.normalizeIso(
-            Cesium.JulianDate.toIso8601(this.viewer.clock.currentTime)
-        );
-        for (let i = 0; i < series.length; i++) {
-            const entryIso = this.normalizeIso(series[i][0]);
-            if (entryIso === currentIso) {
-                return series[i][1];
-            }
-        }
+        const timeline = this.rxPowerTimeline?.[satId]
+            || this.rxPowerTimeline?.[String(satId).trim()];
+        if (!timeline?.length || !this.viewer) return null;
 
         const currentMs = Cesium.JulianDate.toDate(this.viewer.clock.currentTime).getTime();
-        let bestRx = null;
-        let bestDiff = Infinity;
-        series.forEach(([entryIso, rxDbm]) => {
-            const entryMs = Date.parse(this.normalizeIso(entryIso));
-            if (!Number.isFinite(entryMs)) return;
-            const diff = Math.abs(entryMs - currentMs);
-            if (diff < bestDiff) {
-                bestDiff = diff;
-                bestRx = rxDbm;
-            }
-        });
-        return bestRx;
+        let low = 0;
+        let high = timeline.length;
+        while (low < high) {
+            const mid = (low + high) >> 1;
+            if (timeline[mid][0] <= currentMs) low = mid + 1;
+            else high = mid;
+        }
+        // Clamp before the first sample so restored views still show their initial state.
+        if (low === 0) return timeline[0][1];
+        return timeline[low - 1][1];
     },
 
-    assignmentLabel(satId) {
-        const assignment = this.config.pointAssignments?.[satId];
+    lookupPointAssignment(satId) {
+        const timeline = this.pointAssignmentTimeline?.[satId] || this.pointAssignmentTimeline?.[String(satId).trim()];
+        if (!timeline?.length || !this.viewer) return null;
+        const currentMs = Cesium.JulianDate.toDate(this.viewer.clock.currentTime).getTime();
+        let low = 0;
+        let high = timeline.length;
+        while (low < high) {
+            const mid = (low + high) >> 1;
+            if (timeline[mid][0] <= currentMs) low = mid + 1;
+            else high = mid;
+        }
+        if (low === 0) return timeline[0][1];
+        if (low === timeline.length) return timeline[timeline.length - 1][1];
+        return timeline[low - 1][1];
+    },
+
+    assignmentLabel(satId, compact = false) {
+        const normalizedSatId = String(satId).trim();
+        const assignment = this.lookupPointAssignment(normalizedSatId)
+            || this.config.pointAssignments?.[normalizedSatId]
+            || this.config.pointAssignments?.[satId];
         if (!assignment) return '';
         const lines = [];
-        if (assignment.serving_target_id) lines.push(`Target ID: ${assignment.serving_target_id}`);
-        if (assignment.serving_target) lines.push(`Target: ${assignment.serving_target}`);
-        if (assignment.steering_deg !== null && assignment.steering_deg !== undefined) lines.push(`Steering: ${Number(assignment.steering_deg).toFixed(2)} deg`);
+        const { serving_target_id: targetId, serving_target: targetName } = assignment;
+        if (compact) {
+            const target = targetName && targetId && targetName !== targetId
+                ? `${targetName} (${targetId})`
+                : targetName || targetId;
+            if (target) lines.push(`Target: ${target}`);
+        } else {
+            if (targetId) lines.push(`Target ID: ${targetId}`);
+            if (targetName) lines.push(`Target: ${targetName}`);
+        }
+        const hasSteering = assignment.steering_deg !== null
+            && assignment.steering_deg !== undefined
+            && assignment.steering_deg !== '';
+        const steeringDeg = Number(assignment.steering_deg);
+        if (hasSteering && Number.isFinite(steeringDeg)) lines.push(`Steering: ${steeringDeg.toFixed(2)} deg`);
+        if (compact) {
+            if (assignment.beam_idle === true || Number(assignment.beam_idle) === 1 || String(assignment.beam_idle).toLowerCase() === 'true') lines.push('Beam idle');
+            return lines.join('\n');
+        }
         if (assignment.in_field_of_regard !== null && assignment.in_field_of_regard !== undefined) lines.push(`In Field of Regard: ${assignment.in_field_of_regard}`);
         if (assignment.beam_idle !== null && assignment.beam_idle !== undefined) lines.push(`Beam idle: ${assignment.beam_idle}`);
         if (assignment.assignment_changed !== null && assignment.assignment_changed !== undefined) lines.push(`Assignment changed: ${assignment.assignment_changed}`);
@@ -404,7 +463,7 @@ const PointAnalysis = {
                 const rx = self.getReceivedPowerDbm(entry.sat, satPos);
                 if (rx !== null && rx !== undefined && !isNaN(rx) && rx > bestRx) {
                     bestRx = rx;
-                    best = { satPos, rx };
+                    best = { sat: entry.sat, satPos, rx };
                 }
             });
 
@@ -423,7 +482,10 @@ const PointAnalysis = {
 
         const linkText = new Cesium.CallbackProperty(() => {
             const best = getBestVisibleSatellite();
-            return best ? `Rx Power: ${best.rx.toFixed(1)} dBm` : '';
+            if (!best) return '';
+            const satName = best.sat.name || best.sat.id || 'Satellite';
+            const assignment = self.assignmentLabel(best.sat.id || best.sat.name);
+            return `${satName}: ${best.rx.toFixed(1)} dBm${assignment ? `\n${assignment}` : ''}`;
         }, false);
 
         this.viewer.entities.add({
@@ -452,6 +514,10 @@ const PointAnalysis = {
      */
     addAnimatedLinkLine(prop, idx, sat) {
         const self = this;
+        const linkColor = CesiumHelpers.getSatelliteColor(idx, this.config.satellites.length);
+        const satName = sat.name || sat.id || `SAT-${idx + 1}`;
+        // Leave a row of screen space for each multiline Earth-fixed label.
+        const labelSpacing = this.config.pointingMode === 'earth_fixed' ? 54 : 18;
 
         const linkPos = new Cesium.CallbackProperty(() => {
             const satPos = prop.getValue(self.viewer.clock.currentTime);
@@ -464,27 +530,30 @@ const PointAnalysis = {
             const satPos = prop.getValue(self.viewer.clock.currentTime);
             const elev = self.calcElevDeg(satPos);
             if (elev === null || elev < self.config.minElDeg || !satPos) return undefined;
-            return Cesium.Cartesian3.midpoint(self.groundCart, satPos, new Cesium.Cartesian3());
+            return Cesium.Cartesian3.lerp(self.groundCart, satPos, 0.8, new Cesium.Cartesian3());
         }, false);
 
         const linkText = new Cesium.CallbackProperty(() => {
             const satPos = prop.getValue(self.viewer.clock.currentTime);
             const elev = self.calcElevDeg(satPos);
             if (elev === null || elev < self.config.minElDeg || !satPos) return "";
+            const assignment = self.assignmentLabel(sat.id || sat.name, true);
+            if (assignment === 'Beam idle') return `${satName}: Beam idle`;
             const receivedPowerDbm = self.getReceivedPowerDbm(sat, satPos);
-            return receivedPowerDbm !== null ? `Rx Power: ${receivedPowerDbm.toFixed(1)} dBm` : "";
+            if (receivedPowerDbm === null) return "";
+            return `${satName}: ${receivedPowerDbm.toFixed(1)} dBm${assignment ? `\n${assignment}` : ''}`;
         }, false);
 
         this.viewer.entities.add({
             position: linkMid,
-            polyline: { positions: linkPos, width: 2, material: Cesium.Color.LIME.withAlpha(0.7) },
+            polyline: { positions: linkPos, width: 2, material: linkColor.withAlpha(0.7) },
             label: {
                 text: linkText,
                 font: '11px sans-serif',
-                fillColor: Cesium.Color.LIME,
+                fillColor: linkColor,
                 showBackground: true,
                 backgroundColor: Cesium.Color.BLACK.withAlpha(0.6),
-                pixelOffset: new Cesium.Cartesian2(0, -10),
+                pixelOffset: new Cesium.Cartesian2(0, -10 - (idx % 5) * labelSpacing),
             }
         });
     },
