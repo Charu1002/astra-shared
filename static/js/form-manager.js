@@ -2655,6 +2655,11 @@ let earthFixedTargets = [];
 const retiredEarthFixedTargetIds = new Set();
 let nextEarthFixedTargetNumber = 1;
 
+function resetEarthFixedTargetIdLedger() {
+    retiredEarthFixedTargetIds.clear();
+    nextEarthFixedTargetNumber = 1;
+}
+
 function allocateEarthFixedTargetId() {
     while (retiredEarthFixedTargetIds.has(`target-${nextEarthFixedTargetNumber}`)) {
         nextEarthFixedTargetNumber += 1;
@@ -2783,6 +2788,7 @@ document.getElementById('pointing_mode')?.addEventListener('change', updateEarth
 document.querySelectorAll('input[name="analysis_mode"]').forEach(input => input.addEventListener('change', updateEarthFixedControls));
 document.getElementById('multibeam_enabled')?.addEventListener('change', updateEarthFixedControls);
 window.readEarthFixedTargets = readEarthFixedTargets;
+window.resetEarthFixedTargetIdLedger = resetEarthFixedTargetIdLedger;
 window.setEarthFixedTargets = setEarthFixedTargets;
 window.renderEarthFixedTargets = renderEarthFixedTargets;
 window.updateEarthFixedControls = updateEarthFixedControls;

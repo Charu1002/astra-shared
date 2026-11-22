@@ -82,6 +82,7 @@ jobs:
           node tests/js/test_digital_link_project_load.js
           node tests/js/test_reference_table_consistency.js
           node tests/js/test_earth_fixed_target_markers.js
+          node tests/js/test_earth_fixed_target_project_reset.js
           node tests/js/test_point_analysis_target_markers.js
           node tests/js/test_coverage_popup_field_of_regard.js
           node tests/js/test_coverage_satellite_label.js

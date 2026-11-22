@@ -749,6 +749,10 @@ function populateForm(data) {
         if (!Array.isArray(targets) && rf.targets_json) {
             try { targets = JSON.parse(rf.targets_json); } catch (error) { targets = []; }
         }
+        // The loaded project starts its own target ID ledger.
+        if (typeof window.resetEarthFixedTargetIdLedger === 'function') {
+            window.resetEarthFixedTargetIdLedger();
+        }
         window.setEarthFixedTargets(targets || []);
     }
     // Earth-fixed uses the Analysis tab min elevation (issue #131). Older
@@ -1529,6 +1533,16 @@ function resetFormToDefaults() {
         if (beamJson) beamJson.value = '[]';
         const beamList = document.getElementById('multibeam-list');
         if (beamList) beamList.innerHTML = '<div class="geo-sat-empty">No beams defined. Click "+ Add Beam" to add one.</div>';
+    }
+
+    // Earth-fixed target data lives in form-manager.js rather than form
+    // controls, so the generic form reset above cannot clear it.
+    // A new project starts its own target ID ledger (issue #142).
+    if (typeof window.resetEarthFixedTargetIdLedger === 'function') {
+        window.resetEarthFixedTargetIdLedger();
+    }
+    if (typeof window.setEarthFixedTargets === 'function') {
+        window.setEarthFixedTargets([]);
     }
 
     if (typeof window.clearCustomAntennaData === 'function') {
