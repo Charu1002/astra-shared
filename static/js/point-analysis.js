@@ -217,16 +217,17 @@ const PointAnalysis = {
             const parsed = (series || [])
                 .map(row => {
                     const [iso, targetId, targetName, steeringDeg, beamIdle] = row || [];
-                    const assignment = Array.isArray(targetId)
+                    // Server rows are [iso, targetId, targetName, steeringDeg, beamIdle].
+                    // Older [iso, assignmentObject] rows still parse. Idle rows have no
+                    // target and must be kept, so this never filters on the target.
+                    const assignment = targetId && typeof targetId === 'object'
                         ? targetId
-                        : (targetId && typeof targetId === 'object'
-                            ? targetId
-                            : {
-                                serving_target_id: targetId,
-                                serving_target: targetName,
-                                steering_deg: steeringDeg,
-                                beam_idle: beamIdle,
-                            });
+                        : {
+                            serving_target_id: targetId,
+                            serving_target: targetName,
+                            steering_deg: steeringDeg,
+                            beam_idle: beamIdle,
+                        };
                     return [Date.parse(this.normalizeIso(iso)), assignment];
                 })
                 .filter(([timestamp, assignment]) => Number.isFinite(timestamp) && assignment)
@@ -277,8 +278,10 @@ const PointAnalysis = {
         if (low === 0) return timeline[0][1];
         const held = timeline[low - 1];
         const stepMs = Number(this.config?.stepS) * 1000;
+        // More than one step after the held row is a gap between passes: show the
+        // next pass's first CSV value, not the previous pass's last one.
         if (low < timeline.length && Number.isFinite(stepMs) && stepMs > 0
-            && currentMs - held[0] > stepMs) return null;
+            && currentMs - held[0] > stepMs) return timeline[low][1];
         return held[1];
     },
 
@@ -297,7 +300,8 @@ const PointAnalysis = {
         if (low === timeline.length) return timeline[timeline.length - 1][1];
         const held = timeline[low - 1];
         const stepMs = Number(this.config?.stepS) * 1000;
-        if (Number.isFinite(stepMs) && stepMs > 0 && currentMs - held[0] > stepMs) return null;
+        // A gap between passes shows the next pass's first row (see lookupRxPowerDbm).
+        if (Number.isFinite(stepMs) && stepMs > 0 && currentMs - held[0] > stepMs) return timeline[low][1];
         return held[1];
     },
 

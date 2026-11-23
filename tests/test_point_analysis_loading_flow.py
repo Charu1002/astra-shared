@@ -161,6 +161,20 @@ class TestReadyRestoresPreparedView:
         assert [s["id"] for s in config["satellites"]] == ["SAT-1"]
         assert config["rxPowerSeries"] == {"SAT-1": [[EPOCH, -95.0]]}
 
+    @pytest.mark.parametrize("const_mode", ["synthetic", "geo"])
+    def test_ready_config_carries_the_run_time_step(self, engine_calls, const_mode):
+        # The label's gap check compares the clock with config.stepS in seconds, so the
+        # ready page must carry the requested step. 120 s is not the 60 s default.
+        params = _params(const_mode=const_mode, step_s="120")
+        if const_mode == "geo":
+            params.update(
+                geo_source="manual",
+                geo_satellites_json=json.dumps([{"name": "GEO-1", "lon": 74.0, "inc": 0.0}]),
+            )
+        with APP.test_client() as client:
+            config = _extract_config(_prepare_then_ready(client, params))
+        assert config["stepS"] == 120
+
     def test_geo_manual_engines_called_once(self, engine_calls):
         params = _params(
             const_mode="geo",
