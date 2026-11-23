@@ -41,6 +41,14 @@ def test_rx_power_series_normalizes_satellite_keys():
     ) == {"SAT-1": [[EPOCH, -95.0]]}
 
 
+def test_point_assignment_series_compacts_fields_and_rounds_steering():
+    columns = ["timestamp", "sat_id", "serving_target_id", "serving_target", "steering_deg", "beam_idle"]
+    rows = [[EPOCH, "SAT-1", "T1", "Bengaluru", 4.256, False]]
+    assert sp._build_point_assignment_series(columns, rows) == {
+        "SAT-1": [[EPOCH, "T1", "Bengaluru", 4.26, False]],
+    }
+
+
 def _extract_config(html: str) -> dict:
     match = re.search(r"data-config='(.*?)'\s+cesium-token", html) or re.search(r"data-config='(.*?)'", html)
     assert match, "data-config attribute not found in rendered point analysis page"
@@ -193,8 +201,8 @@ class TestReadyRestoresPreparedView:
             "GEO-1": {"serving_target_id": "", "serving_target": "", "steering_deg": None, "beam_idle": True}
         }
         assert config["pointAssignmentSeries"]["GEO-1"] == [
-            [EPOCH, {"serving_target_id": "", "serving_target": "", "steering_deg": None, "beam_idle": True}],
-            ["2020-03-15T00:01:00Z", {"serving_target_id": "T2", "serving_target": "Mysuru", "steering_deg": 4.25, "beam_idle": False}],
+            [EPOCH, "", "", None, True],
+            ["2020-03-15T00:01:00Z", "T2", "Mysuru", 4.25, False],
         ]
         assert engine_calls["rf"] == 1
 

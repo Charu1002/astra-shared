@@ -33,6 +33,15 @@ assert.deepStrictEqual(parsedTimeline['GEO-1'].map(([timestamp]) => timestamp), 
     Date.parse('2020-03-15T00:01:00Z'),
 ]);
 assert.strictEqual(parsedTimeline.EMPTY, undefined);
+const compactTimeline = methods.parsePointAssignmentSeries({
+    'GEO-2': [['2020-03-15T00:00:00Z', 'T1', 'Bengaluru', 4.256, false]],
+});
+assert.deepStrictEqual(compactTimeline['GEO-2'][0][1], {
+    serving_target_id: 'T1',
+    serving_target: 'Bengaluru',
+    steering_deg: 4.256,
+    beam_idle: false,
+});
 const parsedRxTimeline = methods.parseRxPowerSeries({
     ' GEO-1 ': [
         ['2020-03-15T00:01:00Z', -90],
@@ -59,6 +68,7 @@ const pointAnalysis = {
         ],
     },
     config: {
+        stepS: 60,
         pointAssignments: { 'GEO-1': { serving_target_id: 'STALE', steering_deg: 0 } },
         rxPowerSeries: { 'GEO-1': [['2020-03-15T00:00:00Z', -100], ['2020-03-15T00:01:00Z', -90]] },
     },
@@ -74,6 +84,15 @@ viewer.clock.currentTime = '2020-03-15T00:00:30Z';
 assert.strictEqual(pointAnalysis.lookupPointAssignment('GEO-1').serving_target_id, '');
 viewer.clock.currentTime = '2020-03-15T00:00:31Z';
 assert.strictEqual(pointAnalysis.lookupPointAssignment('GEO-1').serving_target_id, '');
+pointAnalysis.pointAssignmentTimeline['GEO-5'] = [
+    [Date.parse('2020-03-15T00:00:00Z'),
+        { serving_target_id: 'T1', serving_target: 'Bengaluru', steering_deg: 1, beam_idle: false }],
+    [Date.parse('2020-03-15T00:10:00Z'),
+        { serving_target_id: 'T3', serving_target: 'Hubli', steering_deg: 8, beam_idle: false }],
+];
+viewer.clock.currentTime = '2020-03-15T00:05:00Z';
+assert.strictEqual(pointAnalysis.lookupPointAssignment('GEO-5'), null);
+assert.strictEqual(pointAnalysis.assignmentLabel('GEO-5', true), '');
 viewer.clock.currentTime = '2019-03-15T00:00:00Z';
 assert.strictEqual(pointAnalysis.lookupPointAssignment('GEO-1').serving_target_id, '');
 viewer.clock.currentTime = '2021-03-15T00:00:00Z';
@@ -81,6 +100,12 @@ assert.strictEqual(pointAnalysis.lookupPointAssignment('GEO-1').serving_target_i
 assert.strictEqual(pointAnalysis.lookupPointAssignment('UNKNOWN'), null);
 viewer.clock.currentTime = '2020-03-15T00:00:31Z';
 assert.strictEqual(pointAnalysis.lookupRxPowerDbm('GEO-1'), -100);
+pointAnalysis.rxPowerTimeline['GEO-5'] = [
+    [Date.parse('2020-03-15T00:00:00Z'), -100],
+    [Date.parse('2020-03-15T00:10:00Z'), -90],
+];
+viewer.clock.currentTime = '2020-03-15T00:05:00Z';
+assert.strictEqual(pointAnalysis.lookupRxPowerDbm('GEO-5'), null);
 viewer.clock.currentTime = '2019-03-15T00:00:00Z';
 assert.strictEqual(pointAnalysis.lookupRxPowerDbm('GEO-1'), -100);
 viewer.clock.currentTime = '2020-03-15T00:01:00Z';

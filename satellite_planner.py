@@ -6397,19 +6397,10 @@ def summarize_point_assignments(columns: list[str] | None, rows: list[list] | No
 
 
 def _build_point_assignment_series(columns: list[str] | None, rows: list[list] | None) -> dict[str, list[list]]:
-    """Build per-satellite [timestamp, assignment] rows for clock-synced labels."""
+    """Build compact per-satellite assignment rows for clock-synced labels."""
     if not columns or not rows or "timestamp" not in columns or "sat_id" not in columns:
         return {}
-    assignment_fields = (
-        "serving_target_id",
-        "serving_target",
-        "steering_deg",
-        "in_field_of_regard",
-        "beam_idle",
-        "assignment_changed",
-        "previous_serving_target",
-        "assignment_reason",
-    )
+    assignment_fields = ("serving_target_id", "serving_target", "steering_deg", "beam_idle")
     indices = {name: columns.index(name) for name in assignment_fields if name in columns}
     if not indices:
         return {}
@@ -6421,8 +6412,16 @@ def _build_point_assignment_series(columns: list[str] | None, rows: list[list] |
         sat_id, timestamp = str(row[sat_idx]).strip(), str(row[ts_idx])
         if not sat_id or not timestamp:
             continue
-        assignment = {name: row[index] for name, index in indices.items()}
-        series.setdefault(sat_id, []).append([timestamp, assignment])
+        steering = _to_float_or_none(row[indices["steering_deg"]]) if "steering_deg" in indices else None
+        if steering is not None:
+            steering = round(steering, 2)
+        series.setdefault(sat_id, []).append([
+            timestamp,
+            row[indices["serving_target_id"]] if "serving_target_id" in indices else None,
+            row[indices["serving_target"]] if "serving_target" in indices else None,
+            steering,
+            row[indices["beam_idle"]] if "beam_idle" in indices else None,
+        ])
     for entries in series.values():
         entries.sort(key=lambda item: item[0])
     return series
