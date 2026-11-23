@@ -215,7 +215,21 @@ const PointAnalysis = {
         const timeline = {};
         Object.entries(seriesBySat || {}).forEach(([satId, series]) => {
             const parsed = (series || [])
-                .map(([iso, assignment]) => [Date.parse(this.normalizeIso(iso)), assignment])
+                .map(row => {
+                    const [iso, targetId, targetName, steeringDeg, beamIdle] = row || [];
+                    // Server rows are [iso, targetId, targetName, steeringDeg, beamIdle].
+                    // Older [iso, assignmentObject] rows still parse. Idle rows have no
+                    // target and must be kept, so this never filters on the target.
+                    const assignment = targetId && typeof targetId === 'object'
+                        ? targetId
+                        : {
+                            serving_target_id: targetId,
+                            serving_target: targetName,
+                            steering_deg: steeringDeg,
+                            beam_idle: beamIdle,
+                        };
+                    return [Date.parse(this.normalizeIso(iso)), assignment];
+                })
                 .filter(([timestamp, assignment]) => Number.isFinite(timestamp) && assignment)
                 .sort((a, b) => a[0] - b[0]);
             if (parsed.length) timeline[String(satId).trim()] = parsed;
@@ -262,7 +276,13 @@ const PointAnalysis = {
         }
         // Clamp before the first sample so restored views still show their initial state.
         if (low === 0) return timeline[0][1];
-        return timeline[low - 1][1];
+        const held = timeline[low - 1];
+        const stepMs = Number(this.config?.stepS) * 1000;
+        // More than one step after the held row is a gap between passes: show the
+        // next pass's first CSV value, not the previous pass's last one.
+        if (low < timeline.length && Number.isFinite(stepMs) && stepMs > 0
+            && currentMs - held[0] > stepMs) return timeline[low][1];
+        return held[1];
     },
 
     lookupPointAssignment(satId) {
@@ -278,14 +298,19 @@ const PointAnalysis = {
         }
         if (low === 0) return timeline[0][1];
         if (low === timeline.length) return timeline[timeline.length - 1][1];
-        return timeline[low - 1][1];
+        const held = timeline[low - 1];
+        const stepMs = Number(this.config?.stepS) * 1000;
+        // A gap between passes shows the next pass's first row (see lookupRxPowerDbm).
+        if (Number.isFinite(stepMs) && stepMs > 0 && currentMs - held[0] > stepMs) return timeline[low][1];
+        return held[1];
     },
 
     assignmentLabel(satId, compact = false) {
         const normalizedSatId = String(satId).trim();
-        const assignment = this.lookupPointAssignment(normalizedSatId)
-            || this.config.pointAssignments?.[normalizedSatId]
-            || this.config.pointAssignments?.[satId];
+        const hasTimeline = Boolean(this.pointAssignmentTimeline?.[normalizedSatId]?.length);
+        const assignment = (hasTimeline ? this.lookupPointAssignment(normalizedSatId) : null)
+            || (!hasTimeline && (this.config.pointAssignments?.[normalizedSatId]
+                || this.config.pointAssignments?.[satId]));
         if (!assignment) return '';
         const lines = [];
         const { serving_target_id: targetId, serving_target: targetName } = assignment;
