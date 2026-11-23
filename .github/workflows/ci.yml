@@ -86,6 +86,7 @@ jobs:
           node tests/js/test_coverage_popup_field_of_regard.js
           node tests/js/test_csv_import.js
           node tests/js/test_run_list_upload.js
+          node tests/js/test_target_id_allocator.js
           node tests/js/test_coverage_satellite_label.js
           node tests/js/test_project_save_run_settings.js
 

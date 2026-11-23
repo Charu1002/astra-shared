@@ -2713,13 +2713,21 @@ let earthFixedTargets = [];
 const retiredEarthFixedTargetIds = new Set();
 let nextEarthFixedTargetNumber = 1;
 
+// The next target number, or 1 once it would pass Number.MAX_SAFE_INTEGER.
+// Above 2^53, n + 1 === n, so an unchecked counter stops moving and the
+// allocation loop never ends (review round 2, R2-2). The retired set is finite,
+// so the loop always ends after a restart.
+function nextTargetNumberAfter(n) {
+    return Number.isSafeInteger(n + 1) ? n + 1 : 1;
+}
+
 function allocateEarthFixedTargetId() {
     while (retiredEarthFixedTargetIds.has(`target-${nextEarthFixedTargetNumber}`)) {
-        nextEarthFixedTargetNumber += 1;
+        nextEarthFixedTargetNumber = nextTargetNumberAfter(nextEarthFixedTargetNumber);
     }
     const id = `target-${nextEarthFixedTargetNumber}`;
     retiredEarthFixedTargetIds.add(id);
-    nextEarthFixedTargetNumber += 1;
+    nextEarthFixedTargetNumber = nextTargetNumberAfter(nextEarthFixedTargetNumber);
     return id;
 }
 
@@ -2728,7 +2736,10 @@ function rememberEarthFixedTargetId(targetId) {
     if (!id) return;
     retiredEarthFixedTargetIds.add(id);
     const match = /^target-(\d+)$/.exec(id);
-    if (match) nextEarthFixedTargetNumber = Math.max(nextEarthFixedTargetNumber, Number(match[1]) + 1);
+    if (!match) return;
+    // An id at or near 2^53 is only retired; the counter stays a safe integer.
+    const next = Number(match[1]) + 1;
+    if (Number.isSafeInteger(next)) nextEarthFixedTargetNumber = Math.max(nextEarthFixedTargetNumber, next);
 }
 
 function escapeEarthFixedTargetHtml(value) {
@@ -2792,14 +2803,17 @@ function readEarthFixedTargets() {
 
 function setEarthFixedTargets(targets) {
     earthFixedTargets = [];
-    const explicitIds = new Set((Array.isArray(targets) ? targets : []).map(target => String(target?.target_id || '').trim()).filter(Boolean));
-    (Array.isArray(targets) ? targets : []).forEach((source, index) => {
+    const list = Array.isArray(targets) ? targets : [];
+    // Retire every explicit id first, so a generated one repeats none of them.
+    list.forEach(target => rememberEarthFixedTargetId(target?.target_id));
+    const used = new Set();
+    list.forEach(source => {
         const target = source && typeof source === 'object' ? source : {};
         let targetId = String(target.target_id || '').trim();
-        if (!targetId || earthFixedTargets.some(item => item.target_id === targetId)) {
-            do { targetId = `target-${index + 1}`; } while (explicitIds.has(targetId) || earthFixedTargets.some(item => item.target_id === targetId));
-        }
-        rememberEarthFixedTargetId(targetId);
+        // Empty or repeated id: take a fresh one from the allocator. The old
+        // retry of target-<i+1> looped forever when that id was taken (R2-2).
+        if (!targetId || used.has(targetId)) targetId = allocateEarthFixedTargetId();
+        used.add(targetId);
         earthFixedTargets.push({
             target_id: targetId,
             label: String(target.label || targetId),
@@ -2809,6 +2823,7 @@ function setEarthFixedTargets(targets) {
         });
     });
     targetSelection?.reset();
+    clearImportBoxes('target');
     renderEarthFixedTargets();
 }
 
@@ -2829,6 +2844,7 @@ function removeEarthFixedTargets(ids) {
     const drop = new Set(ids.map(String));
     drop.forEach(id => retiredEarthFixedTargetIds.add(id));
     earthFixedTargets = earthFixedTargets.filter(item => !drop.has(String(item.target_id)));
+    clearImportBoxes('target');
     renderEarthFixedTargets();
 }
 
@@ -2861,6 +2877,15 @@ targetSelection = createBulkSelection({
     itemLabel: 'targets',
 });
 window.removeEarthFixedTargets = removeEarthFixedTargets;
+
+// New Project keeps the targets (ui #180), but not the selection or the import
+// lines: the reset unticks the boxes, and a selection left behind kept
+// "Delete selected (N)" live on rows that look unticked (R2-4, R2-5).
+window.resetEarthFixedTargetState = function () {
+    targetSelection?.reset();
+    clearImportBoxes('target');
+    renderEarthFixedTargets();
+};
 
 // CSV import for Earth-Fixed targets (astra-ui-app#157). target_id is compared
 // exactly, as the server compares it; an empty one gets a generated ID that
@@ -3251,7 +3276,7 @@ if (runBtn) {
             return;
         }
 
-        if (constMode === 'geo' && !validateGeoSatellitesForUi()) {
+        if (constMode === 'geo' && !validateGeoSatellitesForUi({ forRun: true })) {
             return;
         }
 
@@ -3910,13 +3935,19 @@ function showGeoSatMessage(message) {
 // loop re-rendered after every satellite and took ~14 s for 1,000).
 function setGeoSatellites(list) {
     geoSatIdCounter = 0;
-    geoSatellites = (Array.isArray(list) ? list : []).map(sat => ({
+    const source = Array.isArray(list) ? list : [];
+    // An empty name gets the next free GEO-n, as the CSV import does, so a
+    // hand-edited or CLI project without names runs without retyping (R2-6).
+    // Repeated names are kept; Run says which to change.
+    const used = new Set(source.map(sat => geoNameKey(sat?.name)).filter(Boolean));
+    geoSatellites = source.map(sat => ({
         id: geoSatIdCounter++,
-        name: String(sat?.name ?? ''),
+        name: String(sat?.name ?? '').trim() || nextFreeGeoName(used),
         lon: Number(sat?.lon) || 0,
         inc: Number(sat?.inc) || 0,
     }));
     showGeoSatMessage('');
+    clearImportBoxes('geo');
     geoSelection?.reset();  // ids are reassigned
     renderGeoSatelliteList();
     updateGeoSatellitesJson();
@@ -3928,6 +3959,7 @@ function removeGeoSatellites(ids) {
     const drop = new Set(ids.map(String));
     geoSatellites = geoSatellites.filter(sat => !drop.has(String(sat.id)));
     showGeoSatMessage('');
+    clearImportBoxes('geo');
     renderGeoSatelliteList();
     updateGeoSatellitesJson();
 }
@@ -4023,10 +4055,12 @@ document.getElementById('geo-satellite-list')?.addEventListener('change', event 
     const entry = input?.closest('.geo-satellite-entry');
     if (!entry) return;
     const id = parseInt(entry.dataset.id, 10);
-    if (!updateGeoSatellite(id, input.dataset.geoField, input.value)) {
-        // Rejected name: put the previous one back.
+    const accepted = updateGeoSatellite(id, input.dataset.geoField, input.value);
+    // Rejected: put the previous name back. Accepted: show the stored, trimmed
+    // name, so a later sync from the page cannot bring the spaces back (R2-3).
+    if (input.dataset.geoField === 'name') {
         const sat = geoSatellites.find(s => s.id === id);
-        if (sat) input.value = sat.name;
+        if (sat && (!accepted || input.value !== sat.name)) input.value = sat.name;
     }
 });
 
@@ -4054,14 +4088,18 @@ function syncGeoSatellitesFromDom() {
         const nameEl = entry.querySelector('.geo-sat-name');
         const lonEl = entry.querySelector('.geo-sat-lon');
         const incEl = entry.querySelector('.geo-sat-inc');
-        if (nameEl) sat.name = nameEl.value;
+        if (nameEl) sat.name = nameEl.value.trim();
         if (lonEl) sat.lon = parseFloat(lonEl.value) || 0;
         if (incEl) sat.inc = parseFloat(incEl.value) || 0;
     });
     updateGeoSatellitesJson();
 }
 
-function validateGeoSatellitesForUi() {
+// Save uses the checks it had before #168: the lon/inc inputs. The 1,000 cap and
+// the D5 name rules apply at Run only (forRun), in GEO mode. A project keeps
+// its GEO list in every mode, and Save must not be refused over a list the user
+// cannot see (review round 2, R2-1). The server likewise judges saves as before.
+function validateGeoSatellitesForUi({ forRun = false } = {}) {
     const geoSource = document.querySelector('input[name="geo_source"]:checked')?.value || 'manual';
     if (geoSource !== 'manual') return true;
 
@@ -4073,6 +4111,7 @@ function validateGeoSatellitesForUi() {
     }
 
     syncGeoSatellitesFromDom();
+    if (!forRun) return true;
     if (geoSatellites.length > MAX_GEO_SATELLITES) {
         const extra = geoSatellites.length - MAX_GEO_SATELLITES;
         alert(`The GEO/IGSO list has ${geoSatellites.length.toLocaleString('en-US')} satellites. ` +
@@ -4134,6 +4173,15 @@ function showImportBox(el, lines) {
         return div;
     }));
     el.hidden = !lines.length;
+}
+
+// Hide one list's import status and error lines ('geo', 'beam' or 'target').
+// Called whenever the list is replaced, loaded, reset or bulk-deleted, so an
+// "Imported N ..." line never describes a list that has since changed (R2-5).
+// importCsvList writes its status after apply(), so a fresh import keeps its line.
+function clearImportBoxes(prefix) {
+    showImportBox(document.getElementById(`${prefix}-import-errors`), []);
+    showImportBox(document.getElementById(`${prefix}-import-status`), []);
 }
 
 /**
@@ -4271,6 +4319,7 @@ function setBeams(list) {
         freq_group: parseInt(beam?.freq_group) || 1,
     }));
     beamSelection?.reset();
+    clearImportBoxes('beam');
     renderBeamList();
     updateBeamsJson();
 }
@@ -4284,6 +4333,7 @@ function removeBeam(id) {
 function removeBeams(ids) {
     const drop = new Set(ids.map(String));
     multibeamBeams = multibeamBeams.filter(beam => !drop.has(String(beam.id)));
+    clearImportBoxes('beam');
     renderBeamList();
     updateBeamsJson();
 }

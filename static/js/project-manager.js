@@ -1491,6 +1491,11 @@ function resetFormToDefaults() {
         if (geoList) geoList.innerHTML = '<div class="geo-sat-empty">No satellites defined. Click "+ Add Satellite" to add one.</div>';
     }
 
+    // The targets stay (ui #180); their selection and import lines do not (R2-4, R2-5).
+    if (typeof window.resetEarthFixedTargetState === 'function') {
+        window.resetEarthFixedTargetState();
+    }
+
     if (typeof window.clearBeams === 'function') {
         window.clearBeams();
     } else {
@@ -1622,6 +1627,7 @@ function saveProject(name, overwrite = false, options = {}) {
 
     let formData;
     try {
+        // Save checks only the lon/inc inputs; the cap and name rules are Run's (R2-1).
         if (typeof window.validateGeoSatellitesForUi === 'function' && !window.validateGeoSatellitesForUi()) {
             return;
         }

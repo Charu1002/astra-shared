@@ -834,3 +834,137 @@ class TestTargetBulkDelete:
         page.click("#confirmOk")
         assert _targets(page) == []
         expect(page.locator("#target-bulk-toolbar")).to_be_hidden()
+
+
+# ---------------------------------------------------------------- Review round 2
+
+DUPLICATE_GEO_LIST_JS = """() => window.setGeoSatellites([
+    {name: 'GEO-3', lon: 10, inc: 0}, {name: 'GEO-3', lon: 20, inc: 0}, {name: 'GEO-4', lon: 30, inc: 0}
+])"""
+
+
+def _stub_save(page: Page):
+    """Capture /save_project bodies and answer without writing a project."""
+    saves = []
+
+    def handle(route):
+        saves.append(route.request.post_data_json)
+        route.fulfill(status=200, json={"success": False, "error": "stubbed by test"})
+
+    page.route("**/save_project", handle)
+    return saves
+
+
+class TestReviewRound2:
+    @pytest.mark.parametrize("mode", ["Generate Synthetic", "TLE-Based Satellites", "Single Fixed Satellite"])
+    def test_r2_1_hidden_geo_list_with_repeated_names_does_not_block_save(self, page: Page, base_url: str, mode):
+        _open_geo_manual(page, base_url)
+        page.evaluate(DUPLICATE_GEO_LIST_JS)
+        page.click(f"label.mode-option:has-text('{mode}')")
+        saves = _stub_save(page)
+        messages, _ = _watch_dialogs_and_tabs(page)
+        page.evaluate("() => saveProject('r2-1-check', false, {configOnly: true})")
+        page.wait_for_function("() => !isSaving")
+        assert messages == []
+        assert len(saves) == 1
+        assert [s["name"] for s in saves[0]["constellation"]["geo"]["satellites"]] == ["GEO-3", "GEO-3", "GEO-4"]
+
+    def test_r2_1_hidden_geo_list_over_the_cap_does_not_block_save(self, page: Page, base_url: str):
+        _open_geo_manual(page, base_url)
+        page.evaluate("() => window.setGeoSatellites(Array.from({length: 1001}, (_, i) => ({name: `S${i}`, lon: 0, inc: 0})))")
+        page.click("label.mode-option:has-text('Generate Synthetic')")
+        saves = _stub_save(page)
+        messages, _ = _watch_dialogs_and_tabs(page)
+        page.evaluate("() => saveProject('r2-1-cap', false, {configOnly: true})")
+        page.wait_for_function("() => !isSaving")
+        assert messages == [] and len(saves) == 1
+
+    def test_r2_1_same_list_in_geo_manual_saves_but_blocks_run(self, page: Page, base_url: str):
+        _open_geo_manual(page, base_url)
+        page.evaluate(DUPLICATE_GEO_LIST_JS)
+        saves = _stub_save(page)
+        messages, opened = _watch_dialogs_and_tabs(page)
+        page.evaluate("() => saveProject('r2-1-geo', false, {configOnly: true})")
+        page.wait_for_function("() => !isSaving")
+        assert messages == [] and len(saves) == 1
+        page.click("#runSimBtn")
+        page.wait_for_timeout(500)
+        assert any("used more than once: GEO-3" in message for message in messages), messages
+        assert opened == []
+
+    def test_r2_3_accepted_name_is_shown_and_sent_trimmed(self, page: Page, base_url: str):
+        _open_geo_manual(page, base_url)
+        _add_geo_satellites(page, 2)
+        second = _rows(page).nth(1).locator(".geo-sat-name")
+        second.fill("  Alpha  ")
+        second.press("Tab")
+        expect(second).to_have_value("Alpha")
+        page.evaluate("() => syncGeoSatellitesFromDom()")
+        assert [s["name"] for s in _json_list(page)] == ["GEO-1", "Alpha"]
+
+    def test_r2_3_sync_trims_a_value_typed_without_change_event(self, page: Page, base_url: str):
+        _open_geo_manual(page, base_url)
+        _add_geo_satellites(page, 1)
+        page.evaluate("() => { document.querySelector('#geo-satellite-list .geo-sat-name').value = ' Beta '; syncGeoSatellitesFromDom(); }")
+        assert _json_list(page)[0]["name"] == "Beta"
+
+    def test_r2_4_new_project_clears_the_target_selection(self, page: Page, base_url: str):
+        _open_earth_fixed(page, base_url)
+        for _ in range(2):
+            page.click("#add-earth-fixed-target")
+        _target_rows(page).nth(0).locator("[data-bulk-select]").check()
+        expect(page.locator("#target-delete-selected")).to_have_text("Delete selected (1)")
+        page.evaluate("() => newProject(true)")
+        page.click("button[data-tab='rf']")
+        page.select_option("#pointing_mode", "earth_fixed")
+        expect(page.locator("#target-delete-selected")).to_have_text("Delete selected (0)")
+        expect(page.locator("#target-delete-selected")).to_be_disabled()
+        expect(_target_rows(page).nth(0).locator("[data-bulk-select]")).not_to_be_checked()
+
+    def test_r2_5_geo_import_status_clears_on_clear_all_load_and_new_project(self, page: Page, base_url: str):
+        _open_geo_manual(page, base_url)
+        status = page.locator("#geo-import-status")
+        for step in ("clear_all", "load", "new_project"):
+            if _rows(page).count():
+                page.evaluate("() => window.setGeoSatellites([])")
+            _choose_csv(page, "name,lon,inc\nA,10,0\nB,20,0\n")
+            _wait_for_import(page)
+            expect(status).to_have_text("Imported 2 satellites from sats.csv.")
+            if step == "clear_all":
+                page.click("#geo-clear-all")
+                page.click("#confirmOk")
+            elif step == "load":
+                page.evaluate("() => populateForm({constellation: {mode: 'geo', geo: {source: 'manual', satellites: [{name: 'X', lon: 1, inc: 0}]}}})")
+            else:
+                page.evaluate("() => newProject(true)")
+                page.click("button[data-tab='constellation']")
+                page.click("label.mode-option:has-text('GEO/IGSO Satellites')")
+            expect(status).to_be_hidden()
+
+    def test_r2_5_import_errors_clear_when_the_list_is_replaced(self, page: Page, base_url: str):
+        _open_geo_manual(page, base_url)
+        _choose_csv(page, "name,lon,inc\nA,999,0\n")
+        _wait_for_import(page)
+        expect(page.locator("#geo-import-errors")).to_be_visible()
+        page.evaluate("() => window.setGeoSatellites([{name: 'X', lon: 1, inc: 0}])")
+        expect(page.locator("#geo-import-errors")).to_be_hidden()
+
+    def test_r2_5_target_import_status_clears_on_clear_all(self, page: Page, base_url: str):
+        _open_earth_fixed(page, base_url)
+        _import_targets(page, TARGETS_EXAMPLE)
+        expect(page.locator("#target-import-status")).to_be_visible()
+        page.click("#target-clear-all")
+        page.click("#confirmOk")
+        expect(page.locator("#target-import-status")).to_be_hidden()
+
+    def test_r2_6_unnamed_satellites_get_free_names_on_load(self, page: Page, base_url: str):
+        _open_geo_manual(page, base_url)
+        page.evaluate(
+            """() => populateForm({constellation: {mode: 'geo', geo: {source: 'manual', satellites: [
+                {lon: 10, inc: 0}, {name: 'GEO-1', lon: 20, inc: 0}, {name: '  ', lon: 30, inc: 0}
+            ]}}})"""
+        )
+        assert [s["name"] for s in _json_list(page)] == ["GEO-2", "GEO-1", "GEO-3"]
+        messages, _ = _watch_dialogs_and_tabs(page)
+        assert page.evaluate("() => validateGeoSatellitesForUi({forRun: true})") is True
+        assert messages == []
