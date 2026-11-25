@@ -89,7 +89,7 @@ def _prepare_coverage(page: Page, base_url: str, params: dict) -> str:
     response = page.request.get(f"{base_url}/globe?{urlencode({**params, 'prepare': '1'})}", timeout=300_000)
     body = response.json()
     assert response.ok and body.get("ready") is True, body
-    return f"{base_url}/globe?{urlencode({**params, 'run_id': body['run_id']})}"
+    return f"{base_url}/globe?{urlencode({**params, 'run_id': body['run_id'], 'ready': '1'})}"
 
 
 def _prepare_footprint(page: Page, base_url: str, params: dict) -> str:
