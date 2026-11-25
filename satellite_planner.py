@@ -4309,6 +4309,10 @@ def propagate_satellite_positions(
         pointing_mode: "nadir" tolerates satellites the engine could not
             propagate (decayed/bad TLE), as before Earth-fixed existed;
             "earth_fixed" (or None) requires every configured satellite.
+            A GEO run always requires every configured satellite, whatever
+            the pointing mode: a missing slot stops the run instead of
+            letting another satellite stand in for it (coverage CSV spec
+            5.11, decision C-3).
     """
     require_complete = pointing_mode != "nadir"
     _note_request_pointing_mode(pointing_mode)
@@ -4377,7 +4381,10 @@ def propagate_satellite_positions(
             else:
                 expected = None
             return _validate_coverage_propagation_rows(
-                rows, expected_ids=expected, moving_source=p.get("mode") != "geo", require_complete=require_complete
+                rows,
+                expected_ids=expected,
+                moving_source=p.get("mode") != "geo",
+                require_complete=require_complete or p.get("mode") == "geo",
             )
         if p.get("mode") == "geo" and us.constellation_sats:
             rows = list(us.constellation_sats)
