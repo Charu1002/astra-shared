@@ -417,6 +417,7 @@ def _mock_multibeam_cinr_http(sat_lat, sat_lon, sat_alt_km, beams, rf_params, **
 COVERAGE_COLUMNS = [
     "timestamp",
     "sat_id",
+    "sat_name",
     "grid_lat",
     "grid_lon",
     "sat_lat",

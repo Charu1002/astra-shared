@@ -31,6 +31,7 @@ V1_FIXTURES = Path("tests/baselines/automatic_mcs_v1")
 _COVERAGE_LEGACY_PREFIX = [
     "timestamp",
     "sat_id",
+    "sat_name",
     "grid_lat",
     "grid_lon",
     "sat_lat",

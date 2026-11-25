@@ -333,6 +333,24 @@ def _append_footprint_cn_cells(row: list, fp: dict) -> None:
     )
 
 
+def _coverage_sat_name(pt: dict) -> str:
+    """Return the sanitized globe label of a Coverage row's serving satellite.
+
+    The radio engine sends ``sat_name`` with every grid point: the name the UI
+    gave the satellite, or its id when it has none, which is also what the
+    globe draws (``sat.name || sat.id``). A row with no serving satellite
+    (``NO_VISIBLE_SAT``) has an empty name. A point without ``sat_name`` (an
+    older engine) falls back to its id, as the globe does.
+    """
+    sat_id = pt.get("sat_id")
+    if sat_id is None or str(sat_id).strip() in ("", NO_VISIBLE_SAT_ID):
+        return ""
+    name = pt.get("sat_name")
+    if name is None or str(name).strip() == "":
+        name = sat_id
+    return _sanitize_csv_field(name)
+
+
 def write_coverage_grid_csv(
     timesteps: list[dict] | dict,
     out_path: Path,
@@ -344,8 +362,13 @@ def write_coverage_grid_csv(
     """
     Write coverage grid data to CSV in RF log format (temporal format).
 
-    Each grid point contains its own satellite info (sat_id, sat_lat, sat_lon, sat_alt)
-    since each point independently selects the best satellite.
+    Each grid point contains its own satellite info (sat_id, sat_name, sat_lat,
+    sat_lon, sat_alt) since each point independently selects the best satellite.
+
+    Issue #161: sat_name sits right after sat_id. It is the satellite's globe
+    label (equal to sat_id for Walker, the TLE name for Live, the GEO name, or
+    FIXED_SAT) and is empty when no satellite serves the point. sat_id is
+    unchanged and stays the key that links this file to the others.
 
     Polygon-Based Coverage Prediction: each grid point dict may carry
     "polygon_id", "polygon_name", and "effective_granularity_km" (set by the
@@ -355,14 +378,13 @@ def write_coverage_grid_csv(
     deliberately a column addition to the single existing CSV rather than a
     per-polygon file/writer.
 
-    N2 (2026-08-28): these columns are appended at the END of the row, after
-    every RF/PFD/digital-link column — not inserted mid-row. polygon_id/
-    polygon_name originally sat right after "timestamp", shifting every
-    existing column (sat_id onward) right by two positions for every run,
-    polygon or not. Any script reading this CSV positionally (by column
-    index rather than header name) would silently misread every column from
-    that point on. Appending preserves every pre-existing column's index
-    unconditionally.
+    N2 (2026-08-28, revised 2026-11 for Issues #161 and #143): column
+    positions are not fixed. Two columns sit mid-row on purpose: sat_name
+    right after sat_id (Issue #161) and no_coverage_reason right before
+    fspl_db (Issue #143); each moves every later column one place. Other new
+    columns, such as polygon_id/polygon_name/effective_granularity_km, are
+    appended after the RF/PFD/digital-link columns, and the Automatic MCS
+    pair stays last. Read this CSV by header name, not by column index.
 
     V3-02 (2026-08-28): effective_granularity_km is the step_km this point's
     polygon was ACTUALLY sampled at, which can differ from the polygon's
@@ -416,6 +438,9 @@ def write_coverage_grid_csv(
     headers = [
         "timestamp",
         "sat_id",
+        # Issue #161: the globe label of the serving satellite, right after its
+        # id. sat_id stays the key between files; sat_name is for reading.
+        "sat_name",
         "grid_lat",
         "grid_lon",
         "sat_lat",
@@ -458,12 +483,13 @@ def write_coverage_grid_csv(
         headers.append("doppler_hz")
     headers.extend(DIGITAL_LINK_COLUMNS)
     headers.extend(COVERAGE_PFD_COLUMNS)
-    # N2: appended at the end, not inserted after "timestamp" — see the
-    # docstring above for why.
+    # N2: appended after the RF/PFD/digital-link columns, as new columns are
+    # unless the docstring above names a mid-row position (sat_name,
+    # no_coverage_reason). Readers use header names, not indices.
     # V3-02: effective_granularity_km is the step_km actually used to sample
     # this point — can differ from the polygon's requested granularity_km
     # after budget-coarsening/min-points-refinement. Appended alongside
-    # polygon_id/polygon_name for the same reason (N2): never insert mid-row.
+    # polygon_id/polygon_name under the same rule (N2).
     headers.extend(["polygon_id", "polygon_name", "effective_granularity_km"])
 
     # The radio engine adds these fields only for phased-array results. Keep
@@ -512,6 +538,9 @@ def write_coverage_grid_csv(
                     # not replace stable ids), per §7.4 shared Coverage CSV contract.
                     sat_id = _sanitize_csv_field(pt.get("sat_id", ""))
 
+                # Issue #161: empty on every row without a serving satellite.
+                sat_name = "" if no_serving else _coverage_sat_name(pt)
+
                 def _link_cell(key, fmt, pt=pt, no_serving=no_serving):
                     return "" if no_serving else _format_optional_number(pt.get(key), fmt)
 
@@ -528,6 +557,7 @@ def write_coverage_grid_csv(
                 row = [
                     time_iso,
                     sat_id,
+                    sat_name,
                     _fmt_or_default(lat, 0, ".6f"),
                     _fmt_or_default(lon, 0, ".6f"),
                     _link_cell("sat_lat", ".6f"),
@@ -576,7 +606,8 @@ def write_coverage_grid_csv(
                     row.append(_link_cell("doppler_hz", ".2f"))
                 _append_digital_link_cells(row, pt)
                 _append_coverage_pfd_cells(row, pt)
-                # N2/N3: appended at the end (not mid-row) and both fields
+                # N2/N3: appended after the RF/PFD/digital-link cells (N2 rule
+                # in the docstring) and both fields
                 # sanitized against spreadsheet-formula injection —
                 # polygon_id previously bypassed the guard polygon_name
                 # already had, even though it's just as attacker-reachable
