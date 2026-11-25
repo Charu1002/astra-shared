@@ -11,7 +11,7 @@ import pytest
 
 import engine_client
 from cli_config import load_config
-from csv_writers import write_coverage_grid_csv, write_footprint_csv, write_multibeam_cinr_csv
+from csv_writers import build_multibeam_coverage_points, write_coverage_grid_csv, write_footprint_csv
 from server_common import _slim_grid
 
 SIX_KEYS = {
@@ -74,45 +74,15 @@ _COVERAGE_LEGACY_PREFIX = [
     "polygon_name",
     "effective_granularity_km",
 ]
-_MULTIBEAM_LEGACY_PREFIX = [
-    "timestamp",
-    "grid_lat",
-    "grid_lon",
-    "sat_lat",
-    "sat_lon",
-    "sat_alt_km",
+# A GEO multi-beam run writes coverage_grid.csv (spec of 20 Nov 2026): the coverage
+# prefix above, then the six beam columns, then the Automatic MCS pair.
+_MULTIBEAM_COVERAGE_PREFIX = _COVERAGE_LEGACY_PREFIX + [
     "serving_beam",
     "serving_freq_group",
-    "distance_km",
-    "elevation_deg",
-    "azimuth_deg",
-    "off_axis_deg",
-    "fspl_db",
-    "pattern_db",
-    "clutter_db",
-    "clutter_class",
-    "c_dbm",
     "i_dbm",
     "n_dbm",
     "cinr_db",
-    "received_power_dbm",
-    "cn0_db_hz",
-    "cn_db",
-    "g_over_t_db_per_k",
-    "modulation",
-    "eb_n0_db",
-    "ber",
-    "ber_coded",
-    "symbol_rate_baud",
-    "pfd_limit_band",
-    "pfd_ref_bw_hz",
-    "pfd_dbw_m2",
-    "pfd_atm_dbw_m2",
-    "pfd_ref_dbw_m2",
-    "pfd_limit_dbw_m2",
-    "pfd_margin_db",
     "serving_beam_pfd_dbw_m2",
-    "per_beam_pfd_dbw_m2",
 ]
 
 
@@ -331,46 +301,34 @@ def test_live_coverage_and_polygon_layouts_keep_their_legacy_prefix(tmp_path: Pa
     ],
 )
 def test_multibeam_csv_appends_result_suffix_and_cell_states(tmp_path: Path, mcs_index, rate, expected):
-    path = tmp_path / "multibeam.csv"
+    path = tmp_path / "coverage_grid.csv"
     point = {
         "lat": 1.0,
         "lon": 2.0,
+        "rx": -95.0,
+        "elevation_deg": 30.0,
         "mcs_index": mcs_index,
         "peak_data_rate_bps": rate,
     }
-    write_multibeam_cinr_csv(
-        [point],
-        "2026-01-01T00:00:00Z",
-        {"lat": 0.0, "lon": 0.0, "alt_km": 35786.0},
-        [],
-        1,
-        10.0,
-        path,
-    )
+    _write_multibeam(path, [point])
     with path.open(newline="", encoding="utf-8") as handle:
         rows = list(csv.reader(handle))
     assert rows[0][-2:] == ["mcs_index", "peak_data_rate_bps"]
-    assert rows[0][:-2] == _MULTIBEAM_LEGACY_PREFIX
+    assert rows[0][:-2] == _MULTIBEAM_COVERAGE_PREFIX
     assert rows[1][-2:] == expected
 
 
-def test_multibeam_csv_without_clutter_keeps_the_prior_non_clutter_layout(tmp_path: Path):
-    path = tmp_path / "multibeam-no-clutter.csv"
-    write_multibeam_cinr_csv(
-        [{"lat": 1.0, "lon": 2.0, "mcs_index": 4, "peak_data_rate_bps": 3_000_000.0}],
-        "2026-01-01T00:00:00Z",
-        {"lat": 0.0, "lon": 0.0, "alt_km": 35786.0},
-        [],
-        1,
-        10.0,
-        path,
-        include_clutter_column=False,
+def _write_multibeam(path: Path, grid: list[dict]) -> None:
+    points = build_multibeam_coverage_points(
+        grid,
+        sat_id="geo-slot-0",
+        sat_name="GEO-1",
+        sat={"lat": 0.0, "lon": 0.0, "alt_km": 35786.0},
+        min_el_deg=10.0,
+        additional_losses_db=0.0,
+        polarization_loss_db=0.0,
     )
-    with path.open(newline="", encoding="utf-8") as handle:
-        header = next(csv.reader(handle))
-    expected = [column for column in _MULTIBEAM_LEGACY_PREFIX if column not in {"clutter_db", "clutter_class"}]
-    assert header[:-2] == expected
-    assert header[-2:] == ["mcs_index", "peak_data_rate_bps"]
+    write_coverage_grid_csv([{"time_iso": "2026-01-01T00:00:00Z", "grid": points}], path, include_multibeam=True)
 
 
 def test_footprint_csv_header_is_unchanged(tmp_path: Path):

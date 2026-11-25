@@ -172,18 +172,27 @@ def _run_multibeam(monkeypatch, tmp_path, analysis_params):
         captured["bbox"] = kwargs.get("bbox")
         return GridResult(_bbox_grid(cinr_db=12.0, cn_db=13.0), {}, None, {"total": 16, "data_unavailable": 0})
 
-    def capture(grid, *args, **kwargs):
-        captured["grid"] = grid
+    def capture(timesteps, *args, **kwargs):
+        captured["grid"] = timesteps[0]["grid"]
+        captured["kwargs"] = kwargs
 
     monkeypatch.setattr("multibeam_cinr_client.compute_multibeam_cinr_grid", fake_multibeam)
     monkeypatch.setattr(
         cli_engine,
         "_constellation_geo_positions_http",
-        lambda satellites, epoch_iso, timesteps: {
-            timesteps[0]: [{"name": "GEO", "lat": 0.0, "lon": 1.5, "alt_km": 35786.0}]
+        lambda satellites, epoch_iso, timesteps, **kwargs: {
+            timesteps[0]: [
+                {
+                    "name": "GEO",
+                    "lat": 0.0,
+                    "lon": 1.5,
+                    "alt_km": 35786.0,
+                    **({"client_sat_id": kwargs["client_sat_ids"][0]} if kwargs.get("client_sat_ids") else {}),
+                }
+            ]
         },
     )
-    monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", capture)
+    monkeypatch.setattr(cli_engine, "write_coverage_grid_csv", capture)
     state = cli_engine.ConstellationState(
         epoch=EPOCH,
         constellation_params={
@@ -209,6 +218,7 @@ def test_cli_multibeam_csv_keeps_only_points_inside_the_boundary(monkeypatch, tm
 
     assert _points(captured["grid"]) == INSIDE
     assert captured["bbox"] == cli_config.boundary_bbox(SQUARE)
+    assert captured["kwargs"]["include_multibeam"] is True
     assert any("(4 rows)" in m for m in messages)
 
 

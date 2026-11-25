@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-import csv_writers
 import satellite_planner
 from satellite_planner import (
     _CUSTOM_ANTENNA_CSRF_SESSION_KEY,
@@ -589,7 +588,9 @@ def test_custom_antenna_geo_multibeam_prepare_ready(monkeypatch):
     monkeypatch.setattr(
         satellite_planner,
         "propagate_satellite_positions",
-        lambda *args, **kwargs: [{"id": "GEO-1", "name": "GEO-1", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}],
+        lambda *args, **kwargs: [
+            {"id": "GEO-1", "name": "GEO-1", "canonical_sat_id": "GEO-1", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}
+        ],
     )
 
     def capture_cinr(**kwargs):
@@ -605,7 +606,7 @@ def test_custom_antenna_geo_multibeam_prepare_ready(monkeypatch):
         )
 
     monkeypatch.setattr(satellite_planner, "_radio_multibeam_cinr_http", capture_cinr)
-    monkeypatch.setattr(csv_writers, "write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(satellite_planner, "write_coverage_grid_csv", lambda *args, **kwargs: None)
     monkeypatch.setattr(satellite_planner, "_publish_prepared_exports_to_run", lambda *args: None)
 
     params = {

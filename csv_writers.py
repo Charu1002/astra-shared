@@ -117,15 +117,23 @@ DIGITAL_LINK_COLUMNS = [
 
 MCS_RESULT_COLUMNS = ["mcs_index", "peak_data_rate_bps"]
 
-PFD_COLUMNS = [
-    "pfd_limit_band",
-    "pfd_ref_bw_hz",
-    "pfd_dbw_m2",
-    "pfd_atm_dbw_m2",
-    "pfd_ref_dbw_m2",
-    "pfd_limit_dbw_m2",
-    "pfd_margin_db",
+# GEO multi-beam runs write coverage_grid.csv with these six columns after the
+# antenna-frame block and before the Automatic MCS pair (spec of 20 Nov 2026, D3).
+MULTIBEAM_COVERAGE_COLUMNS = [
+    "serving_beam",
+    "serving_freq_group",
+    "i_dbm",
+    "n_dbm",
+    "cinr_db",
+    "serving_beam_pfd_dbw_m2",
 ]
+# The multi-beam engine marks a point it does not evaluate with -999 dBm and
+# treats c_dbm > -900 as valid (radio engine multibeam_cinr.py). A received power
+# at or below this value is a masked point (spec D16).
+MULTIBEAM_MASK_RX_DBM = -900.0
+NO_VISIBLE_SATELLITE = "no_visible_satellite"
+NO_FINITE_LINK = "no_finite_link"
+_ATM_KEYS = ("atm_total_db", "atm_rain_db", "atm_gas_db", "atm_cloud_db", "atm_scint_db")
 
 COVERAGE_PFD_COLUMNS = [
     "pfd_limit_band",
@@ -135,11 +143,6 @@ COVERAGE_PFD_COLUMNS = [
     "pfd_ref_dbw_m2",
     "pfd_limit_dbw_m2",
     "pfd_margin_db",
-]
-
-MULTIBEAM_PFD_COLUMNS = [
-    "serving_beam_pfd_dbw_m2",
-    "per_beam_pfd_dbw_m2",
 ]
 
 ANTENNA_FRAME_COLUMNS = ["antenna_psi_deg", "antenna_phi_deg"]
@@ -263,40 +266,6 @@ def _append_mcs_result_cells(row: list, data: dict) -> None:
     )
 
 
-def _format_optional_number_list(values, fmt: str) -> str:
-    if values is None or values == "":
-        return ""
-    if not isinstance(values, (list, tuple)):
-        return _format_optional_number(values, fmt)
-    return ";".join(_format_optional_number(value, fmt) for value in values)
-
-
-def _append_pfd_cells(
-    row: list,
-    data: dict,
-    include_multibeam: bool = False,
-) -> None:
-    band = data.get("pfd_limit_band")
-    row.extend(
-        [
-            "" if band is None else str(band),
-            _format_optional_number(data.get("pfd_ref_bw_hz"), ".3f"),
-            _format_optional_number(data.get("pfd_dbw_m2"), ".3f"),
-            _format_optional_number(data.get("pfd_atm_dbw_m2"), ".3f"),
-            _format_optional_number(data.get("pfd_ref_dbw_m2"), ".3f"),
-            _format_optional_number(data.get("pfd_limit_dbw_m2"), ".3f"),
-            _format_optional_number(data.get("pfd_margin_db"), ".3f"),
-        ]
-    )
-    if include_multibeam:
-        row.extend(
-            [
-                _format_optional_number(data.get("serving_beam_pfd_dbw_m2"), ".3f"),
-                _format_optional_number_list(data.get("per_beam_pfd_dbw_m2"), ".3f"),
-            ]
-        )
-
-
 def _append_coverage_pfd_cells(row: list, data: dict) -> None:
     band = data.get("pfd_limit_band")
     row.extend(
@@ -351,6 +320,116 @@ def _coverage_sat_name(pt: dict) -> str:
     return _sanitize_csv_field(name)
 
 
+def _real_number(value) -> float | None:
+    """The value as a float when it is a finite int or float (not a bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # an int too large for a float, e.g. 10**400
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _beam_number(value, fmt: str) -> str:
+    """A beam cell from a real number only: a bool, text, None or a non-finite
+    value gives an empty cell (review C-5). fmt "d" writes an integer value as
+    integer text and anything else as an empty cell."""
+    number = _real_number(value)
+    if number is None:
+        return ""
+    if fmt == "d":
+        return str(int(number)) if number.is_integer() else ""
+    return format(number, fmt)
+
+
+def _multibeam_masked(pt: dict) -> bool:
+    """True when a multi-beam engine point is masked: its received power is a real
+    number at or below MULTIBEAM_MASK_RX_DBM (spec D16). A real rx_dbm wins over
+    rx; an rx_dbm that is not a real number counts as absent, so rx decides
+    (review C-9)."""
+    number = _real_number(pt.get("rx_dbm"))
+    if number is None:
+        number = _real_number(pt.get("rx"))
+    return number is not None and number <= MULTIBEAM_MASK_RX_DBM
+
+
+def _multibeam_cells(pt: dict, no_serving: bool) -> list[str]:
+    """The six beam cells of a coverage_grid.csv row of a GEO multi-beam run."""
+    # The noise power is a real value far above the mask (about -87 dBm); a bool,
+    # text or a placeholder at or below MULTIBEAM_MASK_RX_DBM is an empty cell (C-5).
+    noise = _real_number(pt.get("n_dbm"))
+    n_dbm = f"{noise:.2f}" if noise is not None and noise > MULTIBEAM_MASK_RX_DBM else ""
+    if no_serving:
+        # A row without a serving satellite keeps only the noise power (P-22).
+        return ["", "", "", n_dbm, "", ""]
+    i_dbm = _real_number(pt.get("i_dbm"))
+    beam = pt.get("serving_beam")
+    return [
+        "" if beam is None else _sanitize_csv_field(str(beam)),
+        _beam_number(pt.get("serving_freq_group"), "d"),
+        # The engine writes -999 dBm when no beam shares the frequency group:
+        # an empty cell, not a placeholder (spec D5).
+        f"{i_dbm:.2f}" if i_dbm is not None and i_dbm > MULTIBEAM_MASK_RX_DBM else "",
+        n_dbm,
+        _beam_number(pt.get("cinr_db"), ".2f"),
+        _format_optional_number(pt.get("serving_beam_pfd_dbw_m2"), ".3f"),
+    ]
+
+
+def build_multibeam_coverage_points(
+    grid: list[dict],
+    *,
+    sat_id: str,
+    sat_name: str,
+    sat: dict,
+    min_el_deg: float,
+    additional_losses_db: float,
+    polarization_loss_db: float,
+) -> list[dict]:
+    """Turn multi-beam engine points into coverage_grid.csv writer points.
+
+    Returns a new list of new dicts; the engine points are not changed. Every copy
+    gets the two loss values. An rx_dbm that is not a real number is dropped from
+    the copy, so the mask and the received-power cell both take rx (review C-9,
+    B-2); an rx that is not a real number becomes None, so the writer leaves its
+    cell empty (P-6). A served copy gets
+    the satellite's id, name and position, and 0.0 for each atmospheric key the
+    point does not carry (P-4). A masked copy gets sat_id NO_VISIBLE_SAT and a
+    no_coverage_reason: no_finite_link when the engine's elevation is a finite
+    number at or above min_el_deg, else no_visible_satellite (P-18). The builder
+    never sets doppler_hz and raises nothing for the content of a point.
+    """
+    points = []
+    for point in grid:
+        row = dict(point)
+        masked = _multibeam_masked(point)
+        if masked:
+            elevation = _real_number(point.get("elevation_deg"))
+            reason = NO_FINITE_LINK if elevation is not None and elevation >= min_el_deg else NO_VISIBLE_SATELLITE
+        row["additional_losses_db"] = float(additional_losses_db)
+        row["polarization_loss_db"] = float(polarization_loss_db)
+        # A non-real rx_dbm counts as absent (C-9): drop it from the copy, so the
+        # received-power cell takes rx as the mask does (B-2).
+        if "rx_dbm" in row and _real_number(row["rx_dbm"]) is None:
+            del row["rx_dbm"]
+        if "rx" in row and _real_number(row["rx"]) is None:
+            row["rx"] = None
+        if masked:
+            row["sat_id"] = NO_VISIBLE_SAT_ID
+            row["no_coverage_reason"] = reason
+        else:
+            row["sat_id"] = sat_id
+            row["sat_name"] = sat_name
+            row["sat_lat"] = sat.get("lat")
+            row["sat_lon"] = sat.get("lon")
+            row["sat_alt"] = sat.get("alt_km")
+            for key in _ATM_KEYS:
+                row.setdefault(key, 0.0)
+        points.append(row)
+    return points
+
+
 def write_coverage_grid_csv(
     timesteps: list[dict] | dict,
     out_path: Path,
@@ -358,6 +437,7 @@ def write_coverage_grid_csv(
     include_doppler: bool = True,
     output_dir: Path | None = None,
     clutter: dict | None | object = _CLUTTER_UNSET,
+    include_multibeam: bool = False,
 ) -> None:
     """
     Write coverage grid data to CSV in RF log format (temporal format).
@@ -403,6 +483,12 @@ def write_coverage_grid_csv(
         output_dir: If provided, write to this directory instead of out_path's directory.
         clutter: Run-scoped clutter envelope for the sidecar manifest. Append
                  calls must provide it so an older sidecar cannot be removed.
+        include_multibeam: GEO multi-beam run (spec of 20 Nov 2026). Adds the six
+                 MULTIBEAM_COVERAGE_COLUMNS after the antenna-frame block and
+                 before the Automatic MCS pair, also for an empty grid, and
+                 writes pfd_dbw_m2 as serving_sat_pfd_dbw_m2 when a point has
+                 only the former. Build the points with
+                 build_multibeam_coverage_points().
     """
     if isinstance(timesteps, dict):
         result = timesteps
@@ -502,6 +588,8 @@ def write_coverage_grid_csv(
     )
     if include_antenna_frame:
         headers.extend(ANTENNA_FRAME_COLUMNS)
+    if include_multibeam:
+        headers.extend(MULTIBEAM_COVERAGE_COLUMNS)
     headers.extend(MCS_RESULT_COLUMNS)
 
     final_path = Path(out_path)
@@ -605,7 +693,11 @@ def write_coverage_grid_csv(
                 if include_doppler:
                     row.append(_link_cell("doppler_hz", ".2f"))
                 _append_digital_link_cells(row, pt)
-                _append_coverage_pfd_cells(row, pt)
+                if include_multibeam and "serving_sat_pfd_dbw_m2" not in pt and "pfd_dbw_m2" in pt:
+                    # The multi-beam engine names the serving-satellite PFD pfd_dbw_m2 (P-3).
+                    _append_coverage_pfd_cells(row, {**pt, "serving_sat_pfd_dbw_m2": pt["pfd_dbw_m2"]})
+                else:
+                    _append_coverage_pfd_cells(row, pt)
                 # N2/N3: appended after the RF/PFD/digital-link cells (N2 rule
                 # in the docstring) and both fields
                 # sanitized against spreadsheet-formula injection —
@@ -625,6 +717,8 @@ def write_coverage_grid_csv(
                             _fmt_or_default(pt.get("antenna_phi_deg"), 0, ".2f"),
                         ]
                     )
+                if include_multibeam:
+                    row.extend(_multibeam_cells(pt, no_serving))
                 _append_mcs_result_cells(row, pt)
                 writer.writerow(row)
 
@@ -708,117 +802,6 @@ def write_footprint_csv(
         writer.writerow(_footprint_headers(include_cn_columns))
         _write_rows(writer)
     os.replace(str(tmp_path), str(final_path))
-
-
-def write_multibeam_cinr_csv(
-    grid: list[dict],
-    timestamp_iso: str,
-    sat_info: dict,
-    beams: list[dict],
-    freq_reuse_factor: int,
-    bandwidth_mhz: float,
-    out_path: Path,
-    output_dir: Path | None = None,
-    include_clutter_column: bool = True,
-    clutter: dict | None = None,
-) -> None:
-    """
-    Write multibeam CINR grid data to CSV.
-
-    Args:
-        grid: List of grid point dicts from compute_multibeam_cinr_grid().
-        timestamp_iso: ISO 8601 timestamp string.
-        sat_info: Satellite dict with lat, lon, alt_km, name.
-        beams: List of beam definition dicts.
-        freq_reuse_factor: Number of frequency groups.
-        bandwidth_mhz: Total bandwidth in MHz.
-        out_path: Output CSV file path.
-    """
-    headers = [
-        "timestamp",
-        "grid_lat",
-        "grid_lon",
-        "sat_lat",
-        "sat_lon",
-        "sat_alt_km",
-        "serving_beam",
-        "serving_freq_group",
-        "distance_km",
-        "elevation_deg",
-        "azimuth_deg",
-        "off_axis_deg",
-        "fspl_db",
-        "pattern_db",
-        "c_dbm",
-        "i_dbm",
-        "n_dbm",
-        "cinr_db",
-        "received_power_dbm",
-        "cn0_db_hz",
-        "cn_db",
-        "g_over_t_db_per_k",
-    ]
-    if include_clutter_column:
-        headers.insert(headers.index("c_dbm"), "clutter_db")
-        headers.insert(headers.index("c_dbm"), "clutter_class")
-    headers.extend(DIGITAL_LINK_COLUMNS)
-    headers.extend(PFD_COLUMNS)
-    headers.extend(MULTIBEAM_PFD_COLUMNS)
-    headers.extend(MCS_RESULT_COLUMNS)
-
-    final_path = Path(out_path)
-    if output_dir is not None:
-        final_path = Path(output_dir) / Path(out_path).name
-    final_path.parent.mkdir(parents=True, exist_ok=True)
-
-    with final_path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(headers)
-
-        sat_lat = sat_info.get("lat", 0.0)
-        sat_lon = sat_info.get("lon", 0.0)
-        sat_alt = sat_info.get("alt_km", 0.0)
-
-        for pt in grid:
-            rx_dbm = pt.get("rx", pt.get("rx_dbm", 0))
-            cn0_db_hz = pt.get("cn0_db_hz")
-            cn_db = pt.get("cn_db")
-            g_over_t = pt.get("g_over_t_db_per_k")
-            row = [
-                timestamp_iso,
-                f"{pt.get('lat', 0):.6f}",
-                f"{pt.get('lon', 0):.6f}",
-                f"{sat_lat:.6f}",
-                f"{sat_lon:.6f}",
-                f"{sat_alt:.2f}",
-                pt.get("serving_beam", ""),
-                pt.get("serving_freq_group", 0),
-                f"{pt.get('distance_km', 0):.2f}",
-                f"{pt.get('elevation_deg', 0):.2f}",
-                f"{pt.get('azimuth_deg', 0):.2f}",
-                f"{pt.get('off_axis_deg', 0):.2f}",
-                f"{pt.get('fspl', 0):.2f}",
-                f"{pt.get('pattern_db', 0):.2f}",
-                f"{pt.get('c_dbm', 0):.2f}",
-                f"{pt.get('i_dbm', 0):.2f}",
-                f"{pt.get('n_dbm', 0):.2f}",
-                f"{pt.get('cinr_db', 0):.2f}",
-                f"{rx_dbm:.2f}",
-                f"{cn0_db_hz:.3f}" if cn0_db_hz is not None else "",
-                f"{cn_db:.3f}" if cn_db is not None else "",
-                f"{g_over_t:.3f}" if g_over_t is not None else "",
-            ]
-            if include_clutter_column:
-                row.insert(headers.index("clutter_db"), f"{pt.get('clutter', 0):.2f}")
-                row.insert(
-                    headers.index("clutter_class"),
-                    "" if pt.get("clutter_class") is None else str(pt["clutter_class"]),
-                )
-            _append_digital_link_cells(row, pt)
-            _append_pfd_cells(row, pt, include_multibeam=True)
-            _append_mcs_result_cells(row, pt)
-            writer.writerow(row)
-    write_export_manifest(final_path, clutter)
 
 
 def write_multibeam_footprint_csv(

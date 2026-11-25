@@ -15,7 +15,6 @@ import satellite_planner as sp
 from csv_writers import (
     export_manifest_path,
     write_coverage_grid_csv,
-    write_multibeam_cinr_csv,
 )
 
 RF = {
@@ -210,17 +209,13 @@ def test_point_live_append_uses_accumulated_tally(monkeypatch, tmp_path):
 
 
 def test_multibeam_writer_publishes_matching_manifest(tmp_path):
-    csv_path = tmp_path / "multibeam_cinr.csv"
+    csv_path = tmp_path / "coverage_grid.csv"
     envelope = build_clutter_envelope(RF, ClutterTally(total=3, data_unavailable=1))
 
-    write_multibeam_cinr_csv(
-        grid=[],
-        timestamp_iso="2026-01-01T00:00:00Z",
-        sat_info={},
-        beams=[],
-        freq_reuse_factor=1,
-        bandwidth_mhz=10.0,
-        out_path=csv_path,
+    write_coverage_grid_csv(
+        [{"time_iso": "2026-01-01T00:00:00Z", "grid": []}],
+        csv_path,
+        include_multibeam=True,
         clutter=envelope,
     )
 
@@ -343,17 +338,17 @@ def test_publish_prepared_exports_copies_csv_and_sidecar(tmp_path, monkeypatch):
     """PH4-03: a prepared export has to reach the run folder the viewer asks for."""
     run_id = "publish-run"
     monkeypatch.setattr(sp, "resolve_output_dir", lambda *a, **k: tmp_path)
-    (tmp_path / "multibeam_cinr.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (tmp_path / "coverage_grid.csv").write_text("a,b\n1,2\n", encoding="utf-8")
     csv_writers.write_export_manifest(
-        tmp_path / "multibeam_cinr.csv",
+        tmp_path / "coverage_grid.csv",
         {"model": "worldcover_p2108_p833", "rf_schema_version": 1, "percentile": 50, "notices": []},
     )
 
-    sp._publish_prepared_exports_to_run(run_id, "multibeam_cinr.csv")
+    sp._publish_prepared_exports_to_run(run_id, "coverage_grid.csv")
 
     run_dir = tmp_path / "runs" / run_id
-    assert (run_dir / "multibeam_cinr.csv").read_text(encoding="utf-8") == "a,b\n1,2\n"
-    published = json.loads((run_dir / "multibeam_cinr.meta.json").read_text(encoding="utf-8"))
+    assert (run_dir / "coverage_grid.csv").read_text(encoding="utf-8") == "a,b\n1,2\n"
+    published = json.loads((run_dir / "coverage_grid.meta.json").read_text(encoding="utf-8"))
     assert published["clutter"]["percentile"] == 50
 
 
@@ -394,7 +389,7 @@ def test_point_run_seed_copies_the_sidecar_with_the_csv(tmp_path, monkeypatch):
     )["clutter"]["percentile"] == 80
 
 
-PREPARED_EXPORT_WRITERS = {"write_coverage_grid_csv", "write_multibeam_cinr_csv"}
+PREPARED_EXPORT_WRITERS = {"write_coverage_grid_csv"}
 PUBLISH_CALL = "_publish_prepared_exports_to_run"
 
 

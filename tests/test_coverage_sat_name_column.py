@@ -215,12 +215,34 @@ def test_sat_name_is_empty_for_every_reason_without_a_serving_satellite(tmp_path
 
 
 def test_walker_earth_fixed_header_has_59_columns_in_the_spec_order(tmp_path):
-    """T19: 59 columns; sat_name 3rd; no_coverage_reason after the 13 Earth-fixed columns, before fspl_db."""
-    header, rows = _write(tmp_path, [_earth_fixed_served()])
+    """T19: 59 columns; sat_name 3rd; no_coverage_reason after the 13 Earth-fixed columns, before fspl_db.
+    Each row without a serving satellite has an empty assignment_index (D19; spec 3f99fb7, P3-4)."""
+    unserved = [
+        _point(
+            sat_id=None,
+            sat_name="PL-1-SAT-1",
+            pointing_mode="earth_fixed",
+            assignment_index=-1,
+            serving_satellite_present=False,
+            no_coverage_reason="beam_idle",
+        ),
+        _point(
+            sat_id="NO_VISIBLE_SAT",
+            pointing_mode="earth_fixed",
+            assignment_index=-1,
+            serving_satellite_present=False,
+            no_coverage_reason="no_visible_satellite",
+        ),
+    ]
+    header, rows = _write(tmp_path, [_earth_fixed_served(), *unserved])
     assert len(header) == 59
     assert header[2] == "sat_name"
     reason_at = header.index("no_coverage_reason")
     assert header[reason_at - len(EARTH_FIXED_COLUMNS):reason_at] == EARTH_FIXED_COLUMNS
     assert header[reason_at + 1] == "fspl_db"
-    assert rows[0]["pointing_mode"] == "earth_fixed"
+    assert {row["pointing_mode"] for row in rows} == {"earth_fixed"}
     assert rows[0]["sat_name"] == rows[0]["sat_id"]  # Walker: the name is the id
+    assert rows[0]["assignment_index"] == "2"
+    for row in rows[1:]:
+        assert row["no_coverage_reason"] in ("beam_idle", "no_visible_satellite")
+        assert (row["assignment_index"], row["sat_name"]) == ("", "")

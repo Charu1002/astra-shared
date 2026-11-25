@@ -210,13 +210,13 @@ def _synthetic_params(**extra):
     }
 
 
-def _run_failing_at_first_timestep(monkeypatch, user, params):
+def _run_failing_at_first_timestep(monkeypatch, user, params, positions=None):
     isolated = tempfile.mkdtemp(prefix="astra-index0-")
     monkeypatch.setattr(sp, "PROJECTS_DIR", Path(isolated))
     monkeypatch.setattr(sp, "resolve_output_dir", lambda: Path(isolated))
-    monkeypatch.setattr(
-        sp, "propagate_satellite_positions", lambda *args, **kwargs: [{"id": "SYN-1", "lat": 0.0, "lon": 0.0, "alt_km": 550.0}]
-    )
+    if positions is None:
+        positions = [{"id": "SYN-1", "lat": 0.0, "lon": 0.0, "alt_km": 550.0}]
+    monkeypatch.setattr(sp, "propagate_satellite_positions", lambda *args, **kwargs: positions)
     sp._USER_STATES.pop(user, None)
     sp.get_user_state(user).precomputed_timesteps = list(_STALE)  # an earlier run's timesteps
     try:
@@ -318,7 +318,7 @@ def test_a_geo_multibeam_coverage_run_serves_no_inherited_timesteps(monkeypatch)
 
     monkeypatch.setattr(sp, "USE_ENGINE_HTTP", True)
     monkeypatch.setattr(sp, "_radio_multibeam_cinr_http", cinr_grid)
-    monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sp, "write_coverage_grid_csv", lambda *args, **kwargs: None)
     params = _synthetic_params(
         const_mode="geo",
         geo_source="manual",
@@ -328,7 +328,8 @@ def test_a_geo_multibeam_coverage_run_serves_no_inherited_timesteps(monkeypatch)
         freq_reuse_factor="1",
         step_s="60",
     )
-    prepared, first = _run_failing_at_first_timestep(monkeypatch, "index0-multibeam-user", params)
+    geo = [{"id": "GEO-1", "name": "GEO-1", "canonical_sat_id": "GEO-1", "lat": 0.0, "lon": 77.0, "alt_km": 35786.0}]
+    prepared, first = _run_failing_at_first_timestep(monkeypatch, "index0-multibeam-user", params, positions=geo)
     assert calls, "the multibeam compute path was not reached"
     assert prepared.status_code == 200, prepared.get_data(as_text=True)
     assert first.status_code != 200

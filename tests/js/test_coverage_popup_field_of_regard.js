@@ -91,11 +91,19 @@ assert.ok(text.includes('Best Satellite Link Analysis'), text);
 assert.ok(!/field of regard/i.test(text), text);
 assert.ok(!text.includes('Serving target'), text);
 
-// 5. Multibeam pop-up is a separate branch and is unaffected.
+// 5. Multibeam pop-up is a separate branch and is unaffected. The browser grid has no
+//    c_dbm (spec of 20 Nov 2026): "C (carrier)" is the point's rx, and the panel has
+//    no separate "Rx Power" line.
 context.constMode = 'geo';
-text = popupText({ lat: 12.9, lon: 77.5, cinr_db: 7.5, c_dbm: -90, rx_power_dbm: -90 }, { multibeam: true });
+text = popupText({ lat: 12.9, lon: 77.5, cinr_db: 7.5, rx: -90, rx_power_dbm: -90 }, { multibeam: true });
 assert.ok(text.includes('Multibeam CINR Analysis'), text);
 assert.ok(text.includes('CINR: 7.50 dB'), text);
+assert.ok(text.includes('C (carrier): -90.00 dBm'), text);
+assert.ok(!text.includes('Rx Power'), `multibeam pop-up still shows Rx Power:\n${text}`);
 assert.ok(!/field of regard/i.test(text), text);
+
+// 6. A masked multi-beam point (rx -999) shows no carrier value.
+text = popupText({ lat: 12.9, lon: 77.5, cinr_db: -999, rx: -999, rx_power_dbm: -999 }, { multibeam: true });
+assert.ok(text.includes('C (carrier): N/A'), text);
 
 console.log('coverage pop-up field-of-regard checks passed');

@@ -82,10 +82,18 @@ _FAKE_PATTERN = -2.0
 
 
 def _mock_constellation_geo_positions_http(satellites, epoch_iso, timesteps, **kwargs):
-    """Stub for cli_engine._constellation_geo_positions_http."""
-    sat = satellites[0] if satellites else {"lon": 83.0, "inc": 0.0, "name": "GEO-1"}
-    positions = [
-        {
+    """Stub for cli_engine._constellation_geo_positions_http.
+
+    Like the constellation engine, it returns one row per configured satellite
+    (a CLI GEO run stops when one is missing, spec 5.11) and echoes the caller's
+    client_sat_ids as each row's client_sat_id, but only when the caller passes
+    them (CLI GEO coverage since the canonical-id change); run_footprint still
+    calls without them.
+    """
+    client_sat_ids = kwargs.get("client_sat_ids")
+    rows = []
+    for index, sat in enumerate(satellites or [{"lon": 83.0, "inc": 0.0, "name": "GEO-1"}]):
+        position = {
             "id": sat.get("name", "GEO-1"),
             "name": sat.get("name", "GEO-1"),
             "lat": 0.0,
@@ -95,8 +103,10 @@ def _mock_constellation_geo_positions_http(satellites, epoch_iso, timesteps, **k
             "vel_y": 0.0,
             "vel_z": 0.0,
         }
-    ]
-    return dict.fromkeys(timesteps, positions)
+        if client_sat_ids:
+            position["client_sat_id"] = client_sat_ids[index]
+        rows.append(position)
+    return {timestep: [dict(row) for row in rows] for timestep in timesteps}
 
 
 def _mock_constellation_build_http(
@@ -188,6 +198,8 @@ def _physics_mock_coverage_http(
             "lat": center_lat,
             "lon": center_lon,
             "sat_id": sat.get("id", sat.get("name", "SAT")),
+            # The real engine takes sat_name from the row's name (review C-4).
+            "sat_name": sat.get("name") or sat.get("id", "SAT"),
             "sat_lat": float(sat.get("lat", 0.0)),
             "sat_lon": float(sat.get("lon", 0.0)),
             "sat_alt": alt_km,

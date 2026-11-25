@@ -11,7 +11,6 @@ import logging
 
 import pytest
 
-import csv_writers
 import satellite_planner as sp
 from engine_client import GridResult
 from progress_state import ProgressState
@@ -258,7 +257,7 @@ def test_globe_ready_route_refuses_a_changed_request(monkeypatch):
         counts,
     )
     monkeypatch.setattr(sp, "_radio_multibeam_cinr_http", lambda **kwargs: grid)
-    monkeypatch.setattr(csv_writers, "write_multibeam_cinr_csv", lambda *a, **k: None)
+    monkeypatch.setattr(sp, "write_coverage_grid_csv", lambda *a, **k: None)
 
     params = {
         "const_mode": "geo",

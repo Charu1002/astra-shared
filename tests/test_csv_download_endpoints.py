@@ -1,8 +1,9 @@
 """Test CSV download endpoints on satellite_planner.py.
 
 Verifies that:
-- All 5 CSV endpoints return 404 when no file exists
-- All 5 CSV endpoints return 200 with Content-Disposition: attachment when the file exists
+- All 4 CSV endpoints return 404 when no file exists
+- All 4 CSV endpoints return 200 with Content-Disposition: attachment when the file exists
+- /multibeam_log is gone: a GEO multi-beam run writes coverage_grid.csv (spec of 20 Nov 2026)
 """
 
 import sys
@@ -22,7 +23,6 @@ sys.modules.setdefault("settings", type(sys)("settings"))
 CSV_ENDPOINTS = {
     "/rf_log": "point_analysis.csv",
     "/coverage_log": "coverage_grid.csv",
-    "/multibeam_log": "multibeam_cinr.csv",
     "/footprint_log": "satellite_footprint.csv",
     "/multibeam_footprint_log": "multibeam_footprint.csv",
 }
@@ -72,7 +72,7 @@ def production_client(tmp_path):
 
 
 class TestCSVEndpoints:
-    """Test all 5 CSV download endpoints on satellite_planner.py."""
+    """Test all 4 CSV download endpoints on satellite_planner.py."""
 
     @pytest.mark.parametrize("endpoint,filename", list(CSV_ENDPOINTS.items()))
     def test_404_when_no_file(self, production_client, endpoint, filename):
@@ -110,7 +110,6 @@ class TestCSVEndpoints:
         [
             ("/rf_log?download=manifest", "point_analysis.meta.json"),
             ("/coverage_log?download=manifest", "coverage_grid.meta.json"),
-            ("/multibeam_log?download=manifest", "multibeam_cinr.meta.json"),
         ],
     )
     def test_clutter_manifest_download(self, production_client, endpoint, filename):
@@ -192,11 +191,12 @@ class TestCSVEndpoints:
     @pytest.mark.parametrize(
         "download,filename",
         [
-            ("", "multibeam_cinr.csv"),
-            ("&download=manifest", "multibeam_cinr.meta.json"),
+            ("", "coverage_grid.csv"),
+            ("&download=manifest", "coverage_grid.meta.json"),
         ],
     )
-    def test_multibeam_download_is_run_scoped(self, production_client, download, filename):
+    def test_multibeam_run_download_is_run_scoped(self, production_client, download, filename):
+        """The multi-beam viewers' links open the run's coverage_grid.csv through /coverage_log."""
         import satellite_planner as sp
 
         client, tmp_path = production_client
@@ -206,10 +206,30 @@ class TestCSVEndpoints:
         (run_dir / filename).write_text("run\n", encoding="utf-8")
 
         with patch.object(sp, "resolve_run_output_dir", return_value=run_dir):
-            resp = client.get(f"/multibeam_log?run_id=runabc123{download}")
+            resp = client.get(f"/coverage_log?run_id=runabc123{download}")
 
         assert resp.status_code == 200
         assert resp.data.decode("utf-8").replace("\r\n", "\n") == "run\n"
+
+    @pytest.mark.parametrize(
+        "query",
+        ["", "?download=manifest", "?run_id=runabc123", "?run_id=runabc123&download=manifest"],
+    )
+    def test_t8_multibeam_log_route_is_gone(self, production_client, query):
+        """T8: /multibeam_log answers 404 even where an old multibeam_cinr.csv is left."""
+        import satellite_planner as sp
+
+        client, tmp_path = production_client
+        run_dir = tmp_path / "runs" / "runabc123"
+        run_dir.mkdir(parents=True)
+        for folder in (tmp_path, run_dir):
+            (folder / "multibeam_cinr.csv").write_text("old\n", encoding="utf-8")
+            (folder / "multibeam_cinr.meta.json").write_text("{}\n", encoding="utf-8")
+
+        with patch.object(sp, "resolve_run_output_dir", return_value=run_dir):
+            resp = client.get(f"/multibeam_log{query}")
+
+        assert resp.status_code == 404
 
     @pytest.mark.parametrize(
         "endpoint,filename",
@@ -275,25 +295,25 @@ class TestCSVEndpoints:
         assert resp.status_code == 200
         assert resp.get_json() == {"run": "coverage-run"}
 
-    def test_unknown_multibeam_run_does_not_fall_back_to_shared_manifest(self, production_client):
+    def test_unknown_coverage_run_does_not_fall_back_to_shared_manifest(self, production_client):
         import satellite_planner as sp
 
         client, tmp_path = production_client
-        (tmp_path / "multibeam_cinr.meta.json").write_text('{"run": "shared"}\n', encoding="utf-8")
+        (tmp_path / "coverage_grid.meta.json").write_text('{"run": "shared"}\n', encoding="utf-8")
 
         with patch.object(sp, "resolve_run_output_dir", return_value=None):
-            resp = client.get("/multibeam_log?download=manifest&run_id=missing-run")
+            resp = client.get("/coverage_log?download=manifest&run_id=missing-run")
 
         assert resp.status_code == 404
 
     @pytest.mark.parametrize(
         "download,filename",
         [
-            ("", "multibeam_cinr.csv"),
-            ("&download=manifest", "multibeam_cinr.meta.json"),
+            ("", "coverage_grid.csv"),
+            ("&download=manifest", "coverage_grid.meta.json"),
         ],
     )
-    def test_existing_multibeam_run_without_file_does_not_fall_back(self, production_client, download, filename):
+    def test_existing_coverage_run_without_file_does_not_fall_back(self, production_client, download, filename):
         import satellite_planner as sp
 
         client, tmp_path = production_client
@@ -302,25 +322,9 @@ class TestCSVEndpoints:
         (tmp_path / filename).write_text("shared\n", encoding="utf-8")
 
         with patch.object(sp, "resolve_run_output_dir", return_value=run_dir):
-            resp = client.get(f"/multibeam_log?run_id=run-without-export{download}")
+            resp = client.get(f"/coverage_log?run_id=run-without-export{download}")
 
         assert resp.status_code == 404
-
-    def test_multibeam_cinr_download_includes_cn_headers(self, production_client):
-        client, tmp_path = production_client
-        csv_path = tmp_path / "multibeam_cinr.csv"
-        csv_path.write_text(
-            "timestamp,cinr_db,cn0_db_hz,cn_db,g_over_t_db_per_k\n2026-01-01T00:00:00Z,14.0,92.5,,-24.6\n",
-            encoding="utf-8",
-        )
-
-        resp = client.get("/multibeam_log")
-
-        assert resp.status_code == 200
-        body = resp.data.decode("utf-8")
-        assert "cn0_db_hz" in body
-        assert "cn_db" in body
-        assert "g_over_t_db_per_k" in body
 
 
 # ---------------------------------------------------------------------------

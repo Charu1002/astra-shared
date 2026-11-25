@@ -84,7 +84,6 @@ _BROWSER_GRID_FIELDS = {
     "polarization_loss_db",
     # Click info panel (multibeam CINR)
     "cinr_db",
-    "c_dbm",
     "i_dbm",
     "n_dbm",
     "cn0_db_hz",

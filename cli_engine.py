@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from astra_shared.clutter_config import ClutterTally, build_clutter_envelope
+from astra_shared.coverage_identity import canonical_coverage_sat_id
+from astra_shared.earth_fixed_validation import EarthFixedRuntimeError
 from astra_shared.geo_math import ecef_to_geodetic, latlon_to_ecef, teme_state_to_ecef
 from astra_shared.param_parsing import _get_float, _get_int
 from sgp4.api import jday
@@ -32,6 +34,7 @@ from cli_config import (
 )
 from config_ui import GEO_PRESETS
 from csv_writers import (
+    build_multibeam_coverage_points,
     sanitize_point_csv_rows,
     write_all_footprints_csv,
     write_coverage_grid_csv,
@@ -515,6 +518,64 @@ def propagate_with_velocity(
     return results
 
 
+def _geo_client_sat_ids(satellites: list[dict]) -> list[str]:
+    """Canonical ids of the configured GEO slots, as the GUI sends them."""
+    return [
+        canonical_coverage_sat_id(sat, source="geo", slot_index=i, order_index=i) for i, sat in enumerate(satellites)
+    ]
+
+
+def _geo_positions_with_canonical_ids(p: dict, timesteps: list[str]) -> dict | None:
+    """Fetch GEO positions with client_sat_ids and give each row its canonical id.
+
+    The GUI asks the constellation engine for GEO positions under the canonical id
+    of each configured slot (spec of 20 Nov 2026, D15); the CLI does the same, so a
+    CLI GEO run writes the same sat_id as the GUI. The row keeps its name, so the
+    radio engine's sat_name stays the satellite name.
+
+    Raises ValueError for an invalid configured id (spec 5.11), before any request.
+    A duplicate configured id comes back from the engine as a RadioValidationError.
+    A row whose client_sat_id is missing, foreign or repeated in a timestep raises
+    RuntimeError. A response that leaves out a configured satellite at a requested
+    time step, or the whole time step, raises EarthFixedRuntimeError
+    ("coverage_propagation_failed"; spec 5.11, C-3), so the run never evaluates
+    another satellite in place of the missing one. No file is written in any of
+    these cases.
+    """
+    ids = _geo_client_sat_ids(p["satellites"])
+    result = _constellation_geo_positions_http(
+        satellites=p["satellites"],
+        epoch_iso=p["epoch_iso"],
+        timesteps=timesteps,
+        client_sat_ids=ids,
+    )
+    if result is None:
+        return None
+    expected = set(ids)
+    for ts_iso, rows in result.items():
+        seen = set()
+        for row in rows:
+            client_id = str(row.get("client_sat_id") or "").strip()
+            if client_id not in expected or client_id in seen:
+                raise RuntimeError(
+                    f"Constellation engine returned GEO row {client_id!r} at {ts_iso} "
+                    "that does not match the configured satellites"
+                )
+            seen.add(client_id)
+            row["canonical_sat_id"] = client_id
+            row["id"] = client_id
+    for ts_iso in timesteps:
+        returned = {row["canonical_sat_id"] for row in result.get(ts_iso) or []}
+        missing = [sat_id for sat_id in ids if sat_id not in returned]
+        if missing:
+            raise EarthFixedRuntimeError(
+                "coverage_propagation_failed",
+                detail=f"Constellation engine returned no position at {ts_iso} "
+                f"for configured GEO satellites {missing}",
+            )
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Per-timestep computation
 # ---------------------------------------------------------------------------
@@ -856,11 +917,7 @@ def run_coverage(
         p = state.constellation_params
         log("Fetching satellite positions from constellation engine...")
         if p.get("mode") == "geo":
-            precomputed = _constellation_geo_positions_http(
-                satellites=p["satellites"],
-                epoch_iso=p["epoch_iso"],
-                timesteps=timestep_isos,
-            )
+            precomputed = _geo_positions_with_canonical_ids(p, timestep_isos)
         elif p.get("mode") == "live":
             precomputed = _constellation_live_positions_http(
                 category_id=p["category_id"],
@@ -974,11 +1031,7 @@ def run_polygon_coverage(
         p = state.constellation_params
         log("Fetching satellite positions from constellation engine...")
         if p.get("mode") == "geo":
-            precomputed = _constellation_geo_positions_http(
-                satellites=p["satellites"],
-                epoch_iso=p["epoch_iso"],
-                timesteps=timestep_isos,
-            )
+            precomputed = _geo_positions_with_canonical_ids(p, timestep_isos)
         elif p.get("mode") == "live":
             precomputed = _constellation_live_positions_http(
                 category_id=p["category_id"],
@@ -1154,7 +1207,10 @@ def run_multibeam_cinr(
     output_dir: Path,
     progress_cb: ProgressCb = None,
 ) -> Path:
-    """Run multibeam CINR analysis and write multibeam_cinr.csv.
+    """Run multibeam CINR analysis and write coverage_grid.csv (spec of 20 Nov 2026).
+
+    The file has the coverage columns with the beam group (include_multibeam=True);
+    sat_id is the satellite's canonical id (geo-slot-i for an unnamed GEO slot).
 
     Args:
         state: ConstellationState (must have satellites with Satrec — GEO).
@@ -1167,11 +1223,10 @@ def run_multibeam_cinr(
     Returns:
         Path to the output CSV file.
     """
-    from csv_writers import write_multibeam_cinr_csv
     from multibeam_cinr_client import compute_multibeam_cinr_grid
 
     log = progress_cb or _noop_progress
-    out_path = output_dir / "multibeam_cinr.csv"
+    out_path = output_dir / "coverage_grid.csv"
 
     # Extract multibeam params
     beams = analysis_params.get("beams", [])
@@ -1194,11 +1249,7 @@ def run_multibeam_cinr(
     if state.constellation_params and state.constellation_params.get("mode") == "geo":
         p = state.constellation_params
         ts_iso = state.epoch.isoformat()
-        geo_pos = _constellation_geo_positions_http(
-            satellites=p["satellites"],
-            epoch_iso=p["epoch_iso"],
-            timesteps=[ts_iso],
-        )
+        geo_pos = _geo_positions_with_canonical_ids(p, [ts_iso])
         positions = (geo_pos or {}).get(ts_iso, [])
     else:
         positions = propagate_with_velocity(state.satellites, state.epoch)
@@ -1257,28 +1308,40 @@ def run_multibeam_cinr(
     _log_clutter_notices(getattr(result, "clutter", None), log)
     log(f"  Grid: {len(grid)} points computed")
 
+    # Clip to the preset boundary first, then build writer copies of the clipped
+    # points (the engine grid is not changed).
+    csv_timesteps = [{"time_iso": state.epoch.isoformat(), "grid": grid}]
     rows = len(grid)
     if boundary is not None:
         csv_timesteps, rows = filter_preset_csv_timesteps(
-            [{"grid": grid}],
+            csv_timesteps,
             preset_boundary_shape(boundary),
             label=preset_label(analysis_params),
             step_km=step_km,
             warn=log,
         )
-        grid = csv_timesteps[0]["grid"]
+    sat_id = sat.get("canonical_sat_id") or str(sat.get("id") or "")
+    csv_timesteps = [
+        {
+            **timestep,
+            "grid": build_multibeam_coverage_points(
+                timestep["grid"],
+                sat_id=sat_id,
+                sat_name=sat.get("name") or sat_id,
+                sat=sat,
+                min_el_deg=min_el_deg,
+                additional_losses_db=float(rf_params.get("additional_losses_db") or 0.0),
+                polarization_loss_db=float(rf_params.get("polarization_loss_db") or 0.0),
+            ),
+        }
+        for timestep in csv_timesteps
+    ]
 
-    # Write CSV
-    sat_info = {"lat": sat["lat"], "lon": sat["lon"], "alt_km": sat["alt_km"], "name": sat["name"]}
-    timestamp_iso = state.epoch.isoformat()
-    write_multibeam_cinr_csv(
-        grid,
-        timestamp_iso,
-        sat_info,
-        beams,
-        freq_reuse_factor,
-        bandwidth_mhz,
+    write_coverage_grid_csv(
+        csv_timesteps,
         out_path,
+        include_doppler=True,
+        include_multibeam=True,
         clutter=aggregate_clutter_timesteps(
             rf_params,
             [
@@ -1290,7 +1353,7 @@ def run_multibeam_cinr(
         ),
     )
 
-    log(f"Multibeam CINR written to {out_path} ({rows:,} rows)")
+    log(f"Coverage grid (multibeam) written to {out_path} ({rows:,} rows)")
     return out_path
 
 

@@ -1,4 +1,4 @@
-"""Test that write_multibeam_cinr_csv and write_multibeam_footprint_csv respect output_dir."""
+"""Test that the multi-beam coverage_grid.csv and write_multibeam_footprint_csv respect output_dir."""
 
 import csv
 import sys
@@ -9,10 +9,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from csv_writers import (
+    build_multibeam_coverage_points,
     write_all_footprints_csv,
     write_coverage_grid_csv,
     write_footprint_csv,
-    write_multibeam_cinr_csv,
     write_multibeam_footprint_csv,
 )
 
@@ -38,6 +38,23 @@ SAMPLE_GRID_POINT = {
     "cn_db": 17.1,
     "g_over_t_db_per_k": -24.6,
 }
+
+
+def _write_multibeam_csv(grid, out_path, **kwargs):
+    """Write a GEO multi-beam coverage_grid.csv the way the runs do (spec of 20 Nov 2026)."""
+    points = build_multibeam_coverage_points(
+        grid,
+        sat_id="geo-slot-0",
+        sat_name="GEO-1",
+        sat={"lat": 0.0, "lon": 77.0, "alt_km": 35786.0},
+        min_el_deg=10.0,
+        additional_losses_db=0.0,
+        polarization_loss_db=0.0,
+    )
+    write_coverage_grid_csv(
+        [{"time_iso": "2025-01-01T00:00:00Z", "grid": points}], out_path, include_multibeam=True, **kwargs
+    )
+
 
 SAMPLE_BEAM_FOOTPRINT = {
     "timestamp": "2025-01-01T00:00:00Z",
@@ -69,16 +86,8 @@ SAMPLE_FOOTPRINT = {
 
 class TestMultibeamCinrOutputDir:
     def test_default_writes_to_out_path(self, tmp_path):
-        out_path = tmp_path / "multibeam_cinr.csv"
-        write_multibeam_cinr_csv(
-            [SAMPLE_GRID_POINT],
-            "2025-01-01T00:00:00Z",
-            {"lat": 0.0, "lon": 77.0, "alt_km": 35786.0},
-            [{"label": "B1"}],
-            1,
-            100.0,
-            out_path,
-        )
+        out_path = tmp_path / "coverage_grid.csv"
+        _write_multibeam_csv([SAMPLE_GRID_POINT], out_path)
         assert out_path.exists()
         lines = out_path.read_text(encoding="utf-8").strip().split("\n")
         assert len(lines) == 2  # header + 1 data row
@@ -98,42 +107,24 @@ class TestMultibeamCinrOutputDir:
         redirect_dir = tmp_path / "user_scoped"
         # Don't create redirect_dir — writer should mkdir
 
-        out_path = default_dir / "multibeam_cinr.csv"
-        write_multibeam_cinr_csv(
-            [SAMPLE_GRID_POINT],
-            "2025-01-01T00:00:00Z",
-            {"lat": 0.0, "lon": 77.0, "alt_km": 35786.0},
-            [{"label": "B1"}],
-            1,
-            100.0,
-            out_path,
-            output_dir=redirect_dir,
-        )
+        out_path = default_dir / "coverage_grid.csv"
+        _write_multibeam_csv([SAMPLE_GRID_POINT], out_path, output_dir=redirect_dir)
         # File should exist in redirect_dir, NOT in default_dir
-        assert (redirect_dir / "multibeam_cinr.csv").exists()
-        assert not (default_dir / "multibeam_cinr.csv").exists()
+        assert (redirect_dir / "coverage_grid.csv").exists()
+        assert not (default_dir / "coverage_grid.csv").exists()
 
-    def test_footprint_multibeam_cinr_omits_unused_loss_columns(self, tmp_path):
-        out_path = tmp_path / "multibeam_cinr.csv"
-        write_multibeam_cinr_csv(
-            [SAMPLE_GRID_POINT],
-            "2025-01-01T00:00:00Z",
-            {"lat": 0.0, "lon": 77.0, "alt_km": 35786.0},
-            [{"label": "B1"}],
-            1,
-            100.0,
-            out_path,
-            include_clutter_column=False,
-        )
+    def test_multibeam_rows_have_no_c_dbm_or_retired_columns(self, tmp_path):
+        out_path = tmp_path / "coverage_grid.csv"
+        _write_multibeam_csv([SAMPLE_GRID_POINT], out_path)
         with out_path.open(newline="", encoding="utf-8") as f:
             reader = csv.DictReader(f)
-            assert "clutter_db" not in reader.fieldnames
-            assert "clutter_class" not in reader.fieldnames
-            assert "atmospheric_loss_db" not in reader.fieldnames
+            for retired in ("c_dbm", "pfd_dbw_m2", "per_beam_pfd_dbw_m2", "atmospheric_loss_db"):
+                assert retired not in reader.fieldnames
             assert "pfd_atm_dbw_m2" in reader.fieldnames
             row = next(reader)
 
-        assert row["c_dbm"] == "-80.00"
+        # The carrier power is the received power cell (rx_dbm of the point).
+        assert row["received_power_dbm"] == "-85.00"
         assert row["cinr_db"] == "15.00"
 
 
@@ -392,16 +383,8 @@ class TestMultibeamCinrCnBlankSentinel:
             **SAMPLE_GRID_POINT,
             "cn_db": None,  # Override: bandwidth absent
         }
-        out_path = tmp_path / "multibeam_cinr_nobw.csv"
-        write_multibeam_cinr_csv(
-            [point_no_bw],
-            "2025-01-01T00:00:00Z",
-            {"lat": 0.0, "lon": 77.0, "alt_km": 35786.0},
-            [{"label": "B1"}],
-            1,
-            100.0,
-            out_path,
-        )
+        out_path = tmp_path / "coverage_grid_nobw.csv"
+        _write_multibeam_csv([point_no_bw], out_path)
         lines = out_path.read_text(encoding="utf-8").strip().split("\n")
         data_row = lines[1].strip()
         cells = data_row.split(",")
@@ -417,16 +400,8 @@ class TestMultibeamCinrCnBlankSentinel:
     def test_cn0_and_g_over_t_present_when_cn_db_absent(self, tmp_path):
         """C/N0 and G/T must still be written even when cn_db is None."""
         point_no_bw = {**SAMPLE_GRID_POINT, "cn_db": None}
-        out_path = tmp_path / "multibeam_cinr_partial.csv"
-        write_multibeam_cinr_csv(
-            [point_no_bw],
-            "2025-01-01T00:00:00Z",
-            {"lat": 0.0, "lon": 77.0, "alt_km": 35786.0},
-            [{"label": "B1"}],
-            1,
-            100.0,
-            out_path,
-        )
+        out_path = tmp_path / "coverage_grid_partial.csv"
+        _write_multibeam_csv([point_no_bw], out_path)
         lines = out_path.read_text(encoding="utf-8").strip().split("\n")
         data_row = lines[1].strip()
         # cn0_db_hz (92.5) and g_over_t_db_per_k (-24.6) should appear

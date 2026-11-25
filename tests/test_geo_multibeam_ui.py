@@ -317,7 +317,7 @@ def test_multibeam_footprint_prepare_merges_cinr_clutter_counts(monkeypatch, tmp
     monkeypatch.setattr(satellite_planner, "_radio_multibeam_cinr_http", fake_multibeam)
     monkeypatch.setattr(satellite_planner, "resolve_output_dir", lambda: tmp_path)
     monkeypatch.setattr("csv_writers.write_multibeam_footprint_csv", lambda *args, **kwargs: None)
-    monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(satellite_planner, "write_coverage_grid_csv", lambda *args, **kwargs: None)
 
     response = client.get("/footprint", query_string=params)
     header_response = client.get(
@@ -404,7 +404,7 @@ def test_multibeam_footprint_overlay_clamps_padded_pole_bbox(
     monkeypatch.setattr(satellite_planner, "_radio_multibeam_cinr_http", fake_multibeam)
     monkeypatch.setattr(satellite_planner, "resolve_output_dir", lambda: tmp_path)
     monkeypatch.setattr("csv_writers.write_multibeam_footprint_csv", lambda *args, **kwargs: None)
-    monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(satellite_planner, "write_coverage_grid_csv", lambda *args, **kwargs: None)
 
     response = client.get("/footprint", query_string=params)
 
@@ -458,7 +458,7 @@ def test_multibeam_footprint_fallback_sends_fixed_five_degree_mask(monkeypatch, 
     )
     monkeypatch.setattr(satellite_planner, "resolve_output_dir", lambda: tmp_path)
     monkeypatch.setattr("csv_writers.write_multibeam_footprint_csv", lambda *args, **kwargs: None)
-    monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(satellite_planner, "write_coverage_grid_csv", lambda *args, **kwargs: None)
 
     response = client.get("/footprint", query_string=params)
 

@@ -912,7 +912,7 @@ function openMultibeamLog(manifest) {
     if (manifest) params.set('download', 'manifest');
     if (runId) params.set('run_id', runId);
     const query = params.toString();
-    window.location.href = '/multibeam_log' + (query ? '?' + query : '');
+    window.location.href = '/coverage_log' + (query ? '?' + query : '');
 }
 
 // Expose to global scope for HTML onclick

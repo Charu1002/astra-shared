@@ -239,6 +239,7 @@ from config_ui import (
 )
 from csv_writers import (
     EXPORT_MANIFEST_SCHEMA_VERSION,
+    build_multibeam_coverage_points,
     export_manifest_path,
     run_window_path,
     sanitize_point_csv_rows,
@@ -5916,7 +5917,6 @@ RUN_SCOPED_EXPORT_NAMES = (
     "point_analysis.csv",
     "coverage_grid.csv",
     "satellite_footprint.csv",
-    "multibeam_cinr.csv",
     "multibeam_footprint.csv",
 )
 
@@ -11829,12 +11829,13 @@ def globe():
         # Multibeam CINR branch (GEO + Coverage + multibeam_enabled)
         # This computes a single-timestep CINR grid and skips the normal temporal flow.
         if const_mode == "geo" and locals().get("multibeam_enabled") and locals().get("multibeam_beams"):
-            from csv_writers import write_multibeam_cinr_csv
             from multibeam_cinr_client import compute_multibeam_cinr_grid as _compute_cinr
 
+            # One epoch for the satellite position and the CSV timestamp (P-5).
+            epoch_dt = _to_utc(us.constellation_epoch or _dt.datetime.now(_dt.timezone.utc))
             # Get satellite position: propagate GEO constellation to get first sat
             all_sats = propagate_satellite_positions(
-                us.constellation_epoch or _dt.datetime.now(_dt.timezone.utc),
+                epoch_dt,
                 user_id=user_id,
                 pointing_mode=rf.get("pointing_mode", "nadir"),
             )
@@ -11936,25 +11937,37 @@ def globe():
             bounds = _annotate_requested_spacing(bounds, step_km, requested_step_km)
             us.progress.add_message(f"CINR grid complete: {len(grid)} points")
 
-            # Write CSV
-            now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            # Write coverage_grid.csv (spec of 20 Nov 2026): clip to the preset
+            # boundary first, then build writer copies of the clipped points; the
+            # engine grid stays as it is for the viewer payload below (P-2).
             out_dir = resolve_output_dir()
             multibeam_csv_timesteps, multibeam_rows = _preset_csv_timesteps(
-                [{"grid": grid}],
+                [{"time_iso": epoch_dt.isoformat(), "grid": grid}],
                 boundary,
                 (preset_type, country, state, city),
                 step_km=step_km,
                 warn=us.progress.add_message,
             )
-            multibeam_csv_grid = multibeam_csv_timesteps[0]["grid"]
-            write_multibeam_cinr_csv(
-                multibeam_csv_grid,
-                now_iso,
-                sat,
-                multibeam_beams,
-                freq_reuse_factor,
-                multibeam_bandwidth_mhz,
-                BASE_DIR / "multibeam_cinr.csv",
+            multibeam_csv_timesteps = [
+                {
+                    **timestep,
+                    "grid": build_multibeam_coverage_points(
+                        timestep["grid"],
+                        sat_id=sat["canonical_sat_id"],
+                        sat_name=sat.get("name") or sat["canonical_sat_id"],
+                        sat=sat,
+                        min_el_deg=min_el_deg,
+                        additional_losses_db=additional_losses_db,
+                        polarization_loss_db=polarization_loss_db,
+                    ),
+                }
+                for timestep in multibeam_csv_timesteps
+            ]
+            write_coverage_grid_csv(
+                multibeam_csv_timesteps,
+                BASE_DIR / "coverage_grid.csv",
+                include_doppler=True,
+                include_multibeam=True,
                 output_dir=out_dir,
                 clutter=_run_clutter_envelope_from_tally(
                     clutter_mode,
@@ -11963,8 +11976,8 @@ def globe():
                     _get_coverage_run_clutter_tally(us.progress, coverage_run_id),
                 ),
             )
-            us.progress.add_message(f"Wrote multibeam_cinr.csv ({multibeam_rows:,} rows)")
-            _publish_prepared_exports_to_run(coverage_run_id, "multibeam_cinr.csv")
+            us.progress.add_message(f"Wrote coverage_grid.csv ({multibeam_rows:,} rows)")
+            _publish_prepared_exports_to_run(coverage_run_id, "coverage_grid.csv")
 
             # Build payload (static single-timestep, like fixed mode)
             # Slim grid and AOI to remove fields only needed for CSV (already written above)
@@ -14331,43 +14344,6 @@ def coverage_log():
     return ("Coverage predictions not available. Run coverage prediction first.", 404)
 
 
-@APP.route("/multibeam_log")
-@login_required
-def multibeam_log():
-    """Open multibeam CINR CSV."""
-    us = get_user_state()
-    run_id = request.args.get("run_id")
-    out_dir = None
-    try:
-        out_dir = resolve_run_output_dir(run_id, create=False)
-    except Exception:
-        out_dir = None
-
-    candidates = []
-    if out_dir is not None:
-        candidates.append(out_dir)
-    if not run_id:
-        if us.active_project_name:
-            try:
-                active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
-
-                if out_dir is None or Path(active_dir) != Path(out_dir):
-                    candidates.append(active_dir)
-            except RuntimeError:
-                pass
-        candidates.append(BASE_DIR)
-
-    filename = "multibeam_cinr.csv"
-    if request.args.get("download") == "manifest":
-        filename = export_manifest_path(Path(filename)).name
-    for folder in candidates:
-        path = Path(folder) / filename
-        if path.exists():
-            return send_from_directory(str(Path(folder)), filename, as_attachment=True)
-
-    return ("Multibeam CINR data not available. Run multibeam analysis first.", 404)
-
-
 def _polygon_entry_public(entry: dict) -> dict:
     """Metadata-only view of a polygon entry (no geometry blob) for list/summary
     responses. Includes geojson_file (a filename, not the geometry itself) so the
@@ -16565,8 +16541,10 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
         # _mark_polygons_clean on a successful run), that CSV no longer
         # matches the configuration now being saved alongside it. Warn rather
         # than block: this is the same non-blocking pattern C1/H4's overlap
-        # warnings already use.
-        if "coverage_grid.csv" in csv_files_copied and run_polygon_dir is None:
+        # warnings already use. Only a Coverage run's grid depends on the
+        # polygons: a multi-beam Footprint run also saves a coverage_grid.csv,
+        # but records no polygons, so the warning would not apply to it.
+        if "coverage_grid.csv" in csv_files_copied and run_polygon_dir is None and analysis_mode == "coverage":
             stale_names = [p["name"] for p in us.coverage_polygons if p.get("results_stale")]
             if stale_names:
                 update_progress(
@@ -18878,6 +18856,12 @@ def footprint():
 
                 # Use first GEO satellite for multibeam
                 sat = satellites[0]
+                footprint_min_el_deg = 5.0  # Footprint keeps its fixed mask (spec §3.6)
+                # The canonical id of the first satellite, for the CSV copies only (spec §5.11).
+                try:
+                    multibeam_sat_id = canonical_coverage_sat_id(geo_sats[0], source="geo", slot_index=0, order_index=0)
+                except ValueError as exc:
+                    return _footprint_prepare_error_response(f"Invalid satellite id: {exc}", 400)
                 sat_lat_mb = sat["lat"]
                 sat_lon_mb = sat["lon"]
                 sat_alt_mb = sat["alt_km"]
@@ -18947,7 +18931,7 @@ def footprint():
                         freq_hz=rf_params.get("freq_hz", 12e9),
                         antenna_model=rf_params.get("antenna_model", "gaussian"),
                         custom_antenna=rf_params.get("custom_antenna"),
-                        min_el_deg=5.0,
+                        min_el_deg=footprint_min_el_deg,
                         cancel_event=us.engine_cancel_event,
                         owned_job_ids=us.radio_engine_jobs,
                         max_gain_dbi=rf_params.get("max_gain_dbi", 30.0),
@@ -18990,7 +18974,7 @@ def footprint():
                             beamwidth_deg=rf_params.get("beamwidth_deg", 4.5),
                             freq_hz=rf_params.get("freq_hz", 12e9),
                             antenna_model=rf_params.get("antenna_model", "gaussian"),
-                            min_el_deg=5.0,
+                            min_el_deg=footprint_min_el_deg,
                             clutter_mode=rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
                             clutter_percentile=rf_params.get("clutter_percentile"),
                             max_gain_dbi=rf_params.get("max_gain_dbi", 30.0),
@@ -19030,21 +19014,30 @@ def footprint():
                 if footprint_run_id and out_dir is not None and (Path(out_dir) / "multibeam_footprint.csv").is_file():
                     _publish_prepared_exports_to_run(footprint_run_id, "multibeam_footprint.csv")
 
-                # 4b. Write per-grid-point CINR data to multibeam_cinr.csv
+                # 4b. Write the per-grid-point CINR data to coverage_grid.csv (spec of
+                # 20 Nov 2026): writer copies of the engine points; cinr_grid stays as it
+                # is for the viewer. This run replaces Current's coverage_grid.csv.
                 if cinr_grid:
-                    us.progress.add_message("[Footprint] Writing multibeam_cinr.csv...")
-                    from csv_writers import write_multibeam_cinr_csv
-
-                    write_multibeam_cinr_csv(
-                        cinr_grid,
-                        timestamp_iso,
-                        sat,
-                        multibeam_beams,
-                        freq_reuse_factor,
-                        multibeam_bandwidth_mhz,
-                        REPO_ROOT / "multibeam_cinr.csv",
+                    us.progress.add_message("[Footprint] Writing coverage_grid.csv...")
+                    write_coverage_grid_csv(
+                        [
+                            {
+                                "time_iso": timestamp_iso,
+                                "grid": build_multibeam_coverage_points(
+                                    cinr_grid,
+                                    sat_id=multibeam_sat_id,
+                                    sat_name=sat.get("name") or multibeam_sat_id,
+                                    sat=sat,
+                                    min_el_deg=footprint_min_el_deg,
+                                    additional_losses_db=float(rf_params.get("additional_losses_db", 0.0) or 0.0),
+                                    polarization_loss_db=float(rf_params.get("polarization_loss_db", 0.0) or 0.0),
+                                ),
+                            }
+                        ],
+                        REPO_ROOT / "coverage_grid.csv",
+                        include_doppler=True,
+                        include_multibeam=True,
                         output_dir=out_dir,
-                        include_clutter_column=False,
                         clutter=multibeam_clutter
                         or _run_clutter_envelope_from_tally(
                             rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
@@ -19054,9 +19047,9 @@ def footprint():
                         ),
                     )
                     # The footprint viewer's CINR links carry this run's id, and
-                    # /multibeam_log offers no Current fallback once one is supplied, so
+                    # /coverage_log offers no Current fallback once one is supplied, so
                     # the export has to be published where the viewer will look.
-                    _publish_prepared_exports_to_run(footprint_run_id, "multibeam_cinr.csv")
+                    _publish_prepared_exports_to_run(footprint_run_id, "coverage_grid.csv")
 
                 # 5. Store data in dedicated global
                 viewer_satellites = [
