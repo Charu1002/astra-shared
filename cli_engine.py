@@ -732,6 +732,15 @@ def _log_clutter_notices(envelope: dict | None, log: ProgressCb = None) -> None:
             logger(f"  Clutter notice: {message}")
 
 
+def _footprint_velocity_km_s(position: dict) -> dict:
+    """Copy of a satellite state with its m/s velocity in km/s for Radio Footprint."""
+    converted = dict(position)
+    for key in ("vel_x", "vel_y", "vel_z"):
+        if converted.get(key) is not None:
+            converted[key] = float(converted[key]) / 1000.0
+    return converted
+
+
 def compute_footprint_timestep(
     state: ConstellationState,
     sim_time: _dt.datetime,
@@ -755,6 +764,9 @@ def compute_footprint_timestep(
         positions = propagate_with_velocity(state.satellites, sim_time)
     if not positions:
         return {"timestamp": sim_time.isoformat(), "footprints": []}
+    # These states carry velocity in m/s (SGP4 here, or the Constellation
+    # engine); Radio's Footprint request takes km/s. Convert once, on copies.
+    positions = [_footprint_velocity_km_s(p) for p in positions]
 
     # Footprint computation excludes atmospheric and PFD fields.  Keep the
     # versioned clutter keys so the radio-engine payload normalizer can reject
