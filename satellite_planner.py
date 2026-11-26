@@ -178,6 +178,7 @@ from astra_shared.earth_fixed_validation import (
 )
 from astra_shared.geo_math import (
     compute_elevation,
+    geodetic_to_ecef,
     latlon_to_ecef,
 )
 from astra_shared.geo_math import (
@@ -9817,11 +9818,8 @@ def view():
         start_iso = _dt.datetime.now(_dt.timezone.utc).isoformat().replace("+00:00", "Z")
         period = 0.0  # No orbital period for fixed satellite
 
-        # Convert geodetic to ECEF coordinates (in meters for RF log compatibility)
-        sat_x_km, sat_y_km, sat_z_km = latlon_to_ecef(fixed_sat_lat, fixed_sat_lon, fixed_sat_alt_km)
-        sat_x_m = sat_x_km * 1000.0
-        sat_y_m = sat_y_km * 1000.0
-        sat_z_m = sat_z_km * 1000.0
+        # WGS84 ECEF in metres, the batch-Point position unit
+        sat_x_m, sat_y_m, sat_z_m = geodetic_to_ecef(fixed_sat_lat, fixed_sat_lon, fixed_sat_alt_km * 1000.0)
 
         # Build sat_data with positions array format [iso, x, y, z, vx, vy, vz] per timestep
         # positions array format: [iso, x, y, z, vx, vy, vz] for each timestep

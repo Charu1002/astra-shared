@@ -15,7 +15,7 @@ from typing import Any, Callable
 from astra_shared.clutter_config import ClutterTally, build_clutter_envelope
 from astra_shared.coverage_identity import canonical_coverage_sat_id
 from astra_shared.earth_fixed_validation import EarthFixedRuntimeError
-from astra_shared.geo_math import ecef_to_geodetic, latlon_to_ecef, teme_state_to_ecef
+from astra_shared.geo_math import ecef_to_geodetic, geodetic_to_ecef, teme_state_to_ecef
 from astra_shared.param_parsing import _get_float, _get_int
 from sgp4.api import jday
 
@@ -329,8 +329,7 @@ def _setup_fixed(
 
     if analysis_mode == "point":
         # Build flat positions array for point analysis
-        x_km, y_km, z_km = latlon_to_ecef(lat, lon, alt_km)
-        x_m, y_m, z_m = x_km * 1000.0, y_km * 1000.0, z_km * 1000.0
+        x_m, y_m, z_m = geodetic_to_ecef(lat, lon, alt_km * 1000.0)
 
         duration_h, step_s = _get_duration_step(config)
         n_steps = max(1, int(duration_h * 3600 / step_s))
