@@ -935,13 +935,14 @@ def extract_rf_params(config: dict, *, prepared_rf: dict | None = None) -> dict:
 
     Returns:
         Canonical RF params dict from parse_rf_params().
+
+    An RF block with no mask parses at 10 degrees in every mode (A0 plan §6.5);
+    an explicit 0 is kept. Point and Coverage get the Analysis value installed
+    by rf_with_analysis_min_elevation, so this default reaches Footprint and
+    multibeam Coverage, which keep their saved RF aliases.
     """
-    analysis_mode = (config.get("analysis") or {}).get("mode", "point")
     rf = prepared_rf if prepared_rf is not None else rf_with_analysis_min_elevation(config)[0]
-    return parse_rf_params(
-        rf,
-        path_default_min_elevation_deg=10.0 if analysis_mode == "coverage" else 5.0,
-    )
+    return parse_rf_params(rf, path_default_min_elevation_deg=10.0)
 
 
 def extract_constellation_params(config: dict) -> tuple[str, dict]:

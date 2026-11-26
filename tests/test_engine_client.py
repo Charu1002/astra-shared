@@ -882,3 +882,354 @@ class TestRadioCoverageCnPayload:
         assert "system_noise_temp_k" in rf_payload, "Coverage rf payload must include system_noise_temp_k"
         assert rf_payload["system_noise_temp_k"] == 310.0
         assert rf_payload.get("bandwidth_hz") == 10e6
+
+
+# ---------------------------------------------------------------------------
+# G09 (A0 plan §6.4): the wrapper x stage table
+#
+# One case per cell of the §6.4 table: what each Radio wrapper returns or raises at
+# each failure stage, with the exact HTTP calls it makes (the health call counts).
+# A change to a cell is a reviewed code change, so this pins the delivered behaviour.
+# ---------------------------------------------------------------------------
+
+from astra_shared.rf_schema import RfConfigError  # noqa: E402
+
+from engine_client import (  # noqa: E402
+    EngineInputError,
+    RadioRuntimeError,
+    RadioValidationError,
+    radio_antenna_pattern,
+    radio_atmospheric_attenuation,
+)
+
+HEALTH = ("GET", "/health")
+STATUS = ("GET", "/jobs/j1/status")
+RESULT = ("GET", "/jobs/j1/result")
+RUNTIME_BODY = {
+    "error": "earth_fixed_runtime_failed",
+    "errors": [{"code": "coverage_propagation_failed", "field": None, "message": "x"}],
+}
+D = "D"  # {"error": "Radio engine request failed", "detail": str(exc)}
+
+
+class _Resp:
+    def __init__(self, status_code: int = 200, body=None):
+        self.status_code = status_code
+        self.ok = status_code < 400
+        self._body = {} if body is None else body
+
+    def json(self):
+        return self._body
+
+    def raise_for_status(self):
+        if not self.ok:
+            raise requests.HTTPError(f"{self.status_code} error", response=self)
+
+
+class _ScriptedSession:
+    """Answers each (method, path) from a script and records every call."""
+
+    def __init__(self, script):
+        self.script = script
+        self.calls: list[tuple[str, str]] = []
+
+    def _answer(self, method, url):
+        path = "/" + url.split("://", 1)[-1].split("/", 1)[1]
+        self.calls.append((method, path))
+        answer = self.script(method, path)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    def post(self, url, **_kwargs):
+        return self._answer("POST", url)
+
+    def get(self, url, **_kwargs):
+        return self._answer("GET", url)
+
+
+@pytest.fixture
+def scripted(monkeypatch):
+    """Install a scripted session; return a function that sets the script."""
+    holder = {}
+    monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+    monkeypatch.setattr(engine_client, "_session", lambda base_url: holder["session"])
+    monkeypatch.setattr(engine_client, "time", MagicMock(monotonic=lambda: 0.0, sleep=lambda s: None))
+    monkeypatch.setattr(engine_client, "_interruptible_sleep", lambda *a, **k: False)
+
+    def install(script):
+        holder["session"] = _ScriptedSession(script)
+        return holder["session"]
+
+    return install
+
+
+SAT = {"id": "S1", "name": "S1", "lat": 0.0, "lon": 77.0, "alt_km": 550.0}
+RF = {"rf_schema_version": 1, "clutter_mode": "disabled", "clutter_percentile": None}
+BAD_RF = {"rf_schema_version": 99}  # local RfConfigError before any request
+WRAPPERS = {
+    "coverage": (lambda rf: radio_coverage([SAT], rf), "/jobs/coverage", False),
+    "multibeam": (
+        lambda rf: radio_multibeam_cinr(0.0, 77.0, 35786.0, [{"target_lat": 12.0, "target_lon": 77.0}], rf),
+        "/jobs/multibeam-cinr",
+        False,
+    ),
+    "scalar_point": (lambda rf: radio_point_analysis({"rf": rf}), "/jobs/point-analysis", False),
+    "atmospheric": (
+        lambda rf: radio_atmospheric_attenuation([0.0], [0.0], [30.0], 12e9),
+        "/utils/atmospheric-attenuation",
+        True,
+    ),
+    "rf_log": (lambda rf: radio_rf_log([{"id": "S1", "positions": []}], 0.0, 0.0, rf), "/jobs/rf-log", True),
+    "bulk_point": (lambda rf: radio_point_analysis_bulk([SAT], 0.0, 0.0, rf), "/utils/point-analysis-bulk", True),
+    "footprint": (lambda rf: radio_footprint([SAT], rf, -130.0, "2026-01-01T00:00:00Z"), "/jobs/footprint", True),
+    "antenna_pattern": (lambda rf: radio_antenna_pattern(rf), "/utils/antenna-pattern", True),
+}
+ASYNC = {"coverage", "multibeam", "rf_log", "footprint"}
+
+
+def _script(path: str, *, submit=None, status=None, result=None):
+    """A script: /health ok; the submit, status and result answers as given."""
+
+    def script(method, request_path):
+        if request_path == "/health":
+            return _Resp(200, {"status": "ok"})
+        if method == "POST" and request_path == path:
+            return submit if submit is not None else _Resp(200, {"id": "j1"})
+        if request_path == "/jobs/j1/status":
+            return status
+        if request_path == "/jobs/j1/result":
+            return result
+        raise AssertionError(f"unexpected call {method} {request_path}")
+
+    return script
+
+
+def _run(scripted, name, rf=RF):
+    call, path, _health = WRAPPERS[name]
+    session = scripted(_script(path, **_STAGE))
+    try:
+        outcome = call(rf)
+    except BaseException as exc:  # noqa: BLE001 - the outcome under test
+        outcome = exc
+    return outcome, session.calls
+
+
+def _check(outcome, calls, expected_outcome, expected_calls):
+    if isinstance(expected_outcome, type):
+        assert isinstance(outcome, expected_outcome), outcome
+    elif expected_outcome == D:
+        assert isinstance(outcome, dict) and outcome["error"] == "Radio engine request failed", outcome
+        assert outcome["detail"]
+    else:
+        assert outcome is expected_outcome, outcome
+    assert calls == expected_calls
+
+
+def _prefix(name):
+    _call, path, health = WRAPPERS[name]
+    return ([HEALTH] if health else []), ("POST", path)
+
+
+_STAGE: dict = {}
+
+
+def _stage(**answers):
+    _STAGE.clear()
+    _STAGE.update(answers)
+
+
+# Column 1: local config error. "—" for the three wrappers that send no parsed RF block.
+LOCAL = {
+    "coverage": (RfConfigError, []),
+    "multibeam": (RfConfigError, []),
+    "rf_log": (RfConfigError, [HEALTH]),
+    "bulk_point": (RfConfigError, [HEALTH]),
+    "footprint": (RfConfigError, [HEALTH]),
+}
+
+
+@pytest.mark.parametrize("name", list(LOCAL))
+def test_g09_local_config_error_raises_before_any_request(scripted, name):
+    _stage()
+    outcome, calls = _run(scripted, name, rf=BAD_RF)
+    _check(outcome, calls, *LOCAL[name])
+
+
+@pytest.mark.parametrize("name", list(LOCAL))
+def test_g09_local_clutter_error_raises_before_any_request(scripted, name):
+    _stage()
+    outcome, calls = _run(scripted, name, rf={"rf_schema_version": 1, "clutter_mode": "bogus"})
+    _check(outcome, calls, ClutterConfigError, LOCAL[name][1])
+
+
+# Column 2: untyped 400/422 at submit.
+UNTYPED_SUBMIT = {
+    "coverage": None,
+    "multibeam": None,
+    "scalar_point": None,
+    "atmospheric": None,
+    "rf_log": D,
+    "bulk_point": D,
+    "footprint": D,
+    "antenna_pattern": D,
+}
+
+
+@pytest.mark.parametrize("status_code", [400, 422])
+@pytest.mark.parametrize("name", list(WRAPPERS))
+def test_g09_untyped_submit_rejection(scripted, name, status_code):
+    _stage(submit=_Resp(status_code, {"error": "invalid_rf_config", "detail": "flat"}))
+    outcome, calls = _run(scripted, name)
+    health, post = _prefix(name)
+    _check(outcome, calls, UNTYPED_SUBMIT[name], [*health, post])
+
+
+# Column 3: typed 400 at submit, for every wrapper.
+TYPED = [
+    (400, "invalid_numeric_input", EngineInputError),
+    (422, "invalid_numeric_input", EngineInputError),
+    (400, "invalid_custom_antenna", EngineInputError),
+    (400, "request_validation_failed", RadioValidationError),
+    (400, "invalid_clutter_config", ClutterConfigError),
+]
+
+
+@pytest.mark.parametrize(("status_code", "code", "cls"), TYPED)
+@pytest.mark.parametrize("name", list(WRAPPERS))
+def test_g09_typed_submit_rejection_raises(scripted, name, status_code, code, cls):
+    body = {"error": code, "detail": "named field", "errors": [{"code": "eirp_invalid", "field": "eirp"}]}
+    _stage(submit=_Resp(status_code, body))
+    outcome, calls = _run(scripted, name)
+    health, post = _prefix(name)
+    _check(outcome, calls, cls, [*health, post])
+    if cls is RadioValidationError:
+        assert outcome.codes == ["eirp_invalid"]
+        assert not isinstance(outcome, EngineInputError)
+
+
+# Column 4: a generic FAILED job (no runtime envelope); the client then fetches
+# /result, which carries Radio's typed 500.
+GENERIC_FAILED = {
+    "coverage": RadioRuntimeError,
+    "multibeam": None,
+    "rf_log": RadioRuntimeError,
+    "footprint": D,
+}
+
+
+@pytest.mark.parametrize("name", list(GENERIC_FAILED))
+def test_g09_generic_failed_job_reads_the_result(scripted, name):
+    _stage(status=_Resp(200, {"status": "FAILED"}), result=_Resp(500, RUNTIME_BODY))
+    outcome, calls = _run(scripted, name)
+    health, post = _prefix(name)
+    _check(outcome, calls, GENERIC_FAILED[name], [*health, post, STATUS, RESULT])
+    if GENERIC_FAILED[name] is RadioRuntimeError:
+        assert outcome.codes == ["coverage_propagation_failed"]
+
+
+def test_g09_untyped_failed_job_is_a_generic_job_failure(scripted):
+    # FAILED with an untyped /result: the client names a generic job failure.
+    _stage(status=_Resp(200, {"status": "FAILED"}), result=_Resp(500, {"error": "boom"}))
+    outcome, calls = _run(scripted, "coverage")
+    assert isinstance(outcome, RadioRuntimeError) and outcome.codes == ["engine_job_failed"]
+    assert calls == [("POST", "/jobs/coverage"), STATUS, RESULT]
+
+
+# Column 5: the status or result GET fails.
+GET_FAILS = {"coverage": None, "multibeam": None, "rf_log": D, "footprint": D}
+
+
+@pytest.mark.parametrize("name", list(GET_FAILS))
+@pytest.mark.parametrize("where", ["status", "result"])
+def test_g09_status_or_result_http_error(scripted, name, where):
+    if where == "status":
+        _stage(status=_Resp(500, {"error": "boom"}))
+    else:
+        _stage(status=_Resp(200, {"status": "COMPLETED", "result_ready": True}), result=_Resp(500, {"error": "boom"}))
+    outcome, calls = _run(scripted, name)
+    health, post = _prefix(name)
+    tail = [STATUS] if where == "status" else [STATUS, RESULT]
+    _check(outcome, calls, GET_FAILS[name], [*health, post, *tail])
+
+
+@pytest.mark.parametrize("name", list(GET_FAILS))
+@pytest.mark.parametrize("exc", [requests.exceptions.ConnectionError, requests.exceptions.Timeout])
+def test_g09_status_connection_failure(scripted, name, exc):
+    _stage(status=exc("down"))
+    outcome, calls = _run(scripted, name)
+    health, post = _prefix(name)
+    if name == "coverage":
+        # The whole job is posted again, up to ENGINE_HTTP_MAX_RETRIES times.
+        attempts = engine_client.ENGINE_HTTP_MAX_RETRIES + 1
+        _check(outcome, calls, None, [post, STATUS] * attempts)
+    else:
+        _check(outcome, calls, GET_FAILS[name], [*health, post, STATUS])
+
+
+# Column 6: a typed runtime failure. Async: the EarthFixedRuntimeError envelope on
+# /status, before any /result call. Sync: Radio's typed 500 body.
+TYPED_RUNTIME = {
+    "coverage": RadioRuntimeError,
+    "multibeam": None,
+    "scalar_point": None,
+    "atmospheric": None,
+    "rf_log": RadioRuntimeError,
+    "bulk_point": RadioRuntimeError,
+    "footprint": D,
+    "antenna_pattern": D,
+}
+
+
+@pytest.mark.parametrize("name", list(TYPED_RUNTIME))
+def test_g09_typed_runtime_failure(scripted, name):
+    health, post = _prefix(name)
+    if name in ASYNC:
+        _stage(status=_Resp(200, {"status": "FAILED", "error_envelope": RUNTIME_BODY}))
+        expected_calls = [*health, post, STATUS]
+    else:
+        _stage(submit=_Resp(500, RUNTIME_BODY))
+        expected_calls = [*health, post]
+    outcome, calls = _run(scripted, name)
+    _check(outcome, calls, TYPED_RUNTIME[name], expected_calls)
+
+
+# Column 7: a transport error, or an untyped (flat) 5xx, at submit.
+TRANSPORT = {
+    "coverage": None,
+    "multibeam": None,
+    "scalar_point": None,
+    "atmospheric": None,
+    "rf_log": D,
+    "bulk_point": D,
+    "footprint": D,
+    "antenna_pattern": D,
+}
+
+
+@pytest.mark.parametrize("name", list(TRANSPORT))
+@pytest.mark.parametrize("exc", [requests.exceptions.ConnectionError, requests.exceptions.Timeout])
+def test_g09_transport_error_at_submit(scripted, name, exc):
+    _stage(submit=exc("down"))
+    outcome, calls = _run(scripted, name)
+    health, post = _prefix(name)
+    posts = engine_client.ENGINE_HTTP_MAX_RETRIES + 1 if name == "coverage" else 1
+    _check(outcome, calls, TRANSPORT[name], [*health, *[post] * posts])
+
+
+@pytest.mark.parametrize("name", list(TRANSPORT))
+def test_g09_flat_5xx_at_submit(scripted, name):
+    _stage(submit=_Resp(500, {"error": "proxy error"}))
+    outcome, calls = _run(scripted, name)
+    health, post = _prefix(name)
+    _check(outcome, calls, TRANSPORT[name], [*health, post])
+
+
+def test_g09_multibeam_client_turns_none_into_a_runtime_error(monkeypatch):
+    import multibeam_cinr_client
+
+    monkeypatch.setattr(multibeam_cinr_client, "_radio_multibeam_cinr_http", lambda **kwargs: None)
+    with pytest.raises(RuntimeError, match="requires the radio engine"):
+        multibeam_cinr_client.compute_multibeam_cinr_grid(
+            0.0, 77.0, 35786.0, [{"target_lat": 12.0, "target_lon": 77.0}]
+        )
