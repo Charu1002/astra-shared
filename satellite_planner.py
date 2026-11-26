@@ -5207,6 +5207,77 @@ def _configured_coverage_manifest(
     ]
 
 
+def _engine_coverage_axes(
+    center_lat: float,
+    center_lon: float,
+    step_km: float,
+    span_km: float,
+    bbox: tuple[float, float, float, float] | None,
+) -> tuple[list[float], list[float], dict]:
+    """The latitude/longitude axes and bounds the radio engine samples for a Coverage tick.
+
+    A0 plan §7.7 item 8: an N/A tick (no satellite) must use the same axes, sampling
+    bounds and coarsening as a served tick. A served tick's grid is built by the engine
+    from the step sent (the engine does not coarsen), with
+    ``rf_vectorized.generate_grid_arrays_from_bbox`` when a bbox is sent and
+    ``rf_vectorized.generate_grid_arrays`` otherwise (radio #71). This reproduces both,
+    including numpy's ``arange`` half-step endpoint rule, so the two ticks agree.
+    """
+    lat_km_to_deg = 1.0 / 110.574
+    if bbox is not None:
+        lon_start, lat_start, lon_end, lat_end = bbox
+        mid_lat = (lat_start + lat_end) / 2.0
+        lon_km_to_deg = 1.0 / (111.320 * np.cos(np.radians(mid_lat)) + 1e-9)
+        lat_step_deg = step_km * lat_km_to_deg
+        lon_step_deg = step_km * lon_km_to_deg
+        lat_1d = np.arange(lat_start, lat_end + lat_step_deg * 0.5, lat_step_deg)
+        lon_1d = np.arange(lon_start, lon_end + lon_step_deg * 0.5, lon_step_deg)
+        lat_1d = np.clip(lat_1d, -90.0, 90.0)
+        south, north = float(lat_start), float(lat_end)
+    else:
+        raw_lon_km_to_deg = 1.0 / (111.320 * np.cos(np.radians(center_lat)))
+        # Near a pole, cap the longitude conversion at one complete world wrap.
+        capped_lon_span = span_km > 0 and raw_lon_km_to_deg > 180.0 / span_km
+        lon_km_to_deg = min(raw_lon_km_to_deg, 180.0 / span_km) if span_km > 0 else raw_lon_km_to_deg
+        lat_start = center_lat - span_km * lat_km_to_deg
+        lat_end = center_lat + span_km * lat_km_to_deg
+        lon_start = center_lon - span_km * lon_km_to_deg
+        lon_end = center_lon + span_km * lon_km_to_deg
+        lat_step_deg = step_km * lat_km_to_deg
+        lon_step_deg = step_km * lon_km_to_deg
+        lat_1d = np.arange(lat_start, lat_end + lat_step_deg * 0.5, lat_step_deg)
+        lon_1d = np.arange(lon_start, lon_end + lon_step_deg * 0.5, lon_step_deg)
+        # Rows beyond a pole are not distinct ground points: drop them, snapping only
+        # float representations of the pole itself.
+        keep_lat = (lat_1d >= -90.0 - 1e-9) & (lat_1d <= 90.0 + 1e-9)
+        lat_1d = np.clip(lat_1d[keep_lat], -90.0, 90.0)
+        if lat_1d.size == 0:
+            lat_1d = np.array([float(center_lat)])
+        # The endpoints of a capped full-world span name the same meridian.
+        if capped_lon_span and lon_1d.size > 1 and abs(lon_1d[-1] - lon_1d[0] - 360.0) < 1e-9:
+            lon_1d = lon_1d[:-1]
+        south = float(lat_start) if lat_start >= -90.0 else float(lat_1d[0])
+        north = float(lat_end) if lat_end <= 90.0 else float(lat_1d[-1])
+        if south > north:
+            north = float(lat_1d[-1])
+
+    bounds = {
+        "west": float(lon_start),
+        "south": south,
+        "east": float(lon_end),
+        "north": north,
+        "latSteps": len(lat_1d),
+        "lonSteps": len(lon_1d),
+        "effectiveLatStepDeg": float(lat_step_deg),
+        "effectiveLonStepDeg": float(lon_step_deg),
+        "boundsSchemaVersion": BOUNDS_SCHEMA_VERSION,
+        # Deprecated aliases retained for legacy consumers.
+        "latStep": float(lat_step_deg),
+        "lonStep": float(lon_step_deg),
+    }
+    return [float(v) for v in lat_1d], [float(v) for v in lon_1d], bounds
+
+
 def build_na_grid(
     center_lat: float,
     center_lon: float,
@@ -5221,7 +5292,10 @@ def build_na_grid(
 
     Generates grid coordinates with N/A marker values for RF fields.
     Used to preserve time series continuity when no satellite meets
-    minimum elevation criteria.
+    minimum elevation criteria. The axes and bounds are the ones the radio
+    engine samples for a served tick with the same inputs (A0 plan §7.7 item 8),
+    so a served-to-N/A transition keeps the grid. Like the engine, it does not
+    coarsen: the step is the one a served tick would send.
 
     N/A Marker Values:
         - sat_id: "NO_VISIBLE_SAT"
@@ -5231,77 +5305,10 @@ def build_na_grid(
         - fspl, pattern_db, clutter, doppler_hz: 0
         - rx (received_power): -999
     """
-    us = get_user_state(user_id)
-    # Captured before the MAX_GRID_POINTS coarsening below changes step_km (GA-011/015).
     requested_for_grid = step_km if requested_step_km is None else requested_step_km
-    lat_km_to_deg = 1.0 / 110.574
-    lon_km_to_deg = 1.0 / (111.320 * math.cos(math.radians(center_lat)) + 1e-6)
-    capped_lon_span = False
-
-    if bbox is not None:
-        lon_start, lat_start, lon_end, lat_end = bbox
-    else:
-        span_km = radius_km if radius_km else 500
-        # Issue #64: mirror the engine's span-grid pole rules (generate_grid_arrays).
-        # Near a pole, cap the longitude conversion at one complete world wrap.
-        if span_km > 0 and lon_km_to_deg > 180.0 / span_km:
-            lon_km_to_deg = 180.0 / span_km
-            capped_lon_span = True
-        lat_start = center_lat - span_km * lat_km_to_deg
-        lon_start = center_lon - span_km * lon_km_to_deg
-        lat_end = center_lat + span_km * lat_km_to_deg
-        lon_end = center_lon + span_km * lon_km_to_deg
-
-    lat_steps = int((lat_end - lat_start) / (step_km * lat_km_to_deg)) + 1
-    lon_steps = int((lon_end - lon_start) / (step_km * lon_km_to_deg)) + 1
-
-    # Limit to MAX_GRID_POINTS
-    total_pts = lat_steps * lon_steps
-    if total_pts > MAX_GRID_POINTS:
-        original_step = step_km
-        area_deg2 = (lat_end - lat_start) * (lon_end - lon_start)
-        target_step_deg = math.sqrt(area_deg2 / MAX_GRID_POINTS)
-        step_km = max(step_km, target_step_deg / lat_km_to_deg)
-        lat_steps = int((lat_end - lat_start) / (step_km * lat_km_to_deg)) + 1
-        lon_steps = int((lon_end - lon_start) / (step_km * lon_km_to_deg)) + 1
-        new_total = lat_steps * lon_steps
-        us.progress.add_message(
-            f"Grid points ({total_pts:,}) exceeds limit of {MAX_GRID_POINTS:,}. Step size adjusted from {original_step:.2f} km to {step_km:.2f} km ({new_total:,} points)."
-        )
-
-    lat_values = [lat_start + i * step_km * lat_km_to_deg for i in range(lat_steps)]
-    lon_values = [lon_start + j * step_km * lon_km_to_deg for j in range(lon_steps)]
-    south, north = lat_start, lat_end
-    if bbox is None:
-        # Issue #64 (61-G): rows beyond a pole are not distinct ground points.
-        # Drop them, snapping only float representations of the pole itself.
-        lat_values = [min(90.0, max(-90.0, lat)) for lat in lat_values if -90.0 - 1e-9 <= lat <= 90.0 + 1e-9]
-        if not lat_values:
-            lat_values = [float(center_lat)]
-        # The endpoints of a capped full-world span name the same meridian.
-        if capped_lon_span and len(lon_values) > 1 and abs(lon_values[-1] - lon_values[0] - 360.0) < 1e-9:
-            lon_values = lon_values[:-1]
-        south = lat_start if lat_start >= -90.0 else lat_values[0]
-        north = lat_end if lat_end <= 90.0 else lat_values[-1]
-        if south > north:
-            north = lat_values[-1]
-        lat_steps = len(lat_values)
-        lon_steps = len(lon_values)
-
-    bounds = {
-        "west": lon_start,
-        "south": south,
-        "east": lon_end,
-        "north": north,
-        "latSteps": lat_steps,
-        "lonSteps": lon_steps,
-        "effectiveLatStepDeg": step_km * lat_km_to_deg,
-        "effectiveLonStepDeg": step_km * lon_km_to_deg,
-        "boundsSchemaVersion": BOUNDS_SCHEMA_VERSION,
-        # Deprecated aliases retained for legacy consumers.
-        "latStep": step_km * lat_km_to_deg,
-        "lonStep": step_km * lon_km_to_deg,
-    }
+    lat_values, lon_values, bounds = _engine_coverage_axes(
+        center_lat, center_lon, step_km, radius_km if radius_km else 500, bbox
+    )
 
     points = []
     for lat in lat_values:
@@ -5325,8 +5332,6 @@ def build_na_grid(
                     "doppler_hz": 0,
                 }
             )
-            if len(points) >= MAX_GRID_POINTS:
-                return points, _annotate_requested_spacing(bounds, step_km, requested_for_grid)
 
     return points, _annotate_requested_spacing(bounds, step_km, requested_for_grid)
 

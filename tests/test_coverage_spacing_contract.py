@@ -94,19 +94,21 @@ def test_every_grid_builder_call_passes_an_explicit_request():
     assert missing == []
 
 
-def test_build_na_grid_declares_the_version_and_flags_its_own_coarsening(monkeypatch):
+def test_build_na_grid_declares_the_version_and_does_not_coarsen_on_its_own(monkeypatch):
+    # A0 plan §7.7 item 8: the engine does not coarsen a served tick, so the N/A tick
+    # keeps the step it was given too. A request that differs (a polygon component
+    # coarsened to the shared budget before both builders) is still reported.
     monkeypatch.setattr(sp, "MAX_GRID_POINTS", 50)
     user = "spacing-contract-test"
     sp.get_user_state(user).coverage_aoi = None
 
-    points, bounds = sp.build_na_grid(10.0, 20.0, 5.0, radius_km=100.0, user_id=user, requested_step_km=5.0)
+    points, bounds = sp.build_na_grid(10.0, 20.0, 5.0, radius_km=100.0, user_id=user, requested_step_km=2.5)
 
     assert bounds["boundsSchemaVersion"] == 2
-    effective_km = bounds["effectiveLatStepDeg"] * 110.574
-    assert effective_km > 5.0  # coarsened to fit the limit
-    assert bounds["requestedStepKm"] == 5.0
+    assert bounds["effectiveLatStepDeg"] * 110.574 == pytest.approx(5.0)
+    assert bounds["requestedStepKm"] == 2.5
     assert bounds["spacingWasAdjusted"] is True
-    assert len(points) <= 50
+    assert len(points) == bounds["latSteps"] * bounds["lonSteps"] > 50
 
 
 def test_build_na_grid_without_coarsening_is_not_adjusted():
