@@ -755,6 +755,10 @@ function populateForm(data) {
         if (!Array.isArray(targets) && rf.targets_json) {
             try { targets = JSON.parse(rf.targets_json); } catch (error) { targets = []; }
         }
+        // The loaded project starts its own target ID ledger.
+        if (typeof window.resetEarthFixedTargetIdLedger === 'function') {
+            window.resetEarthFixedTargetIdLedger();
+        }
         window.setEarthFixedTargets(targets || []);
     }
     // Earth-fixed uses the Analysis tab min elevation (issue #131). Older
@@ -1138,12 +1142,38 @@ function beforeUnloadHandler(e) {
     return e.returnValue;
 }
 
-function showProjectMessage(message, isError = false, persistent = false) {
+function dismissProjectMessage(msgEl, force = false) {
+    if (!force && msgEl.classList.contains('persistent')) return;
+
+    msgEl.className = 'project-message';
+    msgEl.textContent = '';
+
+    if (msgEl._hideTimer) {
+        clearTimeout(msgEl._hideTimer);
+        msgEl._hideTimer = null;
+    }
+}
+
+function importResultMessageArgs(data) {
+    const conversionNotice = data.rf_conversion_notice || '';
+    const suffix = conversionNotice ? ` ${conversionNotice}` : '';
+    if (data.custom_antenna_message) {
+        return [data.custom_antenna_message + suffix, true, true, false];
+    }
+    return [
+        'Project imported. Run simulation to generate results.' + suffix,
+        false,
+        Boolean(conversionNotice),
+        Boolean(conversionNotice),
+    ];
+}
+
+function showProjectMessage(message, isError = false, persistent = false, isInformation = false) {
     const msgEl = document.getElementById('projectMessage');
     msgEl.textContent = message;
 
     // Show message with proper class
-    msgEl.className = 'project-message show ' + (isError ? 'error' : 'success');
+    msgEl.className = 'project-message show ' + (isInformation ? 'info' : (isError ? 'error' : 'success'));
 
     // Remove persistent class first
     msgEl.classList.remove('persistent');
@@ -1156,6 +1186,15 @@ function showProjectMessage(message, isError = false, persistent = false) {
     // Keep only truly persistent messages
     if (persistent) {
         msgEl.classList.add('persistent');
+        const closeButton = document.createElement('button');
+        closeButton.type = 'button';
+        closeButton.className = 'project-message-close';
+        closeButton.textContent = '×';
+        closeButton.setAttribute('aria-label', 'Close message');
+        closeButton.addEventListener('click', () => {
+            dismissProjectMessage(msgEl, true);
+        });
+        msgEl.appendChild(closeButton);
         return;
     }
 
@@ -1174,13 +1213,7 @@ document.getElementById('projectNameInput').addEventListener('input', () => {
 
     if (!msgEl) return;
 
-    msgEl.className = 'project-message';
-    msgEl.textContent = '';
-
-    if (msgEl._hideTimer) {
-        clearTimeout(msgEl._hideTimer);
-        msgEl._hideTimer = null;
-    }
+    dismissProjectMessage(msgEl);
 });
 
 function updateProjectDisplay() {
@@ -1268,12 +1301,20 @@ function loadProject(filename) {
             // the affected entries (see polygon-drawing.js), this makes the
             // problem visible even without looking closely at that list.
             const loadNotices = [
-                data.rf_conversion_notice,
                 data.polygon_restore_warning,
                 data.custom_antenna_restore_warning,
+                data.rf_conversion_notice,
             ].filter(Boolean);
             if (loadNotices.length > 0) {
-                showProjectMessage('Loaded: ' + currentProjectName + ' — ' + loadNotices.join(' — '), true, true);
+                const hasRestoreWarning = Boolean(
+                    data.polygon_restore_warning || data.custom_antenna_restore_warning,
+                );
+                showProjectMessage(
+                    'Loaded: ' + currentProjectName + ' — ' + loadNotices.join(' — '),
+                    hasRestoreWarning,
+                    true,
+                    !hasRestoreWarning,
+                );
             } else {
                 showProjectMessage('Loaded: ' + currentProjectName);
             }
@@ -1491,7 +1532,8 @@ function resetFormToDefaults() {
         if (geoList) geoList.innerHTML = '<div class="geo-sat-empty">No satellites defined. Click "+ Add Satellite" to add one.</div>';
     }
 
-    // The targets stay (ui #180); their selection and import lines do not (R2-4, R2-5).
+    // Clear the target selection and import lines (R2-4, R2-5). The targets
+    // themselves are cleared below with the ID ledger (ui #180, issue #142).
     if (typeof window.resetEarthFixedTargetState === 'function') {
         window.resetEarthFixedTargetState();
     }
@@ -1503,6 +1545,16 @@ function resetFormToDefaults() {
         if (beamJson) beamJson.value = '[]';
         const beamList = document.getElementById('multibeam-list');
         if (beamList) beamList.innerHTML = '<div class="geo-sat-empty">No beams defined. Click "+ Add Beam" to add one.</div>';
+    }
+
+    // Earth-fixed target data lives in form-manager.js rather than form
+    // controls, so the generic form reset above cannot clear it.
+    // A new project starts its own target ID ledger (issue #142).
+    if (typeof window.resetEarthFixedTargetIdLedger === 'function') {
+        window.resetEarthFixedTargetIdLedger();
+    }
+    if (typeof window.setEarthFixedTargets === 'function') {
+        window.setEarthFixedTargets([]);
     }
 
     if (typeof window.clearCustomAntennaData === 'function') {
@@ -2281,14 +2333,7 @@ refreshProjectList();
             }
 
             if (typeof showProjectMessage === "function") {
-                const importNotice = data.rf_conversion_notice ? ` ${data.rf_conversion_notice}` : "";
-                if (data.custom_antenna_message) {
-                    // The import succeeded but its antenna pattern did not:
-                    // keep it on screen, as Open does for its restore warnings.
-                    showProjectMessage(data.custom_antenna_message + importNotice, true, true);
-                } else {
-                    showProjectMessage("Project imported. Run simulation to generate results." + importNotice);
-                }
+                showProjectMessage(...importResultMessageArgs(data));
             }
         })
         .catch((err) => {

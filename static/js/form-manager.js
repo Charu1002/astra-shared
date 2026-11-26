@@ -1904,7 +1904,7 @@ function parseDigitalLinkParams() {
 
     if (digitalLink && selection === 'auto' && ((!alphaRetained && String(alphaRaw).trim() === '') || !Number.isFinite(alpha) || alpha <= 0 || alpha > 1)) {
         if (alphaInput) {
-            alphaInput.setCustomValidity('shannon_attenuation_factor must be in (0, 1]');
+            alphaInput.setCustomValidity('Shannon Attenuation Factor must satisfy 0 < α ≤ 1.');
             alphaInput.reportValidity();
             alphaInput.focus();
         }
@@ -1914,7 +1914,7 @@ function parseDigitalLinkParams() {
 
     if (digitalLink && ((!overheadRetained && String(overheadRaw).trim() === '') || !Number.isFinite(overhead) || overhead < 0 || overhead >= 50)) {
         if (overheadInput) {
-            overheadInput.setCustomValidity('overhead_percent must be in [0, 50)');
+            overheadInput.setCustomValidity('Overhead (%) must be at least 0 and less than 50.');
             overheadInput.reportValidity();
             overheadInput.focus();
         }
@@ -1975,7 +1975,7 @@ function updateMcsThresholds() {
     const alpha = Number(alphaInput?.value);
     const valid = Number.isFinite(alpha) && alpha > 0 && alpha <= 1;
     if (alphaInput) {
-        alphaInput.setCustomValidity(valid ? '' : 'shannon_attenuation_factor must be in (0, 1]');
+        alphaInput.setCustomValidity(valid ? '' : 'Shannon Attenuation Factor must satisfy 0 < α ≤ 1.');
     }
     const current = document.getElementById('mcs-current-alpha');
     if (current) current.textContent = valid ? String(alpha) : '—';
@@ -2721,6 +2721,11 @@ function nextTargetNumberAfter(n) {
     return Number.isSafeInteger(n + 1) ? n + 1 : 1;
 }
 
+function resetEarthFixedTargetIdLedger() {
+    retiredEarthFixedTargetIds.clear();
+    nextEarthFixedTargetNumber = 1;
+}
+
 function allocateEarthFixedTargetId() {
     while (retiredEarthFixedTargetIds.has(`target-${nextEarthFixedTargetNumber}`)) {
         nextEarthFixedTargetNumber = nextTargetNumberAfter(nextEarthFixedTargetNumber);
@@ -2878,9 +2883,10 @@ targetSelection = createBulkSelection({
 });
 window.removeEarthFixedTargets = removeEarthFixedTargets;
 
-// New Project keeps the targets (ui #180), but not the selection or the import
-// lines: the reset unticks the boxes, and a selection left behind kept
-// "Delete selected (N)" live on rows that look unticked (R2-4, R2-5).
+// Clear the target selection and import lines (R2-4, R2-5). Since ui #180,
+// New Project also clears the targets themselves (setEarthFixedTargets([]),
+// which resets both again); this keeps the reset safe if that ever changes,
+// so a selection can never keep "Delete selected (N)" live on unticked rows.
 window.resetEarthFixedTargetState = function () {
     targetSelection?.reset();
     clearImportBoxes('target');
@@ -2960,6 +2966,7 @@ function updateEarthFixedControls() {
 document.getElementById('pointing_mode')?.addEventListener('change', updateEarthFixedControls);
 document.querySelectorAll('input[name="analysis_mode"]').forEach(input => input.addEventListener('change', updateEarthFixedControls));
 window.readEarthFixedTargets = readEarthFixedTargets;
+window.resetEarthFixedTargetIdLedger = resetEarthFixedTargetIdLedger;
 window.setEarthFixedTargets = setEarthFixedTargets;
 window.renderEarthFixedTargets = renderEarthFixedTargets;
 window.updateEarthFixedControls = updateEarthFixedControls;

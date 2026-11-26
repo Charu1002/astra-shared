@@ -908,7 +908,8 @@ class TestReviewRound2:
         page.evaluate("() => { document.querySelector('#geo-satellite-list .geo-sat-name').value = ' Beta '; syncGeoSatellitesFromDom(); }")
         assert _json_list(page)[0]["name"] == "Beta"
 
-    def test_r2_4_new_project_clears_the_target_selection(self, page: Page, base_url: str):
+    def test_r2_4_new_project_clears_the_targets_and_selection(self, page: Page, base_url: str):
+        # Since ui #180, New Project clears the targets too, so no selection is left behind.
         _open_earth_fixed(page, base_url)
         for _ in range(2):
             page.click("#add-earth-fixed-target")
@@ -917,8 +918,13 @@ class TestReviewRound2:
         page.evaluate("() => newProject(true)")
         page.click("button[data-tab='rf']")
         page.select_option("#pointing_mode", "earth_fixed")
+        expect(_target_rows(page)).to_have_count(0)
+        assert _targets(page) == []
         expect(page.locator("#target-delete-selected")).to_have_text("Delete selected (0)")
         expect(page.locator("#target-delete-selected")).to_be_disabled()
+        # A new target starts a fresh ledger and is not selected.
+        page.click("#add-earth-fixed-target")
+        assert [t["target_id"] for t in _targets(page)] == ["target-1"]
         expect(_target_rows(page).nth(0).locator("[data-bulk-select]")).not_to_be_checked()
 
     def test_r2_5_geo_import_status_clears_on_clear_all_load_and_new_project(self, page: Page, base_url: str):

@@ -4,7 +4,6 @@ import logging
 
 import pytest
 
-import csv_writers
 import polygon_geometry
 import satellite_planner as sp
 from polygon_geometry import preset_boundary_shape
@@ -319,6 +318,58 @@ def test_run_without_a_boundary_writes_the_whole_grid(monkeypatch):
     assert not any("could not be applied" in m for m in messages)
 
 
+POLAR_SQUARE = {
+    "type": "FeatureCollection",
+    "features": [
+        {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[0.0, 89.0], [1.0, 89.0], [1.0, 90.0], [0.0, 90.0], [0.0, 89.0]]],
+            },
+        }
+    ],
+}
+
+
+def _record_coverage_grid_calls(monkeypatch):
+    calls = []
+
+    def fake_build_coverage_grid(*args, **kwargs):
+        calls.append((args, kwargs))
+        return _bbox_grid(), _bounds()
+
+    monkeypatch.setattr(sp, "build_coverage_grid", fake_build_coverage_grid)
+    monkeypatch.setattr(sp, "write_coverage_grid_csv", lambda ts, *a, **k: None)
+    return calls
+
+
+def test_globe_sends_the_pole_clamped_preset_bbox_to_the_engine(monkeypatch):
+    """Issue #64: /globe must pass the preset's padded bbox, clamped at the pole."""
+    calls = _record_coverage_grid_calls(monkeypatch)
+    _stub_boundary(monkeypatch, POLAR_SQUARE)
+
+    _prepare("globe-polar-bbox", FIXED_COVERAGE_PARAMS)
+
+    assert calls
+    args, kwargs = calls[0]
+    assert kwargs["bbox"] == pytest.approx((-0.05, 88.95, 1.05, 90.0))
+    assert tuple(args[:2]) == pytest.approx((89.475, 0.5))
+
+
+def test_globe_falls_back_to_the_manual_centre_for_an_empty_boundary(monkeypatch):
+    calls = _record_coverage_grid_calls(monkeypatch)
+    _stub_boundary(monkeypatch, {})
+
+    _prepare("globe-empty-boundary", FIXED_COVERAGE_PARAMS)
+
+    assert calls
+    args, kwargs = calls[0]
+    assert kwargs.get("bbox") is None
+    assert tuple(args[:2]) == (1.5, 1.5)
+
+
 def test_polygon_mode_does_not_apply_the_preset_filter(monkeypatch):
     """Polygon mode filters per region inside _compute_polygon_snapshot; the preset
     filter must stay out of its way."""
@@ -421,7 +472,9 @@ def test_web_multibeam_csv_keeps_only_points_inside_the_boundary(monkeypatch, tm
     captured = {}
     cinr_grid = [{**p, "sat_id": "GEO-1", "beam_id": "B1", "cinr_db": 12.0} for p in _bbox_grid()]
     _stub_boundary(monkeypatch, SQUARE)
-    monkeypatch.setattr(sp, "propagate_satellite_positions", lambda *a, **k: GEO_SATELLITES)
+    monkeypatch.setattr(
+        sp, "propagate_satellite_positions", lambda *a, **k: [{**GEO_SATELLITES[0], "canonical_sat_id": "GEO-1"}]
+    )
 
     def fake_multibeam(**kwargs):
         captured["request"] = kwargs
@@ -430,15 +483,13 @@ def test_web_multibeam_csv_keeps_only_points_inside_the_boundary(monkeypatch, tm
     monkeypatch.setattr(sp, "_radio_multibeam_cinr_http", fake_multibeam)
     monkeypatch.setattr(sp, "resolve_output_dir", lambda *a, **k: tmp_path)
     monkeypatch.setattr(sp, "_publish_prepared_exports_to_run", lambda *a, **k: None)
-    monkeypatch.setattr(
-        csv_writers, "write_multibeam_cinr_csv", lambda grid, *a, **k: captured.setdefault("grid", grid)
-    )
+    monkeypatch.setattr(sp, "write_coverage_grid_csv", lambda ts, *a, **k: captured.setdefault("grid", ts[0]["grid"]))
 
     body = _prepare("web-multibeam", {**MULTIBEAM_PARAMS, "min_el_deg": "15"})
 
     assert _points(captured["grid"]) == INSIDE
     us = sp.get_user_state("web-multibeam")
-    assert any("multibeam_cinr.csv (4 rows)" in m for m in us.progress.messages)
+    assert any("coverage_grid.csv (4 rows)" in m for m in us.progress.messages)
     payload = us.progress.prepared_coverage_by_run[body["run_id"]]["payload"]
     assert len(payload["grid"]) == 16
     assert captured["request"]["min_el_deg"] == 15.0
@@ -452,13 +503,15 @@ def test_web_multibeam_fallback_retry_sends_the_form_mask(
     """When the first engine call fails, the fallback retry must still send the form mask."""
     cinr_grid = [{**p, "sat_id": "GEO-1", "beam_id": "B1", "cinr_db": 12.0} for p in _bbox_grid()]
     _stub_boundary(monkeypatch, SQUARE)
-    monkeypatch.setattr(sp, "propagate_satellite_positions", lambda *a, **k: GEO_SATELLITES)
+    monkeypatch.setattr(
+        sp, "propagate_satellite_positions", lambda *a, **k: [{**GEO_SATELLITES[0], "canonical_sat_id": "GEO-1"}]
+    )
     # Only the primary planner alias fails; multibeam_cinr_client keeps its own real alias.
     monkeypatch.setattr(sp, "_radio_multibeam_cinr_http", lambda **kwargs: None)
     posted = radio_engine_session(cinr_grid, _bounds())
     monkeypatch.setattr(sp, "resolve_output_dir", lambda *a, **k: tmp_path)
     monkeypatch.setattr(sp, "_publish_prepared_exports_to_run", lambda *a, **k: None)
-    monkeypatch.setattr(csv_writers, "write_multibeam_cinr_csv", lambda grid, *a, **k: None)
+    monkeypatch.setattr(sp, "write_coverage_grid_csv", lambda *a, **k: None)
 
     _prepare(f"web-multibeam-fallback-{form_mask}", {**MULTIBEAM_PARAMS, "min_el_deg": form_mask})
 

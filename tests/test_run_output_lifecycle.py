@@ -53,8 +53,10 @@ def test_a_bound_save_copies_only_its_runs_exports_never_current(tmp_path, monke
     (run_dir / "satellite_footprint.csv").write_text("scope\nfootprint-run\n", encoding="utf-8")
     (current_dir / "coverage_grid.csv").write_text("scope\ncoverage-current\n", encoding="utf-8")
     (current_dir / "coverage_grid.meta.json").write_text('{"kind": "coverage"}\n', encoding="utf-8")
-    (current_dir / "multibeam_cinr.csv").write_text("scope\nmultibeam-current\n", encoding="utf-8")
-    (current_dir / "multibeam_cinr.meta.json").write_text('{"kind": "multibeam"}\n', encoding="utf-8")
+    # A leftover file of the retired multi-beam export (spec of 20 Nov 2026) in the run
+    # folder: it is no longer a run export, so the save does not copy it.
+    (run_dir / "multibeam_cinr.csv").write_text("scope\nmultibeam-leftover\n", encoding="utf-8")
+    (run_dir / "multibeam_cinr.meta.json").write_text('{"kind": "multibeam"}\n', encoding="utf-8")
 
     # The route binds the run and hands the thread a private copy of its folder.
     exports_dir = tmp_path / "snapshot"
@@ -74,7 +76,9 @@ def test_a_bound_save_copies_only_its_runs_exports_never_current(tmp_path, monke
     }
     assert (saved_dir / "satellite_footprint.csv").read_text(encoding="utf-8") == "scope\nfootprint-run\n"
     # Current's files belong to no particular run: none is copied.
-    for name in ("coverage_grid.csv", "coverage_grid.meta.json", "multibeam_cinr.csv", "multibeam_cinr.meta.json"):
+    for name in ("coverage_grid.csv", "coverage_grid.meta.json"):
+        assert not (saved_dir / name).exists(), name
+    for name in ("multibeam_cinr.csv", "multibeam_cinr.meta.json"):
         assert not (saved_dir / name).exists(), name
     assert "run_id" not in json.loads((saved_dir / "config.json").read_text(encoding="utf-8"))
     # The private copy is removed once the save is done.

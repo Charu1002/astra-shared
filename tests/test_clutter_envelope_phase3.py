@@ -3,7 +3,6 @@
 import json
 from pathlib import Path
 
-import csv_writers
 import multibeam_cinr_client
 import pytest
 from engine_client import GridResult
@@ -155,6 +154,17 @@ def _assert_multibeam_prepare_notice(response) -> None:
     ]
 
 
+def _assert_multibeam_csv_envelope(written):
+    """The multi-beam coverage_grid.csv is written once, with the run's clutter envelope."""
+    assert len(written) == 1
+    kwargs = written[0]
+    assert kwargs["include_multibeam"] is True
+    assert kwargs["include_doppler"] is True
+    assert [(notice["code"], notice["count"], notice["total"]) for notice in kwargs["clutter"]["notices"]] == [
+        ("clutter.data_unavailable", 2, 4)
+    ]
+
+
 def test_multibeam_http_records_clutter_counts(monkeypatch):
     def fake_http_grid(**kwargs):
         sp.get_user_state("phase3-multibeam-http").progress.reset()
@@ -166,7 +176,9 @@ def test_multibeam_http_records_clutter_counts(monkeypatch):
         "compute_multibeam_cinr_grid",
         lambda **kwargs: pytest.fail("fallback should not run when HTTP returns a grid"),
     )
-    monkeypatch.setattr(csv_writers, "write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+    written = []
+    monkeypatch.setattr(sp, "write_coverage_grid_csv", lambda *args, **kwargs: written.append(kwargs))
+    monkeypatch.setattr(sp, "_publish_prepared_exports_to_run", lambda *args, **kwargs: None)
 
     with APP.test_client() as client:
         with client.session_transaction() as session:
@@ -174,6 +186,7 @@ def test_multibeam_http_records_clutter_counts(monkeypatch):
         response = client.get("/globe", query_string=_multibeam_prepare_params())
 
     _assert_multibeam_prepare_notice(response)
+    _assert_multibeam_csv_envelope(written)
 
 
 def test_multibeam_fallback_records_clutter_counts(monkeypatch):
@@ -183,7 +196,9 @@ def test_multibeam_fallback_records_clutter_counts(monkeypatch):
 
     monkeypatch.setattr(sp, "_radio_multibeam_cinr_http", lambda **kwargs: None)
     monkeypatch.setattr(multibeam_cinr_client, "compute_multibeam_cinr_grid", fake_multibeam_grid)
-    monkeypatch.setattr(csv_writers, "write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+    written = []
+    monkeypatch.setattr(sp, "write_coverage_grid_csv", lambda *args, **kwargs: written.append(kwargs))
+    monkeypatch.setattr(sp, "_publish_prepared_exports_to_run", lambda *args, **kwargs: None)
 
     with APP.test_client() as client:
         with client.session_transaction() as session:
@@ -191,6 +206,7 @@ def test_multibeam_fallback_records_clutter_counts(monkeypatch):
         response = client.get("/globe", query_string=_multibeam_prepare_params())
 
     _assert_multibeam_prepare_notice(response)
+    _assert_multibeam_csv_envelope(written)
 
 
 def test_multibeam_prepare_uses_run_scoped_clutter_recorder():

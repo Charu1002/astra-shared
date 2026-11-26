@@ -101,7 +101,7 @@ from server_common import (
 
 # SGP4 for orbit propagation
 try:
-    from sgp4.api import WGS72, Satrec, jday
+    from sgp4.api import SGP4_ERRORS, WGS72, Satrec, jday
     from sgp4.propagation import gstime
 
     HAS_SGP4 = True
@@ -197,7 +197,7 @@ from astra_shared.rf_schema import (
 )
 
 import usage_log
-from cli_config import analysis_min_elevation, normalize_config, validate_config
+from cli_config import analysis_min_elevation, boundary_bbox, normalize_config, validate_config
 from custom_antenna_store import (
     CUSTOM_ANTENNA_META_NAME,
     CUSTOM_ANTENNA_PATTERN_NAMES,
@@ -239,6 +239,7 @@ from config_ui import (
 )
 from csv_writers import (
     EXPORT_MANIFEST_SCHEMA_VERSION,
+    build_multibeam_coverage_points,
     export_manifest_path,
     run_window_path,
     sanitize_point_csv_rows,
@@ -3353,6 +3354,18 @@ def _live_payload_tles_origin(payload: dict | None, live_source: str) -> dict | 
     }
 
 
+def _live_tle_load_error(live_source: str, validated_tle_count: int, constellation_name: str, category_id: int) -> str:
+    """Return the actionable error for an empty live-TLE constellation."""
+    if not HAS_SGP4:
+        return "SGP4 is not installed on the server."
+    if live_source in {"tle_list", "ids_names"} or validated_tle_count:
+        return f"None of the {validated_tle_count} validated TLE records could be propagated."
+    return (
+        f"No satellites loaded for {constellation_name} (category {category_id}). "
+        "TLE fetch may have failed; check constellation engine logs."
+    )
+
+
 def build_live_coverage_constellation(
     category_id: int,
     max_sats: int,
@@ -3447,6 +3460,9 @@ def build_live_coverage_constellation(
 
     # Build Satrec objects
     satellites = []
+    skipped_records = 0
+    first_skipped_norad_id = None
+    first_skip_reason = None
     for tle_info in tles:
         norad_id = tle_info["norad_id"]
         satname = tle_info["satname"]
@@ -3455,8 +3471,18 @@ def build_live_coverage_constellation(
 
         try:
             satrec = Satrec.twoline2rv(line1, line2, WGS72)
-        except Exception:
-            continue  # Skip satellites with invalid TLEs
+        except Exception as exc:
+            skip_reason = (str(exc).strip().splitlines() or [exc.__class__.__name__])[0]
+        else:
+            error_code = getattr(satrec, "error", 0)
+            skip_reason = SGP4_ERRORS.get(error_code, f"SGP4 error {error_code}") if error_code else None
+
+        if skip_reason is not None:
+            skipped_records += 1
+            if first_skipped_norad_id is None:
+                first_skipped_norad_id = norad_id
+                first_skip_reason = skip_reason
+            continue
 
         canonical_id = canonical_coverage_sat_id(
             {"norad_id": norad_id, "name": satname}, source="tle", order_index=len(satellites)
@@ -3471,6 +3497,15 @@ def build_live_coverage_constellation(
                 "base_raan_deg": 0.0,  # Not used for live satellites
             }
         )
+
+    if skipped_records:
+        record_word = "record" if skipped_records == 1 else "records"
+        skip_message = (
+            f"{skipped_records} {record_word} skipped during TLE propagation "
+            f"(first NORAD ID: {first_skipped_norad_id}; reason: {first_skip_reason})."
+        )
+        us.progress.add_message(skip_message)
+        APP.logger.warning(skip_message)
 
     us.constellation_sats = satellites
     us.constellation_params = None
@@ -3763,11 +3798,11 @@ def _validate_project_rf_on_write(data: dict) -> None:
 
 _STALE_BROWSER_SAVE_ERROR = "This page is from an older Astra version. Reload the page and save again."
 _RF_CONVERSION_NOTICE = (
-    "This project used RF settings version 1. Astra converted it: the data rate now follows the modulation, "
-    "the code rate, and the bandwidth, so Eb/N0 and BER change. Save the project to store it as version 2."
+    "This project is in an earlier file format. Astra converted it. The data rate now follows the modulation, "
+    "the code rate, and the bandwidth, so Eb/N0 and BER change. Save the project to update it to the current format."
 )
-_RF_IMPORT_NOTICE = _RF_CONVERSION_NOTICE.rsplit("Save the project to store it as version 2.", 1)[0] + (
-    "Astra stored it as version 2."
+_RF_IMPORT_NOTICE = _RF_CONVERSION_NOTICE.rsplit("Save the project to update it to the current format.", 1)[0] + (
+    "Astra saved it in the current format."
 )
 
 
@@ -4330,6 +4365,10 @@ def propagate_satellite_positions(
         pointing_mode: "nadir" tolerates satellites the engine could not
             propagate (decayed/bad TLE), as before Earth-fixed existed;
             "earth_fixed" (or None) requires every configured satellite.
+            A GEO run always requires every configured satellite, whatever
+            the pointing mode: a missing slot stops the run instead of
+            letting another satellite stand in for it (coverage CSV spec
+            5.11, decision C-3).
     """
     require_complete = pointing_mode != "nadir"
     _note_request_pointing_mode(pointing_mode)
@@ -4398,7 +4437,10 @@ def propagate_satellite_positions(
             else:
                 expected = None
             return _validate_coverage_propagation_rows(
-                rows, expected_ids=expected, moving_source=p.get("mode") != "geo", require_complete=require_complete
+                rows,
+                expected_ids=expected,
+                moving_source=p.get("mode") != "geo",
+                require_complete=require_complete or p.get("mode") == "geo",
             )
         if p.get("mode") == "geo" and us.constellation_sats:
             rows = list(us.constellation_sats)
@@ -5054,11 +5096,17 @@ def build_na_grid(
     requested_for_grid = step_km if requested_step_km is None else requested_step_km
     lat_km_to_deg = 1.0 / 110.574
     lon_km_to_deg = 1.0 / (111.320 * math.cos(math.radians(center_lat)) + 1e-6)
+    capped_lon_span = False
 
     if bbox is not None:
         lon_start, lat_start, lon_end, lat_end = bbox
     else:
         span_km = radius_km if radius_km else 500
+        # Issue #64: mirror the engine's span-grid pole rules (generate_grid_arrays).
+        # Near a pole, cap the longitude conversion at one complete world wrap.
+        if span_km > 0 and lon_km_to_deg > 180.0 / span_km:
+            lon_km_to_deg = 180.0 / span_km
+            capped_lon_span = True
         lat_start = center_lat - span_km * lat_km_to_deg
         lon_start = center_lon - span_km * lon_km_to_deg
         lat_end = center_lat + span_km * lat_km_to_deg
@@ -5081,11 +5129,30 @@ def build_na_grid(
             f"Grid points ({total_pts:,}) exceeds limit of {MAX_GRID_POINTS:,}. Step size adjusted from {original_step:.2f} km to {step_km:.2f} km ({new_total:,} points)."
         )
 
+    lat_values = [lat_start + i * step_km * lat_km_to_deg for i in range(lat_steps)]
+    lon_values = [lon_start + j * step_km * lon_km_to_deg for j in range(lon_steps)]
+    south, north = lat_start, lat_end
+    if bbox is None:
+        # Issue #64 (61-G): rows beyond a pole are not distinct ground points.
+        # Drop them, snapping only float representations of the pole itself.
+        lat_values = [min(90.0, max(-90.0, lat)) for lat in lat_values if -90.0 - 1e-9 <= lat <= 90.0 + 1e-9]
+        if not lat_values:
+            lat_values = [float(center_lat)]
+        # The endpoints of a capped full-world span name the same meridian.
+        if capped_lon_span and len(lon_values) > 1 and abs(lon_values[-1] - lon_values[0] - 360.0) < 1e-9:
+            lon_values = lon_values[:-1]
+        south = lat_start if lat_start >= -90.0 else lat_values[0]
+        north = lat_end if lat_end <= 90.0 else lat_values[-1]
+        if south > north:
+            north = lat_values[-1]
+        lat_steps = len(lat_values)
+        lon_steps = len(lon_values)
+
     bounds = {
         "west": lon_start,
-        "south": lat_start,
+        "south": south,
         "east": lon_end,
-        "north": lat_end,
+        "north": north,
         "latSteps": lat_steps,
         "lonSteps": lon_steps,
         "effectiveLatStepDeg": step_km * lat_km_to_deg,
@@ -5097,10 +5164,8 @@ def build_na_grid(
     }
 
     points = []
-    for i in range(lat_steps):
-        lat = lat_start + i * step_km * lat_km_to_deg
-        for j in range(lon_steps):
-            lon = lon_start + j * step_km * lon_km_to_deg
+    for lat in lat_values:
+        for lon in lon_values:
             points.append(
                 {
                     "lat": lat,
@@ -5915,7 +5980,6 @@ RUN_SCOPED_EXPORT_NAMES = (
     "point_analysis.csv",
     "coverage_grid.csv",
     "satellite_footprint.csv",
-    "multibeam_cinr.csv",
     "multibeam_footprint.csv",
 )
 
@@ -6395,6 +6459,37 @@ def summarize_point_assignments(columns: list[str] | None, rows: list[list] | No
     return assignments
 
 
+def _build_point_assignment_series(columns: list[str] | None, rows: list[list] | None) -> dict[str, list[list]]:
+    """Build compact per-satellite assignment rows for clock-synced labels."""
+    if not columns or not rows or "timestamp" not in columns or "sat_id" not in columns:
+        return {}
+    assignment_fields = ("serving_target_id", "serving_target", "steering_deg", "beam_idle")
+    indices = {name: columns.index(name) for name in assignment_fields if name in columns}
+    if not indices:
+        return {}
+    ts_idx, sat_idx = columns.index("timestamp"), columns.index("sat_id")
+    series: dict[str, list[list]] = {}
+    for row in rows:
+        if max(ts_idx, sat_idx, *indices.values()) >= len(row):
+            continue
+        sat_id, timestamp = str(row[sat_idx]).strip(), str(row[ts_idx])
+        if not sat_id or not timestamp:
+            continue
+        steering = _to_float_or_none(row[indices["steering_deg"]]) if "steering_deg" in indices else None
+        if steering is not None:
+            steering = round(steering, 2)
+        series.setdefault(sat_id, []).append([
+            timestamp,
+            row[indices["serving_target_id"]] if "serving_target_id" in indices else None,
+            row[indices["serving_target"]] if "serving_target" in indices else None,
+            steering,
+            row[indices["beam_idle"]] if "beam_idle" in indices else None,
+        ])
+    for entries in series.values():
+        entries.sort(key=lambda item: item[0])
+    return series
+
+
 def _build_rx_power_series(columns: list[str] | None, rows: list[list] | None) -> dict[str, list[list]]:
     """Build per-satellite [timestamp, rx_dbm] series from point-analysis CSV rows."""
     if not columns or not rows:
@@ -6409,7 +6504,7 @@ def _build_rx_power_series(columns: list[str] | None, rows: list[list] | None) -
     for row in rows:
         if max(ts_idx, sat_idx, rx_idx) >= len(row):
             continue
-        sat_id = str(row[sat_idx])
+        sat_id = str(row[sat_idx]).strip()
         ts = str(row[ts_idx])
         rx = _to_float_or_none(row[rx_idx])
         if rx is None:
@@ -9434,9 +9529,6 @@ def view():
             sat_data = cached["sat_data"]
         else:
             # Fetch live satellites with progress updates
-            if prepare_mode:
-                us.progress.add_message(f"Mode: Live {constellation_name} satellites")
-
             # Fetch TLEs and store in CONSTELLATION_SATS for polling
             # (reuses coverage constellation infrastructure)
             # Check if using saved TLEs from project
@@ -9471,6 +9563,9 @@ def view():
                 preloaded_tles = us.saved_project_tles.get("satellites")
                 preloaded_origin = _saved_project_tles_origin(us.saved_project_tles)
                 saved_epoch = _resolve_scenario_epoch(params, saved_tles=us.saved_project_tles, is_saved_replay=True)
+
+            if prepare_mode:
+                us.progress.add_message(f"Mode: Live {constellation_name} satellites")
 
             try:
                 satellites = build_live_coverage_constellation(
@@ -9508,11 +9603,17 @@ def view():
                 </body></html>"""
 
             if not satellites:
+                load_error = _live_tle_load_error(
+                    live_source,
+                    len(preloaded_tles or []),
+                    constellation_name,
+                    category_id,
+                )
                 if prepare_mode:
-                    us.progress.error = "No satellites found"
+                    us.progress.error = load_error
                     us.progress.complete = True
-                    return jsonify({"ready": False, "error": "No satellites found"})
-                return "<html><body><h3 style='color:red;'>No satellites found. Check constellation selection.</h3></body></html>"
+                    return jsonify({"ready": False, "error": load_error})
+                return f"<html><body><h3 style='color:red;'>{html.escape(load_error)}</h3></body></html>"
 
             # Propagate to appropriate time for initial display (live mode uses polling)
             # For TLE reproducibility: use saved epoch if available, otherwise current time
@@ -10145,6 +10246,13 @@ def view():
             # Only the plotted series is kept, not the raw RF rows, which can
             # be large for a big constellation and are already in the CSV.
             prepared_view_data["rx_power_series"] = _rx_power_series_from_result(_http_result)
+            if isinstance(_http_result, dict):
+                prepared_view_data["point_assignments"] = summarize_point_assignments(
+                    _http_result.get("columns"), _http_result.get("rows")
+                )
+                prepared_view_data["point_assignment_series"] = _build_point_assignment_series(
+                    _http_result.get("columns"), _http_result.get("rows")
+                )
         if const_mode == "fixed":
             prepared_view_data["fixed_sat_lat"] = fixed_sat_lat
             prepared_view_data["fixed_sat_lon"] = fixed_sat_lon
@@ -10183,12 +10291,18 @@ def view():
     rx_power_series = {}
     satellite_rx_map = {}
     point_assignments = {}
+    point_assignment_series = {}
     if restored_view is not None:
         rx_power_series = restored_view.get("rx_power_series") or {}
+        point_assignments = restored_view.get("point_assignments") or {}
+        point_assignment_series = restored_view.get("point_assignment_series") or {}
     elif const_mode != "live":
         rx_power_series = _rx_power_series_from_result(_http_result)
         if isinstance(_http_result, dict) and "columns" in _http_result:
             point_assignments = summarize_point_assignments(_http_result.get("columns"), _http_result.get("rows"))
+            point_assignment_series = _build_point_assignment_series(
+                _http_result.get("columns"), _http_result.get("rows")
+            )
     elif initial_point_result:
         satellite_rx_map = _extract_satellite_rx_map(
             initial_point_result.get("columns"), initial_point_result.get("rows")
@@ -10253,6 +10367,7 @@ def view():
         "rxPowerSeries": rx_power_series,
         "satelliteRx": satellite_rx_map,
         "pointAssignments": point_assignments,
+        "pointAssignmentSeries": point_assignment_series,
         "clutter": point_clutter_envelope,
     }
 
@@ -11454,23 +11569,14 @@ def globe():
                 boundary = None
 
             # Set active bounding box for clutter tile optimization and grid generation
-            coverage_bbox = None  # Will be set if boundary is loaded
-            if boundary:
-                bbox = get_geojson_bounding_box(boundary)
-                # Add 5% padding to bbox
-                padding_lat = (bbox[3] - bbox[1]) * 0.05
-                padding_lon = (bbox[2] - bbox[0]) * 0.05
-                coverage_bbox = (
-                    bbox[0] - padding_lon,  # min_lon
-                    bbox[1] - padding_lat,  # min_lat
-                    bbox[2] + padding_lon,  # max_lon
-                    bbox[3] + padding_lat,  # max_lat
-                )
+            coverage_bbox = boundary_bbox(boundary)
+            if coverage_bbox:
                 # Calculate center from bbox
                 center_lat = (coverage_bbox[1] + coverage_bbox[3]) / 2.0
                 center_lon = (coverage_bbox[0] + coverage_bbox[2]) / 2.0
                 us.progress.add_message(
-                    f"Using boundary bbox: {bbox[1]:.2f}°N to {bbox[3]:.2f}°N, {bbox[0]:.2f}°E to {bbox[2]:.2f}°E"
+                    f"Using boundary bbox: {coverage_bbox[1]:.2f}°N to {coverage_bbox[3]:.2f}°N, "
+                    f"{coverage_bbox[0]:.2f}°E to {coverage_bbox[2]:.2f}°E"
                 )
         # RF parameters
         invalid_rf_response = _reject_invalid_cn_rf_inputs(params)
@@ -11625,9 +11731,11 @@ def globe():
                 preloaded_origin=preloaded_origin,
             )
             if not live_sats and not us.constellation_sats:
-                us.progress.error = (
-                    f"No satellites loaded for {constellation_name} (category {category_id}). "
-                    "TLE fetch may have failed; check constellation engine logs."
+                us.progress.error = _live_tle_load_error(
+                    live_source,
+                    len(preloaded_tles or []),
+                    constellation_name,
+                    category_id,
                 )
                 us.progress.complete = True
                 return jsonify({"ready": False, "error": us.progress.error})
@@ -11883,12 +11991,13 @@ def globe():
         # Multibeam CINR branch (GEO + Coverage + multibeam_enabled)
         # This computes a single-timestep CINR grid and skips the normal temporal flow.
         if const_mode == "geo" and locals().get("multibeam_enabled") and locals().get("multibeam_beams"):
-            from csv_writers import write_multibeam_cinr_csv
             from multibeam_cinr_client import compute_multibeam_cinr_grid as _compute_cinr
 
+            # One epoch for the satellite position and the CSV timestamp (P-5).
+            epoch_dt = _to_utc(us.constellation_epoch or _dt.datetime.now(_dt.timezone.utc))
             # Get satellite position: propagate GEO constellation to get first sat
             all_sats = propagate_satellite_positions(
-                us.constellation_epoch or _dt.datetime.now(_dt.timezone.utc),
+                epoch_dt,
                 user_id=user_id,
                 pointing_mode=rf.get("pointing_mode", "nadir"),
             )
@@ -11990,25 +12099,37 @@ def globe():
             bounds = _annotate_requested_spacing(bounds, step_km, requested_step_km)
             us.progress.add_message(f"CINR grid complete: {len(grid)} points")
 
-            # Write CSV
-            now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            # Write coverage_grid.csv (spec of 20 Nov 2026): clip to the preset
+            # boundary first, then build writer copies of the clipped points; the
+            # engine grid stays as it is for the viewer payload below (P-2).
             out_dir = resolve_output_dir()
             multibeam_csv_timesteps, multibeam_rows = _preset_csv_timesteps(
-                [{"grid": grid}],
+                [{"time_iso": epoch_dt.isoformat(), "grid": grid}],
                 boundary,
                 (preset_type, country, state, city),
                 step_km=step_km,
                 warn=us.progress.add_message,
             )
-            multibeam_csv_grid = multibeam_csv_timesteps[0]["grid"]
-            write_multibeam_cinr_csv(
-                multibeam_csv_grid,
-                now_iso,
-                sat,
-                multibeam_beams,
-                freq_reuse_factor,
-                multibeam_bandwidth_mhz,
-                BASE_DIR / "multibeam_cinr.csv",
+            multibeam_csv_timesteps = [
+                {
+                    **timestep,
+                    "grid": build_multibeam_coverage_points(
+                        timestep["grid"],
+                        sat_id=sat["canonical_sat_id"],
+                        sat_name=sat.get("name") or sat["canonical_sat_id"],
+                        sat=sat,
+                        min_el_deg=min_el_deg,
+                        additional_losses_db=additional_losses_db,
+                        polarization_loss_db=polarization_loss_db,
+                    ),
+                }
+                for timestep in multibeam_csv_timesteps
+            ]
+            write_coverage_grid_csv(
+                multibeam_csv_timesteps,
+                BASE_DIR / "coverage_grid.csv",
+                include_doppler=True,
+                include_multibeam=True,
                 output_dir=out_dir,
                 clutter=_run_clutter_envelope_from_tally(
                     clutter_mode,
@@ -12017,8 +12138,8 @@ def globe():
                     _get_coverage_run_clutter_tally(us.progress, coverage_run_id),
                 ),
             )
-            us.progress.add_message(f"Wrote multibeam_cinr.csv ({multibeam_rows:,} rows)")
-            _publish_prepared_exports_to_run(coverage_run_id, "multibeam_cinr.csv")
+            us.progress.add_message(f"Wrote coverage_grid.csv ({multibeam_rows:,} rows)")
+            _publish_prepared_exports_to_run(coverage_run_id, "coverage_grid.csv")
 
             # Build payload (static single-timestep, like fixed mode)
             # Slim grid and AOI to remove fields only needed for CSV (already written above)
@@ -14390,43 +14511,6 @@ def coverage_log():
     return ("Coverage predictions not available. Run coverage prediction first.", 404)
 
 
-@APP.route("/multibeam_log")
-@login_required
-def multibeam_log():
-    """Open multibeam CINR CSV."""
-    us = get_user_state()
-    run_id = request.args.get("run_id")
-    out_dir = None
-    try:
-        out_dir = resolve_run_output_dir(run_id, create=False)
-    except Exception:
-        out_dir = None
-
-    candidates = []
-    if out_dir is not None:
-        candidates.append(out_dir)
-    if not run_id:
-        if us.active_project_name:
-            try:
-                active_dir = get_project_dir(us.active_project_name, user_id=get_user_id())
-
-                if out_dir is None or Path(active_dir) != Path(out_dir):
-                    candidates.append(active_dir)
-            except RuntimeError:
-                pass
-        candidates.append(BASE_DIR)
-
-    filename = "multibeam_cinr.csv"
-    if request.args.get("download") == "manifest":
-        filename = export_manifest_path(Path(filename)).name
-    for folder in candidates:
-        path = Path(folder) / filename
-        if path.exists():
-            return send_from_directory(str(Path(folder)), filename, as_attachment=True)
-
-    return ("Multibeam CINR data not available. Run multibeam analysis first.", 404)
-
-
 def _polygon_entry_public(entry: dict) -> dict:
     """Metadata-only view of a polygon entry (no geometry blob) for list/summary
     responses. Includes geojson_file (a filename, not the geometry itself) so the
@@ -16624,8 +16708,10 @@ def _do_save_project(data: dict, user_id: str | None = None, run_binding: dict |
         # _mark_polygons_clean on a successful run), that CSV no longer
         # matches the configuration now being saved alongside it. Warn rather
         # than block: this is the same non-blocking pattern C1/H4's overlap
-        # warnings already use.
-        if "coverage_grid.csv" in csv_files_copied and run_polygon_dir is None:
+        # warnings already use. Only a Coverage run's grid depends on the
+        # polygons: a multi-beam Footprint run also saves a coverage_grid.csv,
+        # but records no polygons, so the warning would not apply to it.
+        if "coverage_grid.csv" in csv_files_copied and run_polygon_dir is None and analysis_mode == "coverage":
             stale_names = [p["name"] for p in us.coverage_polygons if p.get("results_stale")]
             if stale_names:
                 update_progress(
@@ -18945,6 +19031,12 @@ def footprint():
 
                 # Use first GEO satellite for multibeam
                 sat = satellites[0]
+                footprint_min_el_deg = 5.0  # Footprint keeps its fixed mask (spec §3.6)
+                # The canonical id of the first satellite, for the CSV copies only (spec §5.11).
+                try:
+                    multibeam_sat_id = canonical_coverage_sat_id(geo_sats[0], source="geo", slot_index=0, order_index=0)
+                except ValueError as exc:
+                    return _footprint_prepare_error_response(f"Invalid satellite id: {exc}", 400)
                 sat_lat_mb = sat["lat"]
                 sat_lon_mb = sat["lon"]
                 sat_alt_mb = sat["alt_km"]
@@ -18987,9 +19079,9 @@ def footprint():
                     padding = 1.0
                     bbox = (
                         min(all_lons) - padding,
-                        min(all_lats) - padding,
+                        max(-90.0, min(all_lats) - padding),
                         max(all_lons) + padding,
-                        max(all_lats) + padding,
+                        min(90.0, max(all_lats) + padding),
                     )
 
                     # 3. Compute CINR overlay
@@ -19014,7 +19106,7 @@ def footprint():
                         freq_hz=rf_params.get("freq_hz", 12e9),
                         antenna_model=rf_params.get("antenna_model", "gaussian"),
                         custom_antenna=rf_params.get("custom_antenna"),
-                        min_el_deg=5.0,
+                        min_el_deg=footprint_min_el_deg,
                         cancel_event=us.engine_cancel_event,
                         owned_job_ids=us.radio_engine_jobs,
                         max_gain_dbi=rf_params.get("max_gain_dbi", 30.0),
@@ -19057,7 +19149,7 @@ def footprint():
                             beamwidth_deg=rf_params.get("beamwidth_deg", 4.5),
                             freq_hz=rf_params.get("freq_hz", 12e9),
                             antenna_model=rf_params.get("antenna_model", "gaussian"),
-                            min_el_deg=5.0,
+                            min_el_deg=footprint_min_el_deg,
                             clutter_mode=rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
                             clutter_percentile=rf_params.get("clutter_percentile"),
                             max_gain_dbi=rf_params.get("max_gain_dbi", 30.0),
@@ -19097,21 +19189,30 @@ def footprint():
                 if footprint_run_id and out_dir is not None and (Path(out_dir) / "multibeam_footprint.csv").is_file():
                     _publish_prepared_exports_to_run(footprint_run_id, "multibeam_footprint.csv")
 
-                # 4b. Write per-grid-point CINR data to multibeam_cinr.csv
+                # 4b. Write the per-grid-point CINR data to coverage_grid.csv (spec of
+                # 20 Nov 2026): writer copies of the engine points; cinr_grid stays as it
+                # is for the viewer. This run replaces Current's coverage_grid.csv.
                 if cinr_grid:
-                    us.progress.add_message("[Footprint] Writing multibeam_cinr.csv...")
-                    from csv_writers import write_multibeam_cinr_csv
-
-                    write_multibeam_cinr_csv(
-                        cinr_grid,
-                        timestamp_iso,
-                        sat,
-                        multibeam_beams,
-                        freq_reuse_factor,
-                        multibeam_bandwidth_mhz,
-                        REPO_ROOT / "multibeam_cinr.csv",
+                    us.progress.add_message("[Footprint] Writing coverage_grid.csv...")
+                    write_coverage_grid_csv(
+                        [
+                            {
+                                "time_iso": timestamp_iso,
+                                "grid": build_multibeam_coverage_points(
+                                    cinr_grid,
+                                    sat_id=multibeam_sat_id,
+                                    sat_name=sat.get("name") or multibeam_sat_id,
+                                    sat=sat,
+                                    min_el_deg=footprint_min_el_deg,
+                                    additional_losses_db=float(rf_params.get("additional_losses_db", 0.0) or 0.0),
+                                    polarization_loss_db=float(rf_params.get("polarization_loss_db", 0.0) or 0.0),
+                                ),
+                            }
+                        ],
+                        REPO_ROOT / "coverage_grid.csv",
+                        include_doppler=True,
+                        include_multibeam=True,
                         output_dir=out_dir,
-                        include_clutter_column=False,
                         clutter=multibeam_clutter
                         or _run_clutter_envelope_from_tally(
                             rf_params.get("clutter_mode", CLUTTER_MODE_DISABLED),
@@ -19121,9 +19222,9 @@ def footprint():
                         ),
                     )
                     # The footprint viewer's CINR links carry this run's id, and
-                    # /multibeam_log offers no Current fallback once one is supplied, so
+                    # /coverage_log offers no Current fallback once one is supplied, so
                     # the export has to be published where the viewer will look.
-                    _publish_prepared_exports_to_run(footprint_run_id, "multibeam_cinr.csv")
+                    _publish_prepared_exports_to_run(footprint_run_id, "coverage_grid.csv")
 
                 # 5. Store data in dedicated global
                 viewer_satellites = [

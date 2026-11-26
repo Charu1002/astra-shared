@@ -100,6 +100,24 @@ for (const mode of ['point', 'coverage']) {
     assert.strictEqual(element('[name="min_elevation_deg"]').value, '', 'populateForm wrote the removed RF field');
 }
 
+// Issue #142: a successful Project Load resets the prior project's target ID
+// ledger before it replaces the target list. The window API must be exported.
+{
+    const { context } = makeContext();
+    const calls = [];
+    context.resetEarthFixedTargetIdLedger = () => calls.push('reset');
+    context.setEarthFixedTargets = targets => calls.push(['set', targets]);
+    context.__data = {
+        constellation: { mode: 'live', live: { source: 'category' }, geo: { multibeam_enabled: false } },
+        analysis: { mode: 'point', point: { lat: 28.6, lon: 77.2, min_el: 10 } },
+        rf: {},
+    };
+    vm.runInContext('populateForm(globalThis.__data);', context);
+    assert.strictEqual(JSON.stringify(calls), '["reset",["set",[]]]');
+}
+assert.ok(/window\.resetEarthFixedTargetIdLedger\s*=\s*resetEarthFixedTargetIdLedger/.test(formManager),
+    'form-manager.js does not export resetEarthFixedTargetIdLedger');
+
 // Source checks (secondary; the rendered form is tested in
 // tests/test_earth_fixed_analysis_min_elevation.py).
 // T4: RF Parameters shows no minimum elevation field, in any mode.

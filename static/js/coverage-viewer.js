@@ -1019,7 +1019,8 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             const cinrVal = nearest.cinr_db;
             const hasCinr = cinrVal !== null && cinrVal !== undefined && !isNaN(cinrVal) && cinrVal > -900;
             lines.push(`<div class="coords">CINR: ${hasCinr ? cinrVal.toFixed(RF_DECIMALS) + ' dB' : 'N/A'}</div>`);
-            const cVal = nearest.c_dbm;
+            // The carrier power is the point's received power (rx == c_dbm in the engine).
+            const cVal = nearest.rx;
             const hasC = cVal !== null && cVal !== undefined && !isNaN(cVal) && cVal > -900;
             lines.push(`<div class="coords">C (carrier): ${hasC ? cVal.toFixed(RF_DECIMALS) + ' dBm' : 'N/A'}</div>`);
             const iVal = nearest.i_dbm;
@@ -1028,7 +1029,6 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             if (Number.isFinite(nearest.n_dbm)) {
                 lines.push(`<div class="coords">N (noise): ${nearest.n_dbm.toFixed(RF_DECIMALS)} dBm</div>`);
             }
-            lines.push(`<div class="coords">Rx Power: ${formatRxPower(rxPowerVal)}</div>`);
             const cnValMb = nearest.cn_db;
             const hasCnMb = cnValMb !== null && cnValMb !== undefined && !isNaN(cnValMb);
             lines.push(`<div class="coords">C/N: ${hasCnMb ? cnValMb.toFixed(RF_DECIMALS) + ' dB' : 'N/A'}</div>`);
@@ -1342,13 +1342,14 @@ ${m.pollCount > 0 ? `<hr style="border-color:rgba(51,255,51,0.2);margin:4px 0">
             + (project ? '&project=' + encodeURIComponent(project) : '');
     };
 
+    // A GEO multi-beam run writes coverage_grid.csv like any Coverage run (spec of
+    // 20 Nov 2026), so its links open the same file through /coverage_log.
     window.openMultibeamLog = function(manifest) {
-        const runId = new URLSearchParams(window.location.search).get('run_id');
-        const params = new URLSearchParams();
-        if (manifest) params.set('download', 'manifest');
-        if (runId) params.set('run_id', runId);
-        const query = params.toString();
-        window.location.href = '/multibeam_log' + (query ? '?' + query : '');
+        if (manifest) {
+            window.openCoverageManifest();
+        } else {
+            window.openCoverageLog();
+        }
     };
 
     if (isMultibeam) {

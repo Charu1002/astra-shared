@@ -804,7 +804,7 @@ def test_a37_multibeam_panel_carries_two_decimals(page: Page, base_url: str):
     grid = uniform_grid(
         2,
         2,
-        extra=lambda r, c: {"cinr_db": 9.876, "c_dbm": -90.111, "i_dbm": -101.222, "n_dbm": -110.333, "cn_db": 20.444},
+        extra=lambda r, c: {"cinr_db": 9.876, "rx": -90.111, "i_dbm": -101.222, "n_dbm": -110.333, "cn_db": 20.444},
     )
     open_viewer(
         page,
@@ -821,6 +821,9 @@ def test_a37_multibeam_panel_carries_two_decimals(page: Page, base_url: str):
         "C/N: 20.44 dB",
     ):
         assert fragment in text, (fragment, text)
+    # The browser grid has no c_dbm (spec of 20 Nov 2026): the carrier is the point's rx,
+    # shown once as "C (carrier)".
+    assert "Rx Power" not in text
 
 
 def test_a38_render_mode_is_never_saved_and_a_reopen_starts_interpolated(page: Page, base_url: str):

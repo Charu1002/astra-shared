@@ -146,6 +146,27 @@ delete controls.shannon_attenuation_factor.dataset.savedRawJson;
 controls.shannon_attenuation_factor.value = '0.7';
 assert.strictEqual(savedNumberOrRaw(controls.shannon_attenuation_factor, 0.6), 0.7);
 
+const importMessageContext = {};
+vm.runInNewContext(
+    `${extractTopLevel('importResultMessageArgs')}; this.importResultMessageArgs = importResultMessageArgs;`,
+    importMessageContext,
+);
+assert.deepEqual(
+    importMessageContext.importResultMessageArgs({
+        custom_antenna_message: 'Custom Antenna pattern missing.',
+        rf_conversion_notice: 'RF configuration converted.',
+    }),
+    ['Custom Antenna pattern missing. RF configuration converted.', true, true, false],
+);
+assert.deepEqual(
+    importMessageContext.importResultMessageArgs({rf_conversion_notice: 'RF configuration converted.'}),
+    ['Project imported. Run simulation to generate results. RF configuration converted.', false, true, true],
+);
+assert.deepEqual(
+    importMessageContext.importResultMessageArgs({}),
+    ['Project imported. Run simulation to generate results.', false, false, false],
+);
+
 async function loadedMessage(data) {
     const messages = [];
     const projectNameInput = element('');
@@ -170,13 +191,88 @@ async function loadedMessage(data) {
         rf_conversion_notice: 'RF configuration converted to Version 2.',
         polygon_restore_warning: 'One polygon could not be restored.',
     });
-    assert.match(converted[0], /RF configuration converted to Version 2/);
-    assert.match(converted[0], /One polygon could not be restored/);
+    // D-1: the restore warning comes first and the conversion notice after it.
+    assert.equal(
+        converted[0],
+        'Loaded: Converted — One polygon could not be restored. — RF configuration converted to Version 2.',
+    );
+    assert.deepEqual(converted.slice(1), [true, true, false]);
+
+    // A Custom Antenna restore warning also keeps the message red.
+    const antennaConverted = await loadedMessage({
+        name: 'Converted',
+        rf_conversion_notice: 'RF configuration converted to Version 2.',
+        custom_antenna_restore_warning: 'The Custom Antenna pattern could not be loaded.',
+    });
+    assert.equal(
+        antennaConverted[0],
+        'Loaded: Converted — The Custom Antenna pattern could not be loaded. — RF configuration converted to Version 2.',
+    );
+    assert.deepEqual(antennaConverted.slice(1), [true, true, false]);
+
+    const conversionOnly = await loadedMessage({
+        name: 'Converted',
+        rf_conversion_notice: 'RF configuration converted to Version 2.',
+    });
+    assert.deepEqual(conversionOnly.slice(1), [false, true, true]);
 
     const current = await loadedMessage({name: 'Current'});
     assert.equal(current[0], 'Loaded: Current');
 
     console.log('digital link load notices passed');
 })();
+
+const messageClasses = new Set();
+const messageElement = {
+    textContent: '', className: '', children: [], _hideTimer: null,
+    classList: {
+        add(name) { messageClasses.add(name); },
+        remove(name) { messageClasses.delete(name); },
+        contains(name) { return messageClasses.has(name); },
+    },
+    appendChild(child) { this.children.push(child); return child; },
+};
+const messageDocument = {
+    getElementById(id) { return id === 'projectMessage' ? messageElement : null; },
+    createElement() {
+        return {
+            className: '', type: '', textContent: '', attributes: {}, listeners: {},
+            setAttribute(name, value) { this.attributes[name] = value; },
+            addEventListener(name, listener) { this.listeners[name] = listener; },
+        };
+    },
+};
+const messageContext = {document: messageDocument, clearTimeout() {}, setTimeout() { return 1; }};
+vm.runInNewContext(
+    `${extractFunction('dismissProjectMessage')}\n${extractFunction('showProjectMessage')}; this.showProjectMessage = showProjectMessage;`,
+    messageContext,
+);
+messageContext.showProjectMessage('Converted project', false, true, true);
+assert.equal(messageElement.className, 'project-message show info');
+assert.equal(messageElement.classList.contains('persistent'), true);
+assert.equal(messageElement.children.length, 1);
+assert.equal(messageElement.children[0].attributes['aria-label'], 'Close message');
+messageElement.children[0].listeners.click();
+assert.equal(messageElement.className, 'project-message');
+assert.equal(messageElement.textContent, '');
+messageContext.showProjectMessage('Restore warning', true, true, false);
+assert.equal(messageElement.className, 'project-message show error');
+assert.equal(messageElement.classList.contains('persistent'), true);
+assert.equal(messageElement.children.length, 2);
+messageElement.children[1].listeners.click();
+assert.equal(messageElement.className, 'project-message');
+assert.equal(messageElement.textContent, '');
+const dismissContext = {clearTimeout() {}};
+vm.runInNewContext(`${extractFunction('dismissProjectMessage')}; this.dismissProjectMessage = dismissProjectMessage;`, dismissContext);
+const persistentMessage = {
+    className: 'project-message show info', textContent: 'Converted project', _hideTimer: null,
+    classList: {contains(name) { return name === 'persistent'; }},
+};
+dismissContext.dismissProjectMessage(persistentMessage);
+assert.equal(persistentMessage.textContent, 'Converted project');
+dismissContext.dismissProjectMessage(persistentMessage, true);
+assert.equal(persistentMessage.className, 'project-message');
+assert.equal(persistentMessage.textContent, '');
+console.log('persistent information notice can be dismissed');
 
 console.log('digital link project load behavior passed');

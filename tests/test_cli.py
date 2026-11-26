@@ -21,6 +21,8 @@ import pytest
 # Ensure project root is importable
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from multibeam_coverage_oracle import NEW_HEADER as MULTIBEAM_COVERAGE_HEADER
+
 import cli_engine
 from cli_config import extract_rf_params, load_config, validate_config
 from csv_writers import export_manifest_path, write_export_manifest
@@ -74,10 +76,18 @@ def _mock_coverage_http(satellites, rf_params, center_lat=0.0, center_lon=0.0, s
 
 
 def _mock_constellation_geo_positions_http(satellites, epoch_iso, timesteps, **kwargs):
-    """Stub for cli_engine._constellation_geo_positions_http."""
-    sat = satellites[0] if satellites else {"lon": 83.0, "name": "GEO-1"}
-    positions = [
-        {
+    """Stub for cli_engine._constellation_geo_positions_http.
+
+    Like the constellation engine, it returns one row per configured satellite
+    (a CLI GEO run stops when one is missing, spec 5.11) and echoes the caller's
+    client_sat_ids as each row's client_sat_id, but only when the caller passes
+    them (CLI GEO coverage since the canonical-id change); run_footprint still
+    calls without them.
+    """
+    client_sat_ids = kwargs.get("client_sat_ids")
+    rows = []
+    for index, sat in enumerate(satellites or [{"lon": 83.0, "name": "GEO-1"}]):
+        position = {
             "id": sat.get("name", "GEO-1"),
             "name": sat.get("name", "GEO-1"),
             "lat": 0.0,
@@ -87,8 +97,10 @@ def _mock_constellation_geo_positions_http(satellites, epoch_iso, timesteps, **k
             "vel_y": 0.0,
             "vel_z": 0.0,
         }
-    ]
-    return dict.fromkeys(timesteps, positions)
+        if client_sat_ids:
+            position["client_sat_id"] = client_sat_ids[index]
+        rows.append(position)
+    return {timestep: [dict(row) for row in rows] for timestep in timesteps}
 
 
 def test_cli_footprint_keeps_versioned_clutter_fields(monkeypatch):
@@ -275,7 +287,7 @@ def test_cli_multibeam_logs_clutter_notices(monkeypatch, tmp_path: Path):
 
     monkeypatch.setattr("multibeam_cinr_client.compute_multibeam_cinr_grid", fake_multibeam)
     monkeypatch.setattr(cli_engine, "_constellation_geo_positions_http", _mock_constellation_geo_positions_http)
-    monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli_engine, "write_coverage_grid_csv", lambda *args, **kwargs: None)
     state = cli_engine.ConstellationState(
         epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
         constellation_params={
@@ -417,6 +429,7 @@ def _mock_multibeam_cinr_http(sat_lat, sat_lon, sat_alt_km, beams, rf_params, **
 COVERAGE_COLUMNS = [
     "timestamp",
     "sat_id",
+    "sat_name",
     "grid_lat",
     "grid_lon",
     "sat_lat",
@@ -426,6 +439,7 @@ COVERAGE_COLUMNS = [
     "elevation_deg",
     "azimuth_deg",
     "off_axis_deg",
+    "no_coverage_reason",  # issue #143: shared by both pointing modes
     "fspl_db",
     "pattern_db",
     "clutter_db",
@@ -997,7 +1011,9 @@ class TestCliRunner:
             (95, {}, "analysis.point.min_el"),
         ],
     )
-    def test_satplan_run_keeps_unrelated_rf_and_analysis_mask_errors(self, tmp_path: Path, analysis_min_el, rf_overrides, expected_field):
+    def test_satplan_run_keeps_unrelated_rf_and_analysis_mask_errors(
+        self, tmp_path: Path, analysis_min_el, rf_overrides, expected_field
+    ):
         """Ignoring only the legacy mask never suppresses other invalid input."""
         from click.testing import CliRunner
 
@@ -1409,49 +1425,9 @@ class TestCliBatchRun:
             assert math.isfinite(rx), f"Rx power should be finite, got {rx}"
 
 
-# Expected CSV columns for multibeam CINR (source of truth: csv_writers.py)
-MULTIBEAM_CINR_COLUMNS = [
-    "timestamp",
-    "grid_lat",
-    "grid_lon",
-    "sat_lat",
-    "sat_lon",
-    "sat_alt_km",
-    "serving_beam",
-    "serving_freq_group",
-    "distance_km",
-    "elevation_deg",
-    "azimuth_deg",
-    "off_axis_deg",
-    "fspl_db",
-    "pattern_db",
-    "clutter_db",
-    "clutter_class",
-    "c_dbm",
-    "i_dbm",
-    "n_dbm",
-    "cinr_db",
-    "received_power_dbm",
-    "cn0_db_hz",
-    "cn_db",
-    "g_over_t_db_per_k",
-    "modulation",
-    "eb_n0_db",
-    "ber",
-    "ber_coded",
-    "symbol_rate_baud",
-    "pfd_limit_band",
-    "pfd_ref_bw_hz",
-    "pfd_dbw_m2",
-    "pfd_atm_dbw_m2",
-    "pfd_ref_dbw_m2",
-    "pfd_limit_dbw_m2",
-    "pfd_margin_db",
-    "serving_beam_pfd_dbw_m2",
-    "per_beam_pfd_dbw_m2",
-    "mcs_index",
-    "peak_data_rate_bps",
-]
+# Expected CSV columns of a multibeam CINR run: coverage_grid.csv with the beam
+# group (plan v6 Appendix A, an explicit 52-name literal in the oracle module).
+MULTIBEAM_CINR_COLUMNS = MULTIBEAM_COVERAGE_HEADER
 
 
 def _make_multibeam_config() -> dict:
@@ -1565,7 +1541,7 @@ class TestCliMultibeamConfig:
         errors = validate_config(cfg)
         assert any("bandwidth" in e.lower() for e in errors)
 
-    @pytest.mark.parametrize("value", [True, "abc", float("nan"), 95, 90.5, -1, -0.5, "  "])
+    @pytest.mark.parametrize("value", [True, "abc", float("nan"), 95, 90.5, -1, -0.5, "  ", [], {}])
     def test_multibeam_minimum_elevation_must_be_finite_and_in_range(self, value):
         cfg = _make_multibeam_config()
         cfg["analysis"]["coverage"]["min_el"] = value
@@ -1664,7 +1640,7 @@ class TestCliMultibeamBatchRun:
         assert captured["min_el_deg"] == 10.0
 
     def test_multibeam_cinr_produces_csv(self, tmp_path: Path):
-        """Multibeam CINR produces a valid multibeam_cinr.csv."""
+        """Multibeam CINR produces a valid coverage_grid.csv and no multibeam_cinr.csv."""
         from cli_engine import run_batch
 
         config = _make_multibeam_config()
@@ -1675,7 +1651,8 @@ class TestCliMultibeamBatchRun:
             result_path = run_batch(config, tmp_path)
 
         assert result_path.exists()
-        assert result_path.name == "multibeam_cinr.csv"
+        assert result_path.name == "coverage_grid.csv"
+        assert not (tmp_path / "multibeam_cinr.csv").exists()
 
         with result_path.open("r", encoding="utf-8") as f:
             reader = csv.DictReader(f)
@@ -1706,21 +1683,23 @@ class TestCliMultibeamBatchRun:
         freq_groups = {1, 2}
 
         for row in rows:
-            cinr = float(row["cinr_db"])
-            c_dbm = float(row["c_dbm"])
             n_dbm = float(row["n_dbm"])
+            # N is written on every row, masked rows included
+            assert math.isfinite(n_dbm), f"Bad N: {n_dbm}"
+
+            if row["no_coverage_reason"]:
+                # A masked row has no CINR and no placeholder
+                assert row["cinr_db"] == "" and row["received_power_dbm"] == ""
+                continue
+
+            cinr = float(row["cinr_db"])
+            rx = float(row["received_power_dbm"])
             fspl = float(row["fspl_db"])
-
-            # CINR should be finite (not NaN/Inf) — sentinel -999 allowed for masked
-            assert math.isfinite(cinr) or cinr == -999, f"Bad CINR: {cinr}"
-
-            if cinr != -999:
-                # C should be a plausible received power (negative dBm for GEO)
-                assert c_dbm < 0, f"C_dBm should be negative for GEO, got {c_dbm}"
-                # N should be finite and negative
-                assert math.isfinite(n_dbm), f"Bad N: {n_dbm}"
-                # GEO FSPL should be > 190 dB
-                assert fspl > 190, f"GEO FSPL should be >190 dB, got {fspl}"
+            assert math.isfinite(cinr), f"Bad CINR: {cinr}"
+            # C (received power) should be a plausible value (negative dBm for GEO)
+            assert rx < 0, f"Received power should be negative for GEO, got {rx}"
+            # GEO FSPL should be > 190 dB
+            assert fspl > 190, f"GEO FSPL should be >190 dB, got {fspl}"
 
             # Serving beam should be one of the defined beams
             sb = row["serving_beam"]
@@ -1749,13 +1728,12 @@ class TestCliMultibeamBatchRun:
         # Points served by Bangalore (sole group 2 member) should have no interference
         bangalore_rows = [r for r in rows if r["serving_beam"] == "Bangalore"]
         for row in bangalore_rows:
-            i_dbm = float(row["i_dbm"])
-            assert i_dbm == -999, f"Bangalore (sole group 2) should have i_dbm=-999, got {i_dbm}"
+            assert row["i_dbm"] == "", f"Bangalore (sole group 2) should have an empty i_dbm, got {row['i_dbm']}"
 
         # Points served by Mumbai or Delhi (group 1, 2 members) should have interference
         group1_rows = [r for r in rows if r["serving_beam"] in ("Mumbai", "Delhi")]
         if group1_rows:
-            has_interference = any(float(r["i_dbm"]) != -999 for r in group1_rows)
+            has_interference = any(r["i_dbm"] != "" for r in group1_rows)
             assert has_interference, "Expected co-frequency interference for group 1 beams (Mumbai/Delhi)"
 
 
@@ -2078,8 +2056,9 @@ class TestCliGuiConfigCompat:
             result = runner.invoke(satplan, ["run", str(config_path), "-o", str(out_dir)])
 
         assert result.exit_code == 0, f"CLI failed: {result.output}"
-        csv_path = out_dir / "multibeam_cinr.csv"
-        assert csv_path.exists(), f"Expected multibeam_cinr.csv in {out_dir}"
+        csv_path = out_dir / "coverage_grid.csv"
+        assert csv_path.exists(), f"Expected coverage_grid.csv in {out_dir}"
+        assert not (out_dir / "multibeam_cinr.csv").exists()
 
         with csv_path.open("r", encoding="utf-8") as f:
             reader = csv.DictReader(f)
@@ -2224,14 +2203,13 @@ def test_cli_polygon_coverage_passes_the_envelope_to_the_writer(monkeypatch, tmp
 
 
 def test_cli_multibeam_cinr_passes_the_envelope_to_the_writer(monkeypatch, tmp_path: Path):
-    """PH4-04: the CLI multibeam CINR export is clutter-capable and needs its sidecar.
-
-    run_multibeam_cinr imports its writer locally, so the patch target is csv_writers.
-    """
+    """PH4-04: the CLI multibeam CINR export is clutter-capable and needs its sidecar."""
     captured: dict = {}
 
-    def capture(*args, **kwargs):
+    def capture(timesteps, *args, **kwargs):
+        captured["timesteps"] = timesteps
         captured["clutter"] = kwargs.get("clutter")
+        captured["include_multibeam"] = kwargs.get("include_multibeam")
 
     envelope = {
         "model": "worldcover_p2108_p833",
@@ -2250,7 +2228,7 @@ def test_cli_multibeam_cinr_passes_the_envelope_to_the_writer(monkeypatch, tmp_p
 
     monkeypatch.setattr("multibeam_cinr_client.compute_multibeam_cinr_grid", fake_multibeam)
     monkeypatch.setattr(cli_engine, "_constellation_geo_positions_http", _mock_constellation_geo_positions_http)
-    monkeypatch.setattr("csv_writers.write_multibeam_cinr_csv", capture)
+    monkeypatch.setattr(cli_engine, "write_coverage_grid_csv", capture)
     state = cli_engine.ConstellationState(
         epoch=_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
         constellation_params={
@@ -2277,6 +2255,9 @@ def test_cli_multibeam_cinr_passes_the_envelope_to_the_writer(monkeypatch, tmp_p
 
     cli_engine.run_multibeam_cinr(state, {}, rf_params, analysis_params, tmp_path)
 
+    assert captured["include_multibeam"] is True
+    assert [ts["time_iso"] for ts in captured["timesteps"]] == ["2026-01-01T00:00:00+00:00"]
+    assert [p["sat_id"] for p in captured["timesteps"][0]["grid"]] == ["geo-slot-0"]
     assert captured["clutter"] is not None, "multibeam CINR must publish a sidecar"
     assert captured["clutter"]["model"] == "worldcover_p2108_p833"
     notice = next(item for item in captured["clutter"]["notices"] if item["code"] == "clutter.data_unavailable")
@@ -2287,7 +2268,7 @@ def test_cli_multibeam_cinr_passes_the_envelope_to_the_writer(monkeypatch, tmp_p
 # Multibeam elevation mask: CLI boundary, runner backstop, project import
 # ---------------------------------------------------------------------------
 
-INVALID_MULTIBEAM_MASKS = [float("nan"), 95, 90.5, -1, -0.5, True, "abc", "  "]
+INVALID_MULTIBEAM_MASKS = [float("nan"), 95, 90.5, -1, -0.5, True, "abc", "  ", [], {}]
 
 
 def _fail_http(*args, **kwargs):
@@ -2296,7 +2277,9 @@ def _fail_http(*args, **kwargs):
 
 class TestCliMultibeamMask:
     @pytest.mark.parametrize(
-        "value", INVALID_MULTIBEAM_MASKS, ids=["nan", "95", "90.5", "-1", "-0.5", "true", "abc", "whitespace"]
+        "value",
+        INVALID_MULTIBEAM_MASKS,
+        ids=["nan", "95", "90.5", "-1", "-0.5", "true", "abc", "whitespace", "list", "dict"],
     )
     def test_satplan_run_rejects_invalid_mask_before_any_http(self, tmp_path: Path, value):
         """an invalid min_el fails config validation (exit 1) and nothing is sent."""

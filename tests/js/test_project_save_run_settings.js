@@ -348,6 +348,16 @@ function settings(eirp, extra = {}) {
     context.storeCurrentRunId('runQ', tokenQ);
     assert.strictEqual(context.currentProjectRunId, null);
 
+    // Issue #142: New Project resets the Earth-fixed ID ledger and empties the
+    // target list through resetFormToDefaults().
+    const targetCalls = [];
+    context.resetEarthFixedTargetIdLedger = () => targetCalls.push('reset');
+    context.setEarthFixedTargets = targets => targetCalls.push(targets);
+    vm.runInContext('isSaving = false; isDeleting = false', context);
+    vm.runInContext('newProject(true)', context);
+    await settle();
+    assert.strictEqual(JSON.stringify(targetCalls), '["reset",[]]');
+
     console.log('ok');
 })().catch(err => {
     console.error(err);

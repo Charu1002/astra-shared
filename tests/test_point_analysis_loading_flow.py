@@ -34,6 +34,21 @@ RF_COLUMNS = ["timestamp", "sat_id", "received_power_dbm"]
 RF_ROWS = [[EPOCH, "SAT-1", -95.0]]
 
 
+def test_rx_power_series_normalizes_satellite_keys():
+    assert sp._build_rx_power_series(
+        RF_COLUMNS,
+        [[EPOCH, " SAT-1 ", -95.0]],
+    ) == {"SAT-1": [[EPOCH, -95.0]]}
+
+
+def test_point_assignment_series_compacts_fields_and_rounds_steering():
+    columns = ["timestamp", "sat_id", "serving_target_id", "serving_target", "steering_deg", "beam_idle"]
+    rows = [[EPOCH, "SAT-1", "T1", "Bengaluru", 4.256, False]]
+    assert sp._build_point_assignment_series(columns, rows) == {
+        "SAT-1": [[EPOCH, "T1", "Bengaluru", 4.26, False]],
+    }
+
+
 def _extract_config(html: str) -> dict:
     match = re.search(r"data-config='(.*?)'\s+cesium-token", html) or re.search(r"data-config='(.*?)'", html)
     assert match, "data-config attribute not found in rendered point analysis page"
@@ -146,6 +161,20 @@ class TestReadyRestoresPreparedView:
         assert [s["id"] for s in config["satellites"]] == ["SAT-1"]
         assert config["rxPowerSeries"] == {"SAT-1": [[EPOCH, -95.0]]}
 
+    @pytest.mark.parametrize("const_mode", ["synthetic", "geo"])
+    def test_ready_config_carries_the_run_time_step(self, engine_calls, const_mode):
+        # The label's gap check compares the clock with config.stepS in seconds, so the
+        # ready page must carry the requested step. 120 s is not the 60 s default.
+        params = _params(const_mode=const_mode, step_s="120")
+        if const_mode == "geo":
+            params.update(
+                geo_source="manual",
+                geo_satellites_json=json.dumps([{"name": "GEO-1", "lon": 74.0, "inc": 0.0}]),
+            )
+        with APP.test_client() as client:
+            config = _extract_config(_prepare_then_ready(client, params))
+        assert config["stepS"] == 120
+
     def test_geo_manual_engines_called_once(self, engine_calls):
         params = _params(
             const_mode="geo",
@@ -157,6 +186,39 @@ class TestReadyRestoresPreparedView:
         assert engine_calls["geo"] == 1
         assert engine_calls["rf"] == 1
         assert _extract_config(html)["startIso"] == EPOCH
+
+    def test_geo_ready_page_restores_earth_fixed_assignment(self, engine_calls, monkeypatch):
+        def _rf_log(_sat_data, _lat, _lon, rf_params, **_kwargs):
+            engine_calls["rf"] += 1
+            assert rf_params["pointing_mode"] == "earth_fixed"
+            next_epoch = "2020-03-15T00:01:00Z"
+            return {
+                "columns": [*RF_COLUMNS, "serving_target_id", "serving_target", "steering_deg", "beam_idle"],
+                "rows": [
+                    [EPOCH, "GEO-1", -95.0, "", "", None, True],
+                    [next_epoch, "GEO-1", -96.0, "T2", "Mysuru", 4.25, False],
+                ],
+            }
+
+        monkeypatch.setattr(sp, "_radio_rf_log_http", _rf_log)
+        params = _params(
+            const_mode="geo",
+            geo_source="manual",
+            geo_satellites_json=json.dumps([{"name": "GEO-1", "lon": 74.0, "inc": 0.0}]),
+            pointing_mode="earth_fixed",
+            targets_json=json.dumps([{"target_id": "T1", "target_lat": 12.97, "target_lon": 77.59}]),
+        )
+        with APP.test_client() as client:
+            config = _extract_config(_prepare_then_ready(client, params))
+
+        assert config["pointAssignments"] == {
+            "GEO-1": {"serving_target_id": "", "serving_target": "", "steering_deg": None, "beam_idle": True}
+        }
+        assert config["pointAssignmentSeries"]["GEO-1"] == [
+            [EPOCH, "", "", None, True],
+            ["2020-03-15T00:01:00Z", "T2", "Mysuru", 4.25, False],
+        ]
+        assert engine_calls["rf"] == 1
 
     def test_fixed_restores_satellite_position(self, engine_calls):
         params = _params(const_mode="fixed", fixed_sat_lat="10.5", fixed_sat_lon="80.25", fixed_sat_alt_km="600")
