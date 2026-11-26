@@ -3669,6 +3669,146 @@ def _geo_name_errors(satellites: list[dict] | None) -> list[str]:
     return errors
 
 
+class GeoFootprintStateError(Exception):
+    """The GEO Footprint run cannot be built from the engine's states."""
+
+    def __init__(self, message: str, status_code: int = 502):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _geo_footprint_timing(params) -> tuple[float, float]:
+    """Duration (h) and step (s) of an ordinary GEO Footprint run (A0 plan §7.7 item 3).
+
+    An omitted value keeps today's default (0.25 h, 30 s). A given value must be a
+    finite number: the duration above zero, the step at least one second (a
+    fractional step is kept). Raises GeoFootprintStateError(400) otherwise.
+    """
+    values = {}
+    for key, default, label in (
+        ("footprint_duration_h", 0.25, "Footprint duration"),
+        ("footprint_step_s", 30.0, "Footprint time step"),
+    ):
+        raw = params.get(key)
+        if raw is None:
+            values[key] = default
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise GeoFootprintStateError(f"{label} must be a number (got {raw!r}).", 400) from None
+        if not math.isfinite(value):
+            raise GeoFootprintStateError(f"{label} must be a finite number (got {raw!r}).", 400)
+        values[key] = value
+    duration_h, step_s = values["footprint_duration_h"], values["footprint_step_s"]
+    if duration_h <= 0.0:
+        raise GeoFootprintStateError(f"Footprint duration must be greater than 0 hours (got {duration_h:g}).", 400)
+    if step_s < 1.0:
+        raise GeoFootprintStateError(f"Footprint time step must be at least 1 second (got {step_s:g}).", 400)
+    return duration_h, step_s
+
+
+def _footprint_tick_count(duration_h: float, step_s: float) -> int:
+    """Number of Footprint ticks the viewer schedules for a run."""
+    return max(1, int(duration_h * 3600 / step_s))
+
+
+def _geo_footprint_keys(geo_sats: list[dict]) -> list[str]:
+    """Today's Footprint id for each GEO definition; refuse two that resolve alike."""
+    keys = [str(gs.get("name", f"GEO-{i + 1}")) for i, gs in enumerate(geo_sats)]
+    seen: dict[str, int] = {}
+    for i, key in enumerate(keys, start=1):
+        if key in seen:
+            raise GeoFootprintStateError(
+                f"GEO satellites {seen[key]} and {i} both resolve to the id {key!r}; give each a distinct name.", 400
+            )
+        seen[key] = i
+    return keys
+
+
+def _parse_state_instant(iso: object) -> _dt.datetime:
+    if not isinstance(iso, str) or not iso:
+        raise ValueError("missing timestamp")
+    return _to_utc(_dt.datetime.fromisoformat(iso.replace("Z", "+00:00")))
+
+
+def _geo_footprint_timeline(
+    geo_sats: list[dict], start: _dt.datetime, duration_h: float, step_s: float
+) -> list[list[dict]]:
+    """Per-tick satellite states for an ordinary manual/preset GEO Footprint run.
+
+    One /jobs/geo-constellation call covers the whole run. Each tick needs exactly
+    one state for each configured satellite at exactly its UTC instant, in any
+    order; states after the last tick are allowed (the engine samples the end of
+    the window too). A missing, duplicate or unknown state, or a failed call,
+    raises GeoFootprintStateError before any RF request. Velocity is converted
+    once from the engine's m/s to the Footprint request's km/s.
+    """
+    keys = _geo_footprint_keys(geo_sats)
+    outgoing = [{**gs, "name": key} for gs, key in zip(geo_sats, keys)]
+    result = _constellation_geo_build_http(
+        satellites=outgoing,
+        duration_h=duration_h,
+        step_s=step_s,
+        epoch_iso=start.isoformat(),
+    )
+    if not isinstance(result, dict) or not isinstance(result.get("sat_payload"), list):
+        raise GeoFootprintStateError(
+            "Constellation engine did not return GEO positions (USE_ENGINE_HTTP=1 required).", 503
+        )
+
+    ticks = [start + _dt.timedelta(seconds=i * step_s) for i in range(_footprint_tick_count(duration_h, step_s))]
+    tick_index = {t: i for i, t in enumerate(ticks)}
+    states: dict[tuple[str, int], dict] = {}
+    wanted = set(keys)
+    for sat in result["sat_payload"]:
+        sat_id = str(sat.get("id")) if isinstance(sat, dict) and sat.get("id") is not None else None
+        if sat_id not in wanted:
+            raise GeoFootprintStateError(f"Constellation engine returned an unknown GEO satellite {sat_id!r}.")
+        flat = sat.get("positions") or []
+        if len(flat) % 7:
+            raise GeoFootprintStateError(f"Constellation engine returned malformed positions for {sat_id!r}.")
+        for base in range(0, len(flat), 7):
+            try:
+                instant = _parse_state_instant(flat[base])
+                xe, ye, ze, vxe, vye, vze = (float(v) for v in flat[base + 1 : base + 7])
+            except (TypeError, ValueError):
+                raise GeoFootprintStateError(
+                    f"Constellation engine returned an invalid state for {sat_id!r}."
+                ) from None
+            index = tick_index.get(instant)
+            if index is None:
+                if instant > ticks[-1]:
+                    continue  # the engine's end-of-window sample
+                raise GeoFootprintStateError(
+                    f"Constellation engine returned {sat_id!r} at {flat[base]}, which is not a run time step."
+                )
+            if (sat_id, index) in states:
+                raise GeoFootprintStateError(
+                    f"Constellation engine returned {sat_id!r} twice at {ticks[index].isoformat()}."
+                )
+            lat, lon, alt_m = _ecef_to_geodetic(xe, ye, ze)
+            states[(sat_id, index)] = {
+                "id": sat_id,
+                "name": sat_id,
+                "lat": lat,
+                "lon": lon,
+                "alt_km": alt_m / 1000.0,
+                "vel_x": vxe / 1000.0,  # m/s -> km/s, once
+                "vel_y": vye / 1000.0,
+                "vel_z": vze / 1000.0,
+            }
+
+    missing = [(key, ticks[i]) for i in range(len(ticks)) for key in keys if (key, i) not in states]
+    if missing:
+        key, instant = missing[0]
+        raise GeoFootprintStateError(
+            f"Constellation engine returned no state for GEO satellite {key!r} at {instant.isoformat()} "
+            f"({len(missing)} missing in all)."
+        )
+    return [[states[(key, i)] for key in keys] for i in range(len(ticks))]
+
+
 def _parse_multibeam_beams(params) -> list[dict]:
     """Parse multibeam beam definitions from request parameters."""
     multibeam_json_str = _get_str(params, "multibeam_json", "[]")
@@ -18908,8 +19048,15 @@ def footprint():
 
     else:
         # Synthetic/Fixed/GEO mode - pre-compute all timesteps
-        duration_h = float(params.get("footprint_duration_h", 0.25))
-        step_s = float(params.get("footprint_step_s", 30))
+        geo_footprint_producer = const_mode == "geo" and params.get("geo_source", "manual") in ("manual", "preset")
+        if geo_footprint_producer:
+            try:
+                duration_h, step_s = _geo_footprint_timing(params)
+            except GeoFootprintStateError as exc:
+                return _footprint_prepare_error_response(str(exc), exc.status_code)
+        else:
+            duration_h = float(params.get("footprint_duration_h", 0.25))
+            step_s = float(params.get("footprint_step_s", 30))
 
         # Shared state for modes that propagate orbits (synthetic, GEO live)
         const_data = {"timesteps": []}
@@ -19006,7 +19153,17 @@ def footprint():
                 )
             if geo_source != "live":
                 constellation_name = f"GEO ({len(satellites)} sats)"
-                us.constellation_epoch = _dt.datetime.now(_dt.timezone.utc)
+                # One whole-second UTC start for the engine request and every tick label.
+                epoch_raw = _get_str(params, "epoch", "")
+                try:
+                    start_dt = (
+                        _dt.datetime.fromisoformat(epoch_raw.replace("Z", "+00:00"))
+                        if epoch_raw
+                        else _dt.datetime.now(_dt.timezone.utc)
+                    )
+                except ValueError:
+                    start_dt = _dt.datetime.now(_dt.timezone.utc)
+                us.constellation_epoch = _to_utc(start_dt).replace(microsecond=0)
 
             # --- Multibeam footprint branch (GEO + manual only) ---
             multibeam_enabled = False
@@ -19297,6 +19454,16 @@ def footprint():
                 )
                 return _footprint_prepare_success_response()
 
+            if geo_footprint_producer:
+                # Propagated GEO/IGSO states for the whole run (A0 plan §7.7 item 3).
+                us.progress.add_message("[Footprint] Propagating GEO/IGSO satellites for the run...")
+                try:
+                    timeline = _geo_footprint_timeline(geo_sats, us.constellation_epoch, duration_h, step_s)
+                except GeoFootprintStateError as exc:
+                    return _footprint_prepare_error_response(str(exc), exc.status_code)
+                const_data["timesteps"] = [{"satellites": tick} for tick in timeline]
+                satellites = [dict(s) for s in timeline[0]]
+
         else:
             # Synthetic constellation
             num_planes = _get_int(params, "num_planes", 6, min_val=1, max_val=5000)
@@ -19399,7 +19566,7 @@ def footprint():
 
         # Pre-compute footprints for all timesteps
         us.precomputed_footprints = []
-        num_timesteps = max(1, int(duration_h * 3600 / step_s))
+        num_timesteps = _footprint_tick_count(duration_h, step_s)
         num_sats = len(satellites)
         us.progress.add_message(f"[Footprint] Pre-computing {num_timesteps} timesteps for {num_sats} satellites...")
         if num_sats == 0:

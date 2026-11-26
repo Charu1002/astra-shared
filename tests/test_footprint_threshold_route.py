@@ -14,6 +14,7 @@ import math
 import re
 
 import pytest
+from geo_engine_stub import fake_geo_constellation
 
 import satellite_planner
 from satellite_planner import APP
@@ -116,6 +117,8 @@ def engine(monkeypatch, tmp_path):
     monkeypatch.setattr(satellite_planner, "_write_all_footprints_csv", lambda *args, **kwargs: None)
     monkeypatch.setattr(satellite_planner, "Satrec", _FakeSatrec)
     monkeypatch.setattr(satellite_planner, "_constellation_fetch_tles_http", lambda *a, **k: state["tles"])
+    # Ordinary manual/preset GEO Footprint now propagates its satellites (A0 §7.7 item 3).
+    monkeypatch.setattr(satellite_planner, "_constellation_geo_build_http", fake_geo_constellation)
     state["tles"] = _tles("GEO")
     return state
 

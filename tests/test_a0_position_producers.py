@@ -209,3 +209,167 @@ def test_web_fixed_producer_uses_shared_wgs84():
     branch = source[start:end]
     assert "geodetic_to_ecef(" in branch
     assert "latlon_to_ecef(" not in branch
+
+
+# ---- Propagated sources: Walker, GEO, TLE/live (U01; spec T1 sources, 26 Nov) ----
+#
+# Batch Point sends the Constellation engine's ECEF metre records to Radio as
+# they came (Q2: supplied ECEF stays authoritative there). Coverage and Live
+# Point send each satellite's latitude, longitude and height.
+
+ENGINE_FLAT = [
+    "2026-11-26T00:00:00Z",
+    4123456.789,
+    -2345678.901,
+    4987654.321,
+    -1234.5,
+    6543.25,
+    789.125,
+    "2026-11-26T00:01:00Z",
+    4100000.5,
+    -2300000.25,
+    5000000.125,
+    -1200.0,
+    6500.5,
+    800.75,
+]
+
+
+def _engine_build(**_kwargs):
+    return {
+        "period_s": 5760.0,
+        "start_iso": "2026-11-26T00:00:00Z",
+        "sat_payload": [{"id": "SRC-1", "positions": list(ENGINE_FLAT)}],
+        "plane_meta": [],
+        "ring_series": [],
+    }
+
+
+@pytest.fixture
+def wire(monkeypatch):
+    """Capture engine requests at the HTTP boundary (engine_client._post_async/_post_sync)."""
+    import copy
+
+    import engine_client
+
+    sent = []
+
+    def fake_post(base_url, path, payload, **kwargs):
+        sent.append((path, copy.deepcopy(payload)))
+        if path == "/jobs/coverage":
+            return {"points": [], "bounds": {}}
+        return {"columns": ["timestamp", "sat_id"], "rows": []}
+
+    monkeypatch.setattr(engine_client, "USE_ENGINE_HTTP", True)
+    monkeypatch.setattr(engine_client, "is_radio_available", lambda: True)
+    monkeypatch.setattr(engine_client, "_post_async", fake_post)
+    monkeypatch.setattr(engine_client, "_post_sync", fake_post)
+    monkeypatch.setattr(engine_client, "_rf_to_payload", lambda rf: dict(rf))
+    return sent
+
+
+@pytest.mark.parametrize(
+    ("mode", "c_params", "builder"),
+    [
+        ("synthetic", {"num_planes": 1, "sats_per_plane": 1}, "_constellation_build_http"),
+        (
+            "geo",
+            {"source": "manual", "satellites": [{"name": "SRC-1", "lon": 83.0, "inc": 2.0}]},
+            "_constellation_geo_build_http",
+        ),
+        ("live", {"constellation": 52, "max_sats": 1}, "_constellation_live_build_http"),
+    ],
+)
+def test_cli_point_sends_engine_ecef_records_unchanged(monkeypatch, wire, tmp_path, mode, c_params, builder):
+    monkeypatch.setattr(cli_engine, builder, _engine_build)
+    c_params = {**c_params, "duration_h": 0.05, "step_s": 60}
+    config = {"analysis": {"mode": "point", "point": {}}, "constellation": {"mode": mode, mode: c_params}}
+    epoch = dt.datetime(2026, 11, 26, tzinfo=dt.timezone.utc)
+    setup = {"synthetic": cli_engine._setup_synthetic, "geo": cli_engine._setup_geo, "live": cli_engine._setup_live}
+    state = setup[mode](config, c_params, epoch, "point", lambda _msg: None)
+    rf = {"rf_schema_version": 2, "clutter_mode": "disabled", "clutter_percentile": None}
+    cli_engine.run_point_analysis(state, config, rf, {"lat": 45.0, "lon": 77.0, "min_el": 10}, tmp_path)
+
+    (body,) = [b for p, b in wire if p == "/jobs/rf-log"]
+    assert body["satellites"] == [{"id": "SRC-1", "positions": ENGINE_FLAT}]
+
+
+@pytest.mark.parametrize(
+    ("const_mode", "extra", "builder"),
+    [
+        ("synthetic", {"num_planes": "1", "sats_per_plane": "1"}, "_constellation_build_http"),
+        (
+            "geo",
+            {"geo_source": "manual", "geo_satellites_json": json.dumps([{"name": "SRC-1", "lon": 83.0, "inc": 2.0}])},
+            "_constellation_geo_build_http",
+        ),
+    ],
+)
+def test_web_point_sends_engine_ecef_records_unchanged(monkeypatch, const_mode, extra, builder):
+    sent = []
+
+    def _rf_log(sat_data, ground_lat_deg, ground_lon_deg, rf_params, **kwargs):
+        sent.append(sat_data)
+        return {"columns": RF_COLUMNS, "rows": []}
+
+    monkeypatch.setattr(sp, "_radio_rf_log_http", _rf_log)
+    monkeypatch.setattr(sp, builder, _engine_build)
+    params = _params(const_mode=const_mode, **extra)
+    if const_mode == "geo":
+        params["duration_h"] = "0.1"  # GEO Point's minimum
+    with APP.test_client() as client:
+        prepared = client.get("/view", query_string={**params, "prepare": "1"}).get_json()
+    assert prepared.get("ready") is True, prepared
+    (sat_data,) = sent
+    assert [s["positions"] for s in sat_data] == [ENGINE_FLAT]
+
+
+def test_cli_coverage_sends_the_geographic_state(wire):
+    geographic = {
+        "id": "SRC-1",
+        "name": "SRC-1",
+        "lat": 45.0,
+        "lon": 77.0,
+        "alt_km": 550.0,
+        "vel_x": -1234.5,
+        "vel_y": 6543.25,
+        "vel_z": 789.125,
+    }
+    iso = dt.datetime(2026, 11, 26, tzinfo=dt.timezone.utc).isoformat()
+    state = cli_engine.ConstellationState(precomputed_positions={iso: [dict(geographic)]})
+    cli_engine.compute_coverage_timestep(
+        state,
+        dt.datetime(2026, 11, 26, tzinfo=dt.timezone.utc),
+        {},
+        {"lat": 45.0, "lon": 77.0, "side_length_km": 200, "granularity_km": 50, "min_el": 10},
+        None,
+    )
+    (body,) = [b for p, b in wire if p == "/jobs/coverage"]
+    assert body["satellites"] == [geographic]
+    assert not any(k.startswith("ecef") or k == "positions" for k in body["satellites"][0])
+
+
+def test_live_point_sends_the_geographic_state(wire, tmp_path):
+    satellites = [
+        {
+            "id": "SRC-1",
+            "name": "SRC-1",
+            "lat": 45.0,
+            "lon": 77.0,
+            "alt_km": 550.0,
+            "vel_x": -1234.5,
+            "vel_y": 6543.25,
+            "vel_z": 789.125,
+        }
+    ]
+    sp.write_point_analysis_live_csv(
+        satellites,
+        45.0153,
+        77.0,
+        "2026-11-26T00:00:00Z",
+        tmp_path / "point_analysis.csv",
+        {"rf_schema_version": 2, "clutter_mode": "disabled", "clutter_percentile": None},
+        write=False,
+    )
+    (body,) = [b for p, b in wire if p == "/utils/point-analysis-bulk"]
+    assert body["satellites"] == satellites

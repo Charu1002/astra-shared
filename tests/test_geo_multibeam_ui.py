@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from geo_engine_stub import fake_geo_constellation
 
 import satellite_planner
 from engine_client import GridResult
@@ -161,6 +162,8 @@ def test_footprint_route_threshold_defaults_capture_engine_value(monkeypatch, pa
     monkeypatch.setattr(
         satellite_planner, "_constellation_live_build_http", lambda **kwargs: fake_constellation_build()
     )
+    # Ordinary manual/preset GEO Footprint now propagates its satellites (A0 §7.7 item 3).
+    monkeypatch.setattr(satellite_planner, "_constellation_geo_build_http", fake_geo_constellation)
 
     response = client.get("/footprint", query_string=params)
 

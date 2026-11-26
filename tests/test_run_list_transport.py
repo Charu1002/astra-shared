@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlparse
 os.environ["TESTING"] = "1"
 
 import pytest
+from geo_engine_stub import fake_geo_constellation
 
 import satellite_planner as sp
 from astra_shared import live_source_store
@@ -438,3 +439,5 @@ def footprint_engine(monkeypatch, tmp_path):
     monkeypatch.setattr(sp, "_radio_footprint_http", fake_footprint)
     monkeypatch.setattr(sp, "_write_all_footprints_csv", lambda *args, **kwargs: None)
     monkeypatch.setattr(sp, "Satrec", fp._FakeSatrec)
+    # Ordinary manual/preset GEO Footprint now propagates its satellites (A0 §7.7 item 3).
+    monkeypatch.setattr(sp, "_constellation_geo_build_http", fake_geo_constellation)
