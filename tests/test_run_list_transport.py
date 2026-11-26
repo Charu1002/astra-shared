@@ -207,15 +207,7 @@ class TestStoreRoute:
         assert rejected.get_json()["errors"] == ["The run has 101 beams. The maximum is 100."]
 
     def test_target_cap_matches_astra_shared(self):
-        # CI installs astra-shared from its default branch. Until the astra-shared
-        # change that adds MAX_EARTH_FIXED_TARGETS is merged there, the app uses its
-        # own fallback of 1,000 (satellite_planner.py), so only check the match
-        # when the installed astra-shared has the constant.
-        try:
-            from astra_shared.param_parsing import MAX_EARTH_FIXED_TARGETS
-        except ImportError:
-            assert sp.MAX_EARTH_FIXED_TARGETS == 1_000
-            pytest.skip("installed astra-shared has no MAX_EARTH_FIXED_TARGETS yet")
+        from astra_shared.param_parsing import MAX_EARTH_FIXED_TARGETS
 
         assert sp.MAX_EARTH_FIXED_TARGETS == MAX_EARTH_FIXED_TARGETS == 1_000
 
