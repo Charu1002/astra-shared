@@ -70,7 +70,8 @@ const PointAnalysis = {
 
         // Set up ground station
         this.groundCart = Cesium.Cartesian3.fromDegrees(this.config.groundLon, this.config.groundLat, 0.0);
-        this.upVec = Cesium.Cartesian3.normalize(this.groundCart, new Cesium.Cartesian3());
+        // Elevation is measured from the WGS84 ellipsoid normal, as Radio does.
+        this.upVec = Cesium.Ellipsoid.WGS84.geodeticSurfaceNormal(this.groundCart, new Cesium.Cartesian3());
 
         // Configure clock based on mode
         if (isSyntheticMode) {
@@ -390,6 +391,10 @@ const PointAnalysis = {
             rxGainDbi: this.config.rxGainDbi,
             additionalLossesDb: this.config.additionalLossesDb,
             polarizationLossDb: this.config.polarizationLossDb,
+            // Live Point ranks satellites by this estimate until Radio's power
+            // arrives, so it aims at geocentric nadir like Radio. Replay keeps
+            // the sub-point aim.
+            aimGeocentricNadir: this.config.constMode === 'live',
         });
         return rxDbw !== null ? rxDbw + 30 : null;
     },

@@ -92,6 +92,7 @@ jobs:
           node tests/js/test_target_id_allocator.js
           node tests/js/test_coverage_satellite_label.js
           node tests/js/test_project_save_run_settings.js
+          node tests/js/test_a0_point_visibility.js
 
       - name: Run integration tests
         run: python -m pytest tests/integration/ -v 2>/dev/null || echo "No integration tests yet"

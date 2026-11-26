@@ -179,7 +179,6 @@ from astra_shared.earth_fixed_validation import (
 from astra_shared.geo_math import (
     compute_elevation,
     geodetic_to_ecef,
-    latlon_to_ecef,
 )
 from astra_shared.geo_math import (
     ecef_to_geodetic as _ecef_to_geodetic,
@@ -9226,12 +9225,13 @@ def view():
                         "positions": [],
                     },
                 )
-                x_km, y_km, z_km = latlon_to_ecef(
+                # Display positions only; the recorded lat/lon/alt and RF stay as saved.
+                x_m, y_m, z_m = geodetic_to_ecef(
                     float(sat.get("lat", 0.0)),
                     float(sat.get("lon", 0.0)),
-                    float(sat.get("alt_km", 0.0)),
+                    float(sat.get("alt_km", 0.0)) * 1000.0,
                 )
-                entry["positions"].extend([iso, x_km * 1000.0, y_km * 1000.0, z_km * 1000.0, 0.0, 0.0, 0.0])
+                entry["positions"].extend([iso, x_m, y_m, z_m, 0.0, 0.0, 0.0])
 
         js_config = {
             "satellites": list(by_sat.values()),

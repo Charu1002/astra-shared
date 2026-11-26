@@ -37,7 +37,8 @@ const CesiumHelpers = {
      * Calculate received power from satellite position
      * @param {Cesium.Cartesian3} satPos - Satellite position in ECEF
      * @param {Cesium.Cartesian3} groundCart - Ground station position in ECEF
-     * @param {Object} rfParams - RF parameters
+     * @param {Object} rfParams - RF parameters; aimGeocentricNadir aims the
+     *     boresight at the Earth's centre instead of the geodetic sub-point
      * @returns {number|null} Received power in dBW, or null if invalid
      */
     calcReceivedPower(satPos, groundCart, rfParams) {
@@ -48,11 +49,16 @@ const CesiumHelpers = {
         // Off-axis calculation
         let gainDb = rfParams.txGainDbi;
         try {
-            const carto = Cesium.Cartographic.fromCartesian(satPos);
-            const satLat = Cesium.Math.toDegrees(carto.latitude);
-            const satLon = Cesium.Math.toDegrees(carto.longitude);
-            const subPt = Cesium.Cartesian3.fromDegrees(satLon, satLat, 0);
-            const boreVec = Cesium.Cartesian3.subtract(subPt, satPos, new Cesium.Cartesian3());
+            let boreVec;
+            if (rfParams.aimGeocentricNadir) {
+                boreVec = Cesium.Cartesian3.negate(satPos, new Cesium.Cartesian3());
+            } else {
+                const carto = Cesium.Cartographic.fromCartesian(satPos);
+                const satLat = Cesium.Math.toDegrees(carto.latitude);
+                const satLon = Cesium.Math.toDegrees(carto.longitude);
+                const subPt = Cesium.Cartesian3.fromDegrees(satLon, satLat, 0);
+                boreVec = Cesium.Cartesian3.subtract(subPt, satPos, new Cesium.Cartesian3());
+            }
             const tgtVec = Cesium.Cartesian3.subtract(groundCart, satPos, new Cesium.Cartesian3());
             const offAxis = Cesium.Math.toDegrees(Cesium.Cartesian3.angleBetween(boreVec, tgtVec) || 0);
             gainDb = Math.max(rfParams.txGainDbi - 30, rfParams.txGainDbi - 12 * Math.pow(offAxis / rfParams.txBwDeg, 2));
