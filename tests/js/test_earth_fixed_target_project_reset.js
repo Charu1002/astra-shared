@@ -33,9 +33,10 @@ function createTargetsApi() {
         'add-earth-fixed-target': new Element(),
     };
     const document = { getElementById: id => elements[id] || null };
-    const api = new Function('document', 'createBulkSelection', 'setEarthFixedStatus', 'window',
+    // clearImportBoxes() is defined further down form-manager.js, outside this slice.
+    const api = new Function('document', 'createBulkSelection', 'setEarthFixedStatus', 'window', 'clearImportBoxes',
         `${implementation}\nreturn { resetEarthFixedTargetIdLedger, setEarthFixedTargets, addEarthFixedTarget, readEarthFixedTargets };`,
-    )(document, () => ({ isSelected: () => false, update() {}, reset() {} }), () => {}, {});
+    )(document, () => ({ isSelected: () => false, update() {}, reset() {} }), () => {}, {}, () => {});
     return { ...api, elements };
 }
 

@@ -627,10 +627,23 @@
                         Define satellites by longitude slot. Inclination 0° = true GEO (stationary), >0° = IGSO
                         (figure-8 motion).
                     </div>
+                    <div class="bulk-toolbar" id="geo-bulk-toolbar" hidden>
+                        <label class="bulk-select-all"><input type="checkbox" id="geo-select-all"> Select all</label>
+                        <button type="button" class="bulk-btn" id="geo-delete-selected" disabled>Delete selected (0)</button>
+                        <button type="button" class="bulk-btn bulk-btn-danger" id="geo-clear-all">Clear all</button>
+                    </div>
                     <div class="geo-satellite-list" id="geo-satellite-list">
                         <!-- Satellite entries will be added dynamically -->
                     </div>
-                    <button type="button" class="add-geo-sat-btn" id="add-geo-sat-btn">+ Add Satellite</button>
+                    <div class="geo-sat-message" id="geo-sat-message" role="status" aria-live="polite" hidden></div>
+                    <div class="geo-sat-actions">
+                        <button type="button" class="add-geo-sat-btn" id="add-geo-sat-btn">+ Add Satellite</button>
+                        <button type="button" class="add-geo-sat-btn" id="geo-import-btn">Import Satellites (CSV)</button>
+                        <input type="file" id="geo-import-file" accept=".csv,text/csv" hidden>
+                    </div>
+                    <div class="geo-import-help">CSV columns: <code>name,lon,inc</code> with a header row. Up to 1,000 satellites, 2 MB. Importing replaces the list.</div>
+                    <div class="geo-import-errors" id="geo-import-errors" role="alert" hidden></div>
+                    <div class="geo-import-status" id="geo-import-status" role="status" aria-live="polite" hidden></div>
                     <input type="hidden" name="geo_satellites_json" id="geo_satellites_json" value="[]">
                 </div>
 
@@ -676,10 +689,16 @@
                 <!-- Multibeam CINR Configuration -->
                 <div id="multibeam-section" style="display:none;">
                     <div class="section-header" style="margin-top:16px;">Spot Beams</div>
-                    <div class="field" style="margin-bottom:12px;">
-                        <label class="toggle-label">
-                            <input type="checkbox" name="multibeam_enabled" id="multibeam_enabled" value="1">
-                            <span>Enable Multibeam</span>
+                    <div class="field beam-mode-toggle" role="radiogroup" aria-label="Beam mode" style="margin-bottom:12px;">
+                        <label class="beam-mode-option">
+                            <input type="radio" name="multibeam_enabled" id="multibeam_single" value="0" checked aria-describedby="multibeam_single_desc">
+                            <span class="beam-mode-title">Single beam</span>
+                            <small class="beam-mode-desc" id="multibeam_single_desc">One beam, set on the RF Parameters tab. Output: C/N</small>
+                        </label>
+                        <label class="beam-mode-option">
+                            <input type="radio" name="multibeam_enabled" id="multibeam_enabled" value="1" aria-describedby="multibeam_enabled_desc">
+                            <span class="beam-mode-title">Multibeam</span>
+                            <small class="beam-mode-desc" id="multibeam_enabled_desc">One row per beam below. Beams in the same frequency group interfere. Output: C/(I+N)</small>
                         </label>
                     </div>
                     <div id="multibeam-config" style="display:none;">
@@ -707,8 +726,20 @@
                         <div style="font-size:10px;color:#5a6478;margin-bottom:8px;">
                             Each beam aims from satellite toward target (lat, lon). Same-frequency beams interfere.
                         </div>
+                        <div class="bulk-toolbar" id="beam-bulk-toolbar" hidden>
+                            <label class="bulk-select-all"><input type="checkbox" id="beam-select-all"> Select all</label>
+                            <button type="button" class="bulk-btn" id="beam-delete-selected" disabled>Delete selected (0)</button>
+                            <button type="button" class="bulk-btn bulk-btn-danger" id="beam-clear-all">Clear all</button>
+                        </div>
                         <div id="multibeam-list"></div>
-                        <button type="button" class="add-geo-sat-btn" id="add-beam-btn">+ Add Beam</button>
+                        <div class="geo-sat-actions">
+                            <button type="button" class="add-geo-sat-btn" id="add-beam-btn">+ Add Beam</button>
+                            <button type="button" class="add-geo-sat-btn" id="beam-import-btn">Import Beams (CSV)</button>
+                            <input type="file" id="beam-import-file" accept=".csv,text/csv" hidden>
+                        </div>
+                        <div class="geo-import-help">CSV columns: <code>label,target_lat,target_lon</code> and optional <code>freq_group</code>, with a header row. Up to 100 beams, 2 MB. Importing replaces the list.</div>
+                        <div class="geo-import-errors" id="beam-import-errors" role="alert" hidden></div>
+                        <div class="geo-import-status" id="beam-import-status" role="status" aria-live="polite" hidden></div>
                         <input type="hidden" name="multibeam_json" id="multibeam_json" value="[]">
                     </div>
                 </div>
@@ -822,12 +853,25 @@
                 </div>
                 <div class="field" id="earth-fixed-targets-field" style="display:none; grid-column: 1 / -1;">
                     <label>Targets</label>
-                    <div class="earth-fixed-target-actions">
+                    <div class="earth-fixed-target-actions geo-sat-actions">
                         <button type="button" id="add-earth-fixed-target" class="add-geo-sat-btn">Add target</button>
+                        <button type="button" id="target-import-btn" class="add-geo-sat-btn">Import Targets (CSV)</button>
+                        <input type="file" id="target-import-file" accept=".csv,text/csv" hidden>
                     </div>
+                    <div class="geo-import-help">CSV columns: <code>target_lat,target_lon</code> and optional <code>target_id,label</code>, with a header row. Up to 1,000 targets, 2 MB. Importing replaces the list.</div>
+                    <div class="geo-import-errors" id="target-import-errors" role="alert" hidden></div>
+                    <div class="geo-import-status" id="target-import-status" role="status" aria-live="polite" hidden></div>
+                    <div class="geo-sat-message" id="target-message" role="status" aria-live="polite" hidden></div>
+                    <div class="bulk-toolbar" id="target-bulk-toolbar" hidden>
+                        <label class="bulk-select-all"><input type="checkbox" id="target-select-all"> Select all</label>
+                        <button type="button" class="bulk-btn" id="target-delete-selected" disabled>Delete selected (0)</button>
+                        <button type="button" class="bulk-btn bulk-btn-danger" id="target-clear-all">Clear all</button>
+                    </div>
+                    <div class="earth-fixed-target-scroll" id="earth-fixed-targets-scroll">
                     <table class="earth-fixed-target-table" id="earth-fixed-targets-table">
                         <thead>
                             <tr>
+                                <th aria-label="Select"></th>
                                 <th>Target ID</th>
                                 <th>Label</th>
                                 <th>Latitude</th>
@@ -837,6 +881,7 @@
                         </thead>
                         <tbody id="earth-fixed-targets-body"></tbody>
                     </table>
+                    </div>
                     <div class="field-hint" id="earth-fixed-targets-empty">Add at least one target for earth-fixed pointing.</div>
                     <textarea name="targets_json" id="targets_json" hidden></textarea>
                 </div>
@@ -1517,6 +1562,7 @@
     window.LIVE_SOURCE_SELECTION_V2_ENABLED = {{ live_source_selection_v2_enabled | tojson }};
 </script>
 <script src="{{ url_for('static', filename='js/clutter-thresholds.js') }}" defer></script>
+<script src="{{ url_for('static', filename='js/csv-import.js') }}" defer></script>
 <script src="{{ url_for('static', filename='js/form-manager.js') }}" defer></script>
 <script src="{{ url_for('static', filename='js/project-manager.js') }}" defer></script>
 <script src="{{ url_for('static', filename='js/user-settings.js') }}" defer></script>

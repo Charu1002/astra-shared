@@ -530,14 +530,14 @@ function populateForm(data) {
         const maxSatsInput = document.querySelector('[name="max_geo_sats"]');
         if (maxSatsInput) maxSatsInput.value = geo.max_sats;
     }
-    if (geo.satellites !== undefined && geo.satellites.length > 0 && typeof window.addGeoSatellite === 'function') {
-        // Clear existing satellites and add loaded ones
-        if (typeof window.clearGeoSatellites === 'function') {
-            window.clearGeoSatellites();
-        }
-        geo.satellites.forEach(sat => {
-            window.addGeoSatellite(sat.name || '', sat.lon || 0, sat.inc || 0);
-        });
+    if (Array.isArray(geo.satellites) && geo.satellites.length > 0 && typeof window.setGeoSatellites === 'function') {
+        // Replace the list in one step (one render). Every satellite loads, even
+        // above the 1,000 cap or with duplicate names; Run then says what to fix.
+        window.setGeoSatellites(geo.satellites.map(sat => ({
+            name: sat.name || '',
+            lon: sat.lon || 0,
+            inc: sat.inc || 0,
+        })));
     }
     if (geo.duration_h !== undefined) {
         const durInput = document.querySelector('[name="geo_duration_h"]');
@@ -558,8 +558,12 @@ function populateForm(data) {
     const multibeamSrc = (geo.multibeam_enabled !== undefined) ? geo : (cov || {});
     if (multibeamSrc.multibeam_enabled !== undefined) {
         const cb = document.getElementById('multibeam_enabled');
-        if (cb) {
+        if (typeof window.setMultibeamMode === 'function') {
+            window.setMultibeamMode(!!multibeamSrc.multibeam_enabled);
+        } else if (cb) {
             cb.checked = multibeamSrc.multibeam_enabled;
+            const single = document.getElementById('multibeam_single');
+            if (single) single.checked = !multibeamSrc.multibeam_enabled;
             const cfg = document.getElementById('multibeam-config');
             if (cfg) cfg.style.display = multibeamSrc.multibeam_enabled ? '' : 'none';
         }
@@ -576,13 +580,15 @@ function populateForm(data) {
         const cinrFloorInput = document.getElementById('cinr_floor_db');
         if (cinrFloorInput) cinrFloorInput.value = multibeamSrc.cinr_floor_db;
     }
-    if (multibeamSrc.beams !== undefined && multibeamSrc.beams.length > 0 && typeof window.addBeam === 'function') {
-        if (typeof window.clearBeams === 'function') {
-            window.clearBeams();
-        }
-        multibeamSrc.beams.forEach(beam => {
-            window.addBeam(beam.label || '', beam.target_lat || 0, beam.target_lon || 0, beam.freq_group || 1);
-        });
+    if (Array.isArray(multibeamSrc.beams) && multibeamSrc.beams.length > 0 && typeof window.setBeams === 'function') {
+        // One step, one render. addBeam() stopped silently at 100; setBeams
+        // keeps the saved list as it is.
+        window.setBeams(multibeamSrc.beams.map(beam => ({
+            label: beam.label || '',
+            target_lat: beam.target_lat || 0,
+            target_lon: beam.target_lon || 0,
+            freq_group: beam.freq_group || 1,
+        })));
     }
 
     // RF params
@@ -1526,6 +1532,12 @@ function resetFormToDefaults() {
         if (geoList) geoList.innerHTML = '<div class="geo-sat-empty">No satellites defined. Click "+ Add Satellite" to add one.</div>';
     }
 
+    // Clear the target selection and import lines (R2-4, R2-5). The targets
+    // themselves are cleared below with the ID ledger (ui #180, issue #142).
+    if (typeof window.resetEarthFixedTargetState === 'function') {
+        window.resetEarthFixedTargetState();
+    }
+
     if (typeof window.clearBeams === 'function') {
         window.clearBeams();
     } else {
@@ -1625,6 +1637,10 @@ function resetFormToDefaults() {
     if (multibeamEnabled) {
         multibeamEnabled.checked = false;
     }
+    const multibeamSingle = document.getElementById('multibeam_single');
+    if (multibeamSingle) {
+        multibeamSingle.checked = true;
+    }
     const multibeamConfig = document.getElementById('multibeam-config');
     if (multibeamConfig) {
         multibeamConfig.style.display = 'none';
@@ -1663,6 +1679,7 @@ function saveProject(name, overwrite = false, options = {}) {
 
     let formData;
     try {
+        // Save checks only the lon/inc inputs; the cap and name rules are Run's (R2-1).
         if (typeof window.validateGeoSatellitesForUi === 'function' && !window.validateGeoSatellitesForUi()) {
             return;
         }
