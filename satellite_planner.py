@@ -3771,7 +3771,14 @@ def _geo_footprint_timeline(
         for base in range(0, len(flat), 7):
             try:
                 instant = _parse_state_instant(flat[base])
+                if any(isinstance(v, bool) for v in flat[base + 1 : base + 7]):
+                    raise ValueError("bool in state")
                 xe, ye, ze, vxe, vye, vze = (float(v) for v in flat[base + 1 : base + 7])
+                # A state is six finite numbers and a position away from Earth's
+                # centre; NaN, infinity or the origin would reach Radio as a
+                # NaN or impossible satellite position.
+                if not all(math.isfinite(v) for v in (xe, ye, ze, vxe, vye, vze)) or (xe, ye, ze) == (0.0, 0.0, 0.0):
+                    raise ValueError("non-finite or zero state")
             except (TypeError, ValueError):
                 raise GeoFootprintStateError(
                     f"Constellation engine returned an invalid state for {sat_id!r}."

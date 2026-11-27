@@ -496,3 +496,41 @@ def test_geo_footprint_fails_on_a_state_off_the_schedule(geo_route):
     geo_route.engine.mutate = shift
     resp, state = geo_route()
     _failed_before_rf(resp, state, geo_route, 502, "not a run time step")
+
+
+# One engine state is a timestamp and six finite numbers; anything else fails the run
+# before a Footprint request instead of reaching Radio as a NaN or impossible satellite.
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        (1, float("nan")),  # x
+        (2, float("inf")),  # y
+        (3, float("-inf")),  # z
+        (4, float("nan")),  # vx
+        (5, float("inf")),  # vy
+        (6, float("nan")),  # vz
+        (1, "nan"),
+        (1, True),  # a bool is not a coordinate (plan 6.1.1)
+        (6, False),
+        (2, None),
+    ],
+)
+def test_geo_footprint_fails_on_a_non_finite_or_bool_state_component(geo_route, column, value):
+    def corrupt(result):
+        result["sat_payload"][0]["positions"][7 + column] = value  # the middle tick's state
+        return result
+
+    geo_route.engine.mutate = corrupt
+    resp, state = geo_route()
+    _failed_before_rf(resp, state, geo_route, 502, "invalid state for 'GSAT-A'")
+
+
+def test_geo_footprint_fails_on_a_state_at_the_earth_centre(geo_route):
+    def origin(result):
+        flat = result["sat_payload"][0]["positions"]
+        flat[8:11] = [0.0, 0.0, 0.0]
+        return result
+
+    geo_route.engine.mutate = origin
+    resp, state = geo_route()
+    _failed_before_rf(resp, state, geo_route, 502, "invalid state for 'GSAT-A'")
