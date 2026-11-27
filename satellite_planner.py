@@ -3765,9 +3765,13 @@ def _geo_footprint_timeline(
     tick_index = {t: i for i, t in enumerate(ticks)}
     states: dict[tuple[str, int], dict] = {}
     surplus: set[tuple[str, _dt.datetime]] = set()
+    # The engine samples k = 0..ceil(duration / step) with its own 1 s floors
+    # (orbit_propagation.py, GEO build). Count the end samples the same way, with no
+    # tolerance: 0.14 h at 24 s is 21.000000000000004 steps in floating point, and the
+    # engine's last sample at 528 s is a documented surplus end sample (plan 7.7 item 3).
+    engine_last = math.ceil(max(1.0, duration_h * 3600.0) / max(1.0, step_s))
     end_samples = {
-        start + _dt.timedelta(seconds=k * step_s)
-        for k in range(len(ticks), max(len(ticks), math.ceil(duration_h * 3600 / step_s - 1e-9)) + 1)
+        start + _dt.timedelta(seconds=k * step_s) for k in range(len(ticks), max(len(ticks), engine_last) + 1)
     }
 
     def _is_end_sample(instant: _dt.datetime) -> bool:
@@ -5250,6 +5254,10 @@ def _engine_coverage_axes(
     ``rf_vectorized.generate_grid_arrays`` otherwise (radio #71). This reproduces both,
     including numpy's ``arange`` half-step endpoint rule, so the two ticks agree.
     """
+    # Radio's /jobs/coverage worker samples at no less than 1 km
+    # (``step_km = max(step_km, 1.0)`` in app._compute_prepared_coverage_grid), so a
+    # finer step sent by the form is sampled at 1 km on a served tick; do the same here.
+    step_km = max(float(step_km), 1.0)
     lat_km_to_deg = 1.0 / 110.574
     if bbox is not None:
         lon_start, lat_start, lon_end, lat_end = bbox

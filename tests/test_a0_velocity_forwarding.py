@@ -635,6 +635,16 @@ def test_geo_footprint_fails_on_a_state_past_the_end_of_the_window(geo_route):
     assert resp.status_code == 502 and "not a run time step" in resp.get_json()["error"]
 
 
+@pytest.mark.parametrize(("duration_h", "step_s"), [("0.14", "24"), ("0.1", "120"), ("6.5", "600")])
+def test_geo_footprint_accepts_the_engines_own_end_sample(geo_route, duration_h, step_s):
+    # The engine samples k = 0..ceil(duration / step). At 0.14 h and 24 s that is
+    # ceil(21.000000000000004) = 22 in floating point, so its last sample is at 528 s.
+    # It is a documented surplus end sample and the run must go on (plan 7.7 item 3).
+    resp, state = geo_route(footprint_duration_h=duration_h, footprint_step_s=step_s)
+    _ok(resp)
+    assert len(state.precomputed_footprints) == max(1, int(float(duration_h) * 3600 / float(step_s)))
+
+
 def test_geo_footprint_engine_failure_message_names_the_real_cause(geo_route):
     geo_route.engine.fail = True
     resp, _ = geo_route()

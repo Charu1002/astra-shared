@@ -104,6 +104,9 @@ CASES = {
     # A bbox whose final half-step row passes the pole is clipped onto it.
     "polar_bbox": (0.0, 0.0, None, 30.0, (-10.0, 89.0, 10.0, 89.98)),
 }
+# Below the engine's 1 km floor: the served tick is sampled at 1 km (not in CASES,
+# whose N/A grid is compared with the generators at the step as sent).
+SUB_KM = {"sub_km_span": (0.0, 0.0, 10.0, 0.25, None), "sub_km_bbox": (0.0, 0.0, None, 0.5, (0.0, 0.0, 0.1, 0.1))}
 
 
 def _na(case):
@@ -167,6 +170,11 @@ def test_na_grid_does_not_coarsen_where_the_engine_does_not(monkeypatch):
     assert bounds["spacingWasAdjusted"] is False
 
 
+# Radio's /jobs/coverage worker samples at no less than 1 km before calling the generators
+# (``step_km = max(step_km, 1.0)``, app._compute_prepared_coverage_grid).
+ENGINE_MIN_STEP_KM = 1.0
+
+
 def _fake_engine(**kwargs):
     """A served tick: the engine's grid for the request, with one serving satellite."""
     span = kwargs.get("span_km")
@@ -174,7 +182,7 @@ def _fake_engine(**kwargs):
         kwargs["center_lat"],
         kwargs["center_lon"],
         500.0 if span is None else span,
-        kwargs["step_km"],
+        max(kwargs["step_km"], ENGINE_MIN_STEP_KM),
         kwargs.get("bbox"),
     )
     sat = kwargs["satellites"][0]
@@ -182,14 +190,16 @@ def _fake_engine(**kwargs):
     return GridResult(points, bounds)
 
 
-@pytest.mark.parametrize("name", ["normal_latitude_span", "near_north_pole_span", "normal_latitude_bbox"])
+@pytest.mark.parametrize(
+    "name", ["normal_latitude_span", "near_north_pole_span", "normal_latitude_bbox", "sub_km_span"]
+)
 @pytest.mark.parametrize("max_points", [None, 50])
 def test_a_served_to_na_transition_keeps_the_grid(monkeypatch, name, max_points):
     if max_points is not None:
         monkeypatch.setattr(sp, "MAX_GRID_POINTS", max_points)
     monkeypatch.setattr(sp, "_radio_coverage_http", _fake_engine)
-    lat, lon, span, step, bbox = CASES[name]
-    if max_points is not None:
+    lat, lon, span, step, bbox = {**CASES, **SUB_KM}[name]
+    if max_points is not None and name not in SUB_KM:
         step = step / 6.0  # a grid over the patched point limit
     snapshots = [
         [{"id": "SAT-1", "lat": lat, "lon": lon, "alt_km": 550.0}],
@@ -224,3 +234,28 @@ def test_a_served_to_na_transition_keeps_the_grid(monkeypatch, name, max_points)
     assert {p["sat_id"] for p in na["grid"]} == {"NO_VISIBLE_SAT"}
     assert [(p["lat"], p["lon"]) for p in na["grid"]] == [(p["lat"], p["lon"]) for p in served["grid"]]
     assert na["bounds"] == served["bounds"] == served_again["bounds"]
+
+
+@pytest.mark.parametrize("name", list(SUB_KM))
+def test_na_grid_samples_at_the_engines_1_km_floor(name):
+    # The form allows 0.25 km, but Radio samples at no less than 1 km; the N/A tick must
+    # use the same (coarser) grid, not 16 times as many points at 0.25 km.
+    lat, lon, span, step, bbox = SUB_KM[name]
+    ref_lats, ref_lons, ref_bounds = _engine_reference(lat, lon, span if span else 500, ENGINE_MIN_STEP_KM, bbox)
+
+    points, bounds = sp.build_na_grid(
+        lat, lon, step, radius_km=span, bbox=bbox, user_id=USER_ID, requested_step_km=step
+    )
+
+    assert [p["lat"] for p in points] == ref_lats
+    assert [p["lon"] for p in points] == ref_lons
+    assert {k: bounds[k] for k in GEOMETRY_KEYS} == ref_bounds
+    assert bounds["requestedStepKm"] == step
+
+
+def test_sub_km_na_grid_point_count_is_the_1_km_count():
+    # Independent count: a 10 km half-span at the equator sampled at 1 km is 21 x 21 points
+    # (at 0.25 km it would be 81 x 81 = 6561).
+    points, bounds = sp.build_na_grid(0.0, 0.0, 0.25, radius_km=10.0, user_id=USER_ID, requested_step_km=0.25)
+    assert (bounds["latSteps"], bounds["lonSteps"]) == (21, 21)
+    assert len(points) == 441
