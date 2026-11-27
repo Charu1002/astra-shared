@@ -259,3 +259,45 @@ def test_sub_km_na_grid_point_count_is_the_1_km_count():
     points, bounds = sp.build_na_grid(0.0, 0.0, 0.25, radius_km=10.0, user_id=USER_ID, requested_step_km=0.25)
     assert (bounds["latSteps"], bounds["lonSteps"]) == (21, 21)
     assert len(points) == 441
+
+
+def test_a_served_to_na_transition_above_100000_points_keeps_the_grid(monkeypatch):
+    # Plan 7.7 item 8 at the real MAX_GRID_POINTS (not patched): a 200 km half-span at 1 km
+    # is 401 x 401 points, above 100,000. The old N/A builder coarsened such a grid to fit
+    # 100,000 points, so its N/A tick changed the step; the N/A tick must keep the served grid.
+    monkeypatch.setattr(sp, "_radio_coverage_http", _fake_engine)
+    lat, lon, span, step = 0.0, 0.0, 200.0, 1.0
+    snapshots = [
+        [{"id": "SAT-1", "lat": lat, "lon": lon, "alt_km": 550.0}],
+        [],
+        [{"id": "SAT-1", "lat": lat, "lon": lon, "alt_km": 550.0}],
+    ]
+
+    with sp.APP.test_request_context("/"):
+        session["user"] = {"sub": USER_ID}
+        served, na, served_again = sp.compute_temporal_coverage_grid(
+            dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+            3 * 60 / 3600,
+            60,
+            lat,
+            lon,
+            span,
+            None,
+            step,
+            10.0,
+            40.0,
+            30.0,
+            4.5,
+            12e9,
+            progress_cb=lambda message: None,
+            precomputed_sat_snapshots=snapshots,
+            user_id=USER_ID,
+            requested_step_km=step,
+        )
+
+    assert sp.MAX_GRID_POINTS == 100000
+    assert len(served["grid"]) == 401 * 401 > sp.MAX_GRID_POINTS
+    assert {p["sat_id"] for p in na["grid"]} == {"NO_VISIBLE_SAT"}
+    assert len(na["grid"]) == len(served["grid"])
+    assert [(p["lat"], p["lon"]) for p in na["grid"]] == [(p["lat"], p["lon"]) for p in served["grid"]]
+    assert na["bounds"] == served["bounds"] == served_again["bounds"]
