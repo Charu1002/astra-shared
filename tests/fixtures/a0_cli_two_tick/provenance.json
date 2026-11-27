@@ -1,0 +1,18 @@
+{
+  "archived_planning_digests_for_comparison": {
+    "config": "19a050ae...",
+    "states": "e2c27f1f..."
+  },
+  "astra_shared_file": "C:\\Users\\zeno\\Desktop\\Astra-22.06\\astra-shared\\astra_shared\\__init__.py",
+  "command": "python.exe tests\\fixtures\\a0_cli_two_tick\\generate.py --constellation-commit 7051c1b17aeed983cb4480d23e21fe4218ff3f4b --shared-commit 50c851931979bd13e67991f19e9f07be73650908",
+  "constellation_commit": "7051c1b17aeed983cb4480d23e21fe4218ff3f4b",
+  "constellation_url": "http://localhost:8020",
+  "generated_utc": "2026-11-27T10:46:10Z",
+  "sha256": {
+    "config.json": "d134cc09de72ca33bdf3631da5bb3924e6163a41dd4b3f06d9d49cc7df584d8a",
+    "expected.json": "552829f8aab3b8236eed2052806087dea2c22255098c904f89156b5345caea2e",
+    "states.json": "80ccc643363f66b9b5f3a2ed3f63989610de1456e0c98bc92ed8b166f7c7b636"
+  },
+  "shared_commit": "50c851931979bd13e67991f19e9f07be73650908",
+  "ui_commit": "340d67ed773f896f03665411130d7754f71030d9"
+}
