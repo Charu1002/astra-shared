@@ -111,13 +111,35 @@ def test_a_failed_synthetic_coverage_run_still_serves_the_finished_timesteps(mon
 from tests.test_footprint_threshold_route import GEO_MANUAL, USER_ID as FOOTPRINT_USER, _client, _params, engine  # noqa: E402,F401
 
 
+def _run_ids():
+    user_state = sp.get_user_state(FOOTPRINT_USER)
+    with user_state.run_registry_lock:
+        return set(user_state.run_registry)
+
+
+def _run_logged(text, earlier_run_ids):
+    """True once a Footprint run of FOOTPRINT_USER started by this test has logged a progress
+    line containing `text`. Runs left by earlier tests are ignored."""
+    user_state = sp.get_user_state(FOOTPRINT_USER)
+    with user_state.run_registry_lock:
+        executions = [e for run_id, e in user_state.run_registry.items() if run_id not in earlier_run_ids]
+    return any(text in str(message) for execution in executions for message in list(execution.state.progress.messages))
+
+
 def _failing_footprint_run(engine, monkeypatch):  # noqa: F811
     calls = []
     real_footprint = sp._radio_footprint_http
+    earlier_run_ids = _run_ids()
 
     def footprint_fails_on_third(satellites, rf_params, threshold_dbm, timestamp_iso, **kwargs):
         calls.append(timestamp_iso)
         if len(calls) == 3:
+            # Fail only once the run has read timesteps 0 and 1. Futures that are already
+            # done when as_completed() starts come back in no fixed order, so failing at once
+            # could let this failure be read first, before any "Computing timestep" line.
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and not _run_logged("Computing timestep 2/3", earlier_run_ids):
+                time.sleep(0.01)
             raise RuntimeError("footprint engine unavailable")
         return real_footprint(satellites, rf_params, threshold_dbm, timestamp_iso, **kwargs)
 
