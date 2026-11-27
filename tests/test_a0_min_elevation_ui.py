@@ -172,14 +172,15 @@ def test_cli_footprint_and_multibeam_parse_a_finite_saved_alias(mode, alias):
     assert extract_rf_params(config)["min_el_deg"] == 20.0
 
 
+@pytest.mark.parametrize("mode", ["footprint", "multibeam_coverage"])
 @pytest.mark.parametrize("alias", ALIASES)
 @pytest.mark.parametrize("stale", ["nan", "inf", "-inf"])
-def test_cli_footprint_refuses_a_non_finite_alias_with_zero_dispatch(tmp_path, alias, stale):
+def test_cli_footprint_and_geo_multibeam_refuse_a_non_finite_alias_with_zero_dispatch(tmp_path, mode, alias, stale):
     from click.testing import CliRunner
 
     from cli import EXIT_CONFIG_ERROR, satplan
 
-    config = _footprint_config()
+    config = MODES[mode]()
     config["rf"][alias] = stale
     path = tmp_path / "fp.json"
     path.write_text(json.dumps(config), encoding="utf-8")
@@ -191,6 +192,8 @@ def test_cli_footprint_refuses_a_non_finite_alias_with_zero_dispatch(tmp_path, a
         patch("cli_engine._constellation_build_http", side_effect=AssertionError("no dispatch")),
         patch("cli_engine._constellation_positions_http", side_effect=AssertionError("no dispatch")),
         patch("cli_engine._radio_footprint_http", side_effect=AssertionError("no dispatch")),
+        patch("cli_engine._radio_coverage_http", side_effect=AssertionError("no dispatch")),
+        patch("multibeam_cinr_client._radio_multibeam_cinr_http", side_effect=AssertionError("no dispatch")),
     ):
         result = CliRunner().invoke(satplan, ["run", str(path), "--output-dir", str(tmp_path / "out")])
 
@@ -525,3 +528,67 @@ def test_153f_coverage_save_by_run_id_keeps_the_runs_mask_in_the_active_preset(s
     config = _save_run(save_env, "coverage", "15", retained=False)
 
     assert _saved_mask(config, "coverage") == (15.0, "15")
+
+
+# --- G09 (plan 10.3): a non-finite value in the unused, checked spacing_wl --------
+# With Gaussian selected spacing_wl is not used, but Shared #93 still checks it: the run
+# is refused with the field's own error and nothing is dispatched. A finite value is the control.
+
+
+@pytest.mark.parametrize("value", ["NaN", "1e309"])
+def test_web_point_refuses_a_non_finite_unused_spacing_wl_with_zero_dispatch(engines, monkeypatch, value):  # noqa: F811
+    sent = _record_point_requests(monkeypatch)
+    params = {**_synthetic_params(), "prepare": "1", "antenna_model": "gaussian", "spacing_wl": value}
+
+    with sp.APP.test_client() as client:
+        response = client.get("/view", query_string=params)
+
+    assert response.status_code == 422, response.get_data(as_text=True)[:300]
+    (error,) = response.get_json()["errors"]
+    assert (error["code"], error["field"]) == ("spacing_wl_invalid", "spacing_wl")
+    assert sent == []
+
+
+@pytest.mark.parametrize("value", ["NaN", "1e309"])
+def test_web_coverage_refuses_a_non_finite_unused_spacing_wl_with_zero_dispatch(coverage_route, value):
+    client, sent = coverage_route
+    response = _run_coverage(client, _coverage_params("rectangle", "nadir", antenna_model="gaussian", spacing_wl=value))
+
+    assert response.status_code == 422, response.get_data(as_text=True)[:300]
+    (error,) = response.get_json()["errors"]
+    assert (error["code"], error["field"]) == ("spacing_wl_invalid", "spacing_wl")
+    assert sent == []
+
+
+def test_web_unused_spacing_wl_finite_control_is_served(engines, monkeypatch):  # noqa: F811
+    sent = _record_point_requests(monkeypatch)
+    params = {**_synthetic_params(), "prepare": "1", "antenna_model": "gaussian", "spacing_wl": "0.5"}
+
+    with sp.APP.test_client() as client:
+        body = client.get("/view", query_string=params).get_json()
+
+    assert body.get("ready") is True and sent
+
+
+@pytest.mark.parametrize("mode", ["point", "coverage"])
+@pytest.mark.parametrize("value", ["NaN", "1e309"])
+def test_cli_refuses_a_non_finite_unused_spacing_wl_with_zero_dispatch(tmp_path, mode, value):
+    from click.testing import CliRunner
+
+    from cli import EXIT_CONFIG_ERROR, satplan
+
+    config = _make_config(mode)
+    config["rf"]["antenna_model"] = "gaussian"
+    config["rf"]["spacing_wl"] = value
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+
+    with (
+        patch("cli_engine._constellation_build_http", side_effect=AssertionError("no dispatch")),
+        patch("cli_engine._radio_rf_log_http", side_effect=AssertionError("no dispatch")),
+        patch("cli_engine._radio_coverage_http", side_effect=AssertionError("no dispatch")),
+    ):
+        result = CliRunner().invoke(satplan, ["run", str(path), "--output-dir", str(tmp_path / "out")])
+
+    assert result.exit_code == EXIT_CONFIG_ERROR, result.output
+    assert "rf.spacing_wl: spacing_wl must be a finite number." in result.output + (result.stderr or "")

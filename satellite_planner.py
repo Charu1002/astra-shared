@@ -176,10 +176,7 @@ from astra_shared.earth_fixed_validation import (
     request_validation_error_envelope,
     validation_error_detail,
 )
-from astra_shared.geo_math import (
-    compute_elevation,
-    geodetic_to_ecef,
-)
+from astra_shared.geo_math import geodetic_to_ecef
 from astra_shared.geo_math import (
     ecef_to_geodetic as _ecef_to_geodetic,
 )
@@ -3761,13 +3758,21 @@ def _geo_footprint_timeline(
         epoch_iso=start.isoformat(),
     )
     if not isinstance(result, dict) or not isinstance(result.get("sat_payload"), list):
-        raise GeoFootprintStateError(
-            "Constellation engine did not return GEO positions (USE_ENGINE_HTTP=1 required).", 503
-        )
+        reason = "the engine call failed" if USE_ENGINE_HTTP else "USE_ENGINE_HTTP=1 required"
+        raise GeoFootprintStateError(f"Constellation engine did not return GEO positions ({reason}).", 503)
 
     ticks = [start + _dt.timedelta(seconds=i * step_s) for i in range(_footprint_tick_count(duration_h, step_s))]
     tick_index = {t: i for i, t in enumerate(ticks)}
     states: dict[tuple[str, int], dict] = {}
+    surplus: set[tuple[str, _dt.datetime]] = set()
+    end_samples = {
+        start + _dt.timedelta(seconds=k * step_s)
+        for k in range(len(ticks), max(len(ticks), math.ceil(duration_h * 3600 / step_s - 1e-9)) + 1)
+    }
+
+    def _is_end_sample(instant: _dt.datetime) -> bool:
+        return instant in end_samples
+
     wanted = set(keys)
     for sat in result["sat_payload"]:
         sat_id = str(sat.get("id")) if isinstance(sat, dict) and sat.get("id") is not None else None
@@ -3793,8 +3798,15 @@ def _geo_footprint_timeline(
                 ) from None
             index = tick_index.get(instant)
             if index is None:
-                if instant > ticks[-1]:
-                    continue  # the engine's end-of-window sample
+                if instant > ticks[-1] and _is_end_sample(instant):
+                    # The engine's end-of-window sample: on the step grid, once per
+                    # satellite, never past the end of the window.
+                    if (sat_id, instant) in surplus:
+                        raise GeoFootprintStateError(
+                            f"Constellation engine returned {sat_id!r} twice at {instant.isoformat()}."
+                        )
+                    surplus.add((sat_id, instant))
+                    continue
                 raise GeoFootprintStateError(
                     f"Constellation engine returned {sat_id!r} at {flat[base]}, which is not a run time step."
                 )
@@ -19069,11 +19081,18 @@ def footprint():
     else:
         # Synthetic/Fixed/GEO mode - pre-compute all timesteps
         geo_footprint_producer = const_mode == "geo" and params.get("geo_source", "manual") in ("manual", "preset")
+        geo_timing_error = None
         if geo_footprint_producer:
             try:
                 duration_h, step_s = _geo_footprint_timing(params)
             except GeoFootprintStateError as exc:
-                return _footprint_prepare_error_response(str(exc), exc.status_code)
+                if params.get("geo_source", "manual") == "manual" and _get_str(params, "multibeam_enabled", "0") == "1":
+                    # The legacy multi-beam branch is one instant and uses neither value (spec D-D);
+                    # a beam-less multi-beam run reaches the ordinary timeline, which refuses it below.
+                    geo_timing_error = exc
+                    duration_h, step_s = 0.25, 30.0
+                else:
+                    return _footprint_prepare_error_response(str(exc), exc.status_code)
         else:
             duration_h = float(params.get("footprint_duration_h", 0.25))
             step_s = float(params.get("footprint_step_s", 30))
@@ -19475,6 +19494,8 @@ def footprint():
                 return _footprint_prepare_success_response()
 
             if geo_footprint_producer:
+                if geo_timing_error is not None:
+                    return _footprint_prepare_error_response(str(geo_timing_error), geo_timing_error.status_code)
                 # Propagated GEO/IGSO states for the whole run (A0 plan §7.7 item 3).
                 us.progress.add_message("[Footprint] Propagating GEO/IGSO satellites for the run...")
                 try:

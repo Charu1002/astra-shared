@@ -25,6 +25,7 @@ import cli_engine
 import engine_client
 import satellite_planner as sp
 from cli_engine import ConstellationState
+from engine_client import GridResult
 from satellite_planner import APP
 
 EPOCH = dt.datetime(2026, 11, 26, tzinfo=dt.timezone.utc)
@@ -550,3 +551,84 @@ def test_geo_footprint_a_blank_name_colliding_with_an_explicit_one_is_refused(ge
     sats = [{"name": "", "lon": 83.0, "inc": 0.0}, {"name": "GEO-1", "lon": 74.0, "inc": 0.0}]
     resp, _ = geo_route(sats)
     assert resp.status_code == 400 and geo_route.engine.calls == []
+
+
+# The legacy GEO multi-beam Footprint is one instant and uses neither the duration nor the
+# step (spec D-D), so an invalid value there is not refused; a beam-less multi-beam run
+# reaches the ordinary timeline, which refuses it.
+@pytest.fixture
+def multibeam_route(geo_route, monkeypatch):
+    monkeypatch.setattr(
+        sp,
+        "_radio_multibeam_cinr_http",
+        lambda **kwargs: GridResult(
+            [{"lat": 12.0, "lon": 77.0, "cinr_db": 10.0}],
+            {"min_lat": 11.0, "max_lat": 13.0, "min_lon": 76.0, "max_lon": 78.0},
+        ),
+    )
+    monkeypatch.setattr("csv_writers.write_multibeam_footprint_csv", lambda *a, **k: None)
+    monkeypatch.setattr(sp, "write_coverage_grid_csv", lambda *a, **k: None)
+    monkeypatch.setattr(
+        sp,
+        "_radio_footprint_http",
+        lambda *a, **k: {"footprints": [], "clutter_counts": {"total": 0, "data_unavailable": 0}},
+    )
+    return geo_route
+
+
+BEAMS = json.dumps([{"label": "B1", "target_lat": 12.0, "target_lon": 77.0}])
+
+
+@pytest.mark.parametrize(("field", "value"), [("footprint_duration_h", "0"), ("footprint_step_s", "0.5")])
+def test_legacy_geo_multibeam_footprint_ignores_an_invalid_unused_timing(multibeam_route, field, value):
+    resp, _ = multibeam_route(multibeam_enabled="1", multibeam_json=BEAMS, **{field: value})
+    assert resp.status_code in (200, 302), resp.get_data(as_text=True)[:300]
+    assert multibeam_route.engine.calls == []  # no timeline request
+
+
+@pytest.mark.parametrize(("field", "value"), [("footprint_duration_h", "0"), ("footprint_step_s", "0.5")])
+def test_beamless_geo_multibeam_footprint_still_refuses_an_invalid_timing(multibeam_route, field, value):
+    resp, _ = multibeam_route(multibeam_enabled="1", multibeam_json="[]", **{field: value})
+    assert resp.status_code == 400, resp.get_data(as_text=True)[:300]
+    assert "Footprint" in resp.get_json()["error"]
+    assert multibeam_route.engine.calls == []
+
+
+# Only the documented end-of-window sample may follow the last tick: on the step grid,
+# once per satellite, not past the window's end.
+def _append_state(offset_s):
+    def mutate(result):
+        flat = result["sat_payload"][0]["positions"]
+        first = dt.datetime.fromisoformat(flat[0].replace("Z", "+00:00"))
+        iso = (first + dt.timedelta(seconds=offset_s)).isoformat().replace("+00:00", "Z")
+        flat.extend([iso, *flat[-6:]])
+        return result
+
+    return mutate
+
+
+def test_geo_footprint_fails_on_a_duplicated_end_sample(geo_route):
+    # 0.1 h at 120 s: ticks 0..2; the engine's one end sample is at 360 s. A second one is a duplicate.
+    geo_route.engine.mutate = _append_state(360)
+    resp, state = geo_route()
+    assert resp.status_code == 502 and "twice" in resp.get_json()["error"]
+    assert geo_route.footprints == []
+
+
+def test_geo_footprint_fails_on_an_off_grid_state_after_the_last_tick(geo_route):
+    geo_route.engine.mutate = _append_state(401)
+    resp, state = geo_route()
+    assert resp.status_code == 502 and "not a run time step" in resp.get_json()["error"]
+
+
+def test_geo_footprint_fails_on_a_state_past_the_end_of_the_window(geo_route):
+    geo_route.engine.mutate = _append_state(960)  # on the 120 s grid, but 600 s after the end
+    resp, state = geo_route()
+    assert resp.status_code == 502 and "not a run time step" in resp.get_json()["error"]
+
+
+def test_geo_footprint_engine_failure_message_names_the_real_cause(geo_route):
+    geo_route.engine.fail = True
+    resp, _ = geo_route()
+    assert "the engine call failed" in resp.get_json()["error"]
+    assert "USE_ENGINE_HTTP" not in resp.get_json()["error"]
