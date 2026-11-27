@@ -534,3 +534,19 @@ def test_geo_footprint_fails_on_a_state_at_the_earth_centre(geo_route):
     geo_route.engine.mutate = origin
     resp, state = geo_route()
     _failed_before_rf(resp, state, geo_route, 502, "invalid state for 'GSAT-A'")
+
+
+@pytest.mark.parametrize("blank", [None, "", "   "], ids=["null", "empty", "spaces"])
+def test_geo_footprint_a_blank_or_null_name_takes_the_fallback_id(geo_route, blank):
+    sats = [{"name": blank, "lon": 83.0, "inc": 0.0}, {"name": "Second", "lon": 74.0, "inc": 0.0}]
+    resp, _ = geo_route(sats)
+    _ok(resp)
+    (call,) = geo_route.engine.calls
+    assert [s["name"] for s in call["satellites"]] == ["GEO-1", "Second"]
+    assert [s["id"] for s in geo_route.footprints[0][1]] == ["GEO-1", "Second"]
+
+
+def test_geo_footprint_a_blank_name_colliding_with_an_explicit_one_is_refused(geo_route):
+    sats = [{"name": "", "lon": 83.0, "inc": 0.0}, {"name": "GEO-1", "lon": 74.0, "inc": 0.0}]
+    resp, _ = geo_route(sats)
+    assert resp.status_code == 400 and geo_route.engine.calls == []

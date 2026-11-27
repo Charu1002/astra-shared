@@ -3714,8 +3714,16 @@ def _footprint_tick_count(duration_h: float, step_s: float) -> int:
 
 
 def _geo_footprint_keys(geo_sats: list[dict]) -> list[str]:
-    """Today's Footprint id for each GEO definition; refuse two that resolve alike."""
-    keys = [str(gs.get("name", f"GEO-{i + 1}")) for i, gs in enumerate(geo_sats)]
+    """Today's Footprint id for each GEO definition; refuse two that resolve alike.
+
+    A missing, null or blank name takes the GEO-<n> fallback, as the GEO definition
+    check labels it (plan 7.7 item 3); any other name is kept exactly as sent.
+    """
+    keys = []
+    for i, gs in enumerate(geo_sats):
+        raw = gs.get("name")
+        name = "" if raw is None else str(raw)
+        keys.append(name if name.strip() else f"GEO-{i + 1}")
     seen: dict[str, int] = {}
     for i, key in enumerate(keys, start=1):
         if key in seen:
