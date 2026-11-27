@@ -44,8 +44,11 @@ jobs:
         with:
           node-version: "20"
 
+      # - name: Install astra-shared
+      #   run: pip install "git+https://github.com/NetsimAstra/astra-shared.git"
+      # Temporary pin (A0 plan v7 §14.1): Shared #112 at 50c8519. Switch back to NetsimAstra/astra-shared main after #112 merges.
       - name: Install astra-shared
-        run: pip install "git+https://github.com/NetsimAstra/astra-shared.git"
+        run: pip install "git+https://github.com/Charu1002/astra-shared.git@50c851931979bd13e67991f19e9f07be73650908"
 
       - name: Install dependencies
         run: pip install -r requirements.txt ruff
