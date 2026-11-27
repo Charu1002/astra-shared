@@ -592,3 +592,82 @@ def test_cli_refuses_a_non_finite_unused_spacing_wl_with_zero_dispatch(tmp_path,
 
     assert result.exit_code == EXIT_CONFIG_ERROR, result.output
     assert "rf.spacing_wl: spacing_wl must be a finite number." in result.output + (result.stderr or "")
+
+
+# --- G09 (plan 6.4, Shared #93 D-1): non-finite EIRP and transmit-power inputs ----------
+# Each field has its own named code. A fail-fast caller stops on the first one, a collecting
+# caller reports every one in the parser's order, and nothing is dispatched. A finite sibling
+# does not hide an invalid field.
+
+D1_FIELDS = ["eirp", "eirp_dbw", "tx_power", "tx_power_dbw"]
+D1_CODES = ["eirp_invalid", "eirp_dbw_invalid", "tx_power_invalid", "tx_power_dbw_invalid"]
+
+
+def _d1_rf(values):
+    return {"rf_schema_version": 2, "clutter_mode": "disabled", "clutter_percentile": None, **values}
+
+
+@pytest.mark.parametrize("value", ["NaN", "1e309"])
+def test_cli_fail_fast_parser_stops_on_the_first_named_d1_error(value):
+    from astra_shared.rf_schema import RfConfigError
+
+    config = _make_config("point")
+    config["rf"] = _d1_rf({field: value for field in D1_FIELDS})
+    with pytest.raises(RfConfigError) as raised:
+        extract_rf_params(config)
+    assert (raised.value.code, raised.value.field) == ("eirp_invalid", "eirp")
+
+
+@pytest.mark.parametrize("value", ["NaN", "1e309"])
+def test_cli_collecting_validation_names_every_d1_field_in_parser_order(value):
+    config = _make_config("point")
+    config["rf"] = {**config["rf"], **{field: value for field in D1_FIELDS}}
+    errors = [e for e in validate_config(config) if any(e.startswith(f"rf.{f}:") for f in D1_FIELDS)]
+    assert errors == [f"rf.{field}: {field} must be a finite number." for field in D1_FIELDS]
+
+
+@pytest.mark.parametrize("field", D1_FIELDS)
+@pytest.mark.parametrize("value", ["NaN", "1e309"])
+def test_cli_run_refuses_a_non_finite_d1_field_beside_a_finite_sibling(tmp_path, field, value):
+    from click.testing import CliRunner
+
+    from cli import EXIT_CONFIG_ERROR, satplan
+
+    config = _make_config("point")
+    sibling = "eirp_dbw" if field != "eirp_dbw" else "eirp"
+    config["rf"][sibling] = 50.0
+    config["rf"][field] = value
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+
+    with (
+        patch("cli_engine._constellation_build_http", side_effect=AssertionError("no dispatch")),
+        patch("cli_engine._radio_rf_log_http", side_effect=AssertionError("no dispatch")),
+    ):
+        result = CliRunner().invoke(satplan, ["run", str(path), "--output-dir", str(tmp_path / "out")])
+
+    assert result.exit_code == EXIT_CONFIG_ERROR, result.output
+    assert f"rf.{field}: {field} must be a finite number." in result.output + (result.stderr or "")
+
+
+def test_web_point_collects_every_d1_error_with_zero_dispatch(engines, monkeypatch):  # noqa: F811
+    sent = _record_point_requests(monkeypatch)
+    params = {**_synthetic_params(), "prepare": "1", **{field: "NaN" for field in D1_FIELDS}}
+
+    with sp.APP.test_client() as client:
+        response = client.get("/view", query_string=params)
+
+    assert response.status_code == 422, response.get_data(as_text=True)[:300]
+    codes = [(e["code"], e["field"]) for e in response.get_json()["errors"]]
+    assert [c for c in codes if c[1] in D1_FIELDS] == list(zip(D1_CODES, D1_FIELDS))
+    assert sent == []
+
+
+def test_web_point_finite_d1_control_is_served(engines, monkeypatch):  # noqa: F811
+    sent = _record_point_requests(monkeypatch)
+    params = {**_synthetic_params(), "prepare": "1", "eirp_dbw": "50"}
+
+    with sp.APP.test_client() as client:
+        body = client.get("/view", query_string=params).get_json()
+
+    assert body.get("ready") is True and sent

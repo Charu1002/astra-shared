@@ -84,6 +84,69 @@ COVERAGE_TEXT = {
     "modulation": "modulation",
     "pfd_limit_band": "pfd_limit_band",
 }
+COVERAGE_HEADER = [
+    "timestamp",
+    "sat_id",
+    "sat_name",
+    "grid_lat",
+    "grid_lon",
+    "sat_lat",
+    "sat_lon",
+    "sat_alt_km",
+    "distance_km",
+    "elevation_deg",
+    "azimuth_deg",
+    "off_axis_deg",
+    "no_coverage_reason",
+    "fspl_db",
+    "pattern_db",
+    "clutter_db",
+    "clutter_class",
+    "atm_total_db",
+    "atm_rain_db",
+    "atm_gas_db",
+    "atm_cloud_db",
+    "atm_scint_db",
+    "additional_losses_db",
+    "polarization_loss_db",
+    "received_power_dbm",
+    "cn0_db_hz",
+    "cn_db",
+    "g_over_t_db_per_k",
+    "doppler_hz",
+    "modulation",
+    "eb_n0_db",
+    "ber",
+    "ber_coded",
+    "symbol_rate_baud",
+    "pfd_limit_band",
+    "pfd_ref_bw_hz",
+    "serving_sat_pfd_dbw_m2",
+    "pfd_atm_dbw_m2",
+    "pfd_ref_dbw_m2",
+    "pfd_limit_dbw_m2",
+    "pfd_margin_db",
+    "polygon_id",
+    "polygon_name",
+    "effective_granularity_km",
+    "mcs_index",
+    "peak_data_rate_bps",
+]
+EARTH_FIXED_COLUMNS = [
+    "assignment_index",
+    "pointing_mode",
+    "serving_target_id",
+    "serving_target",
+    "serving_target_index",
+    "target_lat",
+    "target_lon",
+    "target_alt_km",
+    "steering_deg",
+    "target_elevation_deg",
+    "in_for",
+    "serving_satellite_present",
+    "serving_beam_idle",
+]
 # BER cells are written in scientific notation; compared relatively.
 COVERAGE_BER = {"ber": "ber", "ber_coded": "ber_coded"}
 
@@ -214,6 +277,20 @@ def test_coverage_earth_fixed_points_still_map(radio, tmp_path):
     case, rows = _coverage_rows(radio, "coverage-earth-fixed", tmp_path)
     assert case["result"]["pointing_mode"] == "earth_fixed"
     assert {r["sat_id"] for r in rows} == {p["sat_id"] for p in case["result"]["points"]}
+    centre = next(r for r in rows if _key(r["grid_lat"], r["grid_lon"]) == (45.0, 30.0))
+    recorded = next(p for p in case["result"]["points"] if _key(p["lat"], p["lon"]) == (45.0, 30.0))
+    assert centre["assignment_index"] == "0" and centre["pointing_mode"] == "earth_fixed"
+    assert centre["serving_target_id"] == "TGT-1" and centre["serving_target"] == "Target one"
+    assert centre["serving_target_index"] == "0"
+    assert centre["in_for"] == "true" and centre["serving_satellite_present"] == "true"
+    for src, header in (
+        ("target_lat", "target_lat"),
+        ("target_lon", "target_lon"),
+        ("target_alt_km", "target_alt_km"),
+        ("steering_deg", "steering_deg"),
+        ("target_elevation_deg", "target_elevation_deg"),
+    ):
+        assert abs(float(centre[header]) - recorded[src]) <= 0.0051, src
 
 
 @pytest.mark.parametrize("case_id", POINT_IDS)
@@ -278,3 +355,29 @@ def test_footprint_writer_maps_the_wgs84_nadir_centre(radio, tmp_path):
     assert float(row["footprint_area_km2"]) == round(fp["footprint_area_km2"])
     assert float(row["rx_power_threshold_dbm"]) == -110.0
     assert row["has_footprint"] == "true"
+
+
+@pytest.mark.parametrize("case_id", COVERAGE_IDS)
+def test_coverage_header_is_the_same_ordered_list_for_every_setting(radio, tmp_path, case_id):
+    """PFD on or off, Digital Link fixed or Auto: the ordered columns do not change.
+
+    EarthFixed adds its own block of columns before ``no_coverage_reason``, as the writer has always done.
+    """
+    _case, rows = _coverage_rows(radio, case_id, tmp_path)
+    expected = list(COVERAGE_HEADER)
+    if case_id == "coverage-earth-fixed":
+        at = expected.index("no_coverage_reason")
+        expected[at:at] = EARTH_FIXED_COLUMNS
+    assert list(rows[0].keys()) == expected
+
+
+def test_coverage_writer_blanks_a_non_finite_doppler_with_computable_power(radio, tmp_path):
+    case = radio("coverage-alpha-wins")["case"]
+    points = [dict(p) for p in case["result"]["points"][:3]]
+    for point, doppler in zip(points, (float("nan"), float("inf"), None)):
+        point["doppler_hz"] = doppler
+    out = tmp_path / "coverage_grid.csv"
+    csv_writers.write_coverage_grid_csv([{"time_iso": "2026-11-27T06:00:00+00:00", "grid": points}], out)
+    rows = _read_csv(out)
+    assert [r["doppler_hz"] for r in rows] == ["", "", ""]
+    assert all(r["received_power_dbm"] != "" for r in rows)

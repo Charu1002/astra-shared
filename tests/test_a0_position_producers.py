@@ -373,3 +373,80 @@ def test_live_point_sends_the_geographic_state(wire, tmp_path):
     )
     (body,) = [b for p, b in wire if p == "/utils/point-analysis-bulk"]
     assert body["satellites"] == satellites
+
+
+# Coverage from each propagated source: run_coverage sends the Constellation engine's
+# geographic state, with its m/s velocity, to Radio unchanged (Q2). Fixed is tested above.
+COVERAGE_SOURCES = [
+    (
+        "synthetic",
+        {
+            "mode": "synthetic",
+            "planes": 1,
+            "sats_per_plane": 1,
+            "alt_km": 550.0,
+            "inc_deg": 53.0,
+            "raan_spacing_deg": 0.0,
+            "phase_offset_deg": 0.0,
+            "pattern": "delta",
+            "epoch_iso": "2026-11-26T00:00:00+00:00",
+        },
+        "_constellation_positions_http",
+    ),
+    (
+        "geo",
+        {"mode": "geo", "satellites": [{"name": "SRC-1", "lon": 83.0, "inc": 2.0}]},
+        "_geo_positions_with_canonical_ids",
+    ),
+    (
+        "live",
+        {"mode": "live", "category_id": 52, "max_sats": 1, "tle_source": "celestrak"},
+        "_constellation_live_positions_http",
+    ),
+]
+
+
+@pytest.mark.parametrize(("source", "c_params", "producer"), COVERAGE_SOURCES, ids=[s[0] for s in COVERAGE_SOURCES])
+def test_cli_coverage_from_each_source_sends_the_engine_geographic_state(
+    monkeypatch, wire, tmp_path, source, c_params, producer
+):
+    epoch = dt.datetime(2026, 11, 26, tzinfo=dt.timezone.utc)
+    state_row = {
+        "id": "SRC-1",
+        "name": "SRC-1",
+        "lat": 45.0,
+        "lon": 77.0,
+        "alt_km": 550.0 if source != "geo" else 35786.0,
+        "vel_x": -1234.5,
+        "vel_y": 6543.25,
+        "vel_z": 789.125,
+    }
+    calls = []
+
+    def fake_producer(*args, **kwargs):
+        timesteps = kwargs.get("timesteps") or args[-1]
+        calls.append(list(timesteps))
+        return {iso: [dict(state_row)] for iso in timesteps}
+
+    monkeypatch.setattr(cli_engine, producer, fake_producer)
+    state = cli_engine.ConstellationState(epoch=epoch, source=source, constellation_params=dict(c_params))
+    cli_engine.run_coverage(
+        state,
+        {},
+        {"rf_schema_version": 2, "clutter_mode": "disabled", "clutter_percentile": None},
+        {
+            "lat": 45.0,
+            "lon": 77.0,
+            "side_length_km": 200,
+            "granularity_km": 50,
+            "min_el": 10,
+            "duration_h": 0.0,
+            "step_s": 30,
+        },
+        tmp_path,
+    )
+
+    assert len(calls) == 1
+    bodies = [b for p, b in wire if p == "/jobs/coverage"]
+    assert bodies and all(b["satellites"] == [state_row] for b in bodies)
+    assert not any(k.startswith("ecef") or k == "positions" for k in bodies[0]["satellites"][0])
