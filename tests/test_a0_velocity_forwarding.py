@@ -220,6 +220,10 @@ def test_web_footprint_converts_engine_states_once(monkeypatch, tmp_path):
 GEO_USER = "geo-footprint-user"
 
 
+def _geo_velocity_scale(sat_index, tick):
+    return 1.0 + 0.1 * sat_index + 0.01 * tick
+
+
 class GeoEngine:
     """Fake /jobs/geo-constellation, scheduled like the real engine, with knobs for faults."""
 
@@ -249,7 +253,9 @@ class GeoEngine:
                 iso = (start + dt.timedelta(seconds=step_s * k)).isoformat().replace("+00:00", "Z")
                 # A slowly inclined orbit: z grows with k so each tick has its own latitude.
                 z = 1000.0 * k * (idx + 1)
-                positions += [iso, 42164000.0 * math.cos(lon), 42164000.0 * math.sin(lon), z, *V_M_S]
+                # Each satellite and tick has its own velocity, so a swapped or reused state shows.
+                velocity = [v * _geo_velocity_scale(idx, k) for v in V_M_S]
+                positions += [iso, 42164000.0 * math.cos(lon), 42164000.0 * math.sin(lon), z, *velocity]
             payload.append({"id": sat["name"], "positions": positions})
         result = {
             "period_s": 86164.0905,
@@ -346,11 +352,13 @@ def test_geo_footprint_sends_each_tick_its_own_state_in_km_s(geo_route):
     assert len(by_label) == 3
     for i, (_label, satellites) in enumerate(sorted(by_label.items())):
         assert [s["id"] for s in satellites] == ["GSAT-A", "GSAT-B"]
-        assert [_velocity(s) for s in satellites] == [_approx(V_KM_S), _approx(V_KM_S)]
-        # The engine moved each satellite between ticks; tick i carries its own latitude.
-        lat_a = math.degrees(math.atan2(1000.0 * i, 42164000.0))
-        assert satellites[0]["lat"] == pytest.approx(lat_a, abs=1e-3)
-        assert satellites[0]["alt_km"] == pytest.approx(35786.0, abs=10.0)
+        for idx, sat in enumerate(satellites):
+            want = tuple(v * _geo_velocity_scale(idx, i) / 1000.0 for v in V_M_S)
+            assert _velocity(sat) == _approx(want)
+            # The engine moved each satellite between ticks; tick i carries its own latitude.
+            lat = math.degrees(math.atan2(1000.0 * i * (idx + 1), 42164000.0))
+            assert sat["lat"] == pytest.approx(lat, abs=1e-3)
+            assert sat["alt_km"] == pytest.approx(35786.0, abs=10.0)
 
 
 def test_geo_footprint_outgoing_names_are_the_lookup_keys(geo_route):
@@ -632,3 +640,15 @@ def test_geo_footprint_engine_failure_message_names_the_real_cause(geo_route):
     resp, _ = geo_route()
     assert "the engine call failed" in resp.get_json()["error"]
     assert "USE_ENGINE_HTTP" not in resp.get_json()["error"]
+
+
+# ---- CLI Footprint: the saved mask aliases are parsed, then discarded (plan 6.5) ----
+
+
+@pytest.mark.parametrize("rf", [{"min_el_deg": 20.0, "min_elevation_deg": 20.0}, {"min_el_deg": 10.0}, {}])
+def test_cli_footprint_sends_no_elevation_mask(wire, rf):
+    state = ConstellationState(precomputed_positions={ISO: [_state()]})
+    cli_engine.compute_footprint_timestep(state, EPOCH, {"antenna_model": "gaussian", **rf}, -110.0)
+
+    body = _only(wire, "/jobs/footprint")
+    assert "min_el_deg" not in str(body) and "min_elevation_deg" not in str(body)

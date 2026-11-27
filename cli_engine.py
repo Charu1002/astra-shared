@@ -783,6 +783,11 @@ def compute_footprint_timestep(
             "pfd_ref_bw_hz",
             "pfd_l0_dbw_m2",
             "pfd_l25_dbw_m2",
+            # Footprint has no elevation mask: its contour is the strict elevation > 0
+            # horizon (plan 6.5). The saved aliases were parsed and validated; the
+            # finite value is discarded here, as the web Footprint sends none.
+            "min_elevation_deg",
+            "min_el_deg",
         )
     }
 

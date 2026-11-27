@@ -313,6 +313,20 @@ for (const mode of ['live', 'replay', 'synthetic']) {
     for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r));
     assert.strictEqual(linkTo(), 'S45b', 'the link follows Radio power once it arrives');
 
+    // A poll that lacks one satellite's power (§7.7 item 6): that satellite keeps the
+    // geocentric-nadir estimate, not the sub-point one, and the other keeps Radio's value.
+    pollData = {
+        session_active: true, elapsed_seconds: 120, duration_seconds: 600,
+        satellites, satellite_rx: { S45b: -95.0 },
+    };
+    pa.pollPositions();
+    for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r));
+    assert.strictEqual(pa.getReceivedPowerDbm(satellites[1], pos(satellites[1])), -95.0, 'Radio power is kept where it exists');
+    const missing = pa.getReceivedPowerDbm(satellites[0], pos(satellites[0]));
+    // The estimate is in dBW; the viewer shows dBm.
+    assert.ok(Math.abs(missing - (geo[0] + 30)) < 1e-9, 'a satellite without Radio power uses the geocentric-nadir estimate');
+    assert.ok(Math.abs(missing - (sub[0] + 30)) > 1e-3, 'not the sub-point estimate');
+
     console.log('test_a0_point_visibility: ok');
 })().catch(err => {
     console.error(err);
