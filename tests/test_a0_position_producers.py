@@ -17,6 +17,7 @@ import math
 import os
 import re
 import textwrap
+from types import SimpleNamespace
 
 os.environ["TESTING"] = "1"
 
@@ -347,6 +348,97 @@ def test_cli_coverage_sends_the_geographic_state(wire):
     (body,) = [b for p, b in wire if p == "/jobs/coverage"]
     assert body["satellites"] == [geographic]
     assert not any(k.startswith("ecef") or k == "positions" for k in body["satellites"][0])
+
+
+@pytest.mark.parametrize(
+    ("mode", "endpoint", "alt_km"),
+    [
+        ("synthetic", "_constellation_positions_http", 550.0),
+        ("geo", "_constellation_geo_positions_http", 35786.0),
+        ("live", None, 550.0),
+    ],
+    ids=["walker", "manual-geo", "tle"],
+)
+def test_web_coverage_sends_each_propagated_geographic_state_in_m_s(monkeypatch, tmp_path, mode, endpoint, alt_km):
+    lat, lon = 45.0, 77.0
+    velocity = (-1234.5, 6543.25, 789.125)
+    geographic = {
+        "lat": lat, "lon": lon, "alt_km": alt_km,
+        "vel_x": velocity[0], "vel_y": velocity[1], "vel_z": velocity[2],
+    }
+    producer_calls = []
+    sent = []
+
+    def positions(*, timesteps, client_sat_ids, **_kwargs):
+        (sat_id,) = client_sat_ids
+        producer_calls.append(sat_id)
+        state = {"id": sat_id, "name": "WP6 witness", "motion": "propagated", **geographic}
+        return {ts: [dict(state)] for ts in timesteps}
+
+    if endpoint:
+        monkeypatch.setattr(sp, endpoint, positions)
+    else:
+        # Exercise the web TLE branch and its km/s -> m/s conversion. Replace
+        # the catalog fetch and TEME transformation with deterministic input.
+        tle = {"norad_id": 25544, "satname": "WP6 witness", "line1": "L1", "line2": "L2"}
+        satrec = SimpleNamespace(error=0, sgp4=lambda *_: (0, (1, 2, 3), (4, 5, 6)))
+        monkeypatch.setattr(sp, "_constellation_fetch_tles_http", lambda *_: [tle])
+        monkeypatch.setattr(sp, "Satrec", SimpleNamespace(twoline2rv=lambda *_: satrec))
+
+        def earth_relative(*_args):
+            producer_calls.append("25544")
+            ecef_km = tuple(x / 1000 for x in wgs84_ecef_m(lat, lon, alt_km * 1000))
+            return ecef_km, tuple(v / 1000 for v in velocity)
+
+        monkeypatch.setattr(sp, "_teme_state_to_ecef", earth_relative)
+
+    def radio_coverage(*, satellites, **_kwargs):
+        sent.append([dict(satellite) for satellite in satellites])
+        return sp.GridResult(
+            [{"lat": lat, "lon": lon, "rx": -95.0, "sat_id": satellites[0]["id"]}],
+            {"south": lat, "north": lat, "west": lon, "east": lon, "latSteps": 1, "lonSteps": 1},
+        )
+
+    monkeypatch.setattr(sp, "_radio_coverage_http", radio_coverage)
+    monkeypatch.setattr(sp, "USE_ENGINE_HTTP", True)
+    monkeypatch.setattr(sp, "PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(sp, "BASE_DIR", tmp_path)
+    params = _params(
+        const_mode=mode,
+        analysis_mode="coverage",
+        prepare="1",
+        num_planes="1",
+        sats_per_plane="1",
+        geo_source="manual",
+        geo_satellites_json=json.dumps([{"name": "WP6 witness", "lon": 77.0, "inc": 48.0}]),
+        cov_lat="45",
+        cov_lon="77",
+        cov_side="20",
+        grid_granularity="10",
+        duration_h="0.1",
+        coverage_duration_h="0.1",
+        coverage_step_s="360",
+        step_s="360",
+    )
+    user_id = f"a0-web-coverage-state-{mode}"
+    try:
+        with APP.test_client() as client:
+            with client.session_transaction() as session:
+                session["user"] = {"sub": user_id}
+            response = client.get("/globe", query_string=params)
+    finally:
+        sp._USER_STATES.pop(user_id, None)
+
+    assert response.status_code == 200 and response.get_json().get("ready") is True, response.get_json()
+    assert producer_calls
+    assert sent
+    for (satellite,) in sent:
+        assert (satellite["lat"], satellite["lon"]) == pytest.approx((lat, lon), abs=1e-6, rel=0)
+        # The TLE path converts ECEF back to geodetic. The older Shared inverse
+        # differs by a few millimetres at this point, so allow 1 cm for TLE height.
+        altitude_tolerance_km = 1e-5 if mode == "live" else 1e-6
+        assert satellite["alt_km"] == pytest.approx(alt_km, abs=altitude_tolerance_km, rel=0)
+        assert (satellite["vel_x"], satellite["vel_y"], satellite["vel_z"]) == pytest.approx(velocity, abs=1e-9, rel=0)
 
 
 def test_live_point_sends_the_geographic_state(wire, tmp_path):

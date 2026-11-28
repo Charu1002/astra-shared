@@ -1,0 +1,36 @@
+{
+  "analysis": {
+    "mode": "point",
+    "point": {
+      "lat": -19.0,
+      "lon": 53.0
+    }
+  },
+  "constellation": {
+    "mode": "synthetic",
+    "synthetic": {
+      "altitude_km": 550,
+      "duration_h": 0.03,
+      "epoch": "2026-10-30T06:00:00Z",
+      "inclination_deg": 53,
+      "num_planes": 1,
+      "pattern": "delta",
+      "phase_offset": 0,
+      "raan_spacing": 0,
+      "sats_per_plane": 12,
+      "step_s": 120
+    }
+  },
+  "rf": {
+    "additional_losses_db": 0,
+    "antenna_model": "gaussian",
+    "beamwidth_deg": 120,
+    "clutter_mode": "disabled",
+    "clutter_percentile": null,
+    "eirp_dbw": 50,
+    "frequency_ghz": 12,
+    "polarization_loss_db": 0,
+    "rf_schema_version": 1,
+    "rx_gain_dbi": 30
+  }
+}

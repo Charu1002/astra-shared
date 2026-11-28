@@ -3782,8 +3782,8 @@ def _geo_footprint_timeline(
         sat_id = str(sat.get("id")) if isinstance(sat, dict) and sat.get("id") is not None else None
         if sat_id not in wanted:
             raise GeoFootprintStateError(f"Constellation engine returned an unknown GEO satellite {sat_id!r}.")
-        flat = sat.get("positions") or []
-        if len(flat) % 7:
+        flat = sat.get("positions")
+        if not isinstance(flat, list) or len(flat) % 7:
             raise GeoFootprintStateError(f"Constellation engine returned malformed positions for {sat_id!r}.")
         for base in range(0, len(flat), 7):
             try:
@@ -3796,7 +3796,7 @@ def _geo_footprint_timeline(
                 # NaN or impossible satellite position.
                 if not all(math.isfinite(v) for v in (xe, ye, ze, vxe, vye, vze)) or (xe, ye, ze) == (0.0, 0.0, 0.0):
                     raise ValueError("non-finite or zero state")
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 raise GeoFootprintStateError(
                     f"Constellation engine returned an invalid state for {sat_id!r}."
                 ) from None
@@ -9595,7 +9595,7 @@ def view():
     # Ground point parameters
     point_lat = _get_float(params, "lat", 12.9716)
     point_lon = _get_float(params, "lon", 77.5946)
-    min_el_deg = _get_float(params, "min_el_deg", 10.0, min_val=0.0, max_val=90.0)
+    min_el_deg = float(rf["min_elevation_deg"])
 
     # Time parameters (different for synthetic vs live mode)
     if const_mode == "live":
@@ -19200,17 +19200,7 @@ def footprint():
                 )
             if geo_source != "live":
                 constellation_name = f"GEO ({len(satellites)} sats)"
-                # One whole-second UTC start for the engine request and every tick label.
-                epoch_raw = _get_str(params, "epoch", "")
-                try:
-                    start_dt = (
-                        _dt.datetime.fromisoformat(epoch_raw.replace("Z", "+00:00"))
-                        if epoch_raw
-                        else _dt.datetime.now(_dt.timezone.utc)
-                    )
-                except ValueError:
-                    start_dt = _dt.datetime.now(_dt.timezone.utc)
-                us.constellation_epoch = _to_utc(start_dt).replace(microsecond=0)
+                us.constellation_epoch = _dt.datetime.now(_dt.timezone.utc)
 
             # --- Multibeam footprint branch (GEO + manual only) ---
             multibeam_enabled = False
@@ -19504,6 +19494,15 @@ def footprint():
             if geo_footprint_producer:
                 if geo_timing_error is not None:
                     return _footprint_prepare_error_response(str(geo_timing_error), geo_timing_error.status_code)
+                # One whole-second UTC start for the engine request and every tick label.
+                epoch_raw = _get_str(params, "epoch", "")
+                start_dt = us.constellation_epoch
+                if epoch_raw:
+                    try:
+                        start_dt = _dt.datetime.fromisoformat(epoch_raw.replace("Z", "+00:00"))
+                    except ValueError:
+                        pass
+                us.constellation_epoch = _to_utc(start_dt).replace(microsecond=0)
                 # Propagated GEO/IGSO states for the whole run (A0 plan §7.7 item 3).
                 us.progress.add_message("[Footprint] Propagating GEO/IGSO satellites for the run...")
                 try:

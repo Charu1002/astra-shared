@@ -122,8 +122,6 @@ def main():
     parser.add_argument("--shared-commit", required=True)
     args = parser.parse_args()
 
-    import astra_shared
-
     import cli_engine
     import engine_client
 
@@ -184,7 +182,6 @@ def main():
         "constellation_commit": args.constellation_commit,
         "constellation_url": engine_client.CONSTELLATION_ENGINE_URL,
         "shared_commit": args.shared_commit,
-        "astra_shared_file": astra_shared.__file__,
         "sha256": {name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
         "generated_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "archived_planning_digests_for_comparison": {"config": "19a050ae...", "states": "e2c27f1f..."},

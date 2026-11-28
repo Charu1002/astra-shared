@@ -21,6 +21,7 @@ Named P09a cases already covered elsewhere (they run in the same hard UI CI):
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import re
 import shutil
@@ -34,6 +35,7 @@ import cli_engine
 import satellite_planner as sp
 from cli_config import extract_rf_params, rf_with_analysis_min_elevation, validate_config
 from engine_client import GridResult, _rf_to_payload
+from tests.test_a0_position_producers import _extract_config
 from tests.test_access_report_run_window_live import _synthetic_params, engines  # noqa: F401
 from tests.test_cli import _make_config, _mock_constellation_build_http, _mock_constellation_positions_http
 from tests.test_coverage_merge_sources import (
@@ -65,6 +67,14 @@ ALIASES = ("min_elevation_deg", "min_el_deg")
 WEB_ALIAS = "min_elevation_deg"
 # (Analysis input, effective mask). "omitted" removes the field.
 ACTIVE_VALUES = [("omitted", 10.0), (None, 10.0), ("", 10.0), (0, 0.0), ("0", 0.0), ("25", 25.0)]
+TWO_TICK_FIXTURE = Path(__file__).parent / "fixtures" / "a0_cli_two_tick"
+
+
+@pytest.mark.parametrize("filename", ["config.json", "states.json", "expected.json"])
+def test_two_tick_fixture_matches_recorded_sha256(filename):
+    provenance = json.loads((TWO_TICK_FIXTURE / "provenance.json").read_bytes())
+    data = (TWO_TICK_FIXTURE / filename).read_bytes().replace(b"\r\n", b"\n")
+    assert hashlib.sha256(data).hexdigest() == provenance["sha256"][filename]
 
 
 def _set_active(section: dict, value) -> None:
@@ -251,6 +261,24 @@ def test_cli_run_preflight_and_execution_use_one_mask(tmp_path, mode, value, wan
     assert sent and set(sent) == {want}
 
 
+@pytest.mark.parametrize("mode", ["point", "coverage"])
+def test_cli_run_refuses_invalid_analysis_mask_without_dispatch(tmp_path, mode):
+    from click.testing import CliRunner
+
+    from cli import EXIT_CONFIG_ERROR, satplan
+
+    config = _make_config(mode)
+    config["analysis"][mode]["min_el"] = 91
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with patch("cli_engine.setup_constellation", side_effect=AssertionError("no dispatch")) as dispatch:
+        result = CliRunner().invoke(satplan, ["run", str(path), "--output-dir", str(tmp_path / "out")])
+
+    assert result.exit_code == EXIT_CONFIG_ERROR, result.output
+    assert f"analysis.{mode}.min_el" in result.output
+    dispatch.assert_not_called()
+
+
 # --- Web Point (/view) ----------------------------------------------------------
 
 EARTH_FIXED = {
@@ -284,10 +312,17 @@ def test_web_point_sends_the_active_analysis_mask(engines, monkeypatch, pointing
     else:
         params["min_el_deg"] = value
 
-    with sp.APP.test_client() as client:
+    with sp.APP.test_client() as client, patch.object(sp, "write_run_window", wraps=sp.write_run_window) as write_window:
         body = client.get("/view", query_string=params).get_json()
+        assert body.get("ready") is True, body
+        ready_params = {key: arg for key, arg in params.items() if key != "prepare"}
+        ready = client.get("/view", query_string={**ready_params, "ready": "1", "run_id": body["run_id"]})
+        assert ready.status_code == 200
 
-    assert body.get("ready") is True, body
+    windows = [call.args[1] for call in write_window.call_args_list if call.args[1] is not None]
+    assert windows
+    assert {window["config"]["analysis"]["point"]["min_el"] for window in windows} == {want}
+    assert _extract_config(ready.get_data(as_text=True))["minElDeg"] == want
     assert sent and set(sent) == {(want, want)}
 
 
@@ -568,6 +603,13 @@ def test_web_unused_spacing_wl_finite_control_is_served(engines, monkeypatch):  
         body = client.get("/view", query_string=params).get_json()
 
     assert body.get("ready") is True and sent
+
+
+def test_web_coverage_unused_spacing_wl_finite_control_is_served(coverage_route):
+    client, sent = coverage_route
+    response = _run_coverage(client, _coverage_params("rectangle", "nadir", antenna_model="gaussian", spacing_wl="0.5"))
+    assert response.status_code == 200 and response.get_json().get("ready") is True, response.get_json()
+    assert sent
 
 
 @pytest.mark.parametrize("mode", ["point", "coverage"])

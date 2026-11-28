@@ -17,6 +17,7 @@ settings_template.py
 Cesium/
 config.json
 !tests/baselines/automatic_mcs_v1/**/config.json
+!tests/fixtures/a0_cli_two_tick/config.json
 manage/manage_config.json
 manage/deploy.lock
 manage/last_good.json

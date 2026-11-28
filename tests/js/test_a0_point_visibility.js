@@ -304,6 +304,14 @@ for (const mode of ['live', 'replay', 'synthetic']) {
     assert.ok(sub[1] > sub[0], 'sub-point aim ranks S45b higher');
     assert.ok(geo[0] > geo[1], 'geocentric aim ranks S45 higher');
 
+    // Saved replay has no recorded power series. It must still use the sub-point estimate.
+    const replaySat = flatRecords('S45', s45);
+    const replayConfig = { ...baseConfig('replay', [replaySat], 10), groundLat, txBwDeg: 1.0 };
+    const { pa: replay } = loadViewer(replayConfig);
+    const replayDbm = replay.getReceivedPowerDbm(replaySat, new Cartesian3(...s45));
+    assert.ok(Math.abs(sub[0] - geo[0]) > 0.3, 'the replay fixture separates the two aims');
+    assert.ok(Math.abs(replayDbm - (sub[0] + 30)) <= 1e-6, 'saved replay uses the sub-point estimate');
+
     // A poll with Radio power that ranks S45b higher moves the link to S45b.
     pollData = {
         session_active: true, elapsed_seconds: 60, duration_seconds: 600,

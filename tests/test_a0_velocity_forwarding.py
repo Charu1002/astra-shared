@@ -485,6 +485,23 @@ def test_geo_footprint_fails_on_an_equal_count_duplicate_key(geo_route):
     _failed_before_rf(resp, state, geo_route, 502, "twice")
 
 
+def test_geo_footprint_rejects_an_extra_in_run_duplicate_with_all_pairs_present(geo_route):
+    def repeat_second_tick(result):
+        # With 0.1 h at 120 s there are three required ticks per satellite.
+        for satellite in result["sat_payload"]:
+            del satellite["positions"][3 * 7 :]
+        flat = result["sat_payload"][0]["positions"]
+        duplicate = flat[7:14]
+        duplicate[1] += 1000.0
+        flat[14:14] = duplicate
+        return result
+
+    geo_route.engine.mutate = repeat_second_tick
+    sats = [{"name": "GSAT-A", "lon": 83.0, "inc": 2.0}, {"name": "GSAT-B", "lon": 74.0, "inc": 1.0}]
+    resp, state = geo_route(sats)
+    _failed_before_rf(resp, state, geo_route, 502, "returned 'GSAT-A' twice at 2026-11-26T00:02:00")
+
+
 def test_geo_footprint_fails_on_an_equal_count_wrong_key(geo_route):
     def rename(result):
         result["sat_payload"][1]["id"] = "GSAT-C"
@@ -522,6 +539,10 @@ def test_geo_footprint_fails_on_a_state_off_the_schedule(geo_route):
         (1, True),  # a bool is not a coordinate (plan 6.1.1)
         (6, False),
         (2, None),
+        pytest.param(1, 10**400, id="coordinate-overflow"),
+        pytest.param(0, None, id="missing-timestamp"),
+        pytest.param(0, 123, id="numeric-timestamp"),
+        pytest.param(0, "0001-01-01T00:00:00+01:00", id="timestamp-overflow"),
     ],
 )
 def test_geo_footprint_fails_on_a_non_finite_or_bool_state_component(geo_route, column, value):
@@ -532,6 +553,17 @@ def test_geo_footprint_fails_on_a_non_finite_or_bool_state_component(geo_route, 
     geo_route.engine.mutate = corrupt
     resp, state = geo_route()
     _failed_before_rf(resp, state, geo_route, 502, "invalid state for 'GSAT-A'")
+
+
+@pytest.mark.parametrize("positions", [42, True, {}, None])
+def test_geo_footprint_refuses_positions_that_are_not_an_array(geo_route, positions):
+    def corrupt(result):
+        result["sat_payload"][0]["positions"] = positions
+        return result
+
+    geo_route.engine.mutate = corrupt
+    resp, state = geo_route()
+    _failed_before_rf(resp, state, geo_route, 502, "malformed positions for 'GSAT-A'")
 
 
 def test_geo_footprint_fails_on_a_state_at_the_earth_centre(geo_route):
@@ -592,6 +624,24 @@ def test_legacy_geo_multibeam_footprint_ignores_an_invalid_unused_timing(multibe
     resp, _ = multibeam_route(multibeam_enabled="1", multibeam_json=BEAMS, **{field: value})
     assert resp.status_code in (200, 302), resp.get_data(as_text=True)[:300]
     assert multibeam_route.engine.calls == []  # no timeline request
+
+
+def test_legacy_geo_multibeam_footprint_uses_current_utc_with_a_historical_epoch(multibeam_route, monkeypatch):
+    timestamps = []
+    real_stub = sp._radio_footprint_http
+
+    def record_timestamp(satellites, rf_params, threshold_dbm, timestamp_iso, **kwargs):
+        timestamps.append(dt.datetime.fromisoformat(timestamp_iso))
+        return real_stub(satellites, rf_params, threshold_dbm, timestamp_iso, **kwargs)
+
+    monkeypatch.setattr(sp, "_radio_footprint_http", record_timestamp)
+    before = dt.datetime.now(dt.timezone.utc)
+    resp, _ = multibeam_route(multibeam_enabled="1", multibeam_json=BEAMS, epoch="2000-01-01T00:00:00Z")
+    after = dt.datetime.now(dt.timezone.utc)
+    _ok(resp)
+    (timestamp,) = timestamps
+    assert before <= timestamp <= after
+    assert multibeam_route.engine.calls == []
 
 
 @pytest.mark.parametrize(("field", "value"), [("footprint_duration_h", "0"), ("footprint_step_s", "0.5")])

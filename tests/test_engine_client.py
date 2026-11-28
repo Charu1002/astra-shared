@@ -7,6 +7,7 @@ Uses unittest.mock to avoid needing real engine services.
 
 from __future__ import annotations
 
+import os
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -986,6 +987,8 @@ WRAPPERS = {
     "antenna_pattern": (lambda rf: radio_antenna_pattern(rf), "/utils/antenna-pattern", True),
 }
 ASYNC = {"coverage", "multibeam", "rf_log", "footprint"}
+# Ten retries after the original POST by default. Honour configured test runs.
+EXPECTED_COVERAGE_ATTEMPTS = int(os.environ.get("ENGINE_HTTP_MAX_RETRIES", "10")) + 1
 
 
 def _script(path: str, *, submit=None, status=None, result=None):
@@ -1090,6 +1093,7 @@ TYPED = [
     (400, "invalid_numeric_input", EngineInputError),
     (422, "invalid_numeric_input", EngineInputError),
     (400, "invalid_custom_antenna", EngineInputError),
+    (422, "invalid_custom_antenna", EngineInputError),
     (400, "request_validation_failed", RadioValidationError),
     (400, "invalid_clutter_config", ClutterConfigError),
 ]
@@ -1136,6 +1140,36 @@ def test_g09_untyped_failed_job_is_a_generic_job_failure(scripted):
     assert calls == [("POST", "/jobs/coverage"), STATUS, RESULT]
 
 
+@pytest.mark.parametrize("name", sorted(ASYNC))
+def test_g09_failed_status_with_validation_raises_without_reading_result(scripted, name):
+    envelope = {
+        "error": "request_validation_failed",
+        "status": 422,
+        "errors": [{"code": "eirp_invalid", "field": "eirp"}],
+    }
+    _stage(
+        status=_Resp(200, {"status": "FAILED", "error_envelope": envelope}),
+        result=_Resp(400, {"error": "invalid_numeric_input", "detail": "different error on result"}),
+    )
+    outcome, calls = _run(scripted, name)
+    health, post = _prefix(name)
+    assert type(outcome) is RadioValidationError, outcome
+    assert outcome.codes == ["eirp_invalid"]
+    assert calls == [*health, post, STATUS]
+
+
+@pytest.mark.parametrize("name", sorted(ASYNC))
+def test_g09_failed_status_with_flat_numeric_result_raises_input_error(scripted, name):
+    _stage(
+        status=_Resp(200, {"status": "FAILED"}),
+        result=_Resp(400, {"error": "invalid_numeric_input", "detail": "non-finite numeric field"}),
+    )
+    outcome, calls = _run(scripted, name)
+    health, post = _prefix(name)
+    assert type(outcome) is EngineInputError, outcome
+    assert calls == [*health, post, STATUS, RESULT]
+
+
 # Column 5: the status or result GET fails.
 GET_FAILS = {"coverage": None, "multibeam": None, "rf_log": D, "footprint": D}
 
@@ -1155,16 +1189,20 @@ def test_g09_status_or_result_http_error(scripted, name, where):
 
 @pytest.mark.parametrize("name", list(GET_FAILS))
 @pytest.mark.parametrize("exc", [requests.exceptions.ConnectionError, requests.exceptions.Timeout])
-def test_g09_status_connection_failure(scripted, name, exc):
-    _stage(status=exc("down"))
+@pytest.mark.parametrize("where", ["status", "result"])
+def test_g09_status_or_result_connection_failure(scripted, name, exc, where):
+    if where == "status":
+        _stage(status=exc("down"))
+        tail = [STATUS]
+    else:
+        _stage(status=_Resp(200, {"status": "COMPLETED", "result_ready": True}), result=exc("down"))
+        tail = [STATUS, RESULT]
     outcome, calls = _run(scripted, name)
     health, post = _prefix(name)
     if name == "coverage":
-        # The whole job is posted again, up to ENGINE_HTTP_MAX_RETRIES times.
-        attempts = engine_client.ENGINE_HTTP_MAX_RETRIES + 1
-        _check(outcome, calls, None, [post, STATUS] * attempts)
+        _check(outcome, calls, None, [post, *tail] * EXPECTED_COVERAGE_ATTEMPTS)
     else:
-        _check(outcome, calls, GET_FAILS[name], [*health, post, STATUS])
+        _check(outcome, calls, GET_FAILS[name], [*health, post, *tail])
 
 
 # Column 6: a typed runtime failure. Async: the EarthFixedRuntimeError envelope on
@@ -1213,7 +1251,7 @@ def test_g09_transport_error_at_submit(scripted, name, exc):
     _stage(submit=exc("down"))
     outcome, calls = _run(scripted, name)
     health, post = _prefix(name)
-    posts = engine_client.ENGINE_HTTP_MAX_RETRIES + 1 if name == "coverage" else 1
+    posts = EXPECTED_COVERAGE_ATTEMPTS if name == "coverage" else 1
     _check(outcome, calls, TRANSPORT[name], [*health, *[post] * posts])
 
 

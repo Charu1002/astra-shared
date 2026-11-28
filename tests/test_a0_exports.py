@@ -203,9 +203,14 @@ def test_fixture_provenance(recording):
         assert case["http_status"] == 202 and case["job_status"] == "COMPLETED"
 
 
-def _coverage_rows(radio, case_id, tmp_path):
+def _coverage_rows(radio, case_id, tmp_path, *, first_doppler_hz=None):
     current = radio(case_id)
     case = current["case"]
+    if first_doppler_hz is not None:
+        result = case["result"]
+        first, *rest = result["points"]
+        case = {**case, "result": {**result, "points": [{**first, "doppler_hz": first_doppler_hz}, *rest]}}
+        current["case"] = case
     iso = "2026-11-27T06:00:00+00:00"
     state = types.SimpleNamespace(precomputed_positions={iso: [{"id": s["id"]} for s in case["request"]["satellites"]]})
     timestep = cli_engine.compute_coverage_timestep(
@@ -229,10 +234,9 @@ def test_coverage_writer_maps_every_recorded_field(radio, tmp_path, case_id):
     case, rows = _coverage_rows(radio, case_id, tmp_path)
     recorded = case["result"]["points"]
     assert len(recorded) == 25 and len(rows) == 25
-    by_key = {_key(r["grid_lat"], r["grid_lon"]): r for r in rows}
-    assert len(by_key) == 25
-    for point in recorded:
-        row = by_key[_key(point["lat"], point["lon"])]
+    for row, point in zip(rows, recorded, strict=True):
+        assert _key(row["grid_lat"], row["grid_lon"]) == _key(point["lat"], point["lon"])
+        assert row["timestamp"] == "2026-11-27T06:00:00.000Z"
         for src, header in COVERAGE_NUMERIC.items():
             assert _close(row[header], point.get(src), 0.0051), (case_id, src, row[header], point.get(src))
         for src, header in COVERAGE_TEXT.items():
@@ -278,19 +282,13 @@ def test_coverage_earth_fixed_points_still_map(radio, tmp_path):
     assert case["result"]["pointing_mode"] == "earth_fixed"
     assert {r["sat_id"] for r in rows} == {p["sat_id"] for p in case["result"]["points"]}
     centre = next(r for r in rows if _key(r["grid_lat"], r["grid_lon"]) == (45.0, 30.0))
-    recorded = next(p for p in case["result"]["points"] if _key(p["lat"], p["lon"]) == (45.0, 30.0))
     assert centre["assignment_index"] == "0" and centre["pointing_mode"] == "earth_fixed"
     assert centre["serving_target_id"] == "TGT-1" and centre["serving_target"] == "Target one"
     assert centre["serving_target_index"] == "0"
     assert centre["in_for"] == "true" and centre["serving_satellite_present"] == "true"
-    for src, header in (
-        ("target_lat", "target_lat"),
-        ("target_lon", "target_lon"),
-        ("target_alt_km", "target_alt_km"),
-        ("steering_deg", "steering_deg"),
-        ("target_elevation_deg", "target_elevation_deg"),
-    ):
-        assert abs(float(centre[header]) - recorded[src]) <= 0.0051, src
+    for row, point in zip(rows, case["result"]["points"], strict=True):
+        for key in ("target_lat", "target_lon", "target_alt_km", "steering_deg", "target_elevation_deg"):
+            assert _close(row[key], point[key], 0.0051), (key, row[key], point[key])
 
 
 @pytest.mark.parametrize("case_id", POINT_IDS)
@@ -381,3 +379,8 @@ def test_coverage_writer_blanks_a_non_finite_doppler_with_computable_power(radio
     rows = _read_csv(out)
     assert [r["doppler_hz"] for r in rows] == ["", "", ""]
     assert all(r["received_power_dbm"] != "" for r in rows)
+
+
+def test_coverage_writer_keeps_nonzero_signed_doppler(radio, tmp_path):
+    _case, rows = _coverage_rows(radio, "coverage-alpha-wins", tmp_path, first_doppler_hz=-123.45)
+    assert rows[0]["doppler_hz"] == "-123.45"
