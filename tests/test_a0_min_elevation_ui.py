@@ -636,6 +636,37 @@ def test_cli_refuses_a_non_finite_unused_spacing_wl_with_zero_dispatch(tmp_path,
     assert "rf.spacing_wl: spacing_wl must be a finite number." in result.output + (result.stderr or "")
 
 
+@pytest.mark.parametrize("mode", ["point", "coverage"])
+def test_cli_accepts_finite_unused_spacing_wl(tmp_path, mode):
+    from click.testing import CliRunner
+
+    from cli import EXIT_SUCCESS, satplan
+
+    config = _make_config(mode)
+    config["rf"]["spacing_wl"] = 0.75
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+
+    if mode == "point":
+        radio_call, radio_result = "_radio_rf_log_http", {"columns": [], "rows": []}
+    else:
+        radio_call, radio_result = "_radio_coverage_http", ([], {})
+
+    with (
+        patch("cli_engine._constellation_build_http", side_effect=_mock_constellation_build_http),
+        patch("cli_engine._constellation_positions_http", side_effect=_mock_constellation_positions_http),
+        patch.object(cli_engine, radio_call, return_value=radio_result) as radio,
+    ):
+        result = CliRunner().invoke(satplan, ["run", str(path), "--output-dir", str(tmp_path / "out")])
+
+    assert result.exit_code == EXIT_SUCCESS, result.output
+    assert radio.call_args_list
+    for call in radio.call_args_list:
+        rf_params = call.args[3] if mode == "point" else call.kwargs["rf_params"]
+        assert rf_params["antenna_model"] == "gaussian"
+        assert rf_params["spacing_wl"] == 0.75
+
+
 # --- G09 (plan 6.4, Shared #93 D-1): non-finite EIRP and transmit-power inputs ----------
 # Each field has its own named code. A fail-fast caller stops on the first one, a collecting
 # caller reports every one in the parser's order, and nothing is dispatched. A finite sibling

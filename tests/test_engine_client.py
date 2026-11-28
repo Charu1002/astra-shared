@@ -1107,7 +1107,10 @@ def test_g09_typed_submit_rejection_raises(scripted, name, status_code, code, cl
     outcome, calls = _run(scripted, name)
     health, post = _prefix(name)
     _check(outcome, calls, cls, [*health, post])
-    if cls is RadioValidationError:
+    if cls is EngineInputError:
+        assert outcome.envelope["error"] == code
+        assert outcome.status_code == status_code
+    elif cls is RadioValidationError:
         assert outcome.codes == ["eirp_invalid"]
         assert not isinstance(outcome, EngineInputError)
 
@@ -1167,6 +1170,8 @@ def test_g09_failed_status_with_flat_numeric_result_raises_input_error(scripted,
     outcome, calls = _run(scripted, name)
     health, post = _prefix(name)
     assert type(outcome) is EngineInputError, outcome
+    assert outcome.envelope["error"] == "invalid_numeric_input"
+    assert outcome.status_code == 400
     assert calls == [*health, post, STATUS, RESULT]
 
 
