@@ -1,0 +1,613 @@
+{
+  "walker": {
+    "planes": 1,
+    "sats_per_plane": 1,
+    "alt_km": 550,
+    "inc_deg": 90,
+    "raan_spacing_deg": 0,
+    "phase_offset_deg": 0,
+    "pattern": "delta",
+    "epoch_iso": "2026-11-29T00:00:00Z",
+    "duration_h": 0.5,
+    "step_s": 20
+  },
+  "manual_geo": {
+    "satellites": [
+      {
+        "lon": 30,
+        "inc": 0,
+        "name": "WP0-GEO-30E"
+      }
+    ],
+    "epoch_iso": "2026-11-29T00:00:00Z",
+    "nominal_alt_km": 35786,
+    "duration_h": 0.1,
+    "step_s": 60
+  },
+  "tle": {
+    "file": "noaa20-43013.tle",
+    "name": "NOAA 20",
+    "catalogue_number": 43013,
+    "source": "SatNOGS DB, with orbital elements credited to Space-Track.org",
+    "source_url": "https://db.satnogs.org/satellite/UDBA-5128-1022-2939-7269/",
+    "retrieved_date": "2026-11-29",
+    "publisher_updated_utc": "2026-11-28T04:47:37Z",
+    "tle_sha256": "7f3ff3a9f435f04a6e30ee6018512eda4565c45a6089926f02027f23004a3f7e",
+    "tle_epoch_utc": "2026-11-27T22:49:28.631712Z"
+  },
+  "runs": [
+    {
+      "id": "walker-00n-coverage",
+      "source": "walker",
+      "product": "coverage",
+      "ground": {
+        "lat_deg": 0,
+        "lon_deg": -67.895786,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "walker-00n.geojson"
+      },
+      "epoch": "2026-11-29T00:00:00Z",
+      "samples": [
+        {
+          "id": "t1-walker-coverage-00n-el10",
+          "utc": "2026-11-29T00:04:00Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            7,
+            13
+          ]
+        },
+        {
+          "id": "t1-walker-coverage-00n-el30",
+          "utc": "2026-11-29T00:02:00Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            25,
+            35
+          ]
+        },
+        {
+          "id": "t1-walker-coverage-00n-el90",
+          "utc": "2026-11-29T00:00:00Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            80,
+            90
+          ]
+        }
+      ]
+    },
+    {
+      "id": "walker-00n-point",
+      "source": "walker",
+      "product": "point",
+      "ground": {
+        "lat_deg": 0,
+        "lon_deg": -67.895786,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "walker-00n.geojson"
+      },
+      "epoch": "2026-11-29T00:00:00Z",
+      "samples": [
+        {
+          "id": "t1-walker-point-00n-el10",
+          "utc": "2026-11-29T00:04:00Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            7,
+            13
+          ]
+        },
+        {
+          "id": "t1-walker-point-00n-el30",
+          "utc": "2026-11-29T00:02:00Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            25,
+            35
+          ]
+        },
+        {
+          "id": "t1-walker-point-00n-el90",
+          "utc": "2026-11-29T00:00:00Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            80,
+            90
+          ]
+        }
+      ]
+    },
+    {
+      "id": "walker-45n-coverage",
+      "source": "walker",
+      "product": "coverage",
+      "ground": {
+        "lat_deg": 45,
+        "lon_deg": -70.904,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "walker-45n.geojson"
+      },
+      "epoch": "2026-11-29T00:00:00Z",
+      "samples": [
+        {
+          "id": "t1-walker-coverage-45n-el10",
+          "utc": "2026-11-29T00:16:00Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            7,
+            13
+          ]
+        },
+        {
+          "id": "t1-walker-coverage-45n-el30",
+          "utc": "2026-11-29T00:10:00Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            25,
+            35
+          ]
+        },
+        {
+          "id": "t1-walker-coverage-45n-el90",
+          "utc": "2026-11-29T00:12:00Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            80,
+            90
+          ]
+        }
+      ]
+    },
+    {
+      "id": "walker-45n-point",
+      "source": "walker",
+      "product": "point",
+      "ground": {
+        "lat_deg": 45,
+        "lon_deg": -70.904,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "walker-45n.geojson"
+      },
+      "epoch": "2026-11-29T00:00:00Z",
+      "samples": [
+        {
+          "id": "t1-walker-point-45n-el10",
+          "utc": "2026-11-29T00:16:00Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            7,
+            13
+          ]
+        },
+        {
+          "id": "t1-walker-point-45n-el30",
+          "utc": "2026-11-29T00:10:00Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            25,
+            35
+          ]
+        },
+        {
+          "id": "t1-walker-point-45n-el90",
+          "utc": "2026-11-29T00:12:00Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            80,
+            90
+          ]
+        }
+      ]
+    },
+    {
+      "id": "walker-70n-coverage",
+      "source": "walker",
+      "product": "coverage",
+      "ground": {
+        "lat_deg": 70,
+        "lon_deg": -72.57523,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "walker-70n.geojson"
+      },
+      "epoch": "2026-11-29T00:00:00Z",
+      "samples": [
+        {
+          "id": "t1-walker-coverage-70n-el10",
+          "utc": "2026-11-29T00:22:40Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            7,
+            13
+          ]
+        },
+        {
+          "id": "t1-walker-coverage-70n-el30",
+          "utc": "2026-11-29T00:16:40Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            25,
+            35
+          ]
+        },
+        {
+          "id": "t1-walker-coverage-70n-el90",
+          "utc": "2026-11-29T00:18:40Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            80,
+            90
+          ]
+        }
+      ]
+    },
+    {
+      "id": "walker-70n-point",
+      "source": "walker",
+      "product": "point",
+      "ground": {
+        "lat_deg": 70,
+        "lon_deg": -72.57523,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "walker-70n.geojson"
+      },
+      "epoch": "2026-11-29T00:00:00Z",
+      "samples": [
+        {
+          "id": "t1-walker-point-70n-el10",
+          "utc": "2026-11-29T00:22:40Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            7,
+            13
+          ]
+        },
+        {
+          "id": "t1-walker-point-70n-el30",
+          "utc": "2026-11-29T00:16:40Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            25,
+            35
+          ]
+        },
+        {
+          "id": "t1-walker-point-70n-el90",
+          "utc": "2026-11-29T00:18:40Z",
+          "sat_id": "PL-1-SAT-1",
+          "elevation_band_deg": [
+            80,
+            90
+          ]
+        }
+      ]
+    },
+    {
+      "id": "manual-geo-00n-coverage",
+      "source": "manual-geo",
+      "product": "coverage",
+      "ground": {
+        "lat_deg": 0,
+        "lon_deg": 30,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "manual-geo-00n.geojson"
+      },
+      "epoch": "2026-11-29T00:00:00Z",
+      "samples": [
+        {
+          "id": "t1-manual-geo-coverage-00n",
+          "utc": "2026-11-29T00:00:00Z",
+          "sat_id": "geo-slot-0",
+          "elevation_deg": 89.97976936288836
+        }
+      ]
+    },
+    {
+      "id": "manual-geo-00n-point",
+      "source": "manual-geo",
+      "product": "point",
+      "ground": {
+        "lat_deg": 0,
+        "lon_deg": 30,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "manual-geo-00n.geojson"
+      },
+      "epoch": "2026-11-29T00:00:00Z",
+      "samples": [
+        {
+          "id": "t1-manual-geo-point-00n",
+          "utc": "2026-11-29T00:00:00Z",
+          "sat_id": "WP0-GEO-30E",
+          "elevation_deg": 89.97976936288835
+        }
+      ]
+    },
+    {
+      "id": "manual-geo-45n-coverage",
+      "source": "manual-geo",
+      "product": "coverage",
+      "ground": {
+        "lat_deg": 45,
+        "lon_deg": 30,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "manual-geo-45n.geojson"
+      },
+      "epoch": "2026-11-29T00:00:00Z",
+      "samples": [
+        {
+          "id": "t1-manual-geo-coverage-45n",
+          "utc": "2026-11-29T00:00:00Z",
+          "sat_id": "geo-slot-0",
+          "elevation_deg": 38.19553999830271
+        }
+      ]
+    },
+    {
+      "id": "manual-geo-45n-point",
+      "source": "manual-geo",
+      "product": "point",
+      "ground": {
+        "lat_deg": 45,
+        "lon_deg": 30,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "manual-geo-45n.geojson"
+      },
+      "epoch": "2026-11-29T00:00:00Z",
+      "samples": [
+        {
+          "id": "t1-manual-geo-point-45n",
+          "utc": "2026-11-29T00:00:00Z",
+          "sat_id": "WP0-GEO-30E",
+          "elevation_deg": 38.19553999830272
+        }
+      ]
+    },
+    {
+      "id": "manual-geo-70n-coverage",
+      "source": "manual-geo",
+      "product": "coverage",
+      "ground": {
+        "lat_deg": 70,
+        "lon_deg": 30,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "manual-geo-70n.geojson"
+      },
+      "epoch": "2026-11-29T00:00:00Z",
+      "samples": [
+        {
+          "id": "t1-manual-geo-coverage-70n",
+          "utc": "2026-11-29T00:00:00Z",
+          "sat_id": "geo-slot-0",
+          "elevation_deg": 11.498215784095917
+        }
+      ]
+    },
+    {
+      "id": "manual-geo-70n-point",
+      "source": "manual-geo",
+      "product": "point",
+      "ground": {
+        "lat_deg": 70,
+        "lon_deg": 30,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "manual-geo-70n.geojson"
+      },
+      "epoch": "2026-11-29T00:00:00Z",
+      "samples": [
+        {
+          "id": "t1-manual-geo-point-70n",
+          "utc": "2026-11-29T00:00:00Z",
+          "sat_id": "WP0-GEO-30E",
+          "elevation_deg": 11.498215784095917
+        }
+      ]
+    },
+    {
+      "id": "t1-tle-coverage-00n-el10",
+      "source": "tle",
+      "product": "coverage",
+      "ground": {
+        "lat_deg": 0,
+        "lon_deg": -159.863207,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "tle-00n.geojson"
+      },
+      "epoch": "2026-11-29T00:17:20Z",
+      "samples": [
+        {
+          "id": "t1-tle-coverage-00n-el10",
+          "utc": "2026-11-29T00:17:20Z",
+          "sat_id": "43013",
+          "elevation_band_deg": [
+            7,
+            13
+          ]
+        }
+      ]
+    },
+    {
+      "id": "t1-tle-coverage-00n-el30",
+      "source": "tle",
+      "product": "coverage",
+      "ground": {
+        "lat_deg": 0,
+        "lon_deg": -159.863207,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "tle-00n.geojson"
+      },
+      "epoch": "2026-11-29T00:14:40Z",
+      "samples": [
+        {
+          "id": "t1-tle-coverage-00n-el30",
+          "utc": "2026-11-29T00:14:40Z",
+          "sat_id": "43013",
+          "elevation_band_deg": [
+            25,
+            35
+          ]
+        }
+      ]
+    },
+    {
+      "id": "t1-tle-coverage-00n-el90",
+      "source": "tle",
+      "product": "coverage",
+      "ground": {
+        "lat_deg": 0,
+        "lon_deg": -159.863207,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "tle-00n.geojson"
+      },
+      "epoch": "2026-11-29T00:12:00Z",
+      "samples": [
+        {
+          "id": "t1-tle-coverage-00n-el90",
+          "utc": "2026-11-29T00:12:00Z",
+          "sat_id": "43013",
+          "elevation_band_deg": [
+            80,
+            90
+          ]
+        }
+      ]
+    },
+    {
+      "id": "t1-tle-coverage-45n-el10",
+      "source": "tle",
+      "product": "coverage",
+      "ground": {
+        "lat_deg": 45,
+        "lon_deg": -171.692757,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "tle-45n.geojson"
+      },
+      "epoch": "2026-11-29T00:19:20Z",
+      "samples": [
+        {
+          "id": "t1-tle-coverage-45n-el10",
+          "utc": "2026-11-29T00:19:20Z",
+          "sat_id": "43013",
+          "elevation_band_deg": [
+            7,
+            13
+          ]
+        }
+      ]
+    },
+    {
+      "id": "t1-tle-coverage-45n-el30",
+      "source": "tle",
+      "product": "coverage",
+      "ground": {
+        "lat_deg": 45,
+        "lon_deg": -171.692757,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "tle-45n.geojson"
+      },
+      "epoch": "2026-11-29T00:22:00Z",
+      "samples": [
+        {
+          "id": "t1-tle-coverage-45n-el30",
+          "utc": "2026-11-29T00:22:00Z",
+          "sat_id": "43013",
+          "elevation_band_deg": [
+            25,
+            35
+          ]
+        }
+      ]
+    },
+    {
+      "id": "t1-tle-coverage-45n-el90",
+      "source": "tle",
+      "product": "coverage",
+      "ground": {
+        "lat_deg": 45,
+        "lon_deg": -171.692757,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "tle-45n.geojson"
+      },
+      "epoch": "2026-11-29T00:24:40Z",
+      "samples": [
+        {
+          "id": "t1-tle-coverage-45n-el90",
+          "utc": "2026-11-29T00:24:40Z",
+          "sat_id": "43013",
+          "elevation_band_deg": [
+            80,
+            90
+          ]
+        }
+      ]
+    },
+    {
+      "id": "t1-tle-coverage-70n-el10",
+      "source": "tle",
+      "product": "coverage",
+      "ground": {
+        "lat_deg": 70,
+        "lon_deg": 171.068128,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "tle-70n.geojson"
+      },
+      "epoch": "2026-11-29T00:26:40Z",
+      "samples": [
+        {
+          "id": "t1-tle-coverage-70n-el10",
+          "utc": "2026-11-29T00:26:40Z",
+          "sat_id": "43013",
+          "elevation_band_deg": [
+            7,
+            13
+          ]
+        }
+      ]
+    },
+    {
+      "id": "t1-tle-coverage-70n-el30",
+      "source": "tle",
+      "product": "coverage",
+      "ground": {
+        "lat_deg": 70,
+        "lon_deg": 171.068128,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "tle-70n.geojson"
+      },
+      "epoch": "2026-11-29T00:29:20Z",
+      "samples": [
+        {
+          "id": "t1-tle-coverage-70n-el30",
+          "utc": "2026-11-29T00:29:20Z",
+          "sat_id": "43013",
+          "elevation_band_deg": [
+            25,
+            35
+          ]
+        }
+      ]
+    },
+    {
+      "id": "t1-tle-coverage-70n-el90",
+      "source": "tle",
+      "product": "coverage",
+      "ground": {
+        "lat_deg": 70,
+        "lon_deg": 171.068128,
+        "ellipsoid_height_m": 0,
+        "coverage_polygon": "tle-70n.geojson"
+      },
+      "epoch": "2026-11-29T00:32:00Z",
+      "samples": [
+        {
+          "id": "t1-tle-coverage-70n-el90",
+          "utc": "2026-11-29T00:32:00Z",
+          "sat_id": "43013",
+          "elevation_band_deg": [
+            80,
+            90
+          ]
+        }
+      ]
+    }
+  ]
+}

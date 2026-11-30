@@ -1,0 +1,63 @@
+{
+  "producer_commit": "7051c1b17aeed983cb4480d23e21fe4218ff3f4b",
+  "sample_utc": "2026-11-29T00:31:40Z",
+  "tick_index": 95,
+  "sat_id": "PL-1-SAT-1",
+  "position_ecef_m": [
+    2702428.185025276,
+    4169073.0094094477,
+    4820113.76891091
+  ],
+  "velocity_ecef_m_s": [
+    -3469.9592194735387,
+    5683.708288196579,
+    -2963.2434940245394
+  ],
+  "expected": {
+    "elevation_deg": 29.967970934182496,
+    "azimuth_deg": 91.95105905328641,
+    "received_power_dbm": -80.63747684131255,
+    "doppler_hz": -209670.53958511475
+  },
+  "config": {
+    "analysis": {
+      "mode": "point",
+      "point": {
+        "lat": 45,
+        "lon": 47,
+        "min_elevation_deg": 5
+      }
+    },
+    "constellation": {
+      "mode": "synthetic",
+      "synthetic": {
+        "num_planes": 1,
+        "sats_per_plane": 1,
+        "altitude_km": 550,
+        "inclination_deg": 53,
+        "raan_spacing": 0,
+        "phase_offset": 0,
+        "pattern": "delta",
+        "epoch": "2026-11-29T00:00:00Z",
+        "duration_h": 0.53,
+        "step_s": 20
+      }
+    },
+    "rf": {
+      "pointing_mode": "nadir",
+      "frequency_ghz": 12,
+      "antenna_model": "gaussian",
+      "beamwidth_deg": 45,
+      "max_gain_dbi": 30,
+      "eirp_dbw": 50,
+      "rx_gain_dbi": 30,
+      "bandwidth_mhz": 10,
+      "system_noise_temp_k": 290,
+      "additional_losses_db": 0,
+      "polarization_loss_db": 0,
+      "atmospheric_mode": "disable",
+      "clutter_mode": "disabled",
+      "rf_schema_version": 2
+    }
+  }
+}
