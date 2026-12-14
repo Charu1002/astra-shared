@@ -134,6 +134,21 @@ _PARSER_FIXTURES = [
 # Validator branches beyond the parser's own codes: (parsed-RF overrides, kwargs).
 _VALIDATOR_FIXTURES = [
     (
+        # MB-D68 (L5913): two occupied Cells groups, 100 kHz beams, 1 MHz reference.
+        {
+            "beam_mode": "multiple",
+            "freq_reuse_factor": 2,
+            "compute_pfd": True,
+            "bandwidth_hz": 1e5,
+            "beams": [{"label": "B1"}],
+            "cells": [
+                {"lat": 0.0, "lon": 0.0, "freq_group": 1},
+                {"lat": 0.0, "lon": 1.0, "freq_group": 2},
+            ],
+        },
+        {"analysis_mode": "coverage"},
+    ),
+    (
         {"beam_mode": "multiple", "beams": [
             {"pattern_table": {"psi_deg": [0], "phi_deg": [0], "gain_dbi": [[0]]}},
             {"pattern_table": {"psi_deg": [0], "phi_deg": [0], "gain_dbi": [[-1]]}},
