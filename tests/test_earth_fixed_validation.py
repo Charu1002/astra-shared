@@ -1,6 +1,9 @@
 from astra_shared.earth_fixed_validation import (
     EARTH_FIXED_VALIDATION_REGISTRY,
+    EarthFixedRuntimeError,
     EarthFixedValidationError,
+    earth_fixed_runtime_error_envelope,
+    validation_error_detail,
     request_validation_error_envelope,
     get_highest_cn_availability,
     validate_earth_fixed_request,
@@ -105,3 +108,47 @@ def test_versioned_clutter_mode_drives_highest_cn_clutter_requirement():
         "scalar_point", earth_fixed(assignment_rule="highest_cn", clutter_mode="disabled")
     )
     assert disabled["clutter_loss"]["enabled"] is False
+
+
+POINT_TIME_COLLISION_MESSAGE = "Point Analysis snapshots conflict at the same millisecond."
+
+
+def test_point_time_collision_is_a_runtime_failure():
+    """Must-catch (#122): two Point snapshots at the same millisecond are a
+    runtime failure of the run, not a request error. The code keeps its
+    timestamp field and message; only the category is runtime."""
+    assert EARTH_FIXED_VALIDATION_REGISTRY["point_time_collision"] == {
+        "field": "timestamp",
+        "category": "runtime",
+        "message": POINT_TIME_COLLISION_MESSAGE,
+    }
+    assert validation_error_detail("point_time_collision") == {
+        "code": "point_time_collision",
+        "message": POINT_TIME_COLLISION_MESSAGE,
+        "field": "timestamp",
+        "category": "runtime",
+    }
+
+
+def test_point_time_collision_runtime_envelope():
+    """The envelope Radio returns for the collision carries the runtime
+    category, the code, the timestamp field and the registry message."""
+    envelope = earth_fixed_runtime_error_envelope(EarthFixedRuntimeError("point_time_collision"))
+    assert envelope == {
+        "error": "earth_fixed_runtime_failed",
+        "errors": [
+            {
+                "code": "point_time_collision",
+                "message": POINT_TIME_COLLISION_MESSAGE,
+                "field": "timestamp",
+                "category": "runtime",
+            }
+        ],
+    }
+
+
+def test_point_time_collision_leaves_the_other_categories_unchanged():
+    """Control: the change moves only point_time_collision. The trajectory
+    collision stays runtime and a neighbouring Point code stays request."""
+    assert EARTH_FIXED_VALIDATION_REGISTRY["trajectory_time_collision"]["category"] == "runtime"
+    assert EARTH_FIXED_VALIDATION_REGISTRY["coverage_time_required"]["category"] == "request"

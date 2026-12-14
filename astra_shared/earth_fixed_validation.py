@@ -677,6 +677,7 @@ EARTH_FIXED_VALIDATION_REGISTRY = {
         in {
             "trajectory_time_collision",
             "trajectory_sample_invalid",
+            "point_time_collision",
             "coverage_propagation_failed",
             "highest_cn_runtime_loss_unavailable",
         }
