@@ -137,11 +137,26 @@ def test_text_is_refused_so_both_sides_hash_bytes():
         build_coverage_receipt(A, job_id="j", route="/jobs/coverage")
 
 
+def test_the_builder_refuses_a_text_body():
+    """#127 P3-1: the same JSON as text is refused, not encoded and hashed."""
+    with pytest.raises(TypeError):
+        build_coverage_receipt(_bytes(A).decode("utf-8"), job_id="j", route="/jobs/coverage")
+
+
 @pytest.mark.parametrize("missing", ["client_request_id", "coverage_time"])
 def test_a_walker_request_without_its_ids_gets_no_receipt(missing):
     body = copy.deepcopy(A)
     del body[missing]
     with pytest.raises(ValueError, match=missing):
+        build_coverage_receipt(_bytes(body), job_id="j", route="/jobs/coverage")
+
+
+@pytest.mark.parametrize("value", ["", None], ids=["empty", "null"])
+@pytest.mark.parametrize("field", ["client_request_id", "coverage_time"])
+def test_a_walker_request_with_an_empty_or_null_id_gets_no_receipt(field, value):
+    """#127 P3-2: the key being present isn't enough; the error names the field."""
+    body = {**copy.deepcopy(A), field: value}
+    with pytest.raises(ValueError, match=field):
         build_coverage_receipt(_bytes(body), job_id="j", route="/jobs/coverage")
 
 
