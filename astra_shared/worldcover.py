@@ -26,6 +26,7 @@ from typing import Callable
 from .clutter import (
     CACHEABLE_LOOKUP_STATES,
     CLUTTER_CLASS_NONE,
+    CODE_TO_LOOKUP_STATE,
     LOOKUP_STATE_TO_CODE,
     ClutterLookup,
     LookupState,
@@ -385,6 +386,36 @@ def get_tile_name(lat: float, lon: float) -> str:
     )
 
 
+# clutter_class text for a point without a usable WorldCover class (shared #55).
+# NO_CLASS: the product has nothing at the location. DATA_UNAVAILABLE: it may
+# have, but it could not be read; these are the words of the run notice.
+CLUTTER_LABEL_NO_CLASS = "No WorldCover class"
+CLUTTER_LABEL_DATA_UNAVAILABLE = "WorldCover data unavailable"
+_LOOKUP_STATE_LABELS: dict[LookupState, str] = {
+    LookupState.NO_DATA_PIXEL: CLUTTER_LABEL_NO_CLASS,
+    LookupState.TILE_NOT_PUBLISHED: CLUTTER_LABEL_NO_CLASS,
+    LookupState.TILE_MISSING: CLUTTER_LABEL_DATA_UNAVAILABLE,
+    LookupState.READ_FAILED: CLUTTER_LABEL_DATA_UNAVAILABLE,
+    LookupState.RASTERIO_UNAVAILABLE: CLUTTER_LABEL_DATA_UNAVAILABLE,
+}
+
+
+def clutter_class_label(lookup_state: LookupState, class_id: int | None = None) -> str:
+    """The clutter_class text of one lookup, for every output that names it."""
+    label = _LOOKUP_STATE_LABELS.get(lookup_state)
+    if label is not None:
+        return label
+    return CLUTTER_CLASS_LABELS.get(class_id, f"Unknown class ({class_id})")
+
+
+def _lookup_without_class(lookup_state: LookupState) -> ClutterLookup:
+    return ClutterLookup(
+        lookup_state=lookup_state,
+        class_id=None,
+        class_label=clutter_class_label(lookup_state),
+    )
+
+
 def _coerce_lookup(lookup) -> ClutterLookup:
     if isinstance(lookup, ClutterLookup):
         return lookup
@@ -463,13 +494,9 @@ def lookup_clutter_arr(
 def lookup_class_labels_arr(class_arr, state_arr) -> np.ndarray:
     """Return WorldCover class labels for class/state arrays from lookup_clutter_arr."""
     classes, states = np.broadcast_arrays(np.asarray(class_arr), np.asarray(state_arr))
-    labels = np.full(classes.shape, "Unknown", dtype=object)
-    class_code = LOOKUP_STATE_TO_CODE[LookupState.CLASS]
-    class_mask = states == class_code
-    for idx in np.argwhere(class_mask):
-        key = tuple(idx)
-        class_id = int(classes[key])
-        labels[key] = CLUTTER_CLASS_LABELS.get(class_id, f"Unknown ({class_id})")
+    labels = np.empty(classes.shape, dtype=object)
+    for key in np.ndindex(classes.shape):
+        labels[key] = clutter_class_label(CODE_TO_LOOKUP_STATE[int(states[key])], int(classes[key]))
     return labels
 
 
@@ -618,11 +645,7 @@ def fetch_worldcover_class(
     both are retryable lookup failures and must not populate the metadata cache.
     """
     if not HAS_RASTERIO:
-        return ClutterLookup(
-            lookup_state=LookupState.RASTERIO_UNAVAILABLE,
-            class_id=None,
-            class_label="Unknown",
-        )
+        return _lookup_without_class(LookupState.RASTERIO_UNAVAILABLE)
 
     if worldcover_dir is None:
         worldcover_dir = WORLDCOVER_DIR
@@ -633,11 +656,7 @@ def fetch_worldcover_class(
 
     if not _is_tile_known_local(tile_name):
         if _is_tile_not_on_s3(tile_name):
-            return ClutterLookup(
-                lookup_state=LookupState.TILE_NOT_PUBLISHED,
-                class_id=None,
-                class_label="Unknown",
-            )
+            return _lookup_without_class(LookupState.TILE_NOT_PUBLISHED)
         if tile_path.exists():
             _mark_tile_known_local(tile_name)
         elif download_if_missing:
@@ -650,51 +669,36 @@ def fetch_worldcover_class(
                     lon,
                     exc,
                 )
-                return ClutterLookup(
-                    lookup_state=LookupState.READ_FAILED,
-                    class_id=None,
-                    class_label="Unknown",
-                )
+                return _lookup_without_class(LookupState.READ_FAILED)
             if result is None:
-                return ClutterLookup(
-                    lookup_state=LookupState.TILE_NOT_PUBLISHED,
-                    class_id=None,
-                    class_label="Unknown",
-                )
+                return _lookup_without_class(LookupState.TILE_NOT_PUBLISHED)
             tile_path = result
             _mark_tile_known_local(tile_name)
         else:
-            return ClutterLookup(
-                lookup_state=LookupState.TILE_MISSING,
-                class_id=None,
-                class_label="Unknown",
-            )
+            return _lookup_without_class(LookupState.TILE_MISSING)
 
     try:
         # Use context manager for thread-safe tile access with reference counting
         with tile_reader(tile_path) as (ds, transformer):
             x, y = transformer.transform(lon, lat)
             row, col = ds.index(x, y)
+            # get_tile_name puts a point on a tile's south edge (latitude a
+            # multiple of 3) in that tile, but rasterio indexes it one row past
+            # the last. Use the nearest pixel, or the read fails.
+            row = min(max(row, 0), ds.height - 1)
+            col = min(max(col, 0), ds.width - 1)
             window = Window(col, row, 1, 1)
             data = ds.read(1, window=window)
             val = int(data[0, 0])
             if val == 0:
-                return ClutterLookup(
-                    lookup_state=LookupState.NO_DATA_PIXEL,
-                    class_id=None,
-                    class_label="Unknown",
-                )
+                return _lookup_without_class(LookupState.NO_DATA_PIXEL)
             return ClutterLookup(
                 lookup_state=LookupState.CLASS,
                 class_id=val,
-                class_label=CLUTTER_CLASS_LABELS.get(val, f"Unknown ({val})"),
+                class_label=clutter_class_label(LookupState.CLASS, val),
             )
     except Exception:
-        return ClutterLookup(
-            lookup_state=LookupState.READ_FAILED,
-            class_id=None,
-            class_label="Unknown",
-        )
+        return _lookup_without_class(LookupState.READ_FAILED)
 
 
 def prefetch_tiles_for_bbox(
