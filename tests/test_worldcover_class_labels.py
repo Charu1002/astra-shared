@@ -45,6 +45,7 @@ def test_a_fetch_without_a_class_carries_the_label(monkeypatch, tmp_path):
     def fetch(**kwargs):
         return wc.fetch_worldcover_class(1.0, 1.0, worldcover_dir=tmp_path, **kwargs)
 
+    monkeypatch.setattr(wc, "HAS_RASTERIO", True)  # CI does not install rasterio
     monkeypatch.setattr(wc, "_is_tile_known_local", lambda name: False)
     monkeypatch.setattr(wc, "_is_tile_not_on_s3", lambda name: False)
     assert fetch(download_if_missing=False).class_label == UNAVAILABLE
