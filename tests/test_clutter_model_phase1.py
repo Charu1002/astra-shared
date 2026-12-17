@@ -1211,6 +1211,8 @@ from contextlib import contextmanager  # noqa: E402
 
 
 class _FakeDataset:
+    height = width = 1
+
     def __init__(self, value):
         self._value = value
 
@@ -1315,7 +1317,7 @@ def test_real_fetch_zero_pixel_is_no_data(monkeypatch, real_fetch):
 
 
 @pytest.mark.parametrize(
-    ("value", "label"), [(50, "Built-up"), (10, "Tree cover"), (999, "Unknown (999)")]
+    ("value", "label"), [(50, "Built-up"), (10, "Tree cover"), (999, "Unknown class (999)")]
 )
 def test_real_fetch_pixel_is_its_class(monkeypatch, real_fetch, value, label):
     """An unmapped code stays `class` here; unknown_class is derived above the lookup."""
