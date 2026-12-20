@@ -331,7 +331,7 @@ _VALIDATION_MESSAGES = {
     ),
     "earth_fixed_targets_and_cells": (
         "cells",
-        "pointing_mode: earth_fixed takes one list, and this project has <targets> targets and <cells> cells. On the Single beam card, clear the targets (Clear all in the target table) or the cells (Clear Cells).",
+        "pointing_mode: earth_fixed takes one list, and this project has <targets> targets and <cells> cells. On the Single beam card, clear the targets (Select all, then Delete selected, in the target table) or the cells (Clear Cells).",
     ),
     "earth_fixed_multiple_requires_cells": (
         "pointing_mode",

@@ -115,6 +115,10 @@ def test_list_participation_and_counts_use_sent_rows_before_filtering():
     rendered = validation_entries_for_codes(parsed, codes)
     both = next(item for item in rendered if item["code"] == "earth_fixed_targets_and_cells")
     assert "1 targets and 1 cells" in both["message"]
+    # The target table has no Clear all button (ui #226): the message names
+    # the buttons that clear it. The form shows the same text.
+    assert "(Select all, then Delete selected, in the target table)" in both["message"]
+    assert "Clear all" not in both["message"]
 
 
 def test_oversized_earth_moving_list_keeps_mode_entry_and_raw_count():
