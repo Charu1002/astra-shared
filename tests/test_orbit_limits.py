@@ -1,6 +1,7 @@
 """Constellation issue #22: the orbit check that TLE validation shares with
 the coverage run's 0 to 40,000 km altitude limit."""
 
+import datetime as dt
 import math
 
 import pytest
@@ -10,6 +11,8 @@ from astra_shared.orbit_limits import (
     EARTH_MU_KM3_S2,
     EARTH_POLAR_RADIUS_KM,
     MAX_SATELLITE_ALTITUDE_KM,
+    altitude_km_text,
+    satellite_altitude_refusal,
     tle_orbit_altitude_problem,
     tle_orbit_altitudes_km,
 )
@@ -110,3 +113,114 @@ def test_values_that_are_not_numbers_are_refused(text):
         tle_orbit_altitude_problem(text)
         == "Eccentricity or mean motion on line 2 is not a number."
     )
+
+
+def _mean_motion(text: str) -> str:
+    """ISS line 2 with an 11-character mean motion field."""
+    return ISS[:52] + text.ljust(11) + ISS[63:]
+
+
+@pytest.mark.parametrize("text", ["1.0e-200", "1e-320"], ids=["1e-200", "1e-320"])
+def test_a_mean_motion_whose_square_is_zero_is_not_a_closed_orbit(text):
+    """Review P3-4: it raised ZeroDivisionError, and the engine route gave 500."""
+    with pytest.raises(ValueError, match="not a closed orbit"):
+        tle_orbit_altitudes_km(_mean_motion(text))
+    assert tle_orbit_altitude_problem(_mean_motion(text)).startswith(
+        "Orbit is not a closed orbit"
+    )
+
+
+def test_a_tiny_mean_motion_shows_no_long_number():
+    """Review P3-4: 1.0e-100 showed a 72-digit apogee."""
+    assert tle_orbit_altitude_problem(_mean_motion("1.0e-100")) == (
+        "Orbit apogee is more than 1,000,000 km. The maximum is 40,000 km."
+    )
+
+
+@pytest.mark.parametrize(
+    ("altitude", "text"),
+    [
+        (40000.4, "40,001"),
+        (40000.5, "40,001"),
+        (40000.0, "40,000"),
+        (39999.6, "40,000"),
+        (40001.4, "40,001"),
+        (100137.2, "100,137"),
+        (-0.3, "0"),
+        (0.0, "0"),
+        (-111.4, "-111"),
+        (0.4, "0"),
+    ],
+)
+def test_altitude_text_never_reads_as_within_the_limit_when_it_is_not(altitude, text):
+    """Review P3-2: above the maximum the text is never the maximum or less."""
+    assert altitude_km_text(altitude) == text
+
+
+def test_an_apogee_a_fraction_above_the_limit_is_not_shown_as_the_limit():
+    """Review P3-2: an apogee of 40,000.3 km read "about 40,000 km. The maximum is 40,000 km"."""
+    target_radius = 40000.3 + EARTH_POLAR_RADIUS_KM
+    n = math.sqrt(EARTH_MU_KM3_S2 / target_radius**3) * 86400 / (2 * math.pi)
+    text = line2("0000000", n)
+    _perigee, apogee = tle_orbit_altitudes_km(text)
+    assert MAX_SATELLITE_ALTITUDE_KM < apogee < MAX_SATELLITE_ALTITUDE_KM + 0.5
+    assert tle_orbit_altitude_problem(text) == (
+        "Orbit apogee is about 40,001 km. The maximum is 40,000 km."
+    )
+
+
+@pytest.mark.parametrize(
+    ("step", "text"),
+    [
+        (dt.datetime(2026, 12, 17), "2026-12-17T00:00:00Z"),
+        (
+            dt.datetime(
+                2026,
+                12,
+                17,
+                5,
+                30,
+                tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30)),
+            ),
+            "2026-12-17T00:00:00Z",
+        ),
+        ("2026-12-17T00:00:00+00:00", "2026-12-17T00:00:00Z"),
+        ("2026-12-17T00:00:00Z", "2026-12-17T00:00:00Z"),
+        (None, None),
+    ],
+)
+def test_time_step_text_is_utc(step, text):
+    from astra_shared.orbit_limits import utc_time_step_text
+
+    assert utc_time_step_text(step) == text
+
+
+def test_the_run_refusal_names_satellite_altitude_time_step_and_limit():
+    """SQ-107: the run's backstop message."""
+    assert satellite_altitude_refusal(
+        "25989", 91491.3, "2026-12-17T00:00:00+00:00", name="XMM-NEWTON"
+    ) == (
+        "Satellite 'XMM-NEWTON' (25989) is at about 91,491 km at time step 2026-12-17T00:00:00Z. "
+        "The maximum is 40,000 km."
+    )
+
+
+def test_the_run_refusal_without_a_name_or_a_time_step():
+    assert satellite_altitude_refusal("SAT-7", 40000.4) == (
+        "Satellite 'SAT-7' is at about 40,001 km at an unknown time step. The maximum is 40,000 km."
+    )
+
+
+@pytest.mark.parametrize("altitude", [0.0, -12.0])
+def test_the_run_refusal_at_or_below_the_surface(altitude):
+    assert satellite_altitude_refusal(
+        "SAT-1", altitude, dt.datetime(2026, 12, 17), name="DECAYED"
+    ) == (
+        f"Satellite 'DECAYED' (SAT-1) is at about {altitude_km_text(altitude)} km at time step "
+        "2026-12-17T00:00:00Z, at or below the Earth's surface."
+    )
+
+
+@pytest.mark.parametrize("altitude", [0.001, 550.0, 40000.0])
+def test_no_refusal_within_the_limit(altitude):
+    assert satellite_altitude_refusal("SAT-1", altitude) is None
