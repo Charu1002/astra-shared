@@ -9,6 +9,8 @@ from .earth_fixed_validation import resolve_pointing_mode
 from .clutter_config import normalize_clutter_rf
 from .custom_antenna_schema import normalize_custom_antenna, resolved_custom_peak
 from .defaults import (
+    MAX_GAIN_DBI_MIN,
+    MAX_GAIN_DBI_MAX,
     ADDITIONAL_LOSSES_DB_MAX,
     ADDITIONAL_LOSSES_DB_MIN,
     DEFAULT_BANDWIDTH_HZ,
@@ -55,8 +57,6 @@ VALID_CODE_RATE_LABELS = "1/4, 1/3, 2/5, 1/2, 3/5, 2/3, 3/4, 4/5, 5/6, 8/9, 9/10
 # 10 dBi minimum: its far sidelobe level L_F is fixed at 0 dBi, so below 10 dBi
 # the far sidelobes come within 10 dB of boresight, and rise above boresight
 # once the peak gain is below 0 dBi.
-MAX_GAIN_DBI_MIN = -10.0
-MAX_GAIN_DBI_MAX = 60.0
 S672_MAX_GAIN_DBI_MIN = 10.0
 CUSTOM_PFD_LIMIT_MIN_DBW_M2 = -200.0
 CUSTOM_PFD_LIMIT_MAX_DBW_M2 = 0.0
