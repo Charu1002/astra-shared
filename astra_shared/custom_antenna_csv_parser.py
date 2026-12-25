@@ -216,6 +216,7 @@ def parse_custom_antenna_csv_text(
         "schema_version": 1,
         "enabled": True,
         "source_format": "csv",
+        "peak_gain_dbi": peak_gain_dbi,
         "filename": filename or None,
         "frequency_hz": selected_frequency,
         "psi_deg": psi_grid,

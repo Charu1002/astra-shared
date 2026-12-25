@@ -7,7 +7,7 @@ import math
 from .cell_lattice import validate_cell_lattice_inputs
 from .earth_fixed_validation import resolve_pointing_mode
 from .clutter_config import normalize_clutter_rf
-from .custom_antenna_schema import normalize_custom_antenna
+from .custom_antenna_schema import normalize_custom_antenna, resolved_custom_peak
 from .defaults import (
     ADDITIONAL_LOSSES_DB_MAX,
     ADDITIONAL_LOSSES_DB_MIN,
@@ -1345,11 +1345,14 @@ def _parse_rf_params(
             # callers such as the scalar point fallback still see earth_fixed.
             parsed["_earth_fixed_errors"] = all_structured_errors
             parsed["_b1_error_entries"] = b1_error_entries
-            return parsed
-        raise RfParamParseError(
+            raise RfParamParseError(
             "Invalid RF request parameters",
             codes=all_structured_errors,
             entries=b1_error_entries,
+        )
+    if antenna_model == "custom":
+        parsed["max_gain_dbi"] = resolved_custom_peak(
+            parsed["custom_antenna"], parsed["max_gain_dbi"]
         )
     return parsed
 

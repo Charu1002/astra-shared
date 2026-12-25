@@ -58,6 +58,15 @@ def normalize_custom_antenna(raw: dict[str, Any] | None) -> dict[str, Any]:
     normalized["source_format"] = _parse_source_format(raw.get("source_format"))
     normalized["filename"] = _parse_optional_string(raw.get("filename"))
     normalized["frequency_hz"] = _parse_optional_finite_float(raw.get("frequency_hz"))
+    # Keep the absolute CSV peak separate from the relative pattern table.
+    peak = raw.get("peak_gain_dbi")
+    if normalized["source_format"] == "csv" and type(peak) in (int, float):
+        try:
+            if math.isfinite(peak):
+                normalized["peak_gain_dbi"] = float(peak)
+        except OverflowError:
+            pass
+
 
     # Grids/table
     psi_deg = _parse_numeric_list(raw.get("psi_deg"))
@@ -288,3 +297,13 @@ def _phi_grid_is_closed(phi_deg: list[float]) -> bool:
     phi_steps = [phi_deg[i + 1] - phi_deg[i] for i in range(len(phi_deg) - 1)]
     gap = 360.0 - phi_deg[-1] + phi_deg[0]
     return gap <= max(phi_steps) + 1e-9
+
+
+def resolved_custom_peak(payload, fallback):
+    """Use a valid CSV absolute peak, otherwise retain the authored gain."""
+    if isinstance(payload, dict) and payload.get("source_format") == "csv":
+        peak = payload.get("peak_gain_dbi")
+        if (payload.get("enabled") and payload.get("validation", {}).get("is_valid")
+                and type(peak) in (int, float) and -10 <= peak <= 60):
+            return float(peak)
+    return fallback
