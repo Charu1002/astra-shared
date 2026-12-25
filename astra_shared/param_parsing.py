@@ -1337,22 +1337,21 @@ def _parse_rf_params(
         "dwell_s": dwell_s,
         "rx_pattern": rx_pattern,
     }
-    all_structured_errors = list(dict.fromkeys(b1_errors + earth_fixed_errors))
-    if all_structured_errors:
-        if attach_earth_fixed_errors:
-            # Collect mode (R8-S1): report the Earth-Fixed codes but keep the
-            # parsed pointing mode and the valid target rows, as main did, so
-            # callers such as the scalar point fallback still see earth_fixed.
-            parsed["_earth_fixed_errors"] = all_structured_errors
-            parsed["_b1_error_entries"] = b1_error_entries
-            raise RfParamParseError(
-            "Invalid RF request parameters",
-            codes=all_structured_errors,
-            entries=b1_error_entries,
-        )
     if antenna_model == "custom":
         parsed["max_gain_dbi"] = resolved_custom_peak(
             parsed["custom_antenna"], parsed["max_gain_dbi"]
+        )
+    all_structured_errors = list(dict.fromkeys(b1_errors + earth_fixed_errors))
+    if all_structured_errors:
+        if attach_earth_fixed_errors:
+            # Collect mode retains valid rows and reports the structured errors.
+            parsed["_earth_fixed_errors"] = all_structured_errors
+            parsed["_b1_error_entries"] = b1_error_entries
+            return parsed
+        raise RfParamParseError(
+            "Invalid RF request parameters",
+            codes=all_structured_errors,
+            entries=b1_error_entries,
         )
     return parsed
 
