@@ -3,6 +3,15 @@ NetSim Astra Shared — domain-agnostic math utilities and user-visible defaults
 
 Consumed by `astra-ui-app` and `astra-radio-engine`. Do not add service-specific logic here.
 
+## Custom antenna CSV gain
+
+For Custom antenna runs, a valid shared CSV supplies the absolute peak gain
+when its peak is between -10 and 60 dBi inclusive. The peak replaces the
+typed TX Antenna Gain for the run. A CSV whose highest value is 0 dBi therefore
+uses 0 dBi, even if the typed gain is 30 dBi. FFD files, disabled or invalid
+patterns, and peaks outside the range retain the typed gain. Other antenna
+models ignore a stored CSV peak.
+
 ---
 
 ## WorldCover clutter cache
