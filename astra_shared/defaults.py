@@ -105,3 +105,7 @@ VALID_CLUTTER_CLASS_IDS: frozenset[int] = frozenset(CLUTTER_CLASS_LABELS.keys())
 # Enable via environment variable: ASTRA_DEBUG=1
 # Or change this constant directly for local development builds.
 FLASK_DEBUG_MODE: bool = os.environ.get("ASTRA_DEBUG", "0") == "1"
+
+# Shared TX antenna peak gain limits in dBi.
+MAX_GAIN_DBI_MIN = -10.0
+MAX_GAIN_DBI_MAX = 60.0

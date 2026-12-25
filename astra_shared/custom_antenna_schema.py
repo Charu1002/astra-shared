@@ -11,6 +11,8 @@ import math
 from copy import deepcopy
 from typing import Any
 
+from .defaults import MAX_GAIN_DBI_MIN, MAX_GAIN_DBI_MAX
+
 SUPPORTED_SOURCE_FORMATS = {"csv", "ffd"}
 SCHEMA_VERSION = 1
 SPARSE_GRID_STEP_DEG = 30.0
@@ -304,6 +306,6 @@ def resolved_custom_peak(payload, fallback):
     if isinstance(payload, dict) and payload.get("source_format") == "csv":
         peak = payload.get("peak_gain_dbi")
         if (payload.get("enabled") and payload.get("validation", {}).get("is_valid")
-                and type(peak) in (int, float) and -10 <= peak <= 60):
+                and type(peak) in (int, float) and MAX_GAIN_DBI_MIN <= peak <= MAX_GAIN_DBI_MAX):
             return float(peak)
     return fallback
