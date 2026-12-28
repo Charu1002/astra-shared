@@ -1,13 +1,13 @@
 import pytest
 
 from astra_shared.custom_antenna_csv_parser import parse_custom_antenna_csv_text
-from astra_shared.custom_antenna_schema import normalize_custom_antenna
+from astra_shared.custom_antenna_schema import normalize_custom_antenna, resolved_custom_peak
 from astra_shared.param_parsing import parse_rf_params
 
 
 def csv_payload(peak=28):
     return parse_custom_antenna_csv_text(
-        f"psi_deg,phi_deg,gain_dbi\n0,0,{peak}\n0,180,{peak - 2}\n"
+        f"psi_deg,phi_deg,gain_dbi\n0,0,{peak}\n0,180,{peak}\n"
         f"10,0,{peak - 3}\n10,180,{peak - 4}\n",
         frequency_hz=12e9,
     )
@@ -23,7 +23,7 @@ def gain(payload, model="custom"):
 def test_csv_peak_survives_parser_and_normalization():
     payload = csv_payload()
     assert payload["peak_gain_dbi"] == 28
-    assert payload["gain_dbi"] == [[0, -2], [-3, -4]]
+    assert payload["gain_dbi"] == [[0, 0], [-3, -4]]
     assert normalize_custom_antenna(payload)["peak_gain_dbi"] == 28
     assert gain(payload) == 28
 
@@ -48,3 +48,28 @@ def test_unused_or_invalid_pattern_keeps_typed_gain(changes):
 @pytest.mark.parametrize("model", ["gaussian", "bessel", "itu_s672", "phased_array"])
 def test_other_models_ignore_parked_csv_peak(model):
     assert gain(csv_payload(), model) == 30
+
+
+def test_ffd_normalization_drops_csv_peak():
+    payload = {**csv_payload(), "source_format": "ffd", "peak_gain_dbi": 28}
+    assert "peak_gain_dbi" not in normalize_custom_antenna(payload)
+
+
+@pytest.mark.parametrize("validation", [None, [], "valid", 42])
+def test_malformed_validation_keeps_typed_gain(validation):
+    payload = {**csv_payload(), "validation": validation}
+    assert resolved_custom_peak(payload, 30) == 30
+
+
+@pytest.mark.parametrize("mode, pattern, expected", [
+    ("multiple", "per_beam", 30),
+    ("multiple", "shared", 28),
+    ("single", "per_beam", 28),
+])
+def test_inline_shared_csv_respects_multiple_pattern_mode(mode, pattern, expected):
+    result = parse_rf_params({
+        "rf_schema_version": 1, "antenna_model": "custom", "frequency_ghz": 12,
+        "max_gain_dbi": 30, "clutter_mode": "disabled", "clutter_percentile": 50,
+        "beam_mode": mode, "beam_pattern": pattern, "custom_antenna": csv_payload(),
+    })
+    assert result["max_gain_dbi"] == expected

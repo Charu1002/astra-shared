@@ -305,7 +305,8 @@ def resolved_custom_peak(payload, fallback):
     """Use a valid CSV absolute peak, otherwise retain the authored gain."""
     if isinstance(payload, dict) and payload.get("source_format") == "csv":
         peak = payload.get("peak_gain_dbi")
-        if (payload.get("enabled") and payload.get("validation", {}).get("is_valid")
+        validation = payload.get("validation")
+        if (payload.get("enabled") and isinstance(validation, dict) and validation.get("is_valid")
                 and type(peak) in (int, float) and MAX_GAIN_DBI_MIN <= peak <= MAX_GAIN_DBI_MAX):
             return float(peak)
     return fallback
