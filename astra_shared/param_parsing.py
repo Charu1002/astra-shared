@@ -1344,8 +1344,17 @@ def _parse_rf_params(
         "dwell_s": dwell_s,
         "rx_pattern": rx_pattern,
     }
-    per_beam_patterns = (parsed["beam_mode"] == "multiple"
-                         and str(params.get("beam_pattern", "")).strip().lower() == "per_beam")
+    # Legacy projects infer per-beam mode from a row pattern when the
+    # selector is absent, as the CLI does when hydrating those rows.
+    mode = params.get("beam_pattern")
+    beams = params.get("beams")
+    legacy_rows = isinstance(beams, list) and any(
+        isinstance(row, dict) and isinstance(row.get("pattern"), str) and row["pattern"].strip()
+        for row in beams
+    )
+    per_beam_patterns = parsed["beam_mode"] == "multiple" and (
+        mode == "per_beam" or (mode is None and legacy_rows)
+    )
     if antenna_model == "custom" and not per_beam_patterns:
         parsed["max_gain_dbi"] = resolved_custom_peak(
             parsed["custom_antenna"], parsed["max_gain_dbi"]

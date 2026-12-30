@@ -73,3 +73,19 @@ def test_inline_shared_csv_respects_multiple_pattern_mode(mode, pattern, expecte
         "beam_mode": mode, "beam_pattern": pattern, "custom_antenna": csv_payload(),
     })
     assert result["max_gain_dbi"] == expected
+
+
+@pytest.mark.parametrize("mode, pattern, rows, expected", [
+    ("multiple", None, [{"pattern": "beam.ffd"}], 30),
+    ("multiple", None, [{}], 28),
+    ("multiple", "shared", [{"pattern": "beam.ffd"}], 28),
+    ("multiple", "per_beam", [{}], 30),
+    ("single", None, [{"pattern": "beam.ffd"}], 28),
+])
+def test_legacy_pattern_selection_does_not_apply_parked_csv(mode, pattern, rows, expected):
+    rf = {"rf_schema_version": 1, "antenna_model": "custom", "frequency_ghz": 12,
+          "max_gain_dbi": 30, "clutter_mode": "disabled", "clutter_percentile": 50,
+          "beam_mode": mode, "beams": rows, "custom_antenna": csv_payload()}
+    if pattern is not None:
+        rf["beam_pattern"] = pattern
+    assert parse_rf_params(rf)["max_gain_dbi"] == expected
