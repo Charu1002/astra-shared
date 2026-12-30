@@ -80,6 +80,9 @@ def test_inline_shared_csv_respects_multiple_pattern_mode(mode, pattern, expecte
     ("multiple", None, [{}], 28),
     ("multiple", "shared", [{"pattern": "beam.ffd"}], 28),
     ("multiple", "per_beam", [{}], 30),
+    ("multiple", "PER_BEAM", [{}], 30),
+    ("multiple", " per_beam ", [{}], 30),
+    ("multiple", [], [{}], 28),
     ("single", None, [{"pattern": "beam.ffd"}], 28),
 ])
 def test_legacy_pattern_selection_does_not_apply_parked_csv(mode, pattern, rows, expected):
