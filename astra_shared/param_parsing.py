@@ -1353,7 +1353,7 @@ def _parse_rf_params(
         for row in beams
     )
     per_beam_patterns = parsed["beam_mode"] == "multiple" and (
-        str(mode).strip().lower() == "per_beam" or (mode is None and legacy_rows)
+        mode == "per_beam" or (mode is None and legacy_rows)
     )
     if antenna_model == "custom" and not per_beam_patterns:
         parsed["max_gain_dbi"] = resolved_custom_peak(
